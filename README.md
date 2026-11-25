@@ -33,6 +33,9 @@ Fixed `add` in calc.py: it subtracted instead of adding.
 | "Compaction" asks the model to summarize itself, loses instructions, and costs a full extra call | **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls. |
 | Permission prompts for everything, or nothing | **Effects-based policy.** Every tool declares `read`, `write` or `exec`. In the default `guarded` mode, reads and (rewindable) edits run freely; shell commands ask unless they are provably read-only (`git status`, `ls`, `rg` … with no redirection or substitution). "Always" approvals remember a command *prefix* (`cargo test`), never an interpreter (`python3 …`). |
 | Subagents bloat the main context or edit behind your back | **Read-only `task` subagents** run in parallel with a fresh context and return only their report. |
+| Long-running commands block the agent or get killed by a timeout | **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed. |
+| "Done!" with a broken build | **Auto-verify.** A `check` command (`cargo check -q`, `tsc --noEmit`, `pytest -q`) runs after every step that changed files; failures go straight back to the model in the same turn. |
+| Small and local models emit tool calls as plain text, and the agent stalls | **Tolerant tool calls.** `<tool_call>` tags, fenced JSON and bare JSON naming a known tool are recovered as real calls, so local models via Ollama or llama.cpp actually work. |
 | Heavy runtimes, SDKs, background services | One native binary. Raw HTTPS + SSE; no vendor SDKs, no Node, no daemon. |
 
 The research behind these choices is in [DESIGN.md](DESIGN.md).
@@ -79,6 +82,13 @@ allow = ["cargo test", "npm run"]  # command prefixes that never ask
 thinking = 8000                 # extended-thinking budget (Anthropic), 0 = off
 reasoning_effort = "medium"     # OpenAI reasoning models
 context = 120000                # history token budget before folding
+check = "cargo check -q"        # run after every step that changes files
+
+[mcp.github]                    # MCP servers over stdio; tools appear as github__<tool>
+command = "github-mcp-server"
+args = ["stdio"]
+env = { GITHUB_TOKEN = "..." }
+trusted = false                 # true = treat every tool as read-only (no approval)
 ```
 
 Project instructions are read from `ULVO.md`, `AGENTS.md` or `CLAUDE.md` in the workspace root, and
@@ -100,10 +110,14 @@ ulvo sessions                # list sessions
 | `/undo` | revert the last prompt: files and conversation (the prompt is put back in the input line) |
 | `/rewind [N] [code\|chat]` | list checkpoints, or restore checkpoint N |
 | `/diff [N]` | what changed since checkpoint N |
+| `/check [CMD\|off]` | show or set the auto-verify command |
 | `/mode guarded\|ask\|auto` | permission mode |
 | `/model NAME` | switch model |
 | `/plan`, `/focus +a -b`, `/context`, `/usage` | inspect working state |
 | `/new` | fresh conversation (snapshots are kept) |
+
+Mention files with `@path` in a prompt to put them in the focus set: the model sees their current
+content on every request until you `/focus -path` them.
 
 `Ctrl-C` interrupts the agent mid-stream or mid-command (the whole process group is killed); the
 workspace is checkpointed, so nothing is lost.
@@ -113,7 +127,10 @@ workspace is checkpointed, so nothing is lost.
 `read` (anchored lines, directories), `find` (gitignore-aware globs), `grep` (parallel regex, anchored
 matches), `edit` (anchored ranges, inserts, or unique exact replacements; atomic), `write`
 (refuses to overwrite files it has not seen), `shell` (bash, timeouts, process-group cancellation,
-ANSI-cleaned and clipped output), `plan`, `focus`, and `task` (read-only subagents).
+ANSI-cleaned and clipped output, `background: true` for long-running processes), `jobs` (poll, wait,
+kill background processes), `outline` (declarations of a file or a whole tree across 20+ languages,
+as anchors usable by `edit`), `fetch` (HTTP GET, HTML to readable text; approval is remembered per
+host), `plan`, `focus`, `task` (read-only subagents), and any tools from configured MCP servers.
 
 ## Development
 
