@@ -175,3 +175,13 @@ fn gate_hides_text_tool_calls_and_streams_the_rest() {
     assert_eq!(run(&["ok\n```json\n{\"a\": 1}\n```"]), "ok\n```json\n{\"a\": 1}\n```", "JSON that is not a call is shown");
     assert_eq!(run(&["<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"a\"}}</tool_call>"]), "");
 }
+
+#[test]
+fn text_calls_with_nested_arguments_are_recovered() {
+    let tools = vec![crate::tools::spec("edit", "", serde_json::json!({}))];
+    let text = "Fixing.\n```json\n{\"name\": \"edit\", \"arguments\": {\"path\": \"a\", \"edits\": [{\"replace\": \"1:abc\", \"with\": \"x\"}]}}\n```\nDone.";
+    let (calls, rest) = super::calls_in_text(text, &tools);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["edits"][0]["with"], "x");
+    assert!(!rest.contains("edits"), "{rest}");
+}
