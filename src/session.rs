@@ -64,6 +64,10 @@ pub enum Record {
     Usage {
         u: Usage,
     },
+    /// A name the user gave the session, shown in listings and accepted by `--resume`.
+    Name {
+        name: String,
+    },
     /// Conversation brought in from another app; `hash` is the BLAKE3 of the source log.
     Import {
         app: String,
@@ -85,6 +89,7 @@ pub struct Session {
     pub plan: Vec<Step>,
     pub focus: BTreeSet<String>,
     pub imported: Option<String>,
+    pub name: Option<String>,
     pub fold: usize,
     pub drop: usize,
     pub usage: Usage,
@@ -123,8 +128,14 @@ impl Session {
     pub fn create(dir: &Path, root: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let created = now();
-        let id = format!("{}-{:04x}", timestamp(created).replace(['-', ':'], "").replace(' ', "-"), std::process::id() & 0xffff);
-        let file = OpenOptions::new().create_new(true).append(true).open(dir.join(format!("{id}.jsonl")))?;
+        let base = format!("{}-{:04x}", timestamp(created).replace(['-', ':'], "").replace(' ', "-"), std::process::id() & 0xffff);
+        let (id, file) = (1..)
+            .map(|k| if k == 1 { base.clone() } else { format!("{base}-{k}") })
+            .find_map(|id| match OpenOptions::new().create_new(true).append(true).open(dir.join(format!("{id}.jsonl"))) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                r => Some(r.map(|f| (id, f))),
+            })
+            .expect("unbounded ids")?;
         let mut s = Self { id, created, dir: Some(dir.to_path_buf()), file: Some(file), ..Self::default() };
         s.record(Record::Meta { root: root.to_path_buf(), created })?;
         Ok(s)
@@ -179,6 +190,7 @@ impl Session {
                 self.drop = self.drop.min(len);
             }
             Record::Usage { u } => self.usage.add(u),
+            Record::Name { name } => self.name = Some(name),
             Record::Import { hash, .. } => self.imported = Some(hash),
         }
     }
@@ -190,9 +202,33 @@ impl Session {
         Ok(n)
     }
 
-    /// First prompt text, for session listings.
+    /// The session's name, or its first prompt, for listings.
     pub fn title(&self) -> String {
-        self.messages.iter().find(|m| m.is_prompt()).map(|m| m.text()).unwrap_or_default()
+        self.name.clone().unwrap_or_else(|| self.messages.iter().find(|m| m.is_prompt()).map(|m| m.text()).unwrap_or_default())
+    }
+
+    /// A new session beside this one holding its first `upto` messages and the state that goes
+    /// with them. This session is left as it is, so both branches can be resumed.
+    pub fn fork(&self, root: &Path, upto: usize) -> Result<Self> {
+        let dir = self.dir.as_ref().context("this session is not persisted")?;
+        let mut s = Self::create(dir, root)?;
+        for m in &self.messages[..upto.min(self.messages.len())] {
+            s.record(Record::Msg { m: m.clone() })?;
+        }
+        for (id, text) in &self.summaries {
+            s.record(Record::Summary { id: id.clone(), text: text.clone() })?;
+        }
+        for c in self.checkpoints.iter().filter(|c| c.at_msg <= upto) {
+            s.record(Record::Checkpoint { c: c.clone() })?;
+        }
+        if let Some(snap) = self.baseline {
+            s.record(Record::Baseline { snap })?;
+        }
+        s.record(Record::Plan { steps: self.plan.clone() })?;
+        s.record(Record::Focus { paths: self.focus.clone() })?;
+        s.record(Record::Fold { at: self.fold.min(upto) })?;
+        s.record(Record::Drop { at: self.drop.min(upto) })?;
+        Ok(s)
     }
 }
 
@@ -228,6 +264,22 @@ mod tests {
         assert_eq!(r.fold, 1);
         assert_eq!(r.checkpoints[0].n, 1);
         assert_eq!(r.title(), "hello");
+    }
+
+    #[test]
+    fn forks_keep_both_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::create(dir.path(), Path::new("/w")).unwrap();
+        s.record(Record::Msg { m: Message::user_text("one") }).unwrap();
+        s.checkpoint(Digest::of(b"x"), "two".into(), true).unwrap();
+        s.record(Record::Msg { m: Message::user_text("two") }).unwrap();
+        let mut f = s.fork(Path::new("/w"), 1).unwrap();
+        f.record(Record::Name { name: "retry".into() }).unwrap();
+        assert_ne!(f.id, s.id, "a fork in the same second still gets its own log");
+        assert_eq!(list(dir.path()).len(), 2);
+        let f = Session::open(&dir.path().join(format!("{}.jsonl", f.id))).unwrap();
+        assert_eq!((f.messages.len(), f.checkpoints.len(), f.title().as_str()), (1, 1, "retry"));
+        assert_eq!(Session::open(&dir.path().join(format!("{}.jsonl", s.id))).unwrap().messages.len(), 2);
     }
 
     #[test]

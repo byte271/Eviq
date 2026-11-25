@@ -133,6 +133,7 @@ impl Agent {
                 jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
             },
             depth: self.depth + 1,
+            undone: Vec::new(),
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {

@@ -90,6 +90,14 @@ pub struct Agent {
     pub memory: Option<crate::memory::Memory>,
     pub(crate) ctx: Ctx,
     pub(crate) depth: u8,
+    /// What each `/undo` or `/rewind` since the last prompt took away, newest last, for `/redo`.
+    pub(crate) undone: Vec<Undone>,
+}
+
+/// The workspace and conversation tail a rewind replaced.
+pub(crate) struct Undone {
+    snap: Option<Digest>,
+    messages: Vec<Message>,
 }
 
 const LOOP_AT: usize = 3;
@@ -111,6 +119,7 @@ impl Agent {
             memory: None,
             ctx,
             depth: 0,
+            undone: Vec::new(),
         }
     }
 
@@ -202,6 +211,7 @@ impl Agent {
 
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
+        self.undone.clear();
         let mut text = text.to_string();
         if let Some((snap, now)) = self.snapshot()? {
             if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
@@ -667,27 +677,35 @@ impl Agent {
     /// Restores code and/or conversation to checkpoint `n`. Returns the removed prompt, if any.
     pub fn rewind(&mut self, n: usize, code: bool, convo: bool) -> Result<Option<String>> {
         let c = self.session.checkpoints.iter().find(|c| c.n == n).cloned().ok_or_else(|| anyhow!("no checkpoint #{n}"))?;
+        let mut undone = Undone { snap: None, messages: Vec::new() };
         if code {
             let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
             let (now, _) = store.snapshot()?;
             if now != c.snap {
                 self.session.checkpoint(now, format!("before rewind to #{n}"), false)?;
                 store.restore(&store.manifest(c.snap)?)?;
+                undone.snap = Some(now);
             }
             self.session.record(Record::Baseline { snap: c.snap })?;
         }
-        if !convo || c.at_msg >= self.session.messages.len() {
-            return Ok(None);
+        let removed = if convo && c.at_msg < self.session.messages.len() {
+            undone.messages = self.session.messages[c.at_msg..].to_vec();
+            self.session.record(Record::Truncate { len: c.at_msg })?;
+            undone.messages.first().filter(|m| m.is_prompt()).map(|m| prompt_text(&m.text()))
+        } else {
+            None
+        };
+        if undone.snap.is_some() || !undone.messages.is_empty() {
+            self.undone.push(undone);
         }
-        let removed = self.session.messages.get(c.at_msg).filter(|m| m.is_prompt()).map(Message::text);
-        self.session.record(Record::Truncate { len: c.at_msg })?;
-        Ok(removed.map(|t| t.split("\n\n[Eviq] Changed outside Eviq").next().unwrap_or("").to_string()))
+        Ok(removed)
     }
 
     /// Undoes the last prompt: code and conversation.
     /// Records `prompt` as answered by work done elsewhere (a race attempt): checkpoints, lets
     /// the selected attempt change the workspace, then checkpoints again so the step can be undone.
     pub fn adopt(&mut self, prompt: &str, attempt: &crate::race::Attempt, host: &mut dyn Host) -> Result<()> {
+        self.undone.clear();
         let store = self.store.as_ref().context("no workspace store")?;
         let (snap, _) = store.snapshot()?;
         self.session.checkpoint(snap, label(prompt), true)?;
@@ -709,6 +727,72 @@ impl Agent {
             .map(|c| c.n)
             .ok_or_else(|| anyhow!("nothing to undo"))?;
         self.rewind(n, true, true)
+    }
+
+    /// Puts back what the last `/undo` or `/rewind` took away, as a new rewindable step.
+    pub fn redo(&mut self) -> Result<()> {
+        let u = self.undone.pop().ok_or_else(|| anyhow!("nothing to redo"))?;
+        if let Some(snap) = u.snap {
+            let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
+            let (now, _) = store.snapshot()?;
+            self.session.checkpoint(now, "before redo".into(), false)?;
+            store.restore(&store.manifest(snap)?)?;
+            self.session.record(Record::Baseline { snap })?;
+        }
+        for m in u.messages {
+            self.session.record(Record::Msg { m })?;
+        }
+        Ok(())
+    }
+
+    /// The conversation as Markdown: prompts, replies and the tools each reply called.
+    pub fn transcript(&self) -> String {
+        let mut out = format!("# Eviq session {}\n", self.session.id);
+        for m in &self.session.messages {
+            match m.role {
+                Role::User if m.is_prompt() => {
+                    let _ = write!(out, "\n## You\n\n{}\n", prompt_text(&m.text()));
+                }
+                Role::User => {}
+                Role::Assistant => {
+                    let text = m.text();
+                    if !text.trim().is_empty() {
+                        let _ = write!(out, "\n## Eviq\n\n{}\n", text.trim());
+                    }
+                    for (_, name, input) in m.tool_uses() {
+                        let _ = writeln!(out, "\n- `{}`", self.title(name, input).replace('`', "'"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Answers `question` from the current conversation without adding either to it.
+    pub async fn aside(&mut self, question: &str, host: &mut dyn Host) -> Result<()> {
+        let mut messages = project(&self.session);
+        let note = format!("[Eviq] A side question. Answer briefly from what you already know; do not call tools.\n\n{question}");
+        match messages.last_mut() {
+            Some(m) if m.role == Role::User => m.blocks.push(Block::Text { text: note }),
+            _ => messages.push(Message::user_text(note)),
+        }
+        let req = Request {
+            system: self.settings.system.clone(),
+            messages,
+            tools: self.specs(),
+            max_tokens: self.settings.max_tokens,
+            thinking_budget: None,
+            live: self.live(),
+        };
+        let mut on = |d: Delta| {
+            if let Delta::Text(text) = d {
+                host.event(Event::Text { text })
+            }
+        };
+        let done = self.provider.complete(&req, &mut on, &self.ctx.cancel.clone()).await?;
+        self.session.record(Record::Usage { u: done.usage })?;
+        host.event(Event::Usage { usage: done.usage });
+        Ok(())
     }
 
     pub fn reset_focus(&mut self, paths: BTreeSet<String>) -> Result<()> {
@@ -767,6 +851,11 @@ fn announces_action(text: &str) -> bool {
     let body = para.trim_end_matches(['.', ':', '!']);
     let last = body.rfind(". ").map_or(para, |i| para[i + 2..].trim());
     INTENT.is_match(last) && !last.ends_with('?') && !last.to_ascii_lowercase().starts_with("let me know")
+}
+
+/// A prompt as the user typed it, without the notes Eviq appended.
+pub(crate) fn prompt_text(text: &str) -> String {
+    text.split("\n\n[Eviq] ").next().unwrap_or("").to_string()
 }
 
 fn label(text: &str) -> String {
@@ -1048,6 +1137,25 @@ pub(crate) mod tests {
         assert!(std::fs::read_to_string(a.root().join("total.py")).unwrap().contains("a+b"));
         assert_eq!(host.events.iter().filter(|e| matches!(e, Event::Notice { text } if text.starts_with("check:"))).count(), 2);
         assert!(script(&a).seen.lock().unwrap()[3].messages.last().unwrap().text().contains("project check"));
+    }
+
+    #[tokio::test]
+    async fn redo_puts_back_files_and_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![vec![tool("1", "write", json!({"path": "b.txt", "content": "two\n"}))], vec![Block::Text { text: "Done.".into() }]],
+        );
+        a.prompt("add b\n\n[Eviq] The user ran `ls`", &mut Recorder::default()).await.unwrap();
+        let after = a.session.messages.clone();
+        assert_eq!(a.undo().unwrap().as_deref(), Some("add b"), "notes Eviq appended are not put back in the input line");
+        assert!(!a.root().join("b.txt").exists());
+        a.redo().unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        assert_eq!(a.session.messages, after);
+        assert!(a.redo().is_err(), "one undo, one redo");
+        let md = a.transcript();
+        assert!(md.contains("## You\n\nadd b\n") && md.contains("## Eviq\n\nDone.") && md.contains("- `write b.txt"), "{md}");
     }
 
     #[tokio::test]

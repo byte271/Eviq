@@ -16,6 +16,7 @@ use crate::ui::{Term, dim, paint, usage_line};
 
 pub const HELP: &str = "\
 /undo                 revert the last prompt: files and conversation
+/redo                 put back what the last /undo or /rewind removed
 /rewind [N] [code|chat]  list checkpoints, or restore checkpoint N (both by default)
 /diff [N]             changes since checkpoint N (default: start of the last prompt)
 /check [CMD|off]      show, set, or clear the command run after every change
@@ -28,9 +29,15 @@ pub const HELP: &str = "\
 /context              show context usage and fold state
 /memory [rm N]        show what Eviq remembers about you, or forget entry N
 /usage                token usage for this session
+/fork [N]             continue in a new session branched at checkpoint N (default: now); this one is kept
+/name NAME            name this session; `eviq --resume NAME` picks it up
+/btw QUESTION         ask a side question; neither it nor the answer joins the conversation
+/copy                 copy the last reply to the clipboard
+/export [FILE]        write the conversation as Markdown (default: eviq-SESSION.md)
 /new                  start a fresh conversation (the time machine keeps history)
 /exit                 quit
-End a line with \\ to continue on the next line. Ctrl-C interrupts the agent.";
+!CMD runs a shell command and shows its output to the model with your next prompt; !!CMD keeps it private.
+@path mentions a file (Tab completes). End a line with \\ to continue on the next line. Ctrl-C interrupts.";
 
 pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let mut term = Term::new();
@@ -59,7 +66,12 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     }
     let mut pending = first;
     let mut prefill = String::new();
+    // Output of `!` commands, shown to the model with the next prompt.
+    let mut ran: Vec<String> = Vec::new();
     loop {
+        if let Some(h) = rl.helper_mut() {
+            h.files = crate::store::walk(agent.root(), agent.root()).unwrap_or_default();
+        }
         let line = match pending.take() {
             Some(p) => p,
             None => match read(&mut rl, &std::mem::take(&mut prefill)) {
@@ -73,6 +85,30 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
             continue;
         }
         let _ = rl.add_history_entry(&line);
+        if let Some(cmd) = line.strip_prefix('!') {
+            let (private, cmd) = cmd.strip_prefix('!').map_or((false, cmd), |c| (true, c));
+            match shell(agent.root(), cmd.trim()).await {
+                Ok(note) if !private => ran.push(note),
+                Ok(_) => {}
+                Err(e) => println!("{}", paint("31", &format!("{e:#}"))),
+            }
+            continue;
+        }
+        if let Some(q) = line.strip_prefix("/btw").filter(|q| q.is_empty() || q.starts_with(char::is_whitespace)) {
+            if q.trim().is_empty() {
+                println!("{}", paint("31", "usage: /btw QUESTION"));
+                continue;
+            }
+            println!();
+            agent.arm();
+            let result = agent.aside(q.trim(), &mut term).await;
+            term.settle();
+            if let Err(e) = result {
+                println!("{}", paint("33", &format!("  {e:#}")));
+            }
+            println!();
+            continue;
+        }
         let raced = line.strip_prefix("/race").map(|r| (r, false)).or_else(|| line.strip_prefix("/max").map(|r| (r, true)));
         if let Some((rest, max)) = raced.filter(|(r, _)| r.is_empty() || r.starts_with(char::is_whitespace)) {
             if let Err(e) = race(&mut agent, &mut term, &mut rl, rest, max).await {
@@ -100,6 +136,7 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
         });
         println!();
         crate::ui::busy(true);
+        let line = std::iter::once(line).chain(ran.drain(..)).collect::<Vec<_>>().join("\n\n");
         let result = agent.prompt(&line, &mut term).await;
         crate::ui::busy(false);
         watch.abort();
@@ -114,6 +151,58 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let _ = std::fs::create_dir_all(history.parent().unwrap());
     let _ = rl.save_history(&history);
     Ok(())
+}
+
+/// Runs a command the user typed after `!` in the workspace, streaming its output, and returns
+/// the note that shows it to the model. Ctrl-C stops the command, not Eviq.
+async fn shell(root: &std::path::Path, cmd: &str) -> Result<String> {
+    use tokio::io::AsyncBufReadExt;
+    if cmd.is_empty() {
+        bail!("usage: !COMMAND");
+    }
+    let mut child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("exec 2>&1\n{cmd}"))
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut out = String::new();
+    let status = loop {
+        tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(l) => {
+                    println!("{l}");
+                    out.push_str(&l);
+                    out.push('\n');
+                }
+                None => break child.wait().await?,
+            },
+            _ = tokio::signal::ctrl_c() => {
+                child.kill().await?;
+                out.push_str("(interrupted)\n");
+                break child.wait().await?;
+            }
+        }
+    };
+    let code = status.code().map_or("killed".into(), |c| c.to_string());
+    if !status.success() {
+        println!("{}", dim(&format!("exit {code}")));
+    }
+    let out = crate::redact::redact(&crate::tools::clip(&out, 12_000));
+    Ok(format!("[Eviq] The user ran `{cmd}` in the workspace (exit {code}):\n```\n{}\n```", out.trim_end()))
+}
+
+/// Puts `text` on the clipboard through the terminal (OSC 52), so it also works over SSH.
+fn copy(text: &str) {
+    use base64::Engine;
+    use std::io::Write;
+    let data = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "\x1b]52;c;{data}\x07");
+    let _ = out.flush();
 }
 
 fn read(rl: &mut Line, prefill: &str) -> Result<Option<String>> {
@@ -294,6 +383,62 @@ fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
             println!("{}", paint("32", &format!("Restored {what} to checkpoint #{n}.")));
             return Ok(prompt.map_or(Flow::Continue, Flow::Prefill));
         }
+        "redo" => {
+            agent.redo()?;
+            println!("{}", paint("32", "Put back what the last rewind removed."));
+        }
+        "fork" => {
+            let upto = match args.first() {
+                None => agent.session.messages.len(),
+                Some(n) => {
+                    let n: usize = n.trim_start_matches('#').parse().map_err(|_| anyhow!("usage: /fork [N]"))?;
+                    agent.session.checkpoints.iter().find(|c| c.n == n).ok_or_else(|| anyhow!("no checkpoint #{n}"))?.at_msg
+                }
+            };
+            let was = agent.session.id.clone();
+            let prompt = agent.session.messages.get(upto).filter(|m| m.is_prompt()).map(|m| crate::agent::prompt_text(&m.text()));
+            agent.session = agent.session.fork(agent.root(), upto)?;
+            agent.undone.clear();
+            agent.reset_focus(agent.session.focus.clone())?;
+            println!(
+                "{}",
+                paint(
+                    "32",
+                    &format!("Now in session {}; {was} is unchanged (eviq --resume {was}). Files were not touched.", agent.session.id)
+                )
+            );
+            return Ok(prompt.map_or(Flow::Continue, Flow::Prefill));
+        }
+        "name" => {
+            let name = args.join(" ");
+            if name.is_empty() {
+                bail!("usage: /name NAME");
+            }
+            agent.session.record(crate::session::Record::Name { name: name.clone() })?;
+            println!("Named this session `{name}`.");
+        }
+        "copy" => {
+            let reply = agent
+                .session
+                .messages
+                .iter()
+                .rev()
+                .map(crate::model::Message::text)
+                .zip(agent.session.messages.iter().rev())
+                .find(|(t, m)| m.role == crate::model::Role::Assistant && !t.trim().is_empty())
+                .map(|(t, _)| t)
+                .ok_or_else(|| anyhow!("no reply to copy yet"))?;
+            copy(reply.trim());
+            println!("Copied the last reply ({} characters).", reply.trim().chars().count());
+        }
+        "export" => {
+            let path = match args.first() {
+                Some(p) => agent.root().join(p),
+                None => agent.root().join(format!("eviq-{}.md", agent.session.id)),
+            };
+            std::fs::write(&path, agent.transcript())?;
+            println!("Wrote {}.", path.display());
+        }
         "checkpoints" => list_checkpoints(agent),
         "diff" => print_diff(agent, args.first().copied())?,
         "check" => {
@@ -367,6 +512,7 @@ fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
         "new" | "clear" => {
             let dir = agent.session.dir.clone().ok_or_else(|| anyhow!("this session is not persisted"))?;
             agent.session = crate::session::Session::create(&dir, agent.root())?;
+            agent.undone.clear();
             agent.reset_focus(BTreeSet::new())?;
             println!("Started session {}.", agent.session.id);
         }

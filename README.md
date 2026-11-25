@@ -128,6 +128,7 @@ eviq setup                   # choose endpoint, key, model and mode
 | Command | |
 |---|---|
 | `/undo` | revert the last prompt: files and conversation (the prompt is put back in the input line) |
+| `/redo` | put back what the last `/undo` or `/rewind` removed |
 | `/rewind [N] [code\|chat]` | list checkpoints, or restore checkpoint N |
 | `/diff [N]` | what changed since checkpoint N |
 | `/check [CMD\|off]` | show or set the auto-verify command |
@@ -136,12 +137,18 @@ eviq setup                   # choose endpoint, key, model and mode
 | `/mode guarded\|ask\|auto` | permission mode |
 | `/model NAME` | switch model |
 | `/plan`, `/focus +a -b`, `/context`, `/usage` | inspect working state |
+| `/fork [N]` | continue in a new session branched at checkpoint N; the original is kept and resumable |
+| `/name NAME` | name the session; `eviq --resume NAME` opens it |
+| `/btw QUESTION` | side question; neither it nor the answer joins the conversation |
+| `/copy`, `/export [FILE]` | copy the last reply (OSC 52, works over SSH); write the conversation as Markdown |
 | `/new` | fresh conversation (snapshots are kept) |
+| `!CMD`, `!!CMD` | run a shell command yourself; `!` shows its output to the model with your next prompt, `!!` keeps it private |
 
 Typing `/` shows the best-matching command inline (→ accepts it); Tab lists every match, ranked
 by prefix, substring, letters in order, then a one-letter typo.
 
-Mention files with `@path` in a prompt to put them in the focus set: the model sees their current
+Mention files with `@path` in a prompt to put them in the focus set (typing `@` shows the best
+fuzzy match inline; Tab lists the rest): the model sees their current
 content on every request until you `/focus -path` them. Mentioned images (`@shot.png`; PNG, JPEG,
 GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
 

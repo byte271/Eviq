@@ -1,5 +1,5 @@
-//! Slash-command completion for the prompt line: typing `/` shows the best match inline, Tab
-//! lists every command ranked by how well it matches what was typed.
+//! Prompt-line completion: typing `/` shows the best command inline, `@` the best workspace file;
+//! Tab lists every match ranked by how well it matches what was typed.
 
 use std::borrow::Cow;
 
@@ -11,6 +11,8 @@ use rustyline::{Context, Helper};
 
 pub struct Slash {
     commands: Vec<(String, String)>,
+    /// Workspace paths offered after `@`, refreshed before each prompt.
+    pub files: Vec<String>,
 }
 
 impl Slash {
@@ -26,7 +28,7 @@ impl Slash {
             })
             .collect();
         commands.push(("/help".into(), "list commands".into()));
-        Self { commands }
+        Self { commands, files: Vec::new() }
     }
 
     /// Commands matching `typed` (which starts with `/`), best first.
@@ -37,9 +39,31 @@ impl Slash {
         hits.into_iter().map(|(_, c)| c).collect()
     }
 
+    /// Files matching `typed` (after `@`), best first: by file name, then by whole path.
+    pub fn rank_files(&self, typed: &str) -> Vec<&String> {
+        let q = typed.to_ascii_lowercase();
+        let mut hits: Vec<(usize, &String)> = self
+            .files
+            .iter()
+            .filter_map(|f| {
+                let lower = f.to_ascii_lowercase();
+                let name = lower.rsplit('/').next().unwrap_or(&lower);
+                score(&q, name).or_else(|| score(&q, &lower).map(|s| s + 5)).map(|s| (s, f))
+            })
+            .collect();
+        hits.sort_by_key(|&(s, f)| (s, f.len()));
+        hits.into_iter().take(40).map(|(_, f)| f).collect()
+    }
+
     fn word(line: &str, pos: usize) -> Option<&str> {
         let w = &line[..pos];
         (w.starts_with('/') && !w.contains(char::is_whitespace)).then_some(w)
+    }
+
+    /// The `@path` being typed at `pos`: its start offset and the text after `@`.
+    fn mention(line: &str, pos: usize) -> Option<(usize, &str)> {
+        let start = line[..pos].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        line[start..pos].strip_prefix('@').map(|q| (start, q))
     }
 }
 
@@ -78,6 +102,10 @@ impl Completer for Slash {
     type Candidate = Pair;
 
     fn complete(&self, line: &str, pos: usize, _: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+        if let Some((start, q)) = Self::mention(line, pos) {
+            let pairs = self.rank_files(q).into_iter().map(|f| Pair { display: f.clone(), replacement: format!("@{f} ") }).collect();
+            return Ok((start, pairs));
+        }
         let Some(w) = Self::word(line, pos) else { return Ok((pos, Vec::new())) };
         let pairs = self
             .rank(w)
@@ -92,6 +120,16 @@ impl Hinter for Slash {
     type Hint = CommandHint;
 
     fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<CommandHint> {
+        if pos != line.len() {
+            return None;
+        }
+        if let Some((_, q)) = Self::mention(line, pos) {
+            let best = self.rank_files(q).into_iter().next()?;
+            return Some(match best.strip_prefix(q) {
+                Some(rest) => CommandHint { display: rest.to_string(), completion: rest.to_string() },
+                None => CommandHint { display: format!("  → @{best}  (tab)"), completion: String::new() },
+            });
+        }
         let w = Self::word(line, pos).filter(|_| pos == line.len())?;
         let (name, desc) = self.rank(w).into_iter().next()?;
         let completion = name.strip_prefix(w).unwrap_or("").to_string();
@@ -122,10 +160,21 @@ mod tests {
         let s = Slash::new(crate::repl::HELP);
         let names = |q: &str| s.rank(q).iter().map(|c| c.0.clone()).collect::<Vec<_>>();
         assert_eq!(names("/un")[0], "/undo");
-        assert_eq!(names("/r")[..2], ["/race", "/rewind"]);
+        assert_eq!(names("/r")[..3], ["/redo", "/race", "/rewind"]);
         assert_eq!(names("/cntx")[0], "/context");
         assert_eq!(names("/ubdo")[0], "/undo");
         assert!(names("/zzz").is_empty());
         assert_eq!(names("/").len(), s.commands.len());
+    }
+
+    #[test]
+    fn ranks_files_by_name_then_path() {
+        let mut s = Slash::new(crate::repl::HELP);
+        s.files = ["src/agent.rs", "src/tools/shell.rs", "docs/agents.md", "README.md"].map(String::from).to_vec();
+        assert_eq!(s.rank_files("shel")[0], "src/tools/shell.rs");
+        assert_eq!(s.rank_files("agent")[..2], ["src/agent.rs", "docs/agents.md"]);
+        assert_eq!(s.rank_files("tools/")[0], "src/tools/shell.rs");
+        assert_eq!(Slash::mention("fix @src/ag", 11), Some((4, "src/ag")));
+        assert_eq!(Slash::mention("email a@b", 9), None);
     }
 }

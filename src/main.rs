@@ -56,8 +56,8 @@ struct Cli {
     /// Continue the most recent session in this workspace.
     #[arg(short = 'c', long = "continue")]
     resume_last: bool,
-    /// Resume a session by id.
-    #[arg(short, long, value_name = "ID")]
+    /// Resume a session by id or by the name given with /name.
+    #[arg(short, long, value_name = "ID|NAME")]
     resume: Option<String>,
     /// Permission mode.
     #[arg(long, value_enum)]
@@ -318,7 +318,15 @@ async fn run(cli: Cli) -> Result<()> {
         provider.set_model(m);
     }
     let session = if let Some(id) = &cli.resume {
-        Session::open(&sessions.join(format!("{id}.jsonl")))?
+        let by_id = sessions.join(format!("{id}.jsonl"));
+        let path = match by_id.exists() {
+            true => by_id,
+            false => session::list(&sessions)
+                .into_iter()
+                .find(|p| Session::open(p).is_ok_and(|s| s.name.as_deref() == Some(id.as_str())))
+                .with_context(|| format!("no session with id or name `{id}` in this workspace"))?,
+        };
+        Session::open(&path)?
     } else if cli.resume_last {
         let last = session::list(&sessions).into_iter().next().context("no previous session in this workspace")?;
         Session::open(&last)?
