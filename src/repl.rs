@@ -35,8 +35,9 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let history = crate::config::data_dir()?.join("history.txt");
     let _ = rl.load_history(&history);
     println!(
-        "{} {} · {} · {}\n{}",
-        paint("1;35", "eviq"),
+        "{} {} {} · {} · {}\n{}",
+        paint("1", "Eviq"),
+        dim("by Eusophic"),
         dim(env!("CARGO_PKG_VERSION")),
         agent.provider.label(),
         mode_name(agent.policy.mode),

@@ -11,6 +11,7 @@ mod policy;
 mod prompt;
 mod provider;
 mod race;
+mod redact;
 mod repl;
 mod sandbox;
 mod session;
@@ -34,7 +35,7 @@ use session::Session;
 use store::Store;
 
 #[derive(Parser)]
-#[command(name = "eviq", version, about = "A coding agent that can rewind anything. No telemetry, ever.")]
+#[command(name = "eviq", version, about = "Eviq by Eusophic. A coding agent that can rewind anything. No telemetry, ever.")]
 struct Cli {
     /// Prompt to start with. With --print, read from stdin when omitted.
     prompt: Option<String>,

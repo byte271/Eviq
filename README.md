@@ -1,5 +1,7 @@
 # Eviq
 
+**Eviq by Eusophic** · open source CLI and desktop app
+
 
 A terminal coding agent built from first principles: it can rewind **anything**, it never reasons
 from stale file contents, and its context never gets "compacted" by a lossy summary call.
@@ -173,4 +175,4 @@ The code is organized bottom-up: `store` (time machine) → `anchor` (edit engin
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. Copyright 2026 Eusophic. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
