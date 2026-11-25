@@ -117,8 +117,12 @@ impl Agent {
 
     /// A fresh cancellation token for the next prompt; fire it to interrupt.
     pub fn arm(&mut self) -> Cancel {
-        self.ctx.cancel = Cancel::default();
+        self.use_cancel(Cancel::default());
         self.ctx.cancel.clone()
+    }
+
+    pub fn use_cancel(&mut self, cancel: Cancel) {
+        self.ctx.cancel = cancel;
     }
 
     pub fn root(&self) -> &std::path::Path {

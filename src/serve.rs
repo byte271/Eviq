@@ -21,7 +21,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,19 +47,18 @@ struct Shared {
     token: String,
     pair: Option<Value>,
     info: Value,
-    events: broadcast::Sender<String>,
-    recent: Mutex<VecDeque<String>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    events: broadcast::Sender<Bytes>,
+    recent: Mutex<VecDeque<Bytes>>,
+    pending: Mutex<HashMap<u64, (ReplyKind, oneshot::Sender<Value>)>>,
     next: AtomicU64,
-    busy: AtomicBool,
-    cancel: Mutex<Option<Cancel>>,
+    active: Mutex<Active>,
     model: Mutex<String>,
     prompts: mpsc::Sender<Job>,
 }
 
 impl Shared {
     fn emit(&self, v: Value) {
-        let line = v.to_string();
+        let line = frame(v);
         let mut recent = self.recent.lock().unwrap();
         if recent.len() == REPLAY {
             recent.pop_front();
@@ -69,13 +68,76 @@ impl Shared {
     }
 
     /// Publishes a request and blocks this worker until a client replies or the prompt is interrupted.
-    fn request(&self, mut v: Value) -> Option<Value> {
+    fn request(&self, mut v: Value, kind: ReplyKind) -> Option<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        v["id"] = json!(id);
-        self.emit(v);
+        {
+            let task = self.active.lock().unwrap();
+            if !matches!(&*task, Active::Prompt(c) if !c.is_fired()) {
+                return None;
+            }
+            self.pending.lock().unwrap().insert(id, (kind, tx));
+            v["id"] = json!(id);
+            self.emit(v);
+        }
         tokio::task::block_in_place(|| rx.blocking_recv().ok())
+    }
+
+    fn enqueue(&self, job: Job) -> Response<Body> {
+        let mut active = self.active.lock().unwrap();
+        if !matches!(*active, Active::Idle) {
+            return reply(StatusCode::CONFLICT, json!({"error":"a task is already running"}));
+        }
+        *active = match &job {
+            Job::Prompt(text, c) => {
+                self.emit(json!({"type":"busy","prompt":text}));
+                Active::Prompt(c.clone())
+            }
+            Job::Model(_) => Active::Model,
+        };
+        if self.prompts.try_send(job).is_err() {
+            *active = Active::Idle;
+            self.emit(json!({"type":"error","text":"Worker is unavailable."}));
+            return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"worker is unavailable"}));
+        }
+        reply(StatusCode::ACCEPTED, json!({"ok":true}))
+    }
+
+    fn state(&self, active: &Active) -> Value {
+        let mut v = self.info.clone();
+        v["busy"] = json!(matches!(active, Active::Prompt(_)));
+        v["model"] = json!(*self.model.lock().unwrap());
+        v["can_pair"] = json!(self.pair.is_some());
+        v
+    }
+
+    fn finish(&self, event: Value) {
+        let mut active = self.active.lock().unwrap();
+        self.emit(event);
+        *active = Active::Idle;
+    }
+}
+
+enum Active {
+    Idle,
+    Prompt(Cancel),
+    Model,
+}
+
+enum ReplyKind {
+    Approval,
+    Questions(usize),
+}
+
+impl ReplyKind {
+    fn accepts(&self, input: &Value) -> bool {
+        match self {
+            Self::Approval => matches!(input["answer"].as_str(), Some("once" | "always" | "deny")) && input.get("answers").is_none(),
+            Self::Questions(n) => {
+                input.get("answer").is_none()
+                    && input["answers"].as_array().is_some_and(|answers| answers.len() == *n && answers.iter().all(Value::is_string))
+            }
+        }
     }
 }
 
@@ -83,13 +145,26 @@ struct Remote(Arc<Shared>);
 
 impl Host for Remote {
     fn event(&mut self, e: Event) {
-        if let Ok(v) = serde_json::to_value(&e) {
-            self.0.emit(v);
-        }
+        self.0.emit(match e {
+            Event::Result { id, title, outcome } => {
+                let diff = outcome.diff.map(|d| {
+                    let preview = if d.before.len() + d.after.len() > 256 * 1024 {
+                        "Open the file locally to review this large change.".into()
+                    } else {
+                        let diff = similar::TextDiff::configure().timeout(Duration::from_millis(80)).diff_lines(&d.before, &d.after);
+                        crate::tools::clip(&crate::redact::redact(&diff.unified_diff().context_radius(2).to_string()), 8_000)
+                    };
+                    json!({"path":d.path,"preview":preview})
+                });
+                json!({"type":"result","id":id,"title":title,"outcome":{"summary":outcome.summary,"error":outcome.error,"diff":diff}})
+            }
+            _ => serde_json::to_value(e).expect("agent events serialize as JSON"),
+        });
     }
 
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
-        let Some(reply) = self.0.request(json!({"type": "approval", "tool": tool, "title": title, "input": input})) else {
+        let Some(reply) = self.0.request(json!({"type": "approval", "tool": tool, "title": title, "input": input}), ReplyKind::Approval)
+        else {
             return Approval::Deny("the user interrupted".into());
         };
         match reply["answer"].as_str() {
@@ -100,7 +175,7 @@ impl Host for Remote {
     }
 
     fn ask(&mut self, questions: &[Question]) -> Option<Vec<String>> {
-        let reply = self.0.request(json!({"type": "question", "questions": questions}))?;
+        let reply = self.0.request(json!({"type": "question", "questions": questions}), ReplyKind::Questions(questions.len()))?;
         serde_json::from_value(reply.get("answers")?.clone()).ok()
     }
 }
@@ -187,7 +262,7 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
 }
 
 enum Job {
-    Prompt(String),
+    Prompt(String, Cancel),
     Model(String),
 }
 
@@ -200,11 +275,15 @@ pub async fn run(
     token: String,
     info: Value,
 ) -> Result<()> {
-    let (prompts, mut queue) = mpsc::channel(4);
+    let (prompts, mut queue) = mpsc::channel(1);
     let (lan, pair) = match lan {
         Some((l, acceptor, link)) => (Some((l, acceptor)), Some(link)),
         None => (None, None),
     };
+    // A reply still in flight from a previous server must not match a new request.
+    // Keep IDs exactly representable by browser clients.
+    let mut seed = [0; 6];
+    getrandom::getrandom(&mut seed).map_err(|e| anyhow::anyhow!("no system randomness: {e}"))?;
     let shared = Arc::new(Shared {
         token,
         pair,
@@ -212,9 +291,8 @@ pub async fn run(
         events: broadcast::channel(256).0,
         recent: Mutex::default(),
         pending: Mutex::default(),
-        next: AtomicU64::new(1),
-        busy: AtomicBool::new(false),
-        cancel: Mutex::default(),
+        next: AtomicU64::new(seed.into_iter().fold(0, |id, byte| (id << 8) | u64::from(byte))),
+        active: Mutex::new(Active::Idle),
         model: Mutex::new(agent.provider.model_id()),
         prompts,
     });
@@ -239,8 +317,15 @@ pub async fn run(
     }
     let mut host = Remote(shared.clone());
     while let Some(job) = queue.recv().await {
-        let text = match job {
-            Job::Prompt(text) => text,
+        let event = match job {
+            Job::Prompt(text, cancel) => {
+                let stopped = cancel.is_fired();
+                agent.use_cancel(cancel);
+                match if stopped { Ok(()) } else { agent.prompt(&text, &mut host).await } {
+                    Ok(()) => json!({"type":"done"}),
+                    Err(e) => json!({"type":"error","text":format!("{e:#}")}),
+                }
+            }
             Job::Model(m) => {
                 match std::sync::Arc::get_mut(&mut agent.provider) {
                     Some(p) => p.set_model(&m),
@@ -248,19 +333,10 @@ pub async fn run(
                 }
                 let label = agent.provider.model_id();
                 *shared.model.lock().unwrap() = label.clone();
-                shared.busy.store(false, Ordering::SeqCst);
-                shared.emit(json!({"type": "model", "model": label}));
-                continue;
+                json!({"type":"model","model":label})
             }
         };
-        *shared.cancel.lock().unwrap() = Some(agent.arm());
-        shared.emit(json!({"type": "busy", "prompt": text}));
-        let result = agent.prompt(&text, &mut host).await;
-        shared.busy.store(false, Ordering::SeqCst);
-        match result {
-            Ok(()) => shared.emit(json!({"type": "done"})),
-            Err(e) => shared.emit(json!({"type": "error", "text": format!("{e:#}")})),
-        }
+        shared.finish(event);
     }
     Ok(())
 }
@@ -301,12 +377,7 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
     };
     let input: Value = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap_or(Value::Null) };
     Ok(match (method, path.as_str()) {
-        (Method::GET, "/api/state") => {
-            let mut v = s.info.clone();
-            v["busy"] = json!(s.busy.load(Ordering::SeqCst));
-            v["model"] = json!(*s.model.lock().unwrap());
-            reply(StatusCode::OK, v)
-        }
+        (Method::GET, "/api/state") => reply(StatusCode::OK, s.state(&s.active.lock().unwrap())),
         (Method::GET, "/api/events") => events(&s),
         (Method::GET, "/api/pair") => match &s.pair {
             Some(pair) => reply(StatusCode::OK, pair.clone()),
@@ -314,39 +385,35 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
         },
         (Method::POST, "/api/prompt") => match input["text"].as_str().filter(|t| !t.trim().is_empty()) {
             None => reply(StatusCode::BAD_REQUEST, json!({"error": "`text` is required"})),
-            Some(_) if s.busy.swap(true, Ordering::SeqCst) => reply(StatusCode::CONFLICT, json!({"error": "a prompt is already running"})),
-            Some(t) => {
-                let _ = s.prompts.send(Job::Prompt(t.to_string())).await;
-                reply(StatusCode::ACCEPTED, json!({"ok": true}))
-            }
+            Some(t) => s.enqueue(Job::Prompt(t.to_string(), Cancel::default())),
         },
         (Method::POST, "/api/model") => match input["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && m.len() <= 200) {
             None => reply(StatusCode::BAD_REQUEST, json!({"error": "`model` is required"})),
-            Some(_) if s.busy.swap(true, Ordering::SeqCst) => {
-                reply(StatusCode::CONFLICT, json!({"error": "wait for the current prompt to finish"}))
-            }
-            Some(m) => {
-                let _ = s.prompts.send(Job::Model(m.to_string())).await;
-                reply(StatusCode::ACCEPTED, json!({"ok": true}))
-            }
+            Some(m) => s.enqueue(Job::Model(m.to_string())),
         },
         (Method::POST, "/api/reply") => {
             let id = input["id"].as_u64();
-            let waiting = id.and_then(|id| s.pending.lock().unwrap().remove(&id));
-            match waiting {
-                Some(tx) => {
-                    let _ = tx.send(input);
+            let mut pending = s.pending.lock().unwrap();
+            match id.map(|id| pending.entry(id)) {
+                Some(std::collections::hash_map::Entry::Occupied(entry)) => {
+                    if !entry.get().0.accepts(&input) {
+                        return Ok(reply(StatusCode::BAD_REQUEST, json!({"error":"invalid reply for this request"})));
+                    }
+                    let (_, tx) = entry.remove();
                     s.emit(json!({"type": "replied", "id": id}));
+                    let _ = tx.send(input);
                     reply(StatusCode::OK, json!({"ok": true}))
                 }
-                None => reply(StatusCode::NOT_FOUND, json!({"error": "no request with that id is waiting"})),
+                _ => reply(StatusCode::NOT_FOUND, json!({"error": "no request with that id is waiting"})),
             }
         }
         (Method::POST, "/api/interrupt") => {
-            if let Some(c) = s.cancel.lock().unwrap().as_ref() {
+            let active = s.active.lock().unwrap();
+            if let Active::Prompt(c) = &*active
+                && !c.is_fired()
+            {
                 c.fire();
-            }
-            if !std::mem::take(&mut *s.pending.lock().unwrap()).is_empty() || s.busy.load(Ordering::SeqCst) {
+                s.pending.lock().unwrap().clear();
                 s.emit(json!({"type": "interrupted"}));
             }
             reply(StatusCode::OK, json!({"ok": true}))
@@ -355,20 +422,28 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
     })
 }
 
+fn frame(v: Value) -> Bytes {
+    Bytes::from(format!("data: {v}\n\n"))
+}
+
 fn events(s: &Shared) -> Response<Body> {
-    let live = s.events.subscribe();
-    let backlog: VecDeque<String> = s.recent.lock().unwrap().clone();
+    let (backlog, live) = {
+        let active = s.active.lock().unwrap();
+        let recent = s.recent.lock().unwrap();
+        let mut backlog = recent.clone();
+        backlog.push_back(frame(json!({"type":"ready","state":s.state(&active)})));
+        (backlog, s.events.subscribe())
+    };
     let stream = futures_util::stream::unfold((backlog, live), |(mut backlog, mut live)| async move {
         let chunk = match backlog.pop_front() {
-            Some(line) => format!("data: {line}\n\n"),
+            Some(line) => line,
             None => match tokio::time::timeout(Duration::from_secs(15), live.recv()).await {
-                Ok(Ok(line)) => format!("data: {line}\n\n"),
-                Ok(Err(broadcast::error::RecvError::Lagged(n))) => format!("data: {}\n\n", json!({"type": "lagged", "missed": n})),
-                Ok(Err(broadcast::error::RecvError::Closed)) => return None,
-                Err(_) => ": ping\n\n".to_string(),
+                Ok(Ok(line)) => line,
+                Ok(Err(_)) => return None, // Reconnect and replay rather than continue with missing events.
+                Err(_) => Bytes::from_static(b": ping\n\n"),
             },
         };
-        Some((Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))), (backlog, live)))
+        Some((Ok::<_, Infallible>(Frame::data(chunk)), (backlog, live)))
     });
     Response::builder()
         .header("content-type", "text/event-stream")
@@ -397,28 +472,36 @@ mod tests {
     use crate::agent::tests::{agent, tool};
     use crate::model::Block;
 
-    async fn next_event(lines: &mut (impl futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin), want: &str) -> Value {
+    fn event_stream(response: reqwest::Response) -> impl futures_util::Stream<Item = Value> + Unpin {
         use futures_util::StreamExt;
-        let mut buf = String::new();
-        loop {
-            while let Some(i) = buf.find("\n\n") {
-                let chunk: String = buf.drain(..i + 2).collect();
-                if let Some(data) = chunk.strip_prefix("data: ") {
-                    let v: Value = serde_json::from_str(data.trim()).unwrap();
-                    if v["type"] == want {
-                        return v;
-                    }
+        let mut parser = crate::sse::Parser::default();
+        response.bytes_stream().flat_map(move |chunk| {
+            futures_util::stream::iter(parser.push(&chunk.unwrap()).into_iter().map(|event| serde_json::from_str(&event.data).unwrap()))
+        })
+    }
+
+    async fn next_event(events: &mut (impl futures_util::Stream<Item = Value> + Unpin), want: &str) -> Value {
+        use futures_util::StreamExt;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let event = events.next().await.unwrap();
+                if event["type"] == want {
+                    break event;
                 }
             }
-            buf.push_str(&String::from_utf8_lossy(&lines.next().await.unwrap().unwrap()));
-        }
+        })
+        .await
+        .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_prompt_approval_and_auth() {
         let dir = tempfile::tempdir().unwrap();
-        let turns =
-            vec![vec![tool("1", "shell", json!({"command": "echo remote > r.txt"}))], vec![Block::Text { text: "Wrote it.".into() }]];
+        let turns = vec![
+            vec![tool("1", "shell", json!({"command": "echo remote > r.txt"}))],
+            vec![Block::Text { text: "Wrote it.".into() }],
+            vec![tool("2", "shell", json!({"command": "echo canceled > canceled.txt"}))],
+        ];
         let a = agent(dir.path(), turns);
         let ws = dir.path().join("ws");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -433,16 +516,22 @@ mod tests {
             assert_eq!(http.get(api("state")).bearer_auth("wrong").send().await.unwrap().status(), 401);
             let state: Value = http.get(api("state")).bearer_auth("t".repeat(64)).send().await.unwrap().json().await.unwrap();
             assert_eq!(state["busy"], false);
-            let mut events = http.get(api("events")).bearer_auth("t".repeat(64)).send().await.unwrap().bytes_stream();
+            let mut events = event_stream(http.get(api("events")).bearer_auth("t".repeat(64)).send().await.unwrap());
             let sent = http.post(api("prompt")).bearer_auth("t".repeat(64)).json(&json!({"text": "write r.txt"})).send().await.unwrap();
             assert_eq!(sent.status(), 202);
             let again = http.post(api("prompt")).bearer_auth("t".repeat(64)).json(&json!({"text": "again"})).send().await.unwrap();
             assert_eq!(again.status(), 409);
             let ask = next_event(&mut events, "approval").await;
             assert_eq!(ask["tool"], "shell");
-            let ok =
-                http.post(api("reply")).bearer_auth("t".repeat(64)).json(&json!({"id": ask["id"], "answer": "once"})).send().await.unwrap();
-            assert_eq!(ok.status(), 200);
+            drop(events);
+            let mut events = event_stream(http.get(api("events")).bearer_auth("t".repeat(64)).send().await.unwrap());
+            assert_eq!(next_event(&mut events, "approval").await["id"], ask["id"]);
+            assert_eq!(next_event(&mut events, "ready").await["state"]["busy"], true);
+            let reply = |body: Value| http.post(api("reply")).bearer_auth("t".repeat(64)).json(&body).send();
+            assert_eq!(reply(json!({"id": ask["id"], "answers": ["yes"]})).await.unwrap().status(), 400);
+            assert_eq!(reply(json!({"id": ask["id"], "answer": "maybe"})).await.unwrap().status(), 400);
+            assert_eq!(reply(json!({"id": ask["id"], "answer": "once"})).await.unwrap().status(), 200);
+            assert_eq!(reply(json!({"id": ask["id"], "answer": "once"})).await.unwrap().status(), 404);
             assert_eq!(next_event(&mut events, "result").await["outcome"]["error"], false);
             next_event(&mut events, "done").await;
             let model = |body: Value| http.post(api("model")).bearer_auth("t".repeat(64)).json(&body).send();
@@ -452,6 +541,21 @@ mod tests {
             let state: Value = http.get(api("state")).bearer_auth("t".repeat(64)).send().await.unwrap().json().await.unwrap();
             assert_eq!(state["model"], label.as_str());
             assert_eq!(state["busy"], false);
+            assert_eq!(
+                http.post(api("prompt"))
+                    .bearer_auth("t".repeat(64))
+                    .json(&json!({"text":"start another task"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                202
+            );
+            let pending = next_event(&mut events, "approval").await;
+            assert_eq!(model(json!({"model":"not-now"})).await.unwrap().status(), 409);
+            assert_eq!(http.post(api("interrupt")).bearer_auth("t".repeat(64)).send().await.unwrap().status(), 200);
+            next_event(&mut events, "interrupted").await;
+            assert_eq!(reply(json!({"id":pending["id"],"answer":"once"})).await.unwrap().status(), 404);
         };
         let client = tokio::spawn(client);
         tokio::select! {
@@ -459,6 +563,7 @@ mod tests {
             r = client => r.unwrap(),
         }
         assert_eq!(std::fs::read_to_string(ws.join("r.txt")).unwrap(), "remote\n");
+        assert!(!ws.join("canceled.txt").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -486,6 +591,43 @@ mod tests {
             r = client => r.unwrap(),
         }
         assert_ne!(super::tls(dir.path(), true).unwrap().fingerprint, cert_pin);
+    }
+
+    #[test]
+    fn queued_prompt_is_interruptible_before_worker_receives_it() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let s = Shared {
+            token: String::new(),
+            pair: None,
+            info: json!({}),
+            events: broadcast::channel(2).0,
+            recent: Mutex::default(),
+            pending: Mutex::default(),
+            next: AtomicU64::new(1),
+            active: Mutex::new(Active::Idle),
+            model: Mutex::default(),
+            prompts: tx,
+        };
+        assert_eq!(s.enqueue(Job::Prompt("queued".into(), Cancel::default())).status(), StatusCode::ACCEPTED);
+        if let Active::Prompt(c) = &*s.active.lock().unwrap() {
+            c.fire();
+        } else {
+            panic!("no active prompt");
+        }
+        let Job::Prompt(_, c) = rx.try_recv().unwrap() else {
+            panic!("not a prompt");
+        };
+        assert!(c.is_fired());
+        assert!(s.request(json!({}), ReplyKind::Approval).is_none());
+    }
+
+    #[test]
+    fn question_reply_must_match_the_form() {
+        let form = ReplyKind::Questions(2);
+        assert!(form.accepts(&json!({"answers":["one",""]})));
+        for invalid in [json!({"answers":["one"]}), json!({"answer":"once"}), json!({"answers":[1,""]})] {
+            assert!(!form.accepts(&invalid));
+        }
     }
 
     #[test]
