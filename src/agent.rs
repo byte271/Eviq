@@ -70,6 +70,7 @@ pub struct Agent {
 
 const TASK_LIMIT: usize = 24_000;
 const LOOP_AT: usize = 3;
+const PIN_TASK_AFTER: usize = 8;
 
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
@@ -499,11 +500,22 @@ impl Agent {
 
     /// The fresh working set appended after the cacheable history.
     fn live(&self) -> Option<String> {
+        let msgs = &self.session.messages;
+        // Long turns push the request far from the end of the context, where models attend best.
+        let task = msgs
+            .iter()
+            .rposition(Message::is_prompt)
+            .filter(|&i| msgs.len() - i > PIN_TASK_AFTER)
+            .map(|i| msgs[i].text())
+            .filter(|t| !t.trim().is_empty());
         let mut st = self.ctx.state.lock().unwrap();
-        if st.plan.is_empty() && st.focus.is_empty() {
+        if st.plan.is_empty() && st.focus.is_empty() && task.is_none() {
             return None;
         }
         let mut out = String::from("<eviq-live>\nRegenerated from the workspace for this request; it supersedes earlier reads.\n");
+        if let Some(t) = task {
+            let _ = write!(out, "\n## Current request (the user's words)\n{}\n", t.trim());
+        }
         if !st.plan.is_empty() {
             let _ = write!(out, "\n## Plan\n{}", render_plan(&st.plan));
         }
@@ -698,6 +710,19 @@ mod tests {
         a.prompt("look", &mut Recorder::default()).await.unwrap();
         let nudges = a.session.messages.iter().filter(|m| m.text().contains("3 times with nothing changed")).count();
         assert_eq!(nudges, 1);
+    }
+
+    #[tokio::test]
+    async fn long_turns_pin_the_request_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut turns: Vec<Vec<Block>> = (0..6).map(|i| vec![tool(&i.to_string(), "find", json!({"pattern": format!("*{i}")}))]).collect();
+        turns.push(vec![Block::Text { text: "Done.".into() }]);
+        let mut a = agent(dir.path(), turns);
+        a.prompt("rename every widget", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let pinned = |i: usize| seen[i].live.as_deref().is_some_and(|l| l.contains("rename every widget"));
+        assert!(!pinned(0));
+        assert!(pinned(6));
     }
 
     #[tokio::test]

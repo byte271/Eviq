@@ -71,6 +71,9 @@ The conversation is an append-only event log. Each request is *compiled* from it
 When even folded history exceeds the window, whole early turns become a deterministic ledger
 line (what was asked, what was touched). There is no summarization call and no thrashing loop.
 
+Once a turn runs past eight messages, the live view also repeats the user's current request, so
+it stays at the end of the context, where models attend best, without touching the cached prefix.
+
 ### 3. Anchored edits
 
 `read` prints each line as `LINE:TAG|text`, where `TAG` is three hex digits of the line's hash.
@@ -114,7 +117,10 @@ step's tool results, so the model sees it before it can claim success. For model
 fluent in tool calling, text-embedded calls (`<tool_call>`, fenced or bare JSON naming a known
 tool) are recovered and hidden from the stream, a range replacement that overruns into the
 following lines is flagged, and a turn that ends by announcing an action it did not take is
-nudged (at most twice per prompt).
+nudged (at most twice per prompt). Every call is repaired against its tool's schema before it
+runs and before it is recorded: misnamed tools, aliased argument names, stringified arguments and
+string-typed numbers or booleans are corrected only when exactly one reading fits. A third
+identical read-only call with nothing changed in between gets a note to change course.
 
 ### 9. Extensions
 
