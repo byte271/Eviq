@@ -44,12 +44,15 @@ pub trait Host: Send {
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval;
 }
 
+#[derive(Clone)]
 pub struct Settings {
     pub system: String,
     pub max_tokens: u32,
     pub thinking: Option<u32>,
     pub context: usize,
     pub max_steps: usize,
+    /// Command run after every step that changed files, e.g. `cargo check -q`; failures are shown to the model.
+    pub check: Option<String>,
 }
 
 pub struct Agent {
@@ -284,6 +287,12 @@ impl Agent {
             self.session.record(Record::Summary { id: id.clone(), text })?;
             blocks.push(Block::ToolResult { id, content: o.content, is_error: o.error });
         }
+        if changed
+            && !cancel.is_fired()
+            && let Some(note) = self.verify(host).await
+        {
+            blocks.push(Block::Text { text: note });
+        }
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
         self.sync_state()?;
         Ok(changed)
@@ -342,6 +351,19 @@ impl Agent {
             Ok(()) => Outcome::fail("The subagent finished without a report."),
             Err(e) => Outcome::fail(format!("The subagent failed: {e:#}")),
         }
+    }
+
+    /// Runs the configured check when the workspace changed; returns a note for the model on failure.
+    async fn verify(&self, host: &mut dyn Host) -> Option<String> {
+        let cmd = self.settings.check.as_deref()?;
+        let store = self.store.as_ref()?;
+        let (snap, _) = store.snapshot().ok()?;
+        if self.session.baseline == Some(snap) {
+            return None;
+        }
+        let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
+        host.event(Event::Notice { text: format!("check: {}", o.summary) });
+        o.error.then(|| format!("[Ulvo] The project check `{cmd}` fails after these changes:\n{}", clip(&o.content, 12_000)))
     }
 
     fn sync_state(&mut self) -> Result<()> {
@@ -443,12 +465,6 @@ impl Agent {
     }
 }
 
-impl Clone for Settings {
-    fn clone(&self) -> Self {
-        Self { system: self.system.clone(), ..*self }
-    }
-}
-
 struct Silent;
 
 impl Host for Silent {
@@ -514,7 +530,7 @@ mod tests {
         std::fs::write(ws.join("a.txt"), "one\n").unwrap();
         let store = Store::open(&ws, &dir.join("data")).unwrap();
         let session = Session::create(&dir.join("data/sessions"), &ws).unwrap();
-        let settings = Settings { system: "sys".into(), max_tokens: 1000, thinking: None, context: 100_000, max_steps: 20 };
+        let settings = Settings { system: "sys".into(), max_tokens: 1000, thinking: None, context: 100_000, max_steps: 20, check: None };
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
     }
 
@@ -593,6 +609,25 @@ mod tests {
         assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn failing_checks_are_reported_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "write", json!({"path": "b.txt", "content": "bad\n"}))],
+                vec![tool("2", "read", json!({"path": "b.txt"}))],
+                vec![Block::Text { text: "ok".into() }],
+            ],
+        );
+        a.settings.check = Some("! grep -q bad b.txt || { echo 'b.txt is bad'; exit 1; }".into());
+        a.prompt("go", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let after_write = seen[1].messages.last().unwrap().text();
+        assert!(after_write.contains("fails after these changes") && after_write.contains("b.txt is bad"), "{after_write}");
+        assert!(!seen[2].messages.last().unwrap().text().contains("fails"), "reads do not re-run the check");
     }
 
     #[tokio::test]

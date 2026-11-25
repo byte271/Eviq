@@ -31,6 +31,8 @@ pub struct Config {
     /// Token budget for conversation history before folding starts.
     pub context: Option<usize>,
     pub max_steps: Option<usize>,
+    /// Command run after every step that changes files; failures are fed back to the model.
+    pub check: Option<String>,
     /// MCP servers by name, started over stdio.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,

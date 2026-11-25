@@ -17,6 +17,7 @@ const HELP: &str = "\
 /undo                 revert the last prompt: files and conversation
 /rewind [N] [code|chat]  list checkpoints, or restore checkpoint N (both by default)
 /diff [N]             changes since checkpoint N (default: start of the last prompt)
+/check [CMD|off]      show, set, or clear the command run after every change
 /mode [guarded|ask|auto]  show or set the permission mode
 /model NAME           switch model
 /plan                 show the current plan
@@ -168,6 +169,14 @@ fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
         }
         "checkpoints" => list_checkpoints(agent),
         "diff" => print_diff(agent, args.first().copied())?,
+        "check" => {
+            match args.join(" ").trim() {
+                "" => {}
+                "off" => agent.settings.check = None,
+                cmd => agent.settings.check = Some(cmd.to_string()),
+            }
+            println!("check: {}", agent.settings.check.as_deref().unwrap_or("off"));
+        }
         "mode" => {
             if let Some(m) = args.first() {
                 agent.policy.mode = match *m {

@@ -52,6 +52,9 @@ struct Cli {
     mode: Option<Mode>,
     #[arg(short, long)]
     model: Option<String>,
+    /// Command to run after every step that changes files, e.g. "cargo check -q"; failures go back to the model.
+    #[arg(long, value_name = "CMD")]
+    check: Option<String>,
     /// Workspace directory (default: current directory).
     #[arg(short = 'C', long, value_name = "DIR")]
     dir: Option<PathBuf>,
@@ -128,6 +131,7 @@ async fn run(cli: Cli) -> Result<()> {
         thinking: cfg.thinking.filter(|&t| t > 0),
         context: cfg.context.unwrap_or(120_000),
         max_steps: cfg.max_steps.unwrap_or(200),
+        check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
     if !cfg.mcp.is_empty() {
