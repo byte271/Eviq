@@ -173,6 +173,7 @@ impl Agent {
 
     async fn run(&mut self, host: &mut dyn Host) -> Result<()> {
         let cancel = self.ctx.cancel.clone();
+        let mut nudges = 0;
         for _ in 0..self.settings.max_steps {
             while let Some(r) = context::rebalance(&self.session, self.settings.context) {
                 self.session.record(r)?;
@@ -201,7 +202,18 @@ impl Agent {
             }
             let calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
+            let stalled = calls.is_empty() && done.stop != Stop::MaxTokens && announces_action(&message.text());
             self.session.record(Record::Msg { m: message })?;
+            if stalled && nudges < 2 {
+                nudges += 1;
+                host.event(Event::Notice { text: "The model described a step without taking it; asking it to act.".into() });
+                self.session.record(Record::Msg {
+                    m: Message::user_text(
+                        "[Eviq] You described a next step but made no tool call. Make the call now, or state that the task is complete.",
+                    ),
+                })?;
+                continue;
+            }
             if calls.is_empty() {
                 if done.stop == Stop::MaxTokens {
                     host.event(Event::Notice { text: "The response hit the output token limit.".into() });
@@ -474,6 +486,21 @@ impl Host for Silent {
     }
 }
 
+/// Whether a reply without tool calls ends by announcing an action it did not take ("Let's read
+/// the file.", "Next, I'll run the tests:"), which weaker models do instead of calling the tool.
+fn announces_action(text: &str) -> bool {
+    static INTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(let's|let me|let us|i'll|i will|i'm going to|now,? i|next,? (i|let's|we)|we'll|we will|first,? (i|let's|we))\b",
+        )
+        .unwrap()
+    });
+    let para = text.trim().rsplit("\n\n").next().unwrap_or("").trim();
+    let body = para.trim_end_matches(['.', ':', '!']);
+    let last = body.rfind(". ").map_or(para, |i| para[i + 2..].trim());
+    INTENT.is_match(last) && !last.ends_with('?') && !last.to_ascii_lowercase().starts_with("let me know")
+}
+
 fn label(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let mut s: String = line.chars().take(60).collect();
@@ -628,6 +655,32 @@ mod tests {
         let after_write = seen[1].messages.last().unwrap().text();
         assert!(after_write.contains("fails after these changes") && after_write.contains("b.txt is bad"), "{after_write}");
         assert!(!seen[2].messages.last().unwrap().text().contains("fails"), "reads do not re-run the check");
+    }
+
+    #[test]
+    fn detects_announced_but_untaken_actions() {
+        assert!(announces_action("The bug is in add.\n\nLet's read the first 10 lines of `calc.py` to see more."));
+        assert!(announces_action("Found it. Next, I'll run the tests:"));
+        assert!(!announces_action("Fixed both functions and the tests pass."));
+        assert!(!announces_action("Let me know if you want the other module changed too?"));
+        assert!(!announces_action("Done. Let me know if you need anything else"), "a closing courtesy is not an action");
+    }
+
+    #[tokio::test]
+    async fn stalled_turns_are_nudged_once_then_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "Let's read a.txt.".into() }],
+                vec![tool("1", "read", json!({"path": "a.txt"}))],
+                vec![Block::Text { text: "It says one.".into() }],
+            ],
+        );
+        a.prompt("what is in a.txt", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[1].messages.last().unwrap().text().contains("made no tool call"));
     }
 
     #[tokio::test]
