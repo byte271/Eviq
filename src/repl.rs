@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, anyhow, bail};
-use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
+use rustyline::history::DefaultHistory;
+use rustyline::{CompletionType, Config, Editor};
 
 use crate::agent::{Agent, list_changes};
 use crate::policy::Mode;
@@ -13,7 +14,7 @@ use crate::store::{self, ChangeKind};
 use crate::tools::{is_binary, render_plan};
 use crate::ui::{Term, dim, paint, usage_line};
 
-const HELP: &str = "\
+pub const HELP: &str = "\
 /undo                 revert the last prompt: files and conversation
 /rewind [N] [code|chat]  list checkpoints, or restore checkpoint N (both by default)
 /diff [N]             changes since checkpoint N (default: start of the last prompt)
@@ -31,7 +32,8 @@ End a line with \\ to continue on the next line. Ctrl-C interrupts the agent.";
 
 pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let mut term = Term::new();
-    let mut rl = DefaultEditor::new()?;
+    let mut rl: Line = Editor::with_config(Config::builder().completion_type(CompletionType::List).build())?;
+    rl.set_helper(Some(crate::slash::Slash::new(HELP)));
     let history = crate::config::data_dir()?.join("history.txt");
     let _ = rl.load_history(&history);
     let head = format!(
@@ -111,7 +113,7 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn read(rl: &mut DefaultEditor, prefill: &str) -> Result<Option<String>> {
+fn read(rl: &mut Line, prefill: &str) -> Result<Option<String>> {
     let mut text = String::new();
     let mut prompt = paint("1", "› ");
     let mut initial = prefill.to_string();
@@ -138,6 +140,8 @@ fn read(rl: &mut DefaultEditor, prefill: &str) -> Result<Option<String>> {
     }
 }
 
+type Line = Editor<crate::slash::Slash, DefaultHistory>;
+
 enum Flow {
     Continue,
     Prefill(String),
@@ -154,7 +158,7 @@ fn mode_name(m: Mode) -> &'static str {
     }
 }
 
-async fn race(agent: &mut Agent, term: &mut Term, rl: &mut DefaultEditor, rest: &str) -> Result<()> {
+async fn race(agent: &mut Agent, term: &mut Term, rl: &mut Line, rest: &str) -> Result<()> {
     let rest = rest.trim();
     let (n, prompt) = match rest.split_once(char::is_whitespace) {
         Some((k, p)) if k.parse::<usize>().is_ok() => (k.parse::<usize>()?, p.trim()),

@@ -19,6 +19,7 @@ mod sandbox;
 mod session;
 mod setup;
 mod skills;
+mod slash;
 mod sse;
 mod store;
 mod tools;

@@ -127,6 +127,9 @@ eviq setup                   # choose endpoint, key, model and mode
 | `/plan`, `/focus +a -b`, `/context`, `/usage` | inspect working state |
 | `/new` | fresh conversation (snapshots are kept) |
 
+Typing `/` shows the best-matching command inline (→ accepts it); Tab lists every match, ranked
+by prefix, substring, letters in order, then a one-letter typo.
+
 Mention files with `@path` in a prompt to put them in the focus set: the model sees their current
 content on every request until you `/focus -path` them. Mentioned images (`@shot.png`; PNG, JPEG,
 GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
