@@ -149,6 +149,33 @@ pub fn fingerprint(der: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref())
 }
 
+/// Keeps the system from sleeping while the server runs; the display may still turn off. The
+/// helper watches this process and exits with it, even after a crash. `None` when the platform
+/// has no supported mechanism.
+pub fn stay_awake() -> Option<std::process::Child> {
+    use std::process::{Command, Stdio};
+    let pid = std::process::id().to_string();
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("caffeinate");
+        c.args(["-i", "-w", &pid]);
+        c
+    } else if cfg!(target_os = "linux") {
+        let mut c = Command::new("systemd-inhibit");
+        c.args(["--what=sleep", "--who=Eviq", "--why=eviq serve is waiting for tasks", "--mode=block", "sh", "-c"])
+            .arg(format!("while kill -0 {pid} 2>/dev/null; do sleep 15; done"));
+        c
+    } else {
+        return None;
+    };
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    // A refused inhibitor (e.g. polkit denies it outside a desktop login) exits at once.
+    std::thread::sleep(Duration::from_millis(300));
+    match child.try_wait() {
+        Ok(None) => Some(child),
+        _ => None,
+    }
+}
+
 /// This machine's address on its default route, found without sending a packet.
 pub fn lan_ip() -> Option<std::net::IpAddr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;

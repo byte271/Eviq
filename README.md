@@ -160,7 +160,10 @@ answers. It listens on `127.0.0.1:7420`. `--lan` adds a TLS 1.3 listener on port
 devices, with a self-signed certificate that clients pin by its SHA-256 fingerprint, and prints a
 pairing link `eviq://pair?...` that carries the address, the fingerprint and the token. `--rotate`
 replaces the token and the certificate (all in `~/.config/eviq`, mode 0600), which locks out every
-paired device. There is no account and no relay.
+paired device. While it runs, `eviq serve` keeps the system awake (the display can still turn
+off) using `systemd-inhibit` on Linux or `caffeinate` on macOS, and says so if the system refuses;
+`--allow-sleep` turns that off.
+There is no account and no relay.
 
 ```sh
 eviq serve

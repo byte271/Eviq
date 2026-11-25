@@ -114,6 +114,9 @@ enum Command {
         /// Replace the token (and the --lan certificate), so every paired device is locked out.
         #[arg(long)]
         rotate: bool,
+        /// Let the system sleep as usual. By default it stays awake while serving (the display may turn off).
+        #[arg(long)]
+        allow_sleep: bool,
     },
     /// Manage skills installed in ~/.config/eviq/skills.
     Skill {
@@ -364,7 +367,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    if let Some(Command::Serve { port, lan, rotate }) = cli.command {
+    if let Some(Command::Serve { port, lan, rotate, allow_sleep }) = cli.command {
         let dir = config::config_dir().context("no config directory")?;
         let token = serve::token(&dir, rotate)?;
         let local = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("binding 127.0.0.1:{port}"))?;
@@ -381,6 +384,20 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("Other devices: TLS on {ip}:{lan_port}, certificate SHA-256 {}", tls.fingerprint);
                 println!("Pairing link (contains the token): {link}");
                 Some((listener, tls.acceptor, link))
+            }
+        };
+        let _awake = match allow_sleep {
+            true => None,
+            false => {
+                let helper = serve::stay_awake();
+                println!(
+                    "{}",
+                    match helper {
+                        Some(_) => "Keeping this machine awake while serving; the display can still turn off.",
+                        None => "Could not keep this machine awake here; it may sleep and drop connections.",
+                    }
+                );
+                helper
             }
         };
         let info = serde_json::json!({"workspace": root.display().to_string(), "mode": format!("{mode:?}").to_lowercase()});
