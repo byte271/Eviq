@@ -52,7 +52,7 @@ struct ChatView: View {
             }
             Menu {
                 if !session.mode.isEmpty { Text("Mode: \(session.mode)") }
-                Button("Unpair this iPhone", role: .destructive, action: unpair)
+                Button("Unpair this iPhone", action: unpair)
             } label: {
                 Image(systemName: "ellipsis").foregroundStyle(Look.dim).frame(width: 28, height: 28)
             }
@@ -143,8 +143,7 @@ private struct Row: View {
                     Text(input).font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.dim).lineLimit(8)
                 }
                 HStack(spacing: 8) {
-                    Button("Allow once") { Task { await session.approve(id, "once") } }
-                        .padding(.horizontal, 14).padding(.vertical, 8).buttonStyle(Solid())
+                    Button("Allow once") { Task { await session.approve(id, "once") } }.buttonStyle(Solid(compact: true))
                     Button("Always") { Task { await session.approve(id, "always") } }.buttonStyle(Outline())
                     Button("Deny") { Task { await session.approve(id, "deny") } }.buttonStyle(Outline())
                 }
@@ -197,7 +196,7 @@ private struct QuestionCard: View {
                 }
             }
             HStack(spacing: 8) {
-                Button("Answer") { submit(answers()) }.padding(.horizontal, 14).padding(.vertical, 8).buttonStyle(Solid())
+                Button("Answer") { submit(answers()) }.buttonStyle(Solid(compact: true))
                 Button("Skip") { submit(questions.map { _ in "" }) }.buttonStyle(Outline())
             }
         }

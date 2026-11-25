@@ -49,16 +49,14 @@ final class Client: Sendable {
     }
 
     /// Server-sent events, one JSON object per `data:` line, until the connection drops.
-    func events() -> AsyncThrowingStream<[String: Any], Error> {
+    func events() -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let (bytes, response) = try await urlSession.bytes(for: request("events"))
                     try Self.check(response)
                     for try await line in bytes.lines where line.hasPrefix("data: ") {
-                        if let obj = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any] {
-                            continuation.yield(obj)
-                        }
+                        continuation.yield(Data(line.dropFirst(6).utf8))
                     }
                     continuation.finish()
                 } catch {

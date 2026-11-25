@@ -53,8 +53,10 @@ final class Session {
                 items.removeAll()
                 link = .live
                 wait = 500_000_000
-                for try await e in client.events() {
-                    apply(e)
+                for try await data in client.events() {
+                    if let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        apply(event)
+                    }
                 }
                 link = .connecting
             } catch Client.Failure.rejected {

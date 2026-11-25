@@ -58,14 +58,14 @@ struct Pairing: Codable, Hashable, Sendable {
 
     // MARK: Keychain
 
-    private static let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
+    private static let query: [String: String] = [
+        kSecClass as String: kSecClassGenericPassword as String,
         kSecAttrService as String: "com.eusophic.eviq.pairing",
         kSecAttrAccount as String: "computer",
     ]
 
     static func load() -> Pairing? {
-        var q = query
+        var q: [String: Any] = query
         q[kSecReturnData as String] = true
         var out: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
@@ -74,7 +74,7 @@ struct Pairing: Codable, Hashable, Sendable {
 
     func save() throws {
         Pairing.forget()
-        var q = Pairing.query
+        var q: [String: Any] = Pairing.query
         q[kSecValueData as String] = try JSONEncoder().encode(self)
         q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(q as CFDictionary, nil)

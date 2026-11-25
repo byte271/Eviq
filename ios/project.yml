@@ -7,6 +7,7 @@ settings:
   base:
     SWIFT_VERSION: "5.10"
     SWIFT_STRICT_CONCURRENCY: complete
+    LM_SKIP_METADATA_EXTRACTION: true
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
@@ -21,6 +22,7 @@ targets:
         UILaunchScreen: {}
         UIUserInterfaceStyle: Dark
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: Eviq uses the camera only to read the pairing code on your computer's screen. Frames stay on this iPhone.
         NSLocalNetworkUsageDescription: Eviq connects directly to the computer you paired with on this network.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
@@ -31,5 +33,8 @@ targets:
     type: bundle.unit-test
     platform: iOS
     sources: [EviqTests]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: true
     dependencies:
       - target: Eviq

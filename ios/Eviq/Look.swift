@@ -33,13 +33,15 @@ struct Pip: View {
 }
 
 /// Leaving views break into white particles that drift away.
-struct Disintegrate: ViewModifier, Animatable {
+struct Disintegrate: Animatable {
     var progress: Double
     var animatableData: Double {
         get { progress }
         set { progress = newValue }
     }
+}
 
+extension Disintegrate: ViewModifier {
     func body(content: Content) -> some View {
         content
             .opacity(1 - progress)

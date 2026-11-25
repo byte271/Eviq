@@ -19,6 +19,7 @@ struct EviqApp: App {
             }
             .animation(.easeOut(duration: 0.6), value: pairing)
             .preferredColorScheme(.dark)
+            .tint(.white)
             .onOpenURL { pair($0.absoluteString) }
         }
     }
