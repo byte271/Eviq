@@ -19,7 +19,7 @@ struct PairView: View {
             Button("Paste link instead") { pair(UIPasteboard.general.string ?? "") }
                 .font(.callout).foregroundStyle(Look.dim).buttonStyle(Outline())
             Spacer()
-            Text("No account. Nothing leaves your network.").font(.footnote).foregroundStyle(Look.faint).padding(.bottom, 12)
+            Text("Pairs directly. No Eviq account required.").font(.footnote).foregroundStyle(.secondary).padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.black)

@@ -13,7 +13,7 @@ struct Item: Identifiable, Equatable {
         case text(String)
         case thinking(String)
         case tool(callID: String, title: String, summary: String?, failed: Bool, running: Bool)
-        case mark(String)
+        case checkpoint(Int, [ChangedFile])
         case note(String)
         case approval(id: Int, tool: String, title: String, input: String)
         case question(id: Int, questions: [Question])
@@ -39,6 +39,17 @@ final class Session {
     private(set) var recentModels = UserDefaults.standard.stringArray(forKey: "recentModels") ?? []
     private(set) var link: Link = .connecting
     private(set) var lostPairing = false
+    private(set) var replying = Set<Int>()
+    var requestError: String?
+
+    var folder: String { workspace.isEmpty ? "Your workspace" : URL(fileURLWithPath: workspace).lastPathComponent }
+    var connectionLabel: String {
+        switch link {
+        case .connecting: "Connecting…"
+        case .live: "Connected"
+        case .offline: "Offline"
+        }
+    }
 
     enum Link: Equatable { case connecting, live, offline(String) }
 
@@ -56,6 +67,7 @@ final class Session {
                 remember(s["model"] as? String ?? "")
                 busy = s["busy"] as? Bool ?? false
                 items.removeAll()
+                asks.removeAll()
                 link = .live
                 wait = 500_000_000
                 for try await data in client.events() {
@@ -75,14 +87,10 @@ final class Session {
         }
     }
 
-    func send(_ text: String) async {
-        let code = try? await client.post("prompt", ["text": text])
-        if code == 409 { items.append(Item(kind: .note("Eviq is still working on the last message."))) }
-    }
+    func send(_ text: String) async -> Bool { await submit("prompt", ["text": text]) }
 
     func setModel(_ m: String) async {
-        let code = try? await client.post("model", ["model": m])
-        if code == 409 { items.append(Item(kind: .note("Wait for the current task to finish before switching models."))) }
+        await submit("model", ["model": m])
     }
 
     /// The model list is a convenience kept on this phone; the computer decides what a name means.
@@ -93,13 +101,30 @@ final class Session {
         UserDefaults.standard.set(recentModels, forKey: "recentModels")
     }
 
-    func stop() async { _ = try? await client.post("interrupt", [:]) }
+    @discardableResult private func submit(_ route: String, _ body: [String: Any]) async -> Bool {
+        guard link == .live else { requestError = "Reconnect to your computer, then try again."; return false }
+        do {
+            let code = try await client.post(route, body)
+            switch code {
+            case 200..<300: return true
+            case 409: requestError = "Wait for the current task to finish."
+            case 404: requestError = "This request is no longer waiting."
+            default: requestError = "The computer returned HTTP \(code)."
+            }
+        } catch Client.Failure.rejected { lostPairing = true }
+        catch { requestError = "Could not confirm the request. Check Activity before retrying." }
+        return false
+    }
 
-    func approve(_ id: Int, _ answer: String) async { _ = try? await client.post("reply", ["id": id, "answer": answer]) }
+    func stop() async { await submit("interrupt", [:]) }
 
-    func answer(_ id: Int, _ answers: [String]) async { _ = try? await client.post("reply", ["id": id, "answers": answers]) }
+    func reply(_ id: Int, _ response: [String: Any]) async {
+        guard replying.insert(id).inserted else { return }
+        defer { replying.remove(id) }
+        await submit("reply", response.merging(["id": id]) { _, new in new })
+    }
 
-    private func apply(_ e: [String: Any]) {
+    func apply(_ e: [String: Any]) {
         let str = { (k: String) in e[k] as? String ?? "" }
         switch str("type") {
         case "busy":
@@ -133,8 +158,8 @@ final class Session {
                 items.append(Item(kind: done))
             }
         case "checkpoint":
-            let n = (e["changes"] as? [Any])?.count ?? 0
-            items.append(Item(kind: .mark("checkpoint #\(e["n"] as? Int ?? 0) · \(n) changed")))
+            let files = (e["changes"] as? [[String: Any]] ?? []).compactMap(ChangedFile.init)
+            items.append(Item(kind: .checkpoint(e["n"] as? Int ?? 0, files)))
         case "notice":
             items.append(Item(kind: .note(str("text"))))
         case "approval":
