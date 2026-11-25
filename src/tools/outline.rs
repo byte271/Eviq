@@ -121,7 +121,7 @@ impl Tool for Outline {
                     format!("outline {rel} (whole file, {n} lines)"),
                 ));
             }
-            let files: Vec<String> = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target) };
+            let files: Vec<String> = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target)? };
             let root = cx.root.clone();
             let parts: Vec<(String, String)> = files
                 .par_iter()

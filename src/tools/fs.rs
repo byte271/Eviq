@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 use std::fs as stdfs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
@@ -74,6 +76,9 @@ impl Tool for Read {
                 names.truncate(500);
                 return Ok(Outcome::ok(names.join("\n"), format!("list {rel}/ ({n} entries)")));
             }
+            if !meta.is_file() {
+                bail!("{rel} is not a regular file");
+            }
             if meta.len() > MAX_FILE {
                 bail!("{rel} is {} bytes; use grep or shell (head, sed -n) to inspect it", meta.len());
             }
@@ -108,7 +113,7 @@ impl Tool for Read {
                 }
                 out.push_str(")\n");
             }
-            if start == 1 && end == total {
+            if start == 1 && end == total && lines.iter().all(|line| line.len() <= LINE_CHARS) {
                 cx.state.lock().unwrap().seen.insert(path, Digest::of(&bytes));
             }
             Ok(Outcome::ok(out, format!("read {rel} ({start}-{end} of {total} lines)")))
@@ -157,7 +162,7 @@ impl Tool for Find {
             let pattern = if a.pattern.contains('/') { a.pattern.clone() } else { format!("**/{}", a.pattern) };
             let glob = globset::GlobBuilder::new(&pattern).literal_separator(true).build()?.compile_matcher();
             let base = cx.rel(&dir);
-            let hits: Vec<String> = walk(&cx.root, &dir)
+            let hits: Vec<String> = walk(&cx.root, &dir)?
                 .into_iter()
                 .filter(|p| {
                     let local =
@@ -228,7 +233,7 @@ impl Tool for Grep {
             let a: GrepArgs = args(input)?;
             let re = regex::RegexBuilder::new(&a.pattern).case_insensitive(a.ignore_case).build()?;
             let target = cx.path(a.path.as_deref().unwrap_or("."));
-            let files = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target) };
+            let files = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target)? };
             let glob = match &a.glob {
                 Some(g) => {
                     let g = if g.contains('/') { g.clone() } else { format!("**/{g}") };
@@ -355,7 +360,7 @@ impl Tool for Edit {
             if applied.text == before {
                 bail!("the edits leave {rel} unchanged");
             }
-            stdfs::write(&path, &applied.text)?;
+            replace_file(&path, applied.text.as_bytes())?;
             cx.state.lock().unwrap().seen.insert(path, Digest::of(applied.text.as_bytes()));
             let (add, del) = line_delta(&before, &applied.text);
             let echo = anchor::echo(&applied.text, &applied.touched);
@@ -413,26 +418,41 @@ impl Tool for Write {
                     if seen != Some(Digest::of(&bytes)) {
                         bail!("{rel} exists and has changed since you last read it in full; read it first");
                     }
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    Some(String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?)
                 }
-                Err(_) => String::new(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).with_context(|| format!("cannot read {rel} before writing")),
             };
             if let Some(parent) = path.parent() {
                 stdfs::create_dir_all(parent)?;
             }
-            stdfs::write(&path, &a.content)?;
+            let verb = if before.is_some() {
+                replace_file(&path, a.content.as_bytes())?;
+                "Rewrote"
+            } else {
+                let mut f = tempfile::Builder::new()
+                    .permissions(stdfs::Permissions::from_mode(0o666))
+                    .tempfile_in(path.parent().context("missing parent directory")?)?;
+                f.write_all(a.content.as_bytes())?;
+                f.persist_noclobber(&path).with_context(|| format!("creating {rel}"))?;
+                "Created"
+            };
             cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
             let lines = a.content.lines().count();
-            let verb = if before.is_empty() { "Created" } else { "Rewrote" };
             Ok(Outcome {
                 content: format!("{verb} {rel} ({lines} lines)"),
                 summary: format!("write {rel} ({lines} lines)"),
                 error: false,
-                diff: Some(Diff { path: rel, before, after: a.content }),
+                diff: Some(Diff { path: rel, before: before.unwrap_or_default(), after: a.content }),
                 image: None,
             })
         })
     }
+}
+
+fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let existing = stdfs::OpenOptions::new().write(true).open(path)?;
+    crate::store::atomic_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
 }
 
 pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
@@ -486,6 +506,18 @@ mod tests {
         assert!(out.error && out.content.contains("outside"));
         let nested = run(&Write, &cx, json!({"path": "a/b/c.txt", "content": "x\n"})).await;
         assert!(!nested.error && dir.path().join("a/b/c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_clipped_line_is_not_a_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let original = "x".repeat(LINE_CHARS + 1);
+        stdfs::write(dir.path().join("one.txt"), &original).unwrap();
+        let read = run(&Read, &cx, json!({"path":"one.txt"})).await;
+        assert!(read.content.contains('…'));
+        assert!(run(&Write, &cx, json!({"path":"one.txt","content":"shortened"})).await.error);
+        assert_eq!(stdfs::read_to_string(dir.path().join("one.txt")).unwrap(), original);
     }
 
     #[tokio::test]

@@ -2,13 +2,13 @@
 
 **Eviq by Eusophic**
 
-A terminal coding agent built from first principles: every change to the workspace can be rewound,
-edits based on stale file contents are refused, and history is never rewritten by a summary call.
-One native Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
+A coding agent with workspace checkpoints, anchored file edits, and a local session history.
+Run it in the terminal, review changes in the browser, or approve a command from a paired iPhone.
+One Rust binary serves the terminal and browser. Apache-2.0; no telemetry.
 
 ## Design
 
-- **Whole-tree time machine.** A content-addressed (BLAKE3) snapshot of the workspace is taken before every prompt and after every mutating step. `/undo` and `/rewind` restore files, executable bits, symlinks and deletions exactly, no matter what changed them. Rewinds are themselves checkpointed, so they can be undone.
+- **Workspace checkpoints.** Eviq snapshots non-ignored files up to 16 MiB using BLAKE3 before each prompt and after mutating steps. `/undo` and `/rewind` restore captured contents, permission bits and symlinks. Restore refuses to remove untracked files that obstruct a checkpoint.
 - **Anchored edits.** Every line the model reads carries a content hash (`12:a3f|text`). Edits cite anchors; a stale anchor is rejected with fresh context instead of corrupting the file. Multi-edit calls are atomic. CRLF and missing final newlines are preserved.
 - **Fresh views.** Files in the *focus set* are re-read from disk for every request and appended after the cached history. Changes you make in your editor between prompts are detected from the snapshot and reported to the model.
 - **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls.
@@ -31,17 +31,16 @@ The research behind these choices is in [DESIGN.md](DESIGN.md).
 
 ## Privacy
 
-Eviq sends network requests only to the model endpoint you configure, the URLs you approve for
-`fetch`, and the MCP servers you configure. There is no telemetry, analytics, crash reporting,
-update check, account, or remote logging. Sessions, history and snapshots stay on your disk, and
-`eviq sessions rm` deletes them for real:
+Eviq has no analytics, crash reporting, automatic update check or Eviq account. The model endpoint
+you configure receives prompts and their context. Fetches, network-enabled commands, configured MCP
+tools and remote clients can also transfer data. Session logs and snapshots are stored on your disk;
+`eviq sessions rm` removes the selected log and prunes unneeded snapshot objects:
 
 - `~/.local/share/eviq/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
 - `~/.config/eviq/` — your configuration, and `memory.md` (see [Memory](#memory))
 
 Configuration is read only from your own config directory and environment, never from the
-workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
-Eviq at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
+workspace. Point Eviq at a local model (Ollama, vLLM, LM Studio) to keep model inference on your machine.
 
 ## Any endpoint, either protocol
 
@@ -146,8 +145,7 @@ Mention files with `@path` in a prompt to put them in the focus set: the model s
 content on every request until you `/focus -path` them. Mentioned images (`@shot.png`; PNG, JPEG,
 GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
 
-`Ctrl-C` interrupts the agent mid-stream or mid-command (the whole process group is killed); the
-workspace is checkpointed, so nothing is lost.
+`Ctrl-C` interrupts the agent mid-stream or mid-command.
 
 ## Remote
 

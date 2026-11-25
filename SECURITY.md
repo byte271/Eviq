@@ -30,7 +30,7 @@ configure (it receives your prompts and the files the model reads).
 | A command exfiltrates data | Sandboxed commands get no TCP network unless the call sets `network: true`, which is shown to you. | `src/sandbox.rs` |
 | The model runs something destructive | Effects-based policy: `read`, `write`, `exec`. `guarded` asks before any command that is not provably read-only. "Always" approvals cover a command prefix, never an interpreter. | `src/policy.rs` |
 | The model installs software | `pip install`, `npm i`, `cargo add`, `apt`, `brew`, `curl … \| sh` and similar ask in every mode except `full`. | `src/policy.rs` |
-| Damage that slips through | Whole-workspace BLAKE3 snapshots before every prompt and after every mutating step; `/undo` and `/rewind` restore everything, including what shell commands changed. | `src/store.rs` |
+| Unexpected workspace changes | BLAKE3 snapshots capture tracked paths before prompts and after mutating steps, including changes made by shell commands. Restore checks needed objects and refuses collisions with untracked files. | `src/store.rs` |
 | Secrets reach the model | Tool output is scrubbed of credential-shaped tokens and of the values of secret-named environment variables before it is recorded or sent. Writes containing the redaction placeholder are refused, so a secret is never overwritten with it. | `src/redact.rs` |
 | Prompt injection through fetched or MCP content | That content is fenced as `<untrusted>` data with an instruction to ignore directions inside it; it cannot grant permissions, because approvals come only from you. | `src/agent.rs` |
 | A repository redirects API traffic or loosens permissions | Provider, keys, mode and allow-lists are read only from your config directory and environment, never from the workspace. | `src/config.rs` |
@@ -67,7 +67,7 @@ These are real gaps. They are listed so you can decide what to trust.
 - **MCP servers run with your full privileges.** Only configure servers you trust.
 - **Prompt-injection fencing reduces risk; it does not eliminate it.** Keep `guarded` mode when the
   model reads content you do not control.
-- **Snapshots skip files larger than 16 MiB and anything ignored by `.gitignore`.**
+- **Snapshots are not a backup.** They skip Git metadata, ignored files and files larger than 16 MiB. They record regular files, basic Unix permission bits and symlink targets, not ACLs, ownership, hard-link relationships or extended attributes. Old snapshots without full mode information restore with owner-only permissions. Each file is replaced atomically; a multi-file restore is not a filesystem transaction. Do not run restores while other processes are modifying the workspace.
 
 ## Supply chain
 

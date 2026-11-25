@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -74,6 +75,8 @@ pub struct Entry {
     pub hash: Digest,
     pub size: u64,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
 }
 
 /// Workspace-relative path (always `/`-separated) to entry.
@@ -105,6 +108,8 @@ struct Stat {
     size: u64,
     kind: Kind,
     hash: Digest,
+    #[serde(default)]
+    mode: Option<u32>,
 }
 
 pub struct Store {
@@ -136,11 +141,11 @@ impl Store {
             .map_or(0, |d| d.as_nanos() as u64);
         let index = self.index.lock().unwrap().clone();
 
-        let entries: Vec<(String, Stat)> = walk(&self.root, &self.root)
+        let entries: Vec<(String, Stat)> = walk(&self.root, &self.root)?
             .par_iter()
-            .filter_map(|rel| {
+            .map(|rel| -> Result<Option<_>> {
                 let path = self.root.join(rel);
-                let meta = fs::symlink_metadata(&path).ok()?;
+                let meta = fs::symlink_metadata(&path).with_context(|| format!("snapshotting {rel}"))?;
                 let kind = if meta.file_type().is_symlink() {
                     Kind::Link
                 } else if meta.permissions().mode() & 0o111 != 0 {
@@ -149,33 +154,37 @@ impl Store {
                     Kind::File
                 };
                 if meta.len() > MAX_FILE {
-                    return None;
+                    return Ok(None);
                 }
                 let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+                let mode = (kind != Kind::Link).then(|| meta.permissions().mode() & 0o777);
                 if let Some(s) = index.get(rel)
                     && s.mtime_ns == mtime_ns
                     && s.size == meta.len()
                     && s.kind == kind
+                    && s.mode == mode
                     && mtime_ns < racy_after
                 {
-                    return Some((rel.clone(), *s));
+                    return Ok(Some((rel.clone(), *s)));
                 }
                 let bytes = if kind == Kind::Link {
-                    fs::read_link(&path).ok()?.into_os_string().into_encoded_bytes()
+                    fs::read_link(&path)?.into_os_string().into_encoded_bytes()
                 } else {
-                    fs::read(&path).ok()?
+                    fs::read(&path).with_context(|| format!("snapshotting {rel}"))?
                 };
-                let hash = self.put(&bytes).ok()?;
-                Some((rel.clone(), Stat { mtime_ns, size: bytes.len() as u64, kind, hash }))
+                let hash = self.put(&bytes)?;
+                Ok(Some((rel.clone(), Stat { mtime_ns, size: bytes.len() as u64, kind, hash, mode })))
             })
-            .collect();
+            .filter_map(Result::transpose)
+            .collect::<Result<_>>()?;
 
-        let manifest: Manifest = entries.iter().map(|(p, s)| (p.clone(), Entry { hash: s.hash, size: s.size, kind: s.kind })).collect();
+        let manifest: Manifest =
+            entries.iter().map(|(p, s)| (p.clone(), Entry { hash: s.hash, size: s.size, kind: s.kind, mode: s.mode })).collect();
         let id = self.put(&serde_json::to_vec(&manifest)?)?;
 
         let fresh: HashMap<String, Stat> = entries.into_iter().collect();
         if let Ok(bytes) = serde_json::to_vec(&fresh) {
-            let _ = atomic_write(&self.dir.with_file_name("index.json"), &bytes);
+            let _ = atomic_write(&self.dir.with_file_name("index.json"), &bytes, None);
         }
         *self.index.lock().unwrap() = fresh;
         Ok((id, manifest))
@@ -186,7 +195,11 @@ impl Store {
     }
 
     pub fn get(&self, id: Digest) -> Result<Vec<u8>> {
-        fs::read(self.object(id)).with_context(|| format!("missing object {id}"))
+        let bytes = fs::read(self.object(id)).with_context(|| format!("missing object {id}"))?;
+        if Digest::of(&bytes) != id {
+            bail!("corrupt snapshot object {id}");
+        }
+        Ok(bytes)
     }
 
     fn put(&self, bytes: &[u8]) -> Result<Digest> {
@@ -194,7 +207,7 @@ impl Store {
         let path = self.object(id);
         if !path.exists() {
             fs::create_dir_all(path.parent().unwrap())?;
-            atomic_write(&path, bytes)?;
+            atomic_write(&path, bytes, None)?;
         }
         Ok(id)
     }
@@ -204,10 +217,9 @@ impl Store {
     pub fn gc(&self, keep: &[Digest]) -> Result<(usize, u64)> {
         let mut live: std::collections::HashSet<Digest> = self.index.lock().unwrap().values().map(|s| s.hash).collect();
         for &id in keep {
-            if let Ok(m) = self.manifest(id) {
-                live.insert(id);
-                live.extend(m.values().map(|e| e.hash));
-            }
+            let m = self.manifest(id)?;
+            live.insert(id);
+            live.extend(m.values().map(|e| e.hash));
         }
         let (mut files, mut bytes) = (0, 0);
         for shard in fs::read_dir(&self.dir)?.flatten() {
@@ -232,9 +244,35 @@ impl Store {
     /// Makes the workspace match `target` exactly. Ignored and oversized files are untouched.
     pub fn restore(&self, target: &Manifest) -> Result<Restored> {
         let (_, current) = self.snapshot()?;
+        for (rel, entry) in target.iter().filter(|(p, e)| current.get(*p) != Some(*e)) {
+            let path = self.resolve(rel)?;
+            self.get(entry.hash)?;
+            let mut blocked = false;
+            for ancestor in Path::new(rel).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+                let ancestor = ancestor.to_str().unwrap();
+                if target.contains_key(ancestor) {
+                    bail!("conflicting manifest paths: {ancestor} and {rel}");
+                }
+                blocked |= current.contains_key(ancestor);
+            }
+            // Tracked parent files are removed before children are written.
+            if blocked {
+                continue;
+            }
+            reject_link_parents(&self.root, &path)?;
+            if !current.contains_key(rel)
+                && let Ok(meta) = fs::symlink_metadata(&path)
+            {
+                if !meta.is_dir() {
+                    bail!("restore would overwrite an untracked file: {rel}");
+                }
+                check_directory(&self.root, &path, &current)?;
+            }
+        }
         let mut done = Restored::default();
         for path in current.keys().filter(|p| !target.contains_key(*p)) {
             let abs = self.resolve(path)?;
+            reject_link_parents(&self.root, &abs)?;
             fs::remove_file(&abs).with_context(|| format!("removing {path}"))?;
             prune_empty_dirs(&self.root, abs.parent());
             done.deleted += 1;
@@ -244,22 +282,26 @@ impl Store {
                 continue;
             }
             let abs = self.resolve(path)?;
+            reject_link_parents(&self.root, &abs)?;
             if let Some(parent) = abs.parent() {
                 fs::create_dir_all(parent)?;
             }
             let bytes = self.get(entry.hash)?;
-            if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir() || m.file_type().is_symlink()) {
-                remove_any(&abs)?;
+            if let Ok(meta) = fs::symlink_metadata(&abs) {
+                if meta.is_dir() {
+                    fs::remove_dir(&abs).with_context(|| format!("refusing to replace nonempty directory {path}"))?;
+                } else if meta.is_symlink() {
+                    fs::remove_file(&abs)?;
+                }
             }
             match entry.kind {
                 Kind::Link => {
                     let _ = fs::remove_file(&abs);
-                    symlink(PathBuf::from(String::from_utf8_lossy(&bytes).as_ref()), &abs)?;
+                    symlink(std::ffi::OsString::from_vec(bytes), &abs)?;
                 }
                 Kind::File | Kind::Exec => {
-                    atomic_write(&abs, &bytes)?;
-                    let mode = if entry.kind == Kind::Exec { 0o755 } else { 0o644 };
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(mode))?;
+                    let mode = entry.mode.unwrap_or(if entry.kind == Kind::Exec { 0o700 } else { 0o600 }) & 0o777;
+                    atomic_write(&abs, &bytes, Some(mode))?;
                 }
             }
             done.written += 1;
@@ -270,7 +312,7 @@ impl Store {
 
     fn resolve(&self, rel: &str) -> Result<PathBuf> {
         let path = Path::new(rel);
-        if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        if rel.is_empty() || !path.components().all(|c| matches!(c, Component::Normal(n) if n != ".git")) {
             bail!("refusing unsafe manifest path {rel:?}");
         }
         Ok(self.root.join(path))
@@ -292,39 +334,58 @@ pub fn changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
 }
 
 /// All non-ignored files below `dir`, as sorted paths relative to `root`.
-pub fn walk(root: &Path, dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
+pub fn walk(root: &Path, dir: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in ignore::WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
         .filter_entry(|e| e.file_name() != ".git")
         .build()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file() || t.is_symlink()))
-        .filter_map(|e| {
-            let rel = e.path().strip_prefix(root).ok()?;
-            Some(rel.to_str()?.replace('\\', "/"))
-        })
-        .collect();
+    {
+        let e = entry?;
+        if e.file_type().is_some_and(|t| t.is_file() || t.is_symlink()) {
+            out.push(e.path().strip_prefix(root)?.to_str().context("workspace path is not UTF-8")?.to_owned());
+        }
+    }
     out.sort();
-    out
+    Ok(out)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_file_name(format!(".{}.eviq-tmp-{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("f"), std::process::id()));
-    let mut f = fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    let mut f = tempfile::NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
     f.write_all(bytes)?;
-    drop(f);
-    fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    if let Some(mode) = mode {
+        f.as_file().set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    f.persist(path).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
-fn remove_any(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        fs::remove_dir_all(path)?
-    } else {
-        fs::remove_file(path)?
+fn check_directory(root: &Path, dir: &Path, tracked: &Manifest) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            check_directory(root, &path, tracked)?;
+        } else if !path.strip_prefix(root)?.to_str().is_some_and(|rel| tracked.contains_key(rel)) {
+            bail!("restore would remove an untracked file: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+pub fn reject_link_parents(root: &Path, path: &Path) -> Result<()> {
+    let mut current = root.to_owned();
+    for component in path.strip_prefix(root)?.parent().into_iter().flat_map(Path::components) {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_symlink() => bail!("refusing to write through symbolic link {}", current.display()),
+            Ok(meta) if !meta.is_dir() => bail!("not a directory: {}", current.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -423,5 +484,49 @@ mod tests {
         let (a, _) = store.snapshot().unwrap();
         let (b, _) = store.snapshot().unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn restore_checks_untracked_children_before_removing_any_files() {
+        let (ws, _data, store) = setup();
+        let w = ws.path();
+        fs::write(w.join("notes"), "saved").unwrap();
+        fs::write(w.join(".gitignore"), "*.local\n").unwrap();
+        let (_, saved) = store.snapshot().unwrap();
+        fs::remove_file(w.join("notes")).unwrap();
+        fs::create_dir(w.join("notes")).unwrap();
+        fs::write(w.join("notes/draft.local"), "only copy").unwrap();
+        fs::write(w.join("another.txt"), "keep until restore succeeds").unwrap();
+        let err = store.restore(&saved).unwrap_err();
+        assert!(err.to_string().contains("untracked"));
+        assert_eq!(fs::read_to_string(w.join("notes/draft.local")).unwrap(), "only copy");
+        assert!(w.join("another.txt").exists());
+    }
+
+    #[test]
+    fn corrupt_blob_aborts_restore_and_private_modes_survive() {
+        let (ws, _data, store) = setup();
+        let file = ws.path().join("draft");
+        fs::write(&file, "original").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, saved) = store.snapshot().unwrap();
+        fs::write(&file, "edited").unwrap();
+        store.restore(&saved).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::write(store.object(saved["draft"].hash), "broken").unwrap();
+        fs::write(&file, "still mine").unwrap();
+        assert!(store.restore(&saved).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "still mine");
+    }
+
+    #[test]
+    fn concurrent_identical_blobs_keep_every_manifest_entry() {
+        let (ws, _data, store) = setup();
+        for n in 0..128 {
+            fs::write(ws.path().join(n.to_string()), "duplicate").unwrap();
+        }
+        let (_, manifest) = store.snapshot().unwrap();
+        assert_eq!(manifest.len(), 128);
+        assert!(manifest.values().all(|e| e.hash == Digest::of(b"duplicate")));
     }
 }

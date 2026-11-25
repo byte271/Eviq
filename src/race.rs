@@ -4,6 +4,7 @@
 //! because none can checkpoint and diff a whole tree.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -159,10 +160,11 @@ pub fn apply(a: &Attempt, root: &Path) -> Result<()> {
 /// Copies `changes` (paths relative to `ws`) into `root`.
 pub fn apply_changes(ws: &Path, changes: &[Change], root: &Path) -> Result<()> {
     for c in changes {
-        if !Path::new(&c.path).components().all(|p| matches!(p, Component::Normal(_))) {
+        if c.path.is_empty() || !Path::new(&c.path).components().all(|p| matches!(p, Component::Normal(n) if n != ".git")) {
             bail!("refusing unsafe path {:?}", c.path);
         }
         let (src, dst) = (ws.join(&c.path), root.join(&c.path));
+        store::reject_link_parents(root, &dst)?;
         if c.kind == ChangeKind::Deleted {
             match fs::remove_file(&dst) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -175,10 +177,15 @@ pub fn apply_changes(ws: &Path, changes: &[Change], root: &Path) -> Result<()> {
         if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
             fs::remove_file(&dst)?;
         }
-        if fs::symlink_metadata(&src)?.file_type().is_symlink() {
+        store::reject_link_parents(ws, &src)?;
+        let meta = fs::symlink_metadata(&src)?;
+        if meta.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
         } else {
-            fs::copy(&src, &dst).with_context(|| format!("copying {}", c.path))?;
+            if !meta.is_file() || meta.len() > store::MAX_FILE {
+                bail!("cannot merge {}: not a snapshot-sized regular file", c.path);
+            }
+            store::atomic_write(&dst, &fs::read(src)?, Some(meta.permissions().mode())).with_context(|| format!("copying {}", c.path))?;
         }
     }
     Ok(())
