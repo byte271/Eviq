@@ -152,3 +152,11 @@ fn tool_calls_written_as_text_are_recovered() {
     assert_eq!(calls, [("read".to_string(), serde_json::json!({"path": "a.py"}))]);
     assert!(rest.starts_with("Reading it.") && rest.contains("nope"), "{rest}");
 }
+
+#[test]
+fn bare_json_tool_calls_are_recovered() {
+    let tools = vec![crate::tools::spec("find", "", serde_json::json!({}))];
+    let (calls, rest) = super::calls_in_text("{\"name\": \"find\", \"arguments\": {\"pattern\": \"calc.py\"}}", &tools);
+    assert_eq!(calls, [("find".to_string(), serde_json::json!({"pattern": "calc.py"}))]);
+    assert!(rest.is_empty());
+}

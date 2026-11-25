@@ -167,6 +167,22 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::model::ToolSpec]) -> (Ve
         calls.push((name.to_string(), args));
     }
     rest.push_str(&text[last..]);
+    if calls.is_empty() {
+        // Bare JSON objects, one per line or the whole reply.
+        let mut kept = Vec::new();
+        for line in text.lines() {
+            match serde_json::from_str::<serde_json::Value>(line.trim()) {
+                Ok(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
+                    let args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
+                    calls.push((v["name"].as_str().unwrap().to_string(), args));
+                }
+                _ => kept.push(line),
+            }
+        }
+        if !calls.is_empty() {
+            rest = kept.join("\n");
+        }
+    }
     (calls, rest.trim().to_string())
 }
 

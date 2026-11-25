@@ -3,6 +3,7 @@
 mod fs;
 mod jobs;
 mod meta;
+mod outline;
 mod shell;
 mod web;
 
@@ -157,6 +158,7 @@ impl Toolbox {
                 Arc::new(fs::Read),
                 Arc::new(fs::Find),
                 Arc::new(fs::Grep),
+                Arc::new(outline::Outline),
                 Arc::new(fs::Edit),
                 Arc::new(fs::Write),
                 Arc::new(shell::Shell),
