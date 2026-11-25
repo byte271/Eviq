@@ -20,6 +20,10 @@ pub struct Config {
     /// Name of the environment variable holding the API key.
     pub api_key_env: Option<String>,
     pub mode: Option<Mode>,
+    /// Extra system instructions, inline or `@path`. Appended to Eviq's prompt, or replaces it
+    /// when `system_prompt_replace = true`.
+    pub system_prompt: Option<String>,
+    pub system_prompt_replace: Option<bool>,
     /// Command prefixes that never ask, e.g. `["cargo test", "npm run"]`.
     #[serde(default)]
     pub allow: Vec<String>,
@@ -60,6 +64,14 @@ fn speaks_anthropic(key: Option<&str>, base: Option<&str>) -> bool {
 }
 
 impl Config {
+    /// The configured `system_prompt` text, reading `@path` (relative to the config directory).
+    pub fn custom_prompt(&self) -> Result<Option<String>> {
+        let Some(p) = &self.system_prompt else { return Ok(None) };
+        let Some(path) = p.strip_prefix('@') else { return Ok(Some(p.clone())) };
+        let path = config_dir().map_or_else(|| PathBuf::from(path), |d| d.join(path));
+        Ok(Some(fs::read_to_string(&path).with_context(|| format!("system_prompt: reading {}", path.display()))?))
+    }
+
     pub fn load() -> Result<Self> {
         let Some(path) = config_dir().map(|d| d.join("config.toml")) else { return Ok(Self::default()) };
         match fs::read_to_string(&path) {

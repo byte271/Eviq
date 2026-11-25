@@ -199,6 +199,31 @@ impl Store {
         Ok(id)
     }
 
+    /// Deletes every object not reachable from `keep` (manifest ids) or the scan cache. Returns
+    /// the number of files and bytes freed.
+    pub fn gc(&self, keep: &[Digest]) -> Result<(usize, u64)> {
+        let mut live: std::collections::HashSet<Digest> = self.index.lock().unwrap().values().map(|s| s.hash).collect();
+        for &id in keep {
+            if let Ok(m) = self.manifest(id) {
+                live.insert(id);
+                live.extend(m.values().map(|e| e.hash));
+            }
+        }
+        let (mut files, mut bytes) = (0, 0);
+        for shard in fs::read_dir(&self.dir)?.flatten() {
+            for obj in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+                let name = format!("{}{}", shard.file_name().to_string_lossy(), obj.file_name().to_string_lossy());
+                if Digest::parse(&name).is_ok_and(|d| !live.contains(&d)) {
+                    bytes += obj.metadata().map_or(0, |m| m.len());
+                    fs::remove_file(obj.path())?;
+                    files += 1;
+                }
+            }
+            let _ = fs::remove_dir(shard.path());
+        }
+        Ok((files, bytes))
+    }
+
     fn object(&self, id: Digest) -> PathBuf {
         let hex = id.hex();
         self.dir.join(&hex[..2]).join(&hex[2..])
@@ -359,6 +384,19 @@ mod tests {
         assert_ne!(fs::metadata(w.join("run.sh")).unwrap().permissions().mode() & 0o111, 0);
         assert_eq!(fs::read_link(w.join("link")).unwrap(), PathBuf::from("a.txt"));
         assert_eq!(store.snapshot().unwrap().1, before);
+    }
+
+    #[test]
+    fn gc_frees_only_unreachable_objects() {
+        let (ws, _data, store) = setup();
+        fs::write(ws.path().join("a.txt"), "old").unwrap();
+        let (first, _) = store.snapshot().unwrap();
+        fs::write(ws.path().join("a.txt"), "new contents").unwrap();
+        let (second, _) = store.snapshot().unwrap();
+        assert_eq!(store.gc(&[second]).unwrap().0, 2, "old blob and first manifest");
+        assert!(store.manifest(first).is_err());
+        assert_eq!(store.get(Digest::of(b"new contents")).unwrap(), b"new contents");
+        assert_eq!(store.gc(&[second]).unwrap().0, 0);
     }
 
     #[test]

@@ -48,8 +48,14 @@ const CORE: &str = r#"You are Eviq, a coding agent working directly in the user'
 /// Instruction files read from the project root, in order. The first found per directory wins.
 const PROJECT_FILES: [&str; 3] = ["EVIQ.md", "AGENTS.md", "CLAUDE.md"];
 
-pub fn system(root: &Path, config_dir: Option<&Path>) -> String {
-    let mut out = String::from(CORE);
+/// The full system prompt. Nothing is sent that this function does not return; `eviq prompt`
+/// prints it verbatim.
+pub fn system(root: &Path, config_dir: Option<&Path>, custom: Option<&str>, replace: bool) -> String {
+    let mut out = match custom {
+        Some(c) if replace => c.trim().to_string(),
+        Some(c) => format!("{CORE}\n\n# Custom instructions (config `system_prompt`)\n{}", c.trim()),
+        None => CORE.to_string(),
+    };
     let _ = write!(
         out,
         "\n\n# Environment\n- Workspace: {}\n- Platform: {} {}\n- Shell: bash\n- Date: {}",

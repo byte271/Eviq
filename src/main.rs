@@ -81,7 +81,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// List sessions for this workspace.
-    Sessions,
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionAction>,
+    },
+    /// Print the exact system prompt Eviq sends for this workspace.
+    Prompt,
     /// Choose a model endpoint, key, model and permission mode.
     Setup,
     /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
@@ -90,6 +95,17 @@ enum Command {
     Skill {
         #[command(subcommand)]
         action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Permanently delete a session (or every session of this workspace with `--all`) and the
+    /// snapshots only it used. Nothing is kept.
+    Rm {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -190,7 +206,34 @@ async fn run(cli: Cli) -> Result<()> {
         println!("imported {n} messages from {app} as {}; continue with `eviq --resume {}`", s.id, s.id);
         return Ok(());
     }
-    if let Some(Command::Sessions) = cli.command {
+    if let Some(Command::Sessions { action: Some(SessionAction::Rm { id, all }) }) = &cli.command {
+        if *all {
+            let n = session::list(&sessions).len();
+            std::fs::remove_dir_all(&data).with_context(|| format!("deleting {}", data.display()))?;
+            println!("deleted {n} sessions and every snapshot for {}", root.display());
+            return Ok(());
+        }
+        let id = id.as_deref().context("give a session id, or --all")?;
+        let path = session::list(&sessions)
+            .into_iter()
+            .find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().starts_with(id)))
+            .with_context(|| format!("no session {id} in this workspace"))?;
+        std::fs::remove_file(&path)?;
+        let hex = regex::Regex::new("[0-9a-f]{64}").unwrap();
+        let keep: Vec<store::Digest> = session::list(&sessions)
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .flat_map(|t| hex.find_iter(&t).filter_map(|m| store::Digest::parse(m.as_str()).ok()).collect::<Vec<_>>())
+            .collect();
+        let (files, bytes) = Store::open(&root, &data)?.gc(&keep)?;
+        println!(
+            "deleted session {} and {files} unused objects ({:.1} MB)",
+            path.file_stem().unwrap().to_string_lossy(),
+            bytes as f64 / 1e6
+        );
+        return Ok(());
+    }
+    if let Some(Command::Sessions { .. }) = cli.command {
         for path in session::list(&sessions) {
             let s = Session::open(&path)?;
             println!("{}  {}  {}", s.id, ui::dim(&session::timestamp(s.created)), s.title().lines().next().unwrap_or(""));
@@ -202,7 +245,12 @@ async fn run(cli: Cli) -> Result<()> {
         return setup::run().await;
     }
     let mut cfg = Config::load()?;
-    if cli.script.is_none() && !cli.print && cfg.provider(None).is_err() && std::io::stdin().is_terminal() {
+    if cli.script.is_none()
+        && !cli.print
+        && !matches!(cli.command, Some(Command::Prompt))
+        && cfg.provider(None).is_err()
+        && std::io::stdin().is_terminal()
+    {
         setup::run().await?;
         cfg = Config::load()?;
     }
@@ -212,6 +260,14 @@ async fn run(cli: Cli) -> Result<()> {
         enabled: !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos")),
         network: cfg.network.unwrap_or(false),
     });
+    let found = skills::discover(&skills::roots(&root, config::config_dir().as_deref()));
+    let custom = cfg.custom_prompt()?;
+    let system = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), cfg.system_prompt_replace.unwrap_or(false))
+        + &skills::prompt_section(&found);
+    if let Some(Command::Prompt) = cli.command {
+        println!("{system}");
+        return Ok(());
+    }
     let mut provider = cfg.provider(cli.script.as_deref())?;
     if let Some(m) = &cli.model {
         provider.set_model(m);
@@ -225,9 +281,8 @@ async fn run(cli: Cli) -> Result<()> {
         Session::create(&sessions, &root)?
     };
     let store = Store::open(&root, &data)?;
-    let found = skills::discover(&skills::roots(&root, config::config_dir().as_deref()));
     let settings = Settings {
-        system: prompt::system(&root, config::config_dir().as_deref()) + &skills::prompt_section(&found),
+        system,
         max_tokens: cfg.max_tokens.unwrap_or(32_000),
         thinking: cfg.thinking.filter(|&t| t > 0),
         context: cfg.context.unwrap_or(120_000),

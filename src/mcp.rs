@@ -231,7 +231,7 @@ pub async fn connect(servers: &BTreeMap<String, ServerConfig>, root: &std::path:
     let starts = servers.iter().map(|(name, cfg)| async move {
         let r = async {
             let c =
-                tokio::time::timeout(Duration::from_secs(45), Client::start(name, cfg, root)).await.map_err(|_| anyhow!("timed out"))??;
+                tokio::time::timeout(Duration::from_secs(15), Client::start(name, cfg, root)).await.map_err(|_| anyhow!("timed out"))??;
             c.tools(cfg.trusted).await
         }
         .await;

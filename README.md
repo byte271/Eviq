@@ -56,6 +56,19 @@ Configuration is read only from your own config directory and environment, never
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
 Eviq at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
 
+## What Eviq never does
+
+- **No telemetry, analytics or crash reporting.** There is no such code to switch off.
+- **No reads of other tools' credentials.** `eviq import` parses session logs only; it never opens
+  `~/.claude.json`, `~/.codex/auth.json` or any key file.
+- **No process scanning.** Eviq never lists other processes or their command lines.
+- **No hidden instructions.** `eviq prompt` prints the exact system prompt. `system_prompt` in
+  `config.toml` (text or `@file`) is appended to it, or replaces it with `system_prompt_replace = true`.
+- **No fake deletion.** `eviq sessions rm <id>` removes the log and every snapshot object no other
+  session needs; `eviq sessions rm --all` removes everything Eviq stored for the workspace.
+- **No stalls on broken MCP servers.** Servers start in parallel once, with a 15 s limit; a dead
+  server is reported and skipped.
+
 ## Any endpoint, either protocol
 
 Eviq speaks the Anthropic Messages and OpenAI Chat Completions protocols. Claude keys
