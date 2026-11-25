@@ -50,7 +50,7 @@ pub struct Session {
     pub summaries: HashMap<String, String>,
     pub checkpoints: Vec<Checkpoint>,
     /// Workspace state at the end of the last agent step; differences found at the next prompt
-    /// were made outside Ulvo.
+    /// were made outside Eviq.
     pub baseline: Option<Digest>,
     pub plan: Vec<Step>,
     pub focus: BTreeSet<String>,
@@ -110,7 +110,7 @@ impl Session {
             match serde_json::from_str::<Record>(&line) {
                 Ok(r) => s.apply(r),
                 // A crash can leave a torn final line; everything before it is intact.
-                Err(e) => eprintln!("ulvo: skipping unreadable session line {}: {e}", i + 1),
+                Err(e) => eprintln!("eviq: skipping unreadable session line {}: {e}", i + 1),
             }
         }
         s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();

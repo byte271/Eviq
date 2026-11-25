@@ -133,7 +133,7 @@ pub(super) fn command(cx: &Ctx, cmd: &str) -> tokio::process::Command {
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("ULVO", "1")
+        .env("EVIQ", "1")
         .process_group(0)
         .kill_on_drop(true);
     c

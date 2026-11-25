@@ -88,7 +88,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn ledger(msgs: &[Message], s: &Session) -> String {
-    let mut out = String::from("[Ulvo] Earlier in this session (condensed; the workspace on disk is current):\n");
+    let mut out = String::from("[Eviq] Earlier in this session (condensed; the workspace on disk is current):\n");
     for m in msgs {
         match m.role {
             Role::User => {
@@ -205,7 +205,7 @@ mod tests {
         assert!(s.drop > 0);
         let p = project(&s);
         let Block::Text { text } = &p[0].blocks[0] else { panic!() };
-        assert!(text.starts_with("[Ulvo] Earlier") && text.contains("- User: prompt 0"), "{text}");
+        assert!(text.starts_with("[Eviq] Earlier") && text.contains("- User: prompt 0"), "{text}");
         assert!(text.contains("· read f (turn 0)"));
     }
 

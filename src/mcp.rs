@@ -75,7 +75,7 @@ impl Client {
                     if let (Some(id), Some(c)) = (msg.get("id"), weak.upgrade()) {
                         let reply = match msg["method"].as_str() {
                             Some("ping") => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-                            _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported by Ulvo"}}),
+                            _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported by Eviq"}}),
                         };
                         let _ = c.send(&reply).await;
                     }
@@ -97,7 +97,7 @@ impl Client {
         client
             .request(
                 "initialize",
-                json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "ulvo", "version": env!("CARGO_PKG_VERSION")}}),
+                json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "eviq", "version": env!("CARGO_PKG_VERSION")}}),
                 Duration::from_secs(30),
             )
             .await?;

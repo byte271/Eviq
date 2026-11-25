@@ -4,9 +4,9 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-const CORE: &str = r#"You are Ulvo, a coding agent working directly in the user's workspace through tools.
+const CORE: &str = r#"You are Eviq, a coding agent working directly in the user's workspace through tools.
 
-# How Ulvo differs from other agents
+# How Eviq differs from other agents
 - Every line you read comes with an anchor: `LINE:TAG|text`. Edit by citing anchors; if the file
   changed since you read it, the edit is rejected instead of corrupting the file. Re-read and retry.
 - The workspace is snapshotted around every step, including shell commands, so every change you make
@@ -36,7 +36,7 @@ const CORE: &str = r#"You are Ulvo, a coding agent working directly in the user'
 - Be concise in prose. Use Markdown; reference code as `path:line`."#;
 
 /// Instruction files read from the project root, in order. The first found per directory wins.
-const PROJECT_FILES: [&str; 3] = ["ULVO.md", "AGENTS.md", "CLAUDE.md"];
+const PROJECT_FILES: [&str; 3] = ["EVIQ.md", "AGENTS.md", "CLAUDE.md"];
 
 pub fn system(root: &Path, config_dir: Option<&Path>) -> String {
     let mut out = String::from(CORE);
@@ -51,8 +51,8 @@ pub fn system(root: &Path, config_dir: Option<&Path>) -> String {
     if root.join(".git").exists() {
         out.push_str("\n- Git repository: yes (use git to inspect history and diffs)");
     }
-    if let Some(text) = config_dir.and_then(|d| fs::read_to_string(d.join("ULVO.md")).ok()) {
-        let _ = write!(out, "\n\n# User instructions (~/.config/ulvo/ULVO.md)\n{}", text.trim());
+    if let Some(text) = config_dir.and_then(|d| fs::read_to_string(d.join("EVIQ.md")).ok()) {
+        let _ = write!(out, "\n\n# User instructions (~/.config/eviq/EVIQ.md)\n{}", text.trim());
     }
     if let Some((name, text)) = PROJECT_FILES.iter().find_map(|n| fs::read_to_string(root.join(n)).ok().map(|t| (n, t))) {
         let _ = write!(out, "\n\n# Project instructions ({name})\n{}", text.trim());

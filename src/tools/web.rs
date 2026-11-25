@@ -55,7 +55,7 @@ impl Tool for Fetch {
             }
             static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
                 reqwest::Client::builder()
-                    .user_agent(concat!("ulvo/", env!("CARGO_PKG_VERSION")))
+                    .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
                     .timeout(Duration::from_secs(30))
                     .build()
                     .expect("http client")

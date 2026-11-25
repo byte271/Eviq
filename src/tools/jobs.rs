@@ -1,5 +1,5 @@
 //! Background processes: dev servers, watchers and long test runs that outlive a single call.
-//! Each job runs in its own process group and is killed with Ulvo.
+//! Each job runs in its own process group and is killed with Eviq.
 
 use std::fmt::Write as _;
 use std::process::ExitStatus;

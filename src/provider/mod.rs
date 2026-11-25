@@ -129,7 +129,7 @@ pub(crate) fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(300))
-        .user_agent(concat!("ulvo/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("TLS backend available")
 }

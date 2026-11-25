@@ -1,4 +1,4 @@
-//! Ulvo: a coding agent with an exact workspace time machine and a deterministic context.
+//! Eviq: a coding agent with an exact workspace time machine and a deterministic context.
 
 mod agent;
 mod anchor;
@@ -31,7 +31,7 @@ use session::Session;
 use store::Store;
 
 #[derive(Parser)]
-#[command(name = "ulvo", version, about = "A coding agent that can rewind anything. No telemetry, ever.")]
+#[command(name = "eviq", version, about = "A coding agent that can rewind anything. No telemetry, ever.")]
 struct Cli {
     /// Prompt to start with. With --print, read from stdin when omitted.
     prompt: Option<String>,
@@ -84,7 +84,7 @@ fn workspace(dir: Option<&Path>) -> Result<PathBuf> {
     };
     let root = dir.canonicalize().with_context(|| format!("workspace {}", dir.display()))?;
     if root.parent().is_none() || dirs::home_dir().is_some_and(|h| h == root) {
-        bail!("refusing to use {} as a workspace; run ulvo inside a project directory", root.display());
+        bail!("refusing to use {} as a workspace; run eviq inside a project directory", root.display());
     }
     Ok(root)
 }
