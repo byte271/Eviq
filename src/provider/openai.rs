@@ -1,0 +1,150 @@
+//! OpenAI-compatible Chat Completions (OpenAI, OpenRouter, Ollama, vLLM, LM Studio, ...).
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use super::{events, send, tool_input};
+use crate::cancel::Cancel;
+use crate::model::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+
+pub struct OpenAi {
+    pub http: reqwest::Client,
+    pub base: String,
+    pub key: Option<String>,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+impl OpenAi {
+    pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        let mut builder = self
+            .http
+            .post(format!("{}/chat/completions", self.base.trim_end_matches('/')))
+            .json(&body(&self.model, req, self.reasoning_effort.as_deref()));
+        if let Some(key) = &self.key {
+            builder = builder.bearer_auth(key);
+        }
+        let resp = send(builder, cancel).await?;
+
+        let mut text = String::new();
+        let mut tools: Vec<(String, String, String)> = Vec::new();
+        let mut usage = Usage::default();
+        let mut stop = Stop::Other;
+        events(resp, cancel, |ev| {
+            if ev.data.trim() == "[DONE]" {
+                return Ok(false);
+            }
+            let v: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+            if let Some(msg) = v.pointer("/error/message").and_then(Value::as_str) {
+                anyhow::bail!("{msg}");
+            }
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                let cached = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+                usage.input = u["prompt_tokens"].as_u64().unwrap_or(0).saturating_sub(cached);
+                usage.cache_read = cached;
+                usage.output = u["completion_tokens"].as_u64().unwrap_or(0);
+            }
+            let Some(choice) = v["choices"].get(0) else { return Ok(true) };
+            let d = &choice["delta"];
+            if let Some(s) = d["reasoning_content"].as_str().or_else(|| d["reasoning"].as_str()).filter(|s| !s.is_empty()) {
+                on(Delta::Thinking(s.to_string()));
+            }
+            if let Some(s) = d["content"].as_str().filter(|s| !s.is_empty()) {
+                text.push_str(s);
+                on(Delta::Text(s.to_string()));
+            }
+            for call in d["tool_calls"].as_array().into_iter().flatten() {
+                let i = call["index"].as_u64().unwrap_or(tools.len() as u64) as usize;
+                if i >= tools.len() {
+                    tools.resize(i + 1, Default::default());
+                }
+                let slot = &mut tools[i];
+                if let Some(id) = call["id"].as_str() {
+                    slot.0 = id.to_string();
+                }
+                if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+                    slot.1.push_str(name);
+                    on(Delta::ToolStart { id: slot.0.clone(), name: slot.1.clone() });
+                }
+                if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                    slot.2.push_str(args);
+                }
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                stop = match reason {
+                    "stop" => Stop::EndTurn,
+                    "tool_calls" | "function_call" => Stop::ToolUse,
+                    "length" => Stop::MaxTokens,
+                    _ => Stop::Other,
+                };
+            }
+            Ok(true)
+        })
+        .await?;
+
+        let mut blocks = Vec::new();
+        if !text.is_empty() {
+            blocks.push(Block::Text { text });
+        }
+        for (i, (id, name, args)) in tools.into_iter().enumerate() {
+            let id = if id.is_empty() { format!("call_{i}") } else { id };
+            blocks.push(Block::ToolUse { id, name, input: tool_input(&args) });
+        }
+        if blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+            stop = Stop::ToolUse;
+        }
+        Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })
+    }
+}
+
+pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
+    let mut messages = vec![json!({"role": "system", "content": req.system})];
+    for m in &req.messages {
+        match m.role {
+            Role::Assistant => {
+                let text = m.text();
+                let calls: Vec<Value> = m
+                    .tool_uses()
+                    .map(|(id, name, input)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": input.to_string()}}))
+                    .collect();
+                let mut msg = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+                if !calls.is_empty() {
+                    msg["tool_calls"] = json!(calls);
+                }
+                messages.push(msg);
+            }
+            Role::User => {
+                let mut texts = Vec::new();
+                for b in &m.blocks {
+                    match b {
+                        Block::ToolResult { id, content, .. } => messages.push(json!({"role": "tool", "tool_call_id": id, "content": content})),
+                        Block::Text { text } if !text.is_empty() => texts.push(text.as_str()),
+                        _ => {}
+                    }
+                }
+                if !texts.is_empty() {
+                    messages.push(json!({"role": "user", "content": texts.join("\n\n")}));
+                }
+            }
+        }
+    }
+    if let Some(live) = &req.live {
+        messages.push(json!({"role": "user", "content": live}));
+    }
+    let tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))
+        .collect();
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if let Some(e) = effort {
+        body["reasoning_effort"] = json!(e);
+    }
+    body
+}

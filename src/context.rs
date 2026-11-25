@@ -1,0 +1,218 @@
+//! Context compiler: the request is a deterministic projection of the session log.
+//!
+//! - Messages before `drop` become a ledger line per turn (user words kept, actions listed).
+//! - Messages before `fold` keep their structure but tool output shrinks to one-line summaries.
+//! - Boundaries only move when the budget is exceeded, and then by half the remaining span, so
+//!   the request prefix stays byte-identical for long stretches and provider caches keep hitting.
+//! - User prompts are never summarized.
+
+use std::fmt::Write;
+
+use serde_json::Value;
+
+use crate::model::{Block, Message, Role};
+use crate::session::{Record, Session};
+
+/// The most recent messages are always sent verbatim.
+const KEEP_RAW: usize = 8;
+const FOLDED_TEXT: usize = 1500;
+const FOLDED_ARG: usize = 300;
+
+pub fn tokens(chars: usize) -> usize {
+    chars * 2 / 7
+}
+
+pub fn project(s: &Session) -> Vec<Message> {
+    let msgs = &s.messages;
+    let drop = s.drop.min(msgs.len());
+    let mut out: Vec<Message> = Vec::with_capacity(msgs.len() - drop + 1);
+    for (i, m) in msgs.iter().enumerate().skip(drop) {
+        out.push(if i < s.fold { fold(m, s) } else { m.clone() });
+    }
+    if drop > 0 {
+        let note = Block::Text { text: ledger(&msgs[..drop], s) };
+        match out.first_mut() {
+            Some(first) if first.role == Role::User => first.blocks.insert(0, note),
+            _ => out.insert(0, Message { role: Role::User, blocks: vec![note] }),
+        }
+    }
+    strip_stale_thinking(&mut out);
+    out
+}
+
+/// Thinking is only required (and only useful) for the turn in progress.
+fn strip_stale_thinking(msgs: &mut [Message]) {
+    let current = msgs.iter().rposition(Message::is_prompt).unwrap_or(0);
+    for m in &mut msgs[..current] {
+        m.blocks.retain(|b| !matches!(b, Block::Thinking { .. }));
+    }
+}
+
+fn fold(m: &Message, s: &Session) -> Message {
+    let blocks = m
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Thinking { .. } => None,
+            Block::Text { text } if m.role == Role::Assistant => Some(Block::Text { text: truncate(text, FOLDED_TEXT) }),
+            Block::ToolUse { id, name, input } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: elide(input) }),
+            Block::ToolResult { id, content, is_error } => Some(Block::ToolResult {
+                id: id.clone(),
+                content: format!("[folded] {}", s.summaries.get(id).cloned().unwrap_or_else(|| truncate(content.lines().next().unwrap_or(""), 200))),
+                is_error: *is_error,
+            }),
+            other => Some(other.clone()),
+        })
+        .collect();
+    Message { role: m.role, blocks }
+}
+
+fn elide(v: &Value) -> Value {
+    match v {
+        Value::String(s) if s.len() > FOLDED_ARG => Value::String(format!("<{} chars elided>", s.len())),
+        Value::Array(a) => Value::Array(a.iter().map(elide).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), elide(v))).collect()),
+        other => other.clone(),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let cut = (0..=max).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    format!("{}… [{} chars elided]", &s[..cut], s.len() - cut)
+}
+
+fn ledger(msgs: &[Message], s: &Session) -> String {
+    let mut out = String::from("[Keel] Earlier in this session (condensed; the workspace on disk is current):\n");
+    for m in msgs {
+        match m.role {
+            Role::User => {
+                for b in &m.blocks {
+                    if let Block::Text { text } = b {
+                        let _ = writeln!(out, "- User: {}", truncate(text, FOLDED_TEXT).replace('\n', "\n  "));
+                    }
+                }
+            }
+            Role::Assistant => {
+                for (id, name, _) in m.tool_uses() {
+                    let _ = writeln!(out, "  · {}", s.summaries.get(id).map_or(name, String::as_str));
+                }
+                let text = m.text();
+                if !text.trim().is_empty() {
+                    let _ = writeln!(out, "  Assistant: {}", truncate(text.trim(), 300).replace('\n', " "));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn size(msgs: &[Message]) -> usize {
+    tokens(msgs.iter().map(Message::chars).sum())
+}
+
+/// The next boundary move needed to fit `budget` tokens, if any. Apply it and call again.
+pub fn rebalance(s: &Session, budget: usize) -> Option<Record> {
+    if size(&project(s)) <= budget {
+        return None;
+    }
+    let limit = s.messages.len().saturating_sub(KEEP_RAW);
+    if s.fold < limit {
+        let at = s.fold + (limit - s.fold).div_ceil(2);
+        return Some(Record::Fold { at });
+    }
+    // Drop at a point where the remaining history can start cleanly: a prompt or an assistant
+    // message (the ledger becomes the user message before it).
+    let target = s.drop + (limit.saturating_sub(s.drop)).div_ceil(2);
+    let clean = |i: &usize| s.messages.get(*i).is_some_and(|m| m.role == Role::Assistant || m.is_prompt());
+    let next = (target.max(s.drop + 1)..=limit).find(clean).or_else(|| (s.drop + 1..target).rev().find(clean))?;
+    Some(Record::Drop { at: next })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session(turns: usize, result_size: usize) -> Session {
+        let mut s = Session::ephemeral();
+        for t in 0..turns {
+            s.messages.push(Message::user_text(format!("prompt {t}")));
+            let id = format!("t{t}");
+            s.messages.push(Message {
+                role: Role::Assistant,
+                blocks: vec![
+                    Block::Thinking { text: "hmm".into(), signature: "sig".into() },
+                    Block::ToolUse { id: id.clone(), name: "read".into(), input: json!({"path": "f"}) },
+                ],
+            });
+            s.messages.push(Message { role: Role::User, blocks: vec![Block::ToolResult { id: id.clone(), content: "x".repeat(result_size), is_error: false }] });
+            s.messages.push(Message { role: Role::Assistant, blocks: vec![Block::Text { text: format!("answer {t}") }] });
+            s.summaries.insert(id, format!("read f (turn {t})"));
+        }
+        s
+    }
+
+    fn settle(s: &mut Session, budget: usize) -> usize {
+        let mut moves = 0;
+        while let Some(r) = rebalance(s, budget) {
+            match r {
+                Record::Fold { at } => s.fold = at,
+                Record::Drop { at } => s.drop = at,
+                _ => unreachable!(),
+            }
+            moves += 1;
+            assert!(moves < 100);
+        }
+        moves
+    }
+
+    #[test]
+    fn under_budget_nothing_moves() {
+        let s = session(3, 100);
+        assert!(rebalance(&s, 100_000).is_none());
+        let p = project(&s);
+        assert_eq!(p.len(), 12);
+        let thinking = p.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::Thinking { .. })).count();
+        assert_eq!(thinking, 1, "only the current turn keeps thinking");
+    }
+
+    #[test]
+    fn folds_before_dropping_and_keeps_prompts() {
+        let mut s = session(10, 20_000);
+        settle(&mut s, 20_000);
+        assert!(s.fold > 0);
+        let p = project(&s);
+        assert!(size(&p) <= 20_000);
+        let all: String = p.iter().map(|m| format!("{m:?}")).collect();
+        assert!(all.contains("[folded] read f (turn 0)") || all.contains("User: prompt 0"));
+        assert!(all.contains("prompt 9"));
+        assert_eq!(p[0].role, Role::User);
+    }
+
+    #[test]
+    fn drops_into_ledger_when_folding_is_not_enough() {
+        let mut s = session(40, 10);
+        settle(&mut s, 400);
+        assert!(s.drop > 0);
+        let p = project(&s);
+        let Block::Text { text } = &p[0].blocks[0] else { panic!() };
+        assert!(text.starts_with("[Keel] Earlier") && text.contains("- User: prompt 0"), "{text}");
+        assert!(text.contains("· read f (turn 0)"));
+    }
+
+    #[test]
+    fn projection_is_stable_between_epochs() {
+        let mut s = session(6, 4_000);
+        settle(&mut s, 6_000);
+        let before = project(&s);
+        s.messages.push(Message::user_text("small follow-up"));
+        assert!(rebalance(&s, 6_000).is_none());
+        let mut before = before;
+        before.iter_mut().for_each(|m| m.blocks.retain(|b| !matches!(b, Block::Thinking { .. })));
+        let after = project(&s);
+        assert!(after[..before.len()] == before[..], "prefix changed between epochs");
+    }
+}

@@ -1,0 +1,50 @@
+//! Replays scripted assistant turns from a JSON file — deterministic, offline, for tests and demos.
+//!
+//! Format: `[[{"type":"text","text":"..."}, {"type":"tool_use","id":"1","name":"read","input":{...}}], ...]`
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+
+use crate::model::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+
+pub struct Script {
+    turns: Mutex<VecDeque<Vec<Block>>>,
+    /// Every request received, so tests can inspect what the model would have seen.
+    pub seen: Mutex<Vec<Request>>,
+}
+
+impl Script {
+    pub fn new(turns: Vec<Vec<Block>>) -> Self {
+        Self { turns: Mutex::new(turns.into()), seen: Mutex::default() }
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading script {}", path.display()))?;
+        Ok(Self::new(serde_json::from_str(&text).context("parsing script")?))
+    }
+
+    pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {
+        self.seen.lock().unwrap().push(req.clone());
+        let blocks = self
+            .turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| vec![Block::Text { text: "(script finished)".into() }]);
+        for b in &blocks {
+            match b {
+                Block::Text { text } => {
+                    for chunk in text.split_inclusive(' ') {
+                        on(Delta::Text(chunk.to_string()));
+                    }
+                }
+                Block::ToolUse { id, name, .. } => on(Delta::ToolStart { id: id.clone(), name: name.clone() }),
+                _ => {}
+            }
+        }
+        let stop = if blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) { Stop::ToolUse } else { Stop::EndTurn };
+        Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage: Usage::default() })
+    }
+}

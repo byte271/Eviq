@@ -114,8 +114,8 @@ pub struct Request {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     pub thinking_budget: Option<u32>,
-    /// Index of the last message that belongs to the stable, cacheable prefix.
-    pub cache_mark: Option<usize>,
+    /// Fresh view of the workspace appended after the cacheable history; never persisted.
+    pub live: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
