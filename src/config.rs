@@ -1,0 +1,96 @@
+//! User configuration. Read only from the user's own config directory and environment, never from
+//! the workspace, so a cloned repository cannot redirect your API traffic or loosen permissions.
+
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use crate::policy::Mode;
+use crate::provider::{Anthropic, OpenAi, Provider, Script, http};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// `anthropic` or `openai` (any OpenAI-compatible endpoint).
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: Option<String>,
+    pub mode: Option<Mode>,
+    /// Command prefixes that never ask, e.g. `["cargo test", "npm run"]`.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Extended-thinking budget in tokens (Anthropic); 0 disables it.
+    pub thinking: Option<u32>,
+    /// `low`, `medium` or `high` for OpenAI reasoning models.
+    pub reasoning_effort: Option<String>,
+    pub max_tokens: Option<u32>,
+    /// Token budget for conversation history before folding starts.
+    pub context: Option<usize>,
+    pub max_steps: Option<usize>,
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("KEEL_CONFIG_DIR").map(PathBuf::from).or_else(|| dirs::config_dir().map(|d| d.join("keel")))
+}
+
+pub fn data_dir() -> Result<PathBuf> {
+    std::env::var_os("KEEL_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("keel")))
+        .context("no data directory; set KEEL_DATA_DIR")
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let Some(path) = config_dir().map(|d| d.join("config.toml")) else { return Ok(Self::default()) };
+        match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn provider(&self, script: Option<&std::path::Path>) -> Result<Provider> {
+        if let Some(path) = script {
+            return Ok(Provider::Script(Script::load(path)?));
+        }
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let kind = env("KEEL_PROVIDER").or_else(|| self.provider.clone()).or_else(|| {
+            if env("ANTHROPIC_API_KEY").is_some() {
+                Some("anthropic".into())
+            } else if env("OPENAI_API_KEY").is_some() || self.base_url.is_some() {
+                Some("openai".into())
+            } else {
+                None
+            }
+        });
+        let key = |default: &str| {
+            env("KEEL_API_KEY").or_else(|| env(self.api_key_env.as_deref().unwrap_or(default)))
+        };
+        let model = env("KEEL_MODEL").or_else(|| self.model.clone());
+        let base = env("KEEL_BASE_URL").or_else(|| self.base_url.clone());
+        match kind.as_deref() {
+            Some("anthropic") => Ok(Provider::Anthropic(Anthropic {
+                http: http(),
+                base: base.unwrap_or_else(|| "https://api.anthropic.com".into()),
+                key: key("ANTHROPIC_API_KEY").context("set ANTHROPIC_API_KEY (or KEEL_API_KEY)")?,
+                model: model.unwrap_or_else(|| "claude-sonnet-4-5".into()),
+            })),
+            Some("openai") => Ok(Provider::OpenAi(OpenAi {
+                http: http(),
+                base: base.unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                key: key("OPENAI_API_KEY"),
+                model: model.unwrap_or_else(|| "gpt-5".into()),
+                reasoning_effort: self.reasoning_effort.clone(),
+            })),
+            Some(other) => bail!("unknown provider `{other}`; use `anthropic` or `openai`"),
+            None => bail!(
+                "no model provider configured.\n  Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for a local model:\n    KEEL_PROVIDER=openai KEEL_BASE_URL=http://localhost:11434/v1 KEEL_MODEL=qwen3-coder keel"
+            ),
+        }
+    }
+}

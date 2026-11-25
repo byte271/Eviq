@@ -79,14 +79,15 @@ pub struct Entry {
 /// Workspace-relative path (always `/`-separated) to entry.
 pub type Manifest = BTreeMap<String, Entry>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ChangeKind {
     Added,
     Modified,
     Deleted,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Change {
     pub path: String,
     pub kind: ChangeKind,

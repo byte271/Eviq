@@ -1,0 +1,571 @@
+//! The agent loop: compile → stream → approve → run tools → checkpoint, until the model is done.
+
+use std::collections::BTreeSet;
+use std::fmt::Write;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow, bail};
+use futures_util::future::join_all;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::cancel::Cancel;
+use crate::context::{self, project};
+use crate::model::{Block, Delta, Message, Request, Role, Stop, ToolSpec, Usage};
+use crate::policy::{Mode, Policy, Verdict};
+use crate::session::{Record, Session};
+use crate::store::{self, Change, ChangeKind, Digest, Store};
+use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, clip, render_plan, spec};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Text { text: String },
+    Thinking { text: String },
+    Call { id: String, tool: String, title: String },
+    Result { id: String, title: String, outcome: Outcome },
+    External { changes: Vec<Change> },
+    Checkpoint { n: usize, changes: Vec<Change> },
+    Context { fold: usize, drop: usize, tokens: usize },
+    Usage { usage: Usage },
+    Notice { text: String },
+}
+
+pub enum Approval {
+    Once,
+    Always,
+    Deny(String),
+}
+
+pub trait Host: Send {
+    fn event(&mut self, e: Event);
+    fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval;
+}
+
+pub struct Settings {
+    pub system: String,
+    pub max_tokens: u32,
+    pub thinking: Option<u32>,
+    pub context: usize,
+    pub max_steps: usize,
+}
+
+pub struct Agent {
+    pub provider: Arc<crate::provider::Provider>,
+    pub session: Session,
+    pub policy: Policy,
+    pub settings: Settings,
+    /// `None` for subagents, which cannot change the workspace.
+    pub store: Option<Store>,
+    tools: Toolbox,
+    ctx: Ctx,
+    depth: u8,
+}
+
+const TASK_LIMIT: usize = 24_000;
+
+impl Agent {
+    pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
+        let state = State { plan: session.plan.clone(), focus: session.focus.clone(), ..State::default() };
+        let ctx = Ctx { root: store.root().to_path_buf(), state: Arc::new(Mutex::new(state)), cancel: Cancel::default() };
+        Self { provider, session, policy, settings, store: Some(store), tools: Toolbox::standard(), ctx, depth: 0 }
+    }
+
+    /// A fresh cancellation token for the next prompt; fire it to interrupt.
+    pub fn arm(&mut self) -> Cancel {
+        self.ctx.cancel = Cancel::default();
+        self.ctx.cancel.clone()
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        &self.ctx.root
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        let mut specs = self.tools.specs();
+        if self.depth == 0 {
+            specs.push(spec(
+                "task",
+                "Delegate a self-contained, read-only investigation to a subagent with a fresh context \
+                 (e.g. 'find every caller of X and explain how Y is configured'). It can read, find and \
+                 grep but not change anything, and returns only its final report, keeping your context \
+                 small. Several task calls in one response run in parallel. Give complete instructions; \
+                 the subagent cannot see this conversation.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "description": {"type": "string", "description": "3-6 word label"},
+                        "prompt": {"type": "string", "description": "Full instructions for the subagent"}
+                    },
+                    "required": ["description", "prompt"]
+                }),
+            ));
+        }
+        specs
+    }
+
+    fn effect(&self, name: &str, input: &Value) -> Effect {
+        self.tools.get(name).map_or(Effect::Read, |t| t.effect(input))
+    }
+
+    fn title(&self, name: &str, input: &Value) -> String {
+        match self.tools.get(name) {
+            Some(t) => t.title(input),
+            None if name == "task" => format!("task {}", input.get("description").and_then(Value::as_str).unwrap_or("")),
+            None => name.to_string(),
+        }
+    }
+
+    fn snapshot(&self) -> Result<Option<(Digest, store::Manifest)>> {
+        self.store.as_ref().map(Store::snapshot).transpose()
+    }
+
+    /// Runs one user prompt to completion.
+    pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
+        let mut text = text.to_string();
+        if let Some((snap, now)) = self.snapshot()? {
+            if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
+                let changes = store::changes(&self.store.as_ref().unwrap().manifest(base)?, &now);
+                if !changes.is_empty() {
+                    let _ = write!(text, "\n\n[Keel] Changed outside Keel since your last step (re-read before editing):\n{}", list_changes(&changes, 60));
+                    host.event(Event::External { changes });
+                }
+            }
+            self.session.checkpoint(snap, label(&text), true)?;
+            self.session.record(Record::Baseline { snap })?;
+        }
+        self.session.record(Record::Msg { m: Message::user_text(text) })?;
+        self.run(host).await
+    }
+
+    async fn run(&mut self, host: &mut dyn Host) -> Result<()> {
+        let cancel = self.ctx.cancel.clone();
+        for _ in 0..self.settings.max_steps {
+            while let Some(r) = context::rebalance(&self.session, self.settings.context) {
+                self.session.record(r)?;
+                let tokens = context::size(&project(&self.session));
+                host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
+            }
+            let req = Request {
+                system: self.settings.system.clone(),
+                messages: project(&self.session),
+                tools: self.specs(),
+                max_tokens: self.settings.max_tokens,
+                thinking_budget: self.settings.thinking,
+                live: self.live(),
+            };
+            let mut on = |d: Delta| match d {
+                Delta::Text(text) => host.event(Event::Text { text }),
+                Delta::Thinking(text) => host.event(Event::Thinking { text }),
+                Delta::ToolStart { .. } => {}
+            };
+            let done = self.provider.complete(&req, &mut on, &cancel).await?;
+            self.session.record(Record::Usage { u: done.usage })?;
+            host.event(Event::Usage { usage: done.usage });
+            let mut message = done.message;
+            if message.blocks.is_empty() {
+                message.blocks.push(Block::Text { text: "(no response)".into() });
+            }
+            let calls: Vec<(String, String, Value)> =
+                message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
+            self.session.record(Record::Msg { m: message })?;
+            if calls.is_empty() {
+                if done.stop == Stop::MaxTokens {
+                    host.event(Event::Notice { text: "The response hit the output token limit.".into() });
+                }
+                return Ok(());
+            }
+            let changed = self.execute(calls, host).await?;
+            if changed {
+                self.checkpoint_step(host)?;
+            }
+            if cancel.is_fired() {
+                bail!("interrupted");
+            }
+        }
+        host.event(Event::Notice { text: format!("Stopped after {} steps; send a message to continue.", self.settings.max_steps) });
+        Ok(())
+    }
+
+    /// Runs tool calls in order, parallelizing consecutive read-only calls. Returns whether any
+    /// call could have changed the workspace.
+    async fn execute(&mut self, calls: Vec<(String, String, Value)>, host: &mut dyn Host) -> Result<bool> {
+        let cancel = self.ctx.cancel.clone();
+        let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(calls.len());
+        let mut changed = false;
+        let mut i = 0;
+        while i < calls.len() {
+            if cancel.is_fired() {
+                for (id, name, input) in &calls[i..] {
+                    results.push((id.clone(), self.title(name, input), Outcome::fail("Not run: the user interrupted.")));
+                }
+                break;
+            }
+            let (id, name, input) = &calls[i];
+            if self.effect(name, input) == Effect::Read {
+                let end = (i..calls.len()).find(|&j| self.effect(&calls[j].1, &calls[j].2) != Effect::Read).unwrap_or(calls.len());
+                let batch = &calls[i..end];
+                for (id, name, input) in batch {
+                    host.event(Event::Call { id: id.clone(), tool: name.clone(), title: self.title(name, input) });
+                }
+                let this = &*self;
+                let outs = join_all(batch.iter().map(|(_, name, input)| this.call(name, input.clone()))).await;
+                for ((id, name, input), outcome) in batch.iter().zip(outs) {
+                    let title = self.title(name, input);
+                    host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
+                    results.push((id.clone(), title, outcome));
+                }
+                i = end;
+                continue;
+            }
+            let effect = self.effect(name, input);
+            let title = self.title(name, input);
+            host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
+            let allowed = match self.policy.check(name, effect, input) {
+                Verdict::Allow => Ok(()),
+                Verdict::Ask => match host.approve(name, &title, input) {
+                    Approval::Once => Ok(()),
+                    Approval::Always => {
+                        if let Some(rule) = self.policy.remember(name, effect, input) {
+                            host.event(Event::Notice { text: format!("Allowed for this session: {rule}") });
+                        }
+                        Ok(())
+                    }
+                    Approval::Deny(why) => Err(why),
+                },
+            };
+            let outcome = match allowed {
+                Ok(()) => {
+                    changed = true;
+                    self.call(name, input.clone()).await
+                }
+                Err(why) if why.trim().is_empty() => Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."),
+                Err(why) => Outcome::fail(format!("The user declined this call: {why}")),
+            };
+            host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
+            results.push((id.clone(), title, outcome));
+            i += 1;
+        }
+        let mut blocks = Vec::with_capacity(results.len());
+        for (id, title, o) in results {
+            self.session.record(Record::Summary { id: id.clone(), text: format!("{title} → {}", o.summary) })?;
+            blocks.push(Block::ToolResult { id, content: o.content, is_error: o.error });
+        }
+        self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
+        self.sync_state()?;
+        Ok(changed)
+    }
+
+    fn call<'a>(&'a self, name: &'a str, input: Value) -> Pin<Box<dyn Future<Output = Outcome> + Send + 'a>> {
+        Box::pin(async move {
+            if name == "task" && self.depth == 0 {
+                return self.task(input).await;
+            }
+            let Some(tool) = self.tools.get(name) else {
+                return Outcome::fail(format!("Unknown tool `{name}`."));
+            };
+            tool.run(input, &self.ctx).await.unwrap_or_else(|e| Outcome::fail(format!("{e:#}")))
+        })
+    }
+
+    async fn task(&self, input: Value) -> Outcome {
+        let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+        let what = input.get("description").and_then(Value::as_str).unwrap_or("task").to_string();
+        let state = State::default();
+        let mut sub = Agent {
+            provider: self.provider.clone(),
+            session: Session::ephemeral(),
+            policy: Policy::new(Mode::Auto, []),
+            settings: Settings {
+                system: format!(
+                    "{}\n\n# Subagent\nYou are a read-only subagent. Investigate, then reply with a complete, \
+                     self-contained report: findings, exact `path:line` references, and uncertainties. \
+                     Your final message is all the caller will see.",
+                    self.settings.system
+                ),
+                thinking: self.settings.thinking,
+                max_steps: self.settings.max_steps.min(60),
+                ..self.settings.clone()
+            },
+            store: None,
+            tools: Toolbox::read_only(),
+            ctx: Ctx { root: self.ctx.root.clone(), state: Arc::new(Mutex::new(state)), cancel: self.ctx.cancel.clone() },
+            depth: self.depth + 1,
+        };
+        let mut sink = Silent::default();
+        sub.session.messages.push(Message::user_text(prompt));
+        let result = sub.run(&mut sink).await;
+        let report = sub.session.messages.iter().rev().find(|m| m.role == Role::Assistant).map(Message::text).unwrap_or_default();
+        match result {
+            Ok(()) if !report.trim().is_empty() => {
+                let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
+                Outcome::ok(clip(&report, TASK_LIMIT), format!("{what}: {first}"))
+            }
+            Ok(()) => Outcome::fail("The subagent finished without a report."),
+            Err(e) => Outcome::fail(format!("The subagent failed: {e:#}")),
+        }
+    }
+
+    fn sync_state(&mut self) -> Result<()> {
+        let (plan, focus) = {
+            let st = self.ctx.state.lock().unwrap();
+            (st.plan.clone(), st.focus.clone())
+        };
+        if plan != self.session.plan {
+            self.session.record(Record::Plan { steps: plan })?;
+        }
+        if focus != self.session.focus {
+            self.session.record(Record::Focus { paths: focus })?;
+        }
+        Ok(())
+    }
+
+    fn checkpoint_step(&mut self, host: &mut dyn Host) -> Result<()> {
+        let Some((snap, now)) = self.snapshot()? else { return Ok(()) };
+        let base = self.session.baseline;
+        if base == Some(snap) {
+            return Ok(());
+        }
+        let changes = match base {
+            Some(b) => store::changes(&self.store.as_ref().unwrap().manifest(b)?, &now),
+            None => Vec::new(),
+        };
+        let titles: Vec<String> = changes.iter().take(3).map(|c| c.path.clone()).collect();
+        let n = self.session.checkpoint(snap, format!("changed {}", titles.join(", ")), false)?;
+        self.session.record(Record::Baseline { snap })?;
+        host.event(Event::Checkpoint { n, changes });
+        Ok(())
+    }
+
+    /// The fresh working set appended after the cacheable history.
+    fn live(&self) -> Option<String> {
+        let mut st = self.ctx.state.lock().unwrap();
+        if st.plan.is_empty() && st.focus.is_empty() {
+            return None;
+        }
+        let mut out = String::from("<keel-live>\nRegenerated from the workspace for this request; it supersedes earlier reads.\n");
+        if !st.plan.is_empty() {
+            let _ = write!(out, "\n## Plan\n{}", render_plan(&st.plan));
+        }
+        let focus: Vec<String> = st.focus.iter().cloned().collect();
+        for rel in focus {
+            let path = self.ctx.root.join(&rel);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), crate::anchor::render(1, text.lines()));
+                    st.seen.insert(path, Digest::of(&bytes));
+                }
+                Err(e) => {
+                    let _ = write!(out, "\n## {rel}\n(unreadable: {e}; dropped from focus)\n");
+                    st.focus.remove(&rel);
+                }
+            }
+        }
+        out.push_str("</keel-live>");
+        Some(out)
+    }
+
+    /// Restores code and/or conversation to checkpoint `n`. Returns the removed prompt, if any.
+    pub fn rewind(&mut self, n: usize, code: bool, convo: bool) -> Result<Option<String>> {
+        let c = self.session.checkpoints.iter().find(|c| c.n == n).cloned().ok_or_else(|| anyhow!("no checkpoint #{n}"))?;
+        if code {
+            let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
+            let (now, _) = store.snapshot()?;
+            if now != c.snap {
+                self.session.checkpoint(now, format!("before rewind to #{n}"), false)?;
+                store.restore(&store.manifest(c.snap)?)?;
+            }
+            self.session.record(Record::Baseline { snap: c.snap })?;
+        }
+        if !convo || c.at_msg >= self.session.messages.len() {
+            return Ok(None);
+        }
+        let removed = self.session.messages.get(c.at_msg).filter(|m| m.is_prompt()).map(Message::text);
+        self.session.record(Record::Truncate { len: c.at_msg })?;
+        Ok(removed.map(|t| t.split("\n\n[Keel] Changed outside Keel").next().unwrap_or("").to_string()))
+    }
+
+    /// Undoes the last prompt: code and conversation.
+    pub fn undo(&mut self) -> Result<Option<String>> {
+        let n = self
+            .session
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|c| c.prompt && c.at_msg < self.session.messages.len())
+            .map(|c| c.n)
+            .ok_or_else(|| anyhow!("nothing to undo"))?;
+        self.rewind(n, true, true)
+    }
+
+    pub fn reset_focus(&mut self, paths: BTreeSet<String>) -> Result<()> {
+        self.ctx.state.lock().unwrap().focus = paths;
+        self.sync_state()
+    }
+}
+
+impl Clone for Settings {
+    fn clone(&self) -> Self {
+        Self { system: self.system.clone(), ..*self }
+    }
+}
+
+#[derive(Default)]
+struct Silent;
+
+impl Host for Silent {
+    fn event(&mut self, _: Event) {}
+    fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
+        Approval::Deny("subagents are read-only".into())
+    }
+}
+
+fn label(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut s: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        s.push('…');
+    }
+    s
+}
+
+pub fn list_changes(changes: &[Change], max: usize) -> String {
+    let mut out = String::new();
+    for c in changes.iter().take(max) {
+        let mark = match c.kind {
+            ChangeKind::Added => 'A',
+            ChangeKind::Modified => 'M',
+            ChangeKind::Deleted => 'D',
+        };
+        let _ = writeln!(out, "  {mark} {}", c.path);
+    }
+    if changes.len() > max {
+        let _ = writeln!(out, "  … and {} more", changes.len() - max);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{Provider, Script};
+
+    #[derive(Default)]
+    struct Recorder {
+        events: Vec<Event>,
+        asked: usize,
+    }
+
+    impl Host for Recorder {
+        fn event(&mut self, e: Event) {
+            self.events.push(e);
+        }
+        fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
+            self.asked += 1;
+            Approval::Once
+        }
+    }
+
+    fn tool(id: &str, name: &str, input: Value) -> Block {
+        Block::ToolUse { id: id.into(), name: name.into(), input }
+    }
+
+    fn agent(dir: &std::path::Path, turns: Vec<Vec<Block>>) -> Agent {
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+        let store = Store::open(&ws, &dir.join("data")).unwrap();
+        let session = Session::create(&dir.join("data/sessions"), &ws).unwrap();
+        let settings = Settings { system: "sys".into(), max_tokens: 1000, thinking: None, context: 100_000, max_steps: 20 };
+        Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
+    }
+
+    fn script(a: &Agent) -> &Script {
+        let Provider::Script(s) = &*a.provider else { unreachable!() };
+        s
+    }
+
+    #[tokio::test]
+    async fn shell_changes_are_checkpointed_and_undoable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![
+            vec![tool("1", "read", json!({"path": "a.txt"})), tool("2", "find", json!({"pattern": "*.txt"}))],
+            vec![tool("3", "shell", json!({"command": "echo two >> a.txt && touch b.txt"}))],
+            vec![Block::Text { text: "Done.".into() }],
+        ]);
+        let mut host = Recorder::default();
+        a.prompt("append two", &mut host).await.unwrap();
+        let ws = a.root().to_path_buf();
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\ntwo\n");
+        assert_eq!(host.asked, 1, "only the shell command asks");
+        let cp = host.events.iter().find_map(|e| match e {
+            Event::Checkpoint { changes, .. } => Some(changes.len()),
+            _ => None,
+        });
+        assert_eq!(cp, Some(2));
+        assert_eq!(a.session.messages.len(), 6);
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen[1].messages.len(), 3, "read results were sent back together");
+        drop(seen);
+
+        let removed = a.undo().unwrap();
+        assert_eq!(removed.as_deref(), Some("append two"));
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n");
+        assert!(!ws.join("b.txt").exists());
+        assert!(a.session.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_edits_are_reported_and_sessions_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }], vec![Block::Text { text: "ok".into() }]]);
+        let mut host = Recorder::default();
+        a.prompt("first", &mut host).await.unwrap();
+        std::fs::write(a.root().join("a.txt"), "edited by hand\n").unwrap();
+        a.prompt("second", &mut host).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let last = seen[1].messages.last().unwrap().text();
+        assert!(last.contains("Changed outside Keel") && last.contains("M a.txt"), "{last}");
+        drop(seen);
+        let path = crate::session::list(&dir.path().join("data/sessions")).remove(0);
+        let resumed = Session::open(&path).unwrap();
+        assert_eq!(resumed.messages, a.session.messages);
+        assert_eq!(resumed.baseline, a.session.baseline);
+    }
+
+    #[tokio::test]
+    async fn subagents_run_read_only_and_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![
+            vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
+            vec![tool("s1", "shell", json!({"command": "rm a.txt"}))],
+            vec![Block::Text { text: "a.txt contains one line.".into() }],
+            vec![Block::Text { text: "Finished.".into() }],
+        ]);
+        let mut host = Recorder::default();
+        a.prompt("investigate", &mut host).await.unwrap();
+        assert!(a.root().join("a.txt").exists());
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
+        let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
+        assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn focus_is_shown_fresh_every_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![
+            vec![tool("1", "focus", json!({"add": ["a.txt"]}))],
+            vec![tool("2", "shell", json!({"command": "echo fresh > a.txt"}))],
+            vec![Block::Text { text: "ok".into() }],
+        ]);
+        a.prompt("go", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[1].live.as_deref().unwrap().contains("|one"));
+        assert!(seen[2].live.as_deref().unwrap().contains("|fresh"));
+        assert_eq!(a.session.focus.len(), 1);
+    }
+}
