@@ -34,15 +34,22 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let mut rl = DefaultEditor::new()?;
     let history = crate::config::data_dir()?.join("history.txt");
     let _ = rl.load_history(&history);
-    println!(
-        "{} {} {} · {} · {}\n{}",
+    let head = format!(
+        "{} {} {} · {} · {}",
         paint("1", "Eviq"),
         dim("by Eusophic"),
         dim(env!("CARGO_PKG_VERSION")),
         agent.provider.label(),
-        mode_name(agent.policy.mode),
-        dim(&format!("{} · /help for commands · nothing leaves this machine except your model requests", agent.root().display()))
+        mode_name(agent.policy.mode)
     );
+    let sub = dim(&format!("{} · /help for commands · nothing leaves this machine except your model requests", agent.root().display()));
+    if crate::ui::color() {
+        for (i, row) in crate::pip::still().iter().enumerate() {
+            println!("{}  {}", row.trim_end(), [String::new(), head.clone(), sub.clone(), String::new()][i]);
+        }
+    } else {
+        println!("{head}\n{sub}");
+    }
     if !agent.session.messages.is_empty() {
         println!("{}", dim(&format!("resumed session {} ({} messages)", agent.session.id, agent.session.messages.len())));
     }
@@ -87,7 +94,9 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
             }
         });
         println!();
+        crate::ui::busy(true);
         let result = agent.prompt(&line, &mut term).await;
+        crate::ui::busy(false);
         watch.abort();
         term.settle();
         match result {
@@ -104,7 +113,7 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
 
 fn read(rl: &mut DefaultEditor, prefill: &str) -> Result<Option<String>> {
     let mut text = String::new();
-    let mut prompt = paint("1;35", "› ");
+    let mut prompt = paint("1", "› ");
     let mut initial = prefill.to_string();
     loop {
         match rl.readline_with_initial(&prompt, (&initial, "")) {
@@ -121,7 +130,7 @@ fn read(rl: &mut DefaultEditor, prefill: &str) -> Result<Option<String>> {
             }
             Err(ReadlineError::Interrupted) => {
                 text.clear();
-                prompt = paint("1;35", "› ");
+                prompt = paint("1", "› ");
             }
             Err(ReadlineError::Eof) => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -174,7 +183,7 @@ async fn race(agent: &mut Agent, term: &mut Term, rl: &mut DefaultEditor, rest: 
     println!();
     for (i, a) in attempts.iter().enumerate() {
         let first = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        println!("{} {}  {}", paint("1;35", &format!("[{}]", i + 1)), outcome(a), dim(&crate::tools::clip(first, 100)));
+        println!("{} {}  {}", paint("1", &format!("[{}]", i + 1)), outcome(a), dim(&crate::tools::clip(first, 100)));
     }
     loop {
         let answer = rl.readline(&format!("Adopt which attempt? [1-{n}, d1 = diff, Enter = none] "))?;

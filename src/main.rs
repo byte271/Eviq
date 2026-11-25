@@ -8,6 +8,7 @@ mod context;
 mod import;
 mod mcp;
 mod model;
+mod pip;
 mod policy;
 mod prompt;
 mod provider;

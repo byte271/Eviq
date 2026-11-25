@@ -25,6 +25,10 @@ pub fn paint(code: &str, s: &str) -> String {
     if COLOR.load(Ordering::Relaxed) { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
 }
 
+pub fn color() -> bool {
+    COLOR.load(Ordering::Relaxed)
+}
+
 pub fn dim(s: &str) -> String {
     paint("2", s)
 }
@@ -35,8 +39,8 @@ fn set(code: &str) -> &str {
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
-const CODE: &str = "\x1b[36m";
-const HEAD: &str = "\x1b[1;35m";
+const CODE: &str = "\x1b[38;5;253;48;5;236m";
+const HEAD: &str = "\x1b[1m";
 const QUOTE: &str = "\x1b[2;3m";
 
 /// Streaming Markdown renderer: decides each line's style from its first characters, then styles
@@ -209,6 +213,106 @@ pub fn usage_line(u: &Usage) -> String {
     s
 }
 
+use crate::pip::{self, Act};
+
+/// The live status block (Pip plus "Cooking… 12s") shown while a turn runs and nothing else is
+/// printing. All terminal output goes through `write` so the block is erased before anything lands.
+struct Status {
+    busy: Option<std::time::Instant>,
+    idle: (Act, &'static str),
+    /// While a tool runs, its pose and verb replace the idle ones.
+    tool: Option<(Act, &'static str)>,
+    shown: bool,
+    /// The cursor is at the start of a line, the only place the block may be drawn.
+    fresh: bool,
+    quiet: Option<std::time::Instant>,
+    streamed: usize,
+}
+
+static STATUS: std::sync::Mutex<Status> = std::sync::Mutex::new(Status {
+    busy: None,
+    idle: (Act::Cook, "Cooking"),
+    tool: None,
+    shown: false,
+    fresh: true,
+    quiet: None,
+    streamed: 0,
+});
+
+/// Erases the status block and leaves the cursor where it began.
+const CLEAR: &str = "\r\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K";
+
+fn status() -> std::sync::MutexGuard<'static, Status> {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write(s: &str) {
+    let mut st = status();
+    let mut out = std::io::stdout().lock();
+    if std::mem::take(&mut st.shown) {
+        let _ = out.write_all(CLEAR.as_bytes());
+    }
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
+    if !s.is_empty() {
+        st.fresh = s.ends_with('\n');
+        st.quiet = Some(std::time::Instant::now());
+    }
+}
+
+/// Starts or stops the status block for a turn.
+pub fn busy(on: bool) {
+    if !COLOR.load(Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut st = status();
+        st.busy = on.then(std::time::Instant::now);
+        st.streamed = 0;
+        st.tool = None;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as usize / 1000);
+        st.idle = pip::idle(seed);
+    }
+    if !on {
+        write("");
+        return;
+    }
+    static TICKER: std::sync::Once = std::sync::Once::new();
+    TICKER.call_once(|| {
+        std::thread::spawn(|| {
+            let mut tick = 0usize;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                tick = tick.wrapping_add(1);
+                let mut st = status();
+                let Some(since) = st.busy else { continue };
+                if !st.fresh || st.quiet.is_some_and(|q| q.elapsed().as_millis() < 300) {
+                    continue;
+                }
+                let mut info = format!("{}s", since.elapsed().as_secs());
+                if st.streamed > 0 {
+                    info.push_str(&format!(" · ↓ {} tokens", tokens(st.streamed as u64 / 4)));
+                }
+                let (act, verb) = st.tool.unwrap_or(st.idle);
+                let mut block = String::from(if st.shown { CLEAR } else { "" });
+                for (i, row) in pip::frame(act, tick / 2).iter().enumerate() {
+                    block.push_str(&format!("\r\x1b[2K  {row}"));
+                    if i == pip::ROWS - 2 {
+                        block.push_str(&format!("  \x1b[1m{verb}…\x1b[0m \x1b[2m({info} · ctrl-c to interrupt)\x1b[0m"));
+                    }
+                    if i + 1 < pip::ROWS {
+                        block.push('\n');
+                    }
+                }
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(block.as_bytes());
+                let _ = out.flush();
+                st.shown = true;
+            }
+        });
+    });
+}
+
 /// The interactive terminal host.
 pub struct Term {
     md: Markdown,
@@ -225,9 +329,7 @@ impl Term {
     }
 
     fn print(&self, s: &str) {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(s.as_bytes());
-        let _ = out.flush();
+        write(s);
     }
 
     /// Closes any open text or thinking stream so the next item starts on a fresh line.
@@ -273,6 +375,7 @@ impl Host for Term {
     fn event(&mut self, e: Event) {
         match e {
             Event::Text { text } => {
+                status().streamed += text.len();
                 if self.thinking {
                     self.settle();
                 }
@@ -281,6 +384,7 @@ impl Host for Term {
                 self.print(&out);
             }
             Event::Thinking { text } => {
+                status().streamed += text.len();
                 if !self.show_thinking {
                     return;
                 }
@@ -291,12 +395,14 @@ impl Host for Term {
                 }
                 self.print(&text);
             }
-            Event::Call { id, title, .. } => {
+            Event::Call { id, tool, title } => {
+                status().tool = Some(pip::for_tool(&tool, &title));
                 self.settle();
-                self.print(&format!("{} {}\n", paint("35", "●"), paint("1", &title)));
+                self.print(&format!("{} {}\n", paint("1", "●"), paint("1", &title)));
                 self.last_call = Some(id);
             }
             Event::Result { id, title, outcome } => {
+                status().tool = None;
                 let adjacent = self.last_call.as_deref() == Some(&id);
                 let summary = match outcome.summary.strip_prefix(&title) {
                     Some(rest) if adjacent => rest.trim_start_matches([' ', '→']).to_string(),
