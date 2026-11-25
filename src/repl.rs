@@ -187,8 +187,13 @@ async fn race(agent: &mut Agent, term: &mut Term, rl: &mut DefaultEditor, rest: 
         let Some(a) = k.parse::<usize>().ok().and_then(|k| attempts.get(k.wrapping_sub(1))) else { continue };
         if show_diff {
             for c in &a.changes {
-                let old = std::fs::read_to_string(agent.root().join(&c.path)).unwrap_or_default();
-                let new = std::fs::read_to_string(a.ws.join(&c.path)).unwrap_or_default();
+                let old = std::fs::read(agent.root().join(&c.path)).unwrap_or_default();
+                let new = std::fs::read(a.ws.join(&c.path)).unwrap_or_default();
+                if is_binary(&old) || is_binary(&new) {
+                    println!("{} {}", paint("1", &c.path), dim(&format!("binary · {} → {} bytes", old.len(), new.len())));
+                    continue;
+                }
+                let (old, new) = (String::from_utf8_lossy(&old), String::from_utf8_lossy(&new));
                 println!("{}\n{}", paint("1", &c.path), crate::ui::diff(&c.path, &old, &new, 400));
             }
             println!("{}", a.report);

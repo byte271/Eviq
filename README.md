@@ -33,6 +33,7 @@ Fixed `add` in calc.py: it subtracted instead of adding.
 | "Compaction" asks the model to summarize itself, loses instructions, and costs a full extra call | **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls. |
 | Permission prompts for everything, or nothing | **Effects-based policy.** Every tool declares `read`, `write` or `exec`. In the default `guarded` mode, reads and (rewindable) edits run freely; shell commands ask unless they are provably read-only (`git status`, `ls`, `rg` … with no redirection or substitution). "Always" approvals remember a command *prefix* (`cargo test`), never an interpreter (`python3 …`). |
 | Subagents bloat the main context or edit behind your back | **Read-only `task` subagents** run in parallel with a fresh context and return only their report. |
+| One sample per task: if the model takes a wrong turn, you pay for it and clean up | **`/race N`.** N attempts at the same prompt run concurrently, each in a private copy of the workspace, ranked by your `check` command. Inspect any attempt's diff, adopt one, and it lands as a single step that `/undo` reverts. The real workspace is untouched until you choose. |
 | Long-running commands block the agent or get killed by a timeout | **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed. |
 | "Done!" with a broken build | **Auto-verify.** A `check` command (`cargo check -q`, `tsc --noEmit`, `pytest -q`) runs after every step that changed files; failures go straight back to the model in the same turn. |
 | Small and local models emit tool calls as plain text, and the agent stalls | **Tolerant tool calls.** `<tool_call>` tags, fenced JSON and bare JSON naming a known tool are recovered as real calls, so local models via Ollama or llama.cpp actually work. |
@@ -111,6 +112,7 @@ eviq sessions                # list sessions
 | `/rewind [N] [code\|chat]` | list checkpoints, or restore checkpoint N |
 | `/diff [N]` | what changed since checkpoint N |
 | `/check [CMD\|off]` | show or set the auto-verify command |
+| `/race [N] PROMPT` | N parallel attempts in private workspace copies; adopt the best |
 | `/mode guarded\|ask\|auto` | permission mode |
 | `/model NAME` | switch model |
 | `/plan`, `/focus +a -b`, `/context`, `/usage` | inspect working state |
