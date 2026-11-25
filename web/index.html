@@ -7,111 +7,160 @@
 <title>Eviq</title>
 <style>
 :root {
-  --bg: #000; --panel: #0b0b0b; --raise: #141414; --line: #1f1f1f; --line2: #2c2c2c;
-  --fg: #f2f2f2; --dim: #8c8c8c; --faint: #5a5a5a;
-  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif;
-  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-  --ease: cubic-bezier(.2, .8, .2, 1);
+  --bg: #000; --s1: #0a0a0a; --s2: #121212; --s3: #1a1a1a;
+  --line: rgba(255,255,255,.08); --line2: rgba(255,255,255,.14);
+  --fg: #ededed; --dim: #8f8f8f; --faint: #575757;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Geist, Inter, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Geist Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --spring: cubic-bezier(.32, .72, 0, 1);
+  --shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 0 0 1px var(--line), 0 18px 40px -18px rgba(0,0,0,.9), 0 2px 6px rgba(0,0,0,.4);
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.6 var(--sans);
-  -webkit-font-smoothing: antialiased; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 15px/1.65 var(--sans);
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
 button, input, textarea { font: inherit; color: inherit; }
-button { cursor: pointer; }
+button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 ::selection { background: #fff; color: #000; }
 .hidden { display: none !important; }
+/* Apple-style continuous corners where the browser supports them. */
+@supports (corner-shape: squircle) {
+  .sq { corner-shape: squircle; }
+}
 
 /* Connect */
-#connect { position: fixed; inset: 0; display: grid; place-items: center; }
-#connect .box { width: min(360px, 88vw); display: grid; gap: 22px; justify-items: center; text-align: center;
-  animation: rise .7s var(--ease); }
-#connect h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
-#connect p { margin: -14px 0 0; color: var(--dim); }
+#connect { position: fixed; inset: 0; display: grid; place-items: center;
+  background: radial-gradient(60% 50% at 50% 35%, #111 0%, #000 70%); }
+#connect .box { width: min(360px, 88vw); display: grid; gap: 18px; justify-items: center; text-align: center;
+  animation: rise .8s var(--spring); }
+#connect h1 { margin: 8px 0 0; font-size: 34px; font-weight: 650; letter-spacing: -.035em; line-height: 1.1; }
+#connect p { margin: -6px 0 10px; color: var(--dim); font-size: 14px; }
 #connect form { width: 100%; display: grid; gap: 10px; }
-.field { width: 100%; background: var(--panel); border: 1px solid var(--line2); border-radius: 12px; padding: 12px 14px;
-  outline: none; transition: border-color .2s; font-family: var(--mono); font-size: 13px; }
-.field:focus { border-color: #fff; }
-.btn { border: 1px solid var(--line2); background: transparent; border-radius: 10px; padding: 8px 14px;
-  transition: background .15s, border-color .15s, color .15s, transform .1s; }
-.btn:hover { border-color: #fff; }
-.btn:active { transform: scale(.97); }
-.btn.solid { background: #fff; color: #000; border-color: #fff; font-weight: 600; }
-.btn.solid:hover { background: #d9d9d9; }
+.field { width: 100%; height: 46px; background: var(--s1); border: 0; box-shadow: 0 0 0 1px var(--line2); border-radius: 14px;
+  padding: 0 16px; outline: none; transition: box-shadow .25s var(--spring); font: 13px var(--mono); }
+.field:focus { box-shadow: 0 0 0 1px #fff, 0 0 0 5px rgba(255,255,255,.08); }
+.btn { border: 0; background: transparent; box-shadow: 0 0 0 1px var(--line2); border-radius: 999px; height: 34px; padding: 0 16px;
+  font-size: 13.5px; font-weight: 500; transition: background .2s, box-shadow .2s, transform .25s var(--spring); }
+.btn:hover { background: var(--s3); }
+.btn:active { transform: scale(.96); }
+.btn.solid { background: #fff; color: #000; box-shadow: none; font-weight: 600; }
+.btn.solid:hover { background: #e4e4e4; }
+.btn.big { height: 46px; border-radius: 14px; font-size: 15px; }
 #connect .err { color: var(--fg); font-size: 13px; min-height: 1.6em; }
+#connect .foot { position: fixed; bottom: max(22px, env(safe-area-inset-bottom)); color: var(--faint); font-size: 12px; }
 
 /* App */
 #app { height: 100%; display: grid; grid-template-rows: auto 1fr auto; }
-header { display: flex; align-items: center; gap: 14px; padding: 14px 22px; border-bottom: 1px solid var(--line);
-  padding-top: max(14px, env(safe-area-inset-top)); }
-header .mark { font-weight: 600; letter-spacing: -.01em; }
-header .ws { color: var(--dim); font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
-.pill { font: 11px var(--mono); color: var(--dim); border: 1px solid var(--line2); border-radius: 99px; padding: 2px 9px; }
-.status { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); white-space: nowrap; }
-.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
-.busy .dot { background: #fff; animation: pulse 1.2s ease-in-out infinite; }
+header { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; height: 54px; padding: 0 18px;
+  padding-top: env(safe-area-inset-top); background: rgba(0,0,0,.72); backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px); border-bottom: 1px solid var(--line); }
+header .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: -.02em; font-size: 15px; }
+header .sep { color: var(--faint); }
+header .ws { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; direction: rtl; text-align: left; }
+.status { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--dim); white-space: nowrap;
+  font-variant-numeric: tabular-nums; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); transition: background .3s; }
+.busy .dot { background: #fff; box-shadow: 0 0 0 0 rgba(255,255,255,.5); animation: ping 1.4s var(--spring) infinite; }
+.ghost { height: 30px; padding: 0 12px; font-size: 12.5px; color: var(--dim); }
+.ghost:hover { color: var(--fg); }
 
-main { overflow-y: auto; scroll-behavior: smooth; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
-#log { max-width: 760px; margin: 0 auto; padding: 28px 22px 40px; display: grid; gap: 16px; }
-.empty { color: var(--faint); text-align: center; padding: 18vh 0 0; display: grid; justify-items: center; gap: 16px; }
-.msg { animation: rise .35s var(--ease); }
-.user { justify-self: end; max-width: 85%; background: var(--raise); border: 1px solid var(--line); border-radius: 14px;
-  padding: 9px 14px; white-space: pre-wrap; }
-.say p { margin: 0 0 .7em; } .say p:last-child { margin: 0; }
-.say code { font: 12.5px var(--mono); background: var(--raise); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
-.say pre { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; overflow-x: auto; }
-.say pre code { background: none; border: 0; padding: 0; }
-.say ul { margin: 0 0 .7em; padding-left: 1.2em; }
-.think { color: var(--faint); font-style: italic; white-space: pre-wrap; font-size: 13px; }
-.tool { font: 12.5px/1.55 var(--mono); color: var(--dim); }
-.tool .t { color: var(--fg); }
-.tool .t::before { content: "●"; margin-right: 8px; color: var(--faint); }
-.tool.run .t::before { color: #fff; animation: pulse 1s infinite; }
-.tool .s { padding-left: 18px; }
-.tool .s::before { content: "└ "; color: var(--faint); }
+main { overflow-y: auto; scrollbar-width: thin; scrollbar-color: #222 transparent; }
+#log { max-width: 720px; margin: 0 auto; padding: 36px 24px 48px; display: grid; gap: 18px; }
+.empty { color: var(--dim); text-align: center; padding: 20vh 0 0; display: grid; justify-items: center; gap: 14px; }
+.empty .h { color: var(--fg); font-size: 22px; font-weight: 600; letter-spacing: -.025em; }
+.empty .sub { font-size: 14px; margin-top: -8px; }
+.msg { animation: rise .5s var(--spring); }
+.user { justify-self: end; max-width: 80%; background: var(--s3); border-radius: 22px; padding: 10px 17px; white-space: pre-wrap; }
+.say p { margin: 0 0 .8em; } .say p:last-child { margin: 0; }
+.say strong { font-weight: 650; }
+.say code { font: 13px var(--mono); background: var(--s3); border-radius: 6px; padding: 2px 6px; }
+.say pre { background: var(--s1); box-shadow: 0 0 0 1px var(--line); border-radius: 16px; padding: 14px 16px; overflow-x: auto; margin: 0 0 .8em; }
+.say pre code { background: none; padding: 0; font-size: 12.5px; line-height: 1.6; }
+.say ul { margin: 0 0 .8em; padding-left: 1.25em; } .say li { margin: .2em 0; }
+.think { color: var(--faint); font-style: italic; white-space: pre-wrap; font-size: 13.5px; border-left: 2px solid var(--s3); padding-left: 12px; }
+.tool { font: 12.5px/1.6 var(--mono); color: var(--dim); padding: 7px 12px; border-radius: 12px; background: var(--s1);
+  box-shadow: 0 0 0 1px var(--line); }
+.tool + .tool { margin-top: -12px; }
+.tool .t { color: var(--fg); display: flex; gap: 9px; align-items: baseline; }
+.tool .t::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--faint); transform: translateY(-1px); }
+.tool.run .t::before { background: #fff; animation: pulse 1s infinite; }
+.tool .s { padding-left: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool.bad .s { color: var(--fg); text-decoration: underline wavy var(--faint); text-underline-offset: 3px; }
-.diff { margin: 6px 0 0 18px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; max-height: 320px; overflow-y: auto; }
-.diff div { padding: 0 10px; white-space: pre; }
-.diff .a { background: #161616; color: #fff; } .diff .a::before { content: "+ "; color: var(--dim); }
+.diff { margin: 8px 0 2px; border-radius: 10px; overflow: hidden; max-height: 320px; overflow-y: auto; background: #050505; box-shadow: 0 0 0 1px var(--line); }
+.diff div { padding: 0 12px; white-space: pre; }
+.diff .a { background: #151515; color: #fff; } .diff .a::before { content: "+ "; color: var(--dim); }
 .diff .d { color: var(--faint); text-decoration: line-through; text-decoration-color: #333; } .diff .d::before { content: "- "; }
-.mark-line { display: flex; align-items: center; gap: 10px; color: var(--faint); font: 11px var(--mono); }
+.mark-line { display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: 11.5px; letter-spacing: .02em; }
 .mark-line::before, .mark-line::after { content: ""; flex: 1; height: 1px; background: var(--line); }
-.note { color: var(--dim); font-size: 13px; }
+.note { color: var(--dim); font-size: 13.5px; }
 
-.card { border: 1px solid var(--line2); background: var(--panel); border-radius: 14px; padding: 16px; display: grid; gap: 12px;
-  box-shadow: 0 0 0 1px #000, 0 20px 40px -20px #000; animation: rise .4s var(--ease); }
-.card .k { font: 11px var(--mono); color: var(--dim); text-transform: uppercase; letter-spacing: .08em; }
-.card .h { font-weight: 600; }
-.card pre { margin: 0; font: 12px var(--mono); color: var(--dim); white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto; }
+.card { background: var(--s1); border-radius: 22px; padding: 18px 18px 16px; display: grid; gap: 12px; box-shadow: var(--shadow);
+  animation: pop .55s var(--spring); }
+.card .k { font-size: 12px; color: var(--dim); font-weight: 500; }
+.card .h { font-weight: 600; font-size: 15.5px; letter-spacing: -.01em; }
+.card pre { margin: 0; font: 12px/1.55 var(--mono); color: var(--dim); white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto;
+  background: #050505; border-radius: 12px; padding: 10px 12px; box-shadow: 0 0 0 1px var(--line); }
 .row { display: flex; gap: 8px; flex-wrap: wrap; }
-.opt { border: 1px solid var(--line2); border-radius: 99px; padding: 5px 13px; background: transparent; transition: background .15s, color .15s, border-color .15s; }
-.opt:hover { border-color: #fff; }
-.opt[aria-pressed="true"] { background: #fff; color: #000; border-color: #fff; }
-.q { display: grid; gap: 8px; }
+.opt { border: 0; box-shadow: 0 0 0 1px var(--line2); border-radius: 999px; height: 34px; padding: 0 15px; background: transparent; font-size: 13.5px;
+  transition: background .2s, color .2s, box-shadow .2s, transform .25s var(--spring); }
+.opt:hover { background: var(--s3); }
+.opt:active { transform: scale(.96); }
+.opt[aria-pressed="true"] { background: #fff; color: #000; box-shadow: none; }
+.q { display: grid; gap: 10px; }
+.card .field { height: 40px; }
 
-footer { padding: 14px 22px max(18px, env(safe-area-inset-bottom)); }
-.composer { max-width: 760px; margin: 0 auto; display: flex; align-items: flex-end; gap: 10px; background: var(--panel);
-  border: 1px solid var(--line2); border-radius: 16px; padding: 8px 8px 8px 16px; transition: border-color .2s; }
-.composer:focus-within { border-color: #6a6a6a; }
-.composer textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent; max-height: 200px; padding: 6px 0; line-height: 1.5; }
+footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
+.composer { position: relative; max-width: 720px; margin: 0 auto; background: var(--s1); border-radius: 26px; padding: 12px 12px 10px 18px;
+  box-shadow: var(--shadow); transition: box-shadow .3s var(--spring); }
+.composer:focus-within { box-shadow: 0 1px 0 rgba(255,255,255,.05) inset, 0 0 0 1px var(--line2), 0 18px 40px -18px #000; }
+.composer textarea { scrollbar-width: none; display: block; width: 100%; resize: none; border: 0; outline: none; background: transparent; max-height: 220px; padding: 4px 0 8px; line-height: 1.55; font-size: 15px; }
 .composer textarea::placeholder { color: var(--faint); }
-.send { width: 34px; height: 34px; border-radius: 10px; border: 0; background: #fff; color: #000; display: grid; place-items: center;
-  transition: opacity .15s, transform .1s; }
-.send:disabled { opacity: .25; cursor: default; }
-.send:active { transform: scale(.94); }
-.hint { max-width: 760px; margin: 8px auto 0; color: var(--faint); font-size: 11px; text-align: center; }
+.bar { display: flex; align-items: center; gap: 6px; margin-left: -8px; }
+.bar .grow { flex: 1; }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent;
+  color: var(--dim); font-size: 12.5px; font-weight: 500; transition: background .2s, color .2s; }
+.chip:hover, .chip[aria-expanded="true"] { background: var(--s3); color: var(--fg); }
+.chip svg { opacity: .7; }
+.send { width: 32px; height: 32px; border-radius: 50%; border: 0; background: #fff; color: #000; display: grid; place-items: center;
+  transition: opacity .2s, transform .3s var(--spring); }
+.send:disabled { opacity: .18; cursor: default; }
+.send:not(:disabled):active { transform: scale(.9); }
+.hint { max-width: 720px; margin: 9px auto 0; color: var(--faint); font-size: 11.5px; text-align: center; }
 
-#dust { position: fixed; inset: 0; pointer-events: none; }
-.pairbtn { font-size: 12px; padding: 4px 11px; }
-#pair { position: fixed; inset: 0; background: rgba(0,0,0,.86); backdrop-filter: blur(18px); display: grid; place-items: center; animation: rise .4s var(--ease); }
-#pair .sheet { display: grid; justify-items: center; gap: 14px; text-align: center; width: min(440px, 92vw); }
-#pair canvas { width: min(300px, 70vw); height: auto; }
+.pop { position: absolute; left: 8px; bottom: calc(100% + 10px); width: 300px; padding: 6px; border-radius: 18px; z-index: 5;
+  background: rgba(22,22,22,.72); backdrop-filter: saturate(180%) blur(28px); -webkit-backdrop-filter: saturate(180%) blur(28px);
+  box-shadow: 0 0 0 1px var(--line2), 0 24px 60px -12px rgba(0,0,0,.85); transform-origin: 20px 100%;
+  transition: opacity .18s ease, transform .42s var(--spring), visibility .42s; }
+.pop[data-open="false"] { opacity: 0; transform: translateY(6px) scale(.94); visibility: hidden; pointer-events: none; }
+.pop .lbl { padding: 8px 10px 4px; font-size: 11.5px; color: var(--faint); font-weight: 500; }
+.pop .item { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 10px; border: 0; border-radius: 11px; background: transparent;
+  text-align: left; font-size: 13.5px; }
+.pop .item:hover, .pop .item:focus-visible { background: rgba(255,255,255,.08); outline: none; }
+.pop .item .check { margin-left: auto; opacity: 0; } .pop .item[aria-checked="true"] .check { opacity: 1; }
+.pop input { width: 100%; height: 36px; margin-top: 4px; padding: 0 10px; border: 0; border-radius: 11px; outline: none; background: rgba(255,255,255,.06);
+  font-size: 13px; }
+.pop input::placeholder { color: var(--faint); }
+
+#dust { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+#pair { position: fixed; inset: 0; z-index: 8; background: rgba(0,0,0,.6); backdrop-filter: blur(24px) saturate(140%); -webkit-backdrop-filter: blur(24px) saturate(140%);
+  display: grid; place-items: center; animation: fade .3s ease; }
+#pair .sheet { display: grid; justify-items: center; gap: 12px; text-align: center; width: min(420px, 92vw); padding: 30px 28px 24px;
+  background: rgba(10,10,10,.9); border-radius: 32px; box-shadow: var(--shadow); animation: pop .6s var(--spring); }
+#pair canvas { width: min(280px, 66vw); height: auto; margin-bottom: 6px; }
+#pair .h { font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
 #pair p { margin: 0; color: var(--dim); font-size: 13px; }
-#pair code { font: 11px/1.5 var(--mono); color: var(--faint); word-break: break-all; max-height: 4.5em; overflow: hidden; user-select: all; }
+#pair code { font: 11px/1.5 var(--mono); color: var(--faint); word-break: break-all; max-height: 3em; overflow: hidden; user-select: all; }
 .pip { image-rendering: pixelated; }
-.pip.bob { animation: bob 1.6s ease-in-out infinite; }
-@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+.pip.bob { animation: bob 2.4s ease-in-out infinite; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+@keyframes pop { from { opacity: 0; transform: translateY(10px) scale(.97); } }
+@keyframes fade { from { opacity: 0; } }
 @keyframes pulse { 50% { opacity: .3; } }
-@keyframes bob { 50% { transform: translateY(-3px); } }
+@keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(255,255,255,.45); } 100% { box-shadow: 0 0 0 7px rgba(255,255,255,0); } }
+@keyframes bob { 50% { transform: translateY(-4px); } }
+@media (max-width: 600px) {
+  header { padding: 0 14px; } #log { padding: 22px 16px 36px; } footer { padding: 8px 10px max(10px, env(safe-area-inset-bottom)); }
+  .hint { display: none; } .user { max-width: 88%; }
+}
 @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
 </style>
 </head>
@@ -120,38 +169,50 @@ footer { padding: 14px 22px max(18px, env(safe-area-inset-bottom)); }
   <div class="box">
     <svg class="pip bob" id="pip-big" width="96" height="96"></svg>
     <h1>Eviq</h1>
-    <p>Enter the token that <code>eviq serve</code> printed.</p>
+    <p>Paste the token that <code>eviq serve</code> printed.</p>
     <form id="connect-form" autocomplete="off">
-      <input class="field" id="token" type="password" placeholder="Token" spellcheck="false" aria-label="Token">
-      <button class="btn solid" type="submit">Connect</button>
+      <input class="field sq" id="token" type="password" placeholder="Token" spellcheck="false" aria-label="Token">
+      <button class="btn solid big sq" type="submit">Connect</button>
     </form>
     <div class="err" id="connect-err" role="alert"></div>
   </div>
+  <div class="foot">Eviq by Eusophic · Runs on your computer. Nothing is collected.</div>
 </section>
 
 <section id="app" class="hidden">
   <header>
-    <span class="mark">Eviq</span>
+    <span class="brand"><svg class="pip" id="pip-mark" width="20" height="20"></svg>Eviq</span>
+    <span class="sep">/</span>
     <span class="ws" id="ws"></span>
-    <span class="pill" id="mode"></span>
-    <button class="btn pairbtn hidden" id="pair-open" type="button">Pair iPhone</button>
+    <button class="btn ghost hidden" id="pair-open" type="button">Pair iPhone</button>
     <span class="status" id="status"><span class="dot"></span><span id="status-text">Idle</span></span>
   </header>
   <main id="scroll"><div id="log">
-    <div class="empty" id="empty"><svg class="pip" id="pip-small" width="48" height="48"></svg><div>Ask for anything in this workspace.</div></div>
+    <div class="empty" id="empty"><svg class="pip bob" id="pip-small" width="56" height="56"></svg><div class="h">What should we build?</div><div class="sub">Eviq works in this folder and asks before anything risky.</div></div>
   </div></main>
   <footer>
-    <form class="composer" id="composer">
-      <textarea id="input" rows="1" placeholder="Message Eviq" aria-label="Message"></textarea>
-      <button class="send" id="send" type="submit" aria-label="Send" disabled>
-        <svg id="send-icon" width="14" height="14" viewBox="0 0 14 14"><path d="M7 12V2M2.5 6.5 7 2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
+    <form class="composer sq" id="composer">
+      <textarea id="input" rows="1" placeholder="Ask Eviq anything" aria-label="Message"></textarea>
+      <div class="bar">
+        <button class="chip" id="model-btn" type="button" aria-haspopup="menu" aria-expanded="false"><span id="model-name">Model</span>
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2.5 4 5 6.5 7.5 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <span class="chip" id="mode" title="Permission mode"></span>
+        <span class="grow"></span>
+        <button class="send" id="send" type="submit" aria-label="Send" disabled>
+          <svg id="send-icon" width="14" height="14" viewBox="0 0 14 14"><path d="M7 12V2M2.5 6.5 7 2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div class="pop sq" id="model-pop" role="menu" data-open="false">
+        <div class="lbl">Model</div>
+        <div id="model-list"></div>
+        <input id="model-input" placeholder="Other model id, then Enter" spellcheck="false" aria-label="Model id">
+      </div>
     </form>
     <div class="hint">Enter to send · Shift+Enter for a new line · Esc to stop</div>
   </footer>
 </section>
 <section id="pair" class="hidden" role="dialog" aria-label="Pair iPhone">
-  <div class="sheet">
+  <div class="sheet sq">
     <canvas id="orb" width="520" height="520" aria-label="Pairing code"></canvas>
     <div class="h">Scan with Eviq on your iPhone</div>
     <p>Or open this link on the phone. It contains the key, so share it only with your own devices.</p>
@@ -175,7 +236,7 @@ function drawPip(svg) {
   svg.innerHTML = '<rect x="-1.5" y="-1.5" width="11" height="11" rx="2.4" fill="#f2f2f2"/>' + PIP.flatMap((row, y) => [...row].map((c, x) => c === "." ? "" :
     `<rect x="${x}" y="${y}" width="1.02" height="1.02" fill="${shade[c]}"/>`)).join("");
 }
-drawPip($("pip-big")); drawPip($("pip-small"));
+drawPip($("pip-big")); drawPip($("pip-small")); drawPip($("pip-mark"));
 
 // Particle dissolve for anything that leaves the screen.
 const dust = $("dust"), ctx = dust.getContext("2d");
@@ -287,28 +348,29 @@ function handle(ev) {
     case "question": question(ev); break;
     case "replied": { const c = cards.get(ev.id); if (c) { cards.delete(ev.id); vanish(c); } break; }
     case "interrupted": cards.forEach((c) => vanish(c)); cards.clear(); add(el("div", "note", "Stopped.")); break;
+    case "model": setModel(ev.model); add(el("div", "mark-line", "Model · " + ev.model)); break;
     case "done": speech = thought = null; setBusy(false); break;
     case "error": add(el("div", "note", ev.text)); setBusy(false); break;
   }
 }
 
 function approval(ev) {
-  const c = el("div", "msg card");
+  const c = el("div", "msg card sq");
   c.append(el("div", "k", "Approve " + ev.tool), el("div", "h", ev.title));
   const raw = JSON.stringify(ev.input, null, 2); if (raw && raw.length > 2) c.append(el("pre", "", raw));
   const row = el("div", "row");
   [["Allow once", "once", "solid"], ["Always", "always", ""], ["Deny", "deny", ""]].forEach(([label, answer, cls]) => {
-    const b = el("button", "btn " + cls, label); b.type = "button";
+    const b = el("button", "btn sq " + cls, label); b.type = "button";
     b.onclick = () => reply({ id: ev.id, answer }); row.append(b);
   });
   c.append(row); cards.set(ev.id, add(c));
 }
 
 function question(ev) {
-  const c = el("div", "msg card"); c.append(el("div", "k", ev.questions.length > 1 ? "Questions" : "Question"));
+  const c = el("div", "msg card sq"); c.append(el("div", "k", ev.questions.length > 1 ? "Questions" : "Question"));
   const reads = ev.questions.map((q) => {
     const box = el("div", "q"); box.append(el("div", "h", q.question)); c.append(box);
-    if (!q.options.length) { const f = el("input", "field"); f.placeholder = "Your answer"; box.append(f); return () => f.value; }
+    if (!q.options.length) { const f = el("input", "field sq"); f.placeholder = "Your answer"; box.append(f); return () => f.value; }
     const row = el("div", "row"), picked = new Set();
     q.options.forEach((o, i) => {
       const b = el("button", "opt", o); b.type = "button"; b.setAttribute("aria-pressed", "false");
@@ -353,7 +415,7 @@ async function connect(t) {
   try {
     const res = await api("state"); const s = await res.json();
     localStorage.setItem("eviq-token", t);
-    $("ws").textContent = s.workspace; $("ws").title = s.workspace; $("mode").textContent = s.mode;
+    $("ws").textContent = s.workspace; $("ws").title = s.workspace; $("mode").textContent = s.mode; setModel(s.model);
     vanish($("connect").querySelector(".box"));
     setTimeout(() => { $("connect").classList.add("hidden"); $("app").classList.remove("hidden"); $("input").focus(); }, 380);
     setBusy(!!s.busy); listen(); offerPairing();
@@ -424,6 +486,38 @@ const frag = new URLSearchParams(location.hash.slice(1)).get("token");
 if (frag) history.replaceState(null, "", location.pathname);
 const saved = frag || localStorage.getItem("eviq-token");
 if (saved) connect(saved);
+
+// Model picker: a glass menu that springs up from the composer.
+const pop = $("model-pop"), mbtn = $("model-btn");
+let model = "";
+const recent = () => { try { return JSON.parse(localStorage.getItem("eviq-models") || "[]"); } catch { return []; } };
+function setModel(m) {
+  if (!m) return; model = m; $("model-name").textContent = m;
+  localStorage.setItem("eviq-models", JSON.stringify([m, ...recent().filter((x) => x !== m)].slice(0, 6)));
+}
+function renderModels() {
+  const list = $("model-list"); list.replaceChildren();
+  recent().forEach((m) => {
+    const b = el("button", "item", m); b.type = "button"; b.setAttribute("role", "menuitemradio"); b.setAttribute("aria-checked", String(m === model));
+    b.insertAdjacentHTML("beforeend", '<svg class="check" width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+    b.onclick = () => choose(m); list.append(b);
+  });
+}
+function openModels(open) {
+  if (open) renderModels();
+  pop.dataset.open = String(open); mbtn.setAttribute("aria-expanded", String(open));
+  if (open) setTimeout(() => (pop.querySelector('[aria-checked="true"]') || $("model-input")).focus(), 30);
+}
+async function choose(m) {
+  openModels(false);
+  if (m === model) return;
+  const r = await api("model", { model: m });
+  if (r.status === 409) add(el("div", "note", "Wait for the current task to finish before switching models."));
+}
+mbtn.onclick = () => openModels(pop.dataset.open !== "true");
+$("model-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.value.trim()) { e.preventDefault(); choose(e.target.value.trim()); e.target.value = ""; } });
+document.addEventListener("pointerdown", (e) => { if (pop.dataset.open === "true" && !pop.contains(e.target) && !mbtn.contains(e.target)) openModels(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && pop.dataset.open === "true") { e.stopPropagation(); openModels(false); mbtn.focus(); } }, true);
 </script>
 </body>
 </html>
