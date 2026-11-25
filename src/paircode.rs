@@ -5,6 +5,11 @@
 //! adds 33 parity bytes, so any 16 damaged bytes are repaired. The 104 code bytes (832 bits, most
 //! significant bit first) are laid out on 8 concentric rings; ring `i` (0 = innermost) holds
 //! `48 + 16 i` dots, read clockwise from 12 o'clock. A lit dot is a 1.
+//!
+//! Geometry, as fractions of the outer radius R: ring `i` sits at radius `0.30 + 0.075 i`, dots
+//! have radius 0.022, and a finder circle of radius 0.95 (stroke 0.035) has a 20-degree gap
+//! centred on 12 o'clock that fixes orientation. Anything drawn inside 0.25 or outside 1.0 is
+//! decoration (Pip in the middle, drifting particles around it) and carries no data.
 
 // The server only encodes; `decode` and the ring layout are the tested reference for clients.
 #![cfg_attr(not(test), allow(dead_code))]

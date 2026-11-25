@@ -101,6 +101,12 @@ footer { padding: 14px 22px max(18px, env(safe-area-inset-bottom)); }
 .hint { max-width: 760px; margin: 8px auto 0; color: var(--faint); font-size: 11px; text-align: center; }
 
 #dust { position: fixed; inset: 0; pointer-events: none; }
+.pairbtn { font-size: 12px; padding: 4px 11px; }
+#pair { position: fixed; inset: 0; background: rgba(0,0,0,.86); backdrop-filter: blur(18px); display: grid; place-items: center; animation: rise .4s var(--ease); }
+#pair .sheet { display: grid; justify-items: center; gap: 14px; text-align: center; width: min(440px, 92vw); }
+#pair canvas { width: min(300px, 70vw); height: auto; }
+#pair p { margin: 0; color: var(--dim); font-size: 13px; }
+#pair code { font: 11px/1.5 var(--mono); color: var(--faint); word-break: break-all; max-height: 4.5em; overflow: hidden; user-select: all; }
 .pip { image-rendering: pixelated; }
 .pip.bob { animation: bob 1.6s ease-in-out infinite; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
@@ -128,6 +134,7 @@ footer { padding: 14px 22px max(18px, env(safe-area-inset-bottom)); }
     <span class="mark">Eviq</span>
     <span class="ws" id="ws"></span>
     <span class="pill" id="mode"></span>
+    <button class="btn pairbtn hidden" id="pair-open" type="button">Pair iPhone</button>
     <span class="status" id="status"><span class="dot"></span><span id="status-text">Idle</span></span>
   </header>
   <main id="scroll"><div id="log">
@@ -142,6 +149,15 @@ footer { padding: 14px 22px max(18px, env(safe-area-inset-bottom)); }
     </form>
     <div class="hint">Enter to send · Shift+Enter for a new line · Esc to stop</div>
   </footer>
+</section>
+<section id="pair" class="hidden" role="dialog" aria-label="Pair iPhone">
+  <div class="sheet">
+    <canvas id="orb" width="520" height="520" aria-label="Pairing code"></canvas>
+    <div class="h">Scan with Eviq on your iPhone</div>
+    <p>Or open this link on the phone. It contains the key, so share it only with your own devices.</p>
+    <code id="pair-link"></code>
+    <button class="btn" id="pair-close" type="button">Done</button>
+  </div>
 </section>
 <canvas id="dust"></canvas>
 
@@ -340,7 +356,7 @@ async function connect(t) {
     $("ws").textContent = s.workspace; $("ws").title = s.workspace; $("mode").textContent = s.mode;
     vanish($("connect").querySelector(".box"));
     setTimeout(() => { $("connect").classList.add("hidden"); $("app").classList.remove("hidden"); $("input").focus(); }, 380);
-    setBusy(!!s.busy); listen();
+    setBusy(!!s.busy); listen(); offerPairing();
   } catch (e) { signOut(e.message.includes("token") ? e.message : "Eviq is not reachable. Is `eviq serve` running?"); }
 }
 function signOut(msg) { localStorage.removeItem("eviq-token"); $("connect-err").textContent = msg; $("connect").classList.remove("hidden"); $("app").classList.add("hidden"); }
@@ -359,6 +375,49 @@ $("composer").onsubmit = async (e) => {
   const res = await api("prompt", { text }).catch((err) => ({ status: 0, err }));
   if (res.status === 409) add(el("div", "note", "Eviq is still working on the last message."));
 };
+
+// Pairing code: the geometry is specified in src/paircode.rs and must not change here alone.
+let orbTimer = 0;
+function drawOrb(hex) {
+  const c = $("orb"), g = c.getContext("2d"), S = c.width, R = S * 0.42, cx = S / 2, cy = S / 2;
+  const bits = [...hex.match(/../g)].flatMap((b) => [...parseInt(b, 16).toString(2).padStart(8, "0")].map(Number));
+  const drift = Array.from({ length: 70 }, () => ({ a: Math.random() * 6.283, r: 1.03 + Math.random() * .16, s: .0006 + Math.random() * .0016, z: .4 + Math.random() }));
+  const pip = new Image(); pip.src = "data:image/svg+xml," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1.5 -1.5 11 11"><rect x="-1.5" y="-1.5" width="11" height="11" rx="2.4" fill="#f2f2f2"/>${PIP.flatMap((row, y) => [...row].map((ch, x) => ch === "." ? "" : `<rect x="${x}" y="${y}" width="1.02" height="1.02" fill="${{ K: "#000", W: "#fff", L: "#8c8c8c" }[ch]}"/>`)).join("")}</svg>`);
+  const frame = (t) => {
+    g.fillStyle = "#000"; g.fillRect(0, 0, S, S);
+    g.strokeStyle = "#fff"; g.lineWidth = .035 * R; g.lineCap = "round";
+    const gap = (10 * Math.PI) / 180, top = -Math.PI / 2;
+    g.beginPath(); g.arc(cx, cy, .95 * R, top + gap, top - gap + 2 * Math.PI); g.stroke();
+    let k = 0;
+    for (let i = 0; i < 8; i++) {
+      const n = 48 + 16 * i, r = (.30 + .075 * i) * R;
+      for (let j = 0; j < n; j++, k++) {
+        if (!bits[k]) continue;
+        const a = top + (2 * Math.PI * j) / n, pulse = 1 + .08 * Math.sin(t / 500 + k);
+        g.fillStyle = "#fff"; g.beginPath(); g.arc(cx + r * Math.cos(a), cy + r * Math.sin(a), .022 * R * pulse, 0, 6.283); g.fill();
+      }
+    }
+    for (const d of drift) {
+      d.a += d.s; g.globalAlpha = .25 + .35 * Math.sin(t / 900 + d.z * 9) ** 2;
+      g.fillRect(cx + d.r * R * Math.cos(d.a), cy + d.r * R * Math.sin(d.a), 1.6 * d.z, 1.6 * d.z);
+    }
+    g.globalAlpha = 1;
+    if (pip.complete) g.drawImage(pip, cx - .2 * R, cy - .2 * R, .4 * R, .4 * R);
+    orbTimer = requestAnimationFrame(frame);
+  };
+  cancelAnimationFrame(orbTimer); orbTimer = requestAnimationFrame(frame);
+}
+async function openPair() {
+  const p = await (await api("pair")).json();
+  $("pair-link").textContent = p.link;
+  $("orb").classList.toggle("hidden", !p.code);
+  if (p.code) drawOrb(p.code);
+  $("pair").classList.remove("hidden");
+}
+$("pair-open").onclick = openPair;
+$("pair-close").onclick = () => { cancelAnimationFrame(orbTimer); vanish($("pair").querySelector(".sheet")); setTimeout(() => { $("pair").classList.add("hidden"); location.reload(); }, 500); };
+async function offerPairing() { try { if ((await api("pair")).ok) $("pair-open").classList.remove("hidden"); } catch {} }
 
 // A token in the URL fragment never reaches the server; it is moved to local storage and removed.
 const frag = new URLSearchParams(location.hash.slice(1)).get("token");
