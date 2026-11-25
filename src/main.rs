@@ -10,7 +10,6 @@ mod import;
 mod mcp;
 mod memory;
 mod model;
-mod paircode;
 mod pip;
 mod policy;
 mod prompt;
@@ -21,7 +20,6 @@ mod redact;
 mod repl;
 mod roles;
 mod sandbox;
-mod serve;
 mod session;
 mod setup;
 mod skills;
@@ -106,20 +104,6 @@ enum Command {
     Memory {
         #[command(subcommand)]
         action: Option<MemoryAction>,
-    },
-    /// Let another device drive this workspace over HTTP, authenticated by a bearer token.
-    Serve {
-        #[arg(long, default_value_t = 7420)]
-        port: u16,
-        /// Also listen on every interface at PORT+1, over TLS with a pinned self-signed certificate.
-        #[arg(long)]
-        lan: bool,
-        /// Replace the token (and the --lan certificate), so every paired device is locked out.
-        #[arg(long)]
-        rotate: bool,
-        /// Let the system sleep as usual. By default it stays awake while serving (the display may turn off).
-        #[arg(long)]
-        allow_sleep: bool,
     },
     /// Manage skills installed in ~/.config/eviq/skills.
     Skill {
@@ -370,59 +354,6 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    if let Some(Command::Serve { port, lan, rotate, allow_sleep }) = cli.command {
-        let dir = config::config_dir().context("no config directory")?;
-        let token = serve::token(&dir, rotate)?;
-        let local = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("binding 127.0.0.1:{port}"))?;
-        let port = local.local_addr()?.port();
-        println!("Eviq is listening. Open http://127.0.0.1:{port}/#token={token}");
-        let lan = match lan {
-            false => None,
-            true => {
-                let tls = serve::tls(&dir, rotate)?;
-                let lan_port = port.checked_add(1).context("--port is too high for --lan")?;
-                let listener =
-                    tokio::net::TcpListener::bind(("0.0.0.0", lan_port)).await.with_context(|| format!("binding 0.0.0.0:{lan_port}"))?;
-                let ip = serve::lan_ip().context("no network address found for --lan")?;
-                let link = format!("eviq://pair?v=1&h={ip}&p={lan_port}&f={}&t={token}", tls.fingerprint);
-                println!("Other devices: TLS on {ip}:{lan_port}, certificate SHA-256 {}", tls.fingerprint);
-                println!("Pairing link (contains the token): {link}");
-                let code = match (ip, base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &tls.fingerprint)) {
-                    (std::net::IpAddr::V4(v4), Ok(fp)) => {
-                        let token_bytes: Option<Vec<u8>> =
-                            (0..token.len()).step_by(2).map(|i| u8::from_str_radix(token.get(i..i + 2)?, 16).ok()).collect();
-                        match (<[u8; 32]>::try_from(fp.as_slice()), token_bytes.as_deref().map(<[u8; 32]>::try_from)) {
-                            (Ok(fp), Some(Ok(t))) => Some(
-                                paircode::encode(&paircode::payload(v4, lan_port, &fp, &t))
-                                    .iter()
-                                    .map(|b| format!("{b:02x}"))
-                                    .collect::<String>(),
-                            ),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                Some((listener, tls.acceptor, serde_json::json!({"link": link, "code": code})))
-            }
-        };
-        let _awake = match allow_sleep {
-            true => None,
-            false => {
-                let helper = serve::stay_awake();
-                println!(
-                    "{}",
-                    match helper {
-                        Some(_) => "Keeping this machine awake while serving; the display can still turn off.",
-                        None => "Could not keep this machine awake here; it may sleep and drop connections.",
-                    }
-                );
-                helper
-            }
-        };
-        let info = serde_json::json!({"workspace": root.display().to_string(), "mode": format!("{mode:?}").to_lowercase()});
-        return serve::run(agent, local, lan, token, info).await;
-    }
     if cli.print {
         let prompt = match cli.prompt {
             Some(p) => p,

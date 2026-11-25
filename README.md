@@ -3,8 +3,7 @@
 **Eviq by Eusophic**
 
 A coding agent with workspace checkpoints, anchored file edits, and a local session history.
-Run it in the terminal, review changes in the browser, or approve a command from a paired iPhone.
-One Rust binary serves the terminal and browser. Apache-2.0; no telemetry.
+Run it in the terminal. Apache-2.0; no telemetry.
 
 ## Design
 
@@ -147,46 +146,6 @@ content on every request until you `/focus -path` them. Mentioned images (`@shot
 GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
 
 `Ctrl-C` interrupts the agent mid-stream or mid-command.
-
-## Remote
-
-`eviq serve` prints a link to the browser workspace. Its task outline follows the conversation;
-**Review** shows pending decisions, checkpoint paths, and edit previews. The printed link has the
-token in the URL fragment. Browsers do not send the
-fragment in requests; the app moves the token to local storage and sends it only in the
-`Authorization` header of its own API calls. The same server has an HTTP API that
-accepts prompts, streams events (server-sent events), and asks that device for approvals and
-answers. It listens on `127.0.0.1:7420`. `--lan` adds a TLS 1.3 listener on port 7421 for other
-devices, with a self-signed certificate that clients pin by its SHA-256 fingerprint, and prints a
-pairing link `eviq://pair?...` that carries the address, the fingerprint and the token. `--rotate`
-replaces the token and the certificate (all in `~/.config/eviq`, mode 0600), which locks out every
-paired device. While it runs, `eviq serve` keeps the system awake (the display can still turn
-off) using `systemd-inhibit` on Linux or `caffeinate` on macOS, and says so if the system refuses;
-`--allow-sleep` turns that off.
-There is no account and no relay.
-
-With `--lan`, the web app also has a **Pair iPhone** button. It shows the same pairing data as a
-code of eight rings of dots, with Reed-Solomon error correction that repairs up to 16 damaged
-bytes. The iOS app in `ios/` (SwiftUI, iOS 17+) reads it with the camera, or takes the pasted
-link. It stores the pairing in the Keychain, pins the certificate, and streams the conversation
-with approval and question cards. It has been run in the iOS Simulator; scanning with a real
-iPhone camera has not been tested yet. The layout is specified in `src/paircode.rs`.
-
-```sh
-eviq serve
-curl -H "Authorization: Bearer $TOKEN" localhost:7420/api/state
-curl -N -H "Authorization: Bearer $TOKEN" localhost:7420/api/events
-curl -H "Authorization: Bearer $TOKEN" -d '{"text":"run the tests"}' localhost:7420/api/prompt
-```
-
-On connection, `GET /api/events` replays the last 1,000 events and then sends `ready` with current
-state. Clients should wait for `ready` before enabling controls. Reconnecting rebuilds this recent
-window, not the entire session history.
-
-Endpoints: `GET /api/state`, `GET /api/events`, `POST /api/prompt`, `POST /api/reply`
-(`{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`), and
-`POST /api/interrupt`, `POST /api/model` (`{"model": "..."}`, applied between prompts), plus `GET /api/pair` with `--lan` (`{"link": ..., "code": hex}`; `code` is
-absent when the LAN address is not IPv4).
 
 ## Memory
 
