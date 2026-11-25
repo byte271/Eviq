@@ -1,0 +1,146 @@
+import Foundation
+import Observation
+
+struct Question: Hashable, Sendable {
+    let question: String
+    let options: [String]
+    let multiple: Bool
+}
+
+struct Item: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case user(String)
+        case text(String)
+        case thinking(String)
+        case tool(callID: String, title: String, summary: String?, failed: Bool, running: Bool)
+        case mark(String)
+        case note(String)
+        case approval(id: Int, tool: String, title: String, input: String)
+        case question(id: Int, questions: [Question])
+    }
+
+    let id = UUID()
+    var kind: Kind
+}
+
+/// The conversation as the computer reports it. Every event replays from the server on
+/// (re)connect, so this holds no state the server does not.
+@MainActor @Observable
+final class Session {
+    let client: Client
+    private(set) var items: [Item] = []
+    private(set) var busy = false
+    private(set) var started = Date()
+    private(set) var workspace = ""
+    private(set) var mode = ""
+    private(set) var link: Link = .connecting
+    private(set) var lostPairing = false
+
+    enum Link: Equatable { case connecting, live, offline(String) }
+
+    init(pairing: Pairing) {
+        client = Client(pairing: pairing)
+    }
+
+    func run() async {
+        var wait: UInt64 = 500_000_000
+        while !Task.isCancelled {
+            do {
+                let s = try await client.state()
+                workspace = s["workspace"] as? String ?? ""
+                mode = s["mode"] as? String ?? ""
+                busy = s["busy"] as? Bool ?? false
+                items.removeAll()
+                link = .live
+                wait = 500_000_000
+                for try await e in client.events() {
+                    apply(e)
+                }
+                link = .connecting
+            } catch Client.Failure.rejected {
+                lostPairing = true
+                return
+            } catch {
+                link = .offline(error.localizedDescription)
+            }
+            try? await Task.sleep(nanoseconds: wait)
+            wait = min(wait * 2, 8_000_000_000)
+        }
+    }
+
+    func send(_ text: String) async {
+        let code = try? await client.post("prompt", ["text": text])
+        if code == 409 { items.append(Item(kind: .note("Eviq is still working on the last message."))) }
+    }
+
+    func stop() async { _ = try? await client.post("interrupt", [:]) }
+
+    func approve(_ id: Int, _ answer: String) async { _ = try? await client.post("reply", ["id": id, "answer": answer]) }
+
+    func answer(_ id: Int, _ answers: [String]) async { _ = try? await client.post("reply", ["id": id, "answers": answers]) }
+
+    private func apply(_ e: [String: Any]) {
+        let str = { (k: String) in e[k] as? String ?? "" }
+        switch str("type") {
+        case "busy":
+            items.append(Item(kind: .user(str("prompt"))))
+            busy = true
+            started = Date()
+        case "text":
+            if case .text(let t)? = items.last?.kind { items[items.count - 1].kind = .text(t + str("text")) }
+            else { items.append(Item(kind: .text(str("text")))) }
+        case "thinking":
+            if case .thinking(let t)? = items.last?.kind { items[items.count - 1].kind = .thinking(t + str("text")) }
+            else { items.append(Item(kind: .thinking(str("text")))) }
+        case "call":
+            items.append(Item(kind: .tool(callID: str("id"), title: str("title"), summary: nil, failed: false, running: true)))
+        case "result":
+            let outcome = e["outcome"] as? [String: Any] ?? [:]
+            let title = str("title")
+            var summary = outcome["summary"] as? String ?? ""
+            if summary.hasPrefix(title + " ") {
+                summary = String(summary.dropFirst(title.count)).trimmingCharacters(in: CharacterSet(charactersIn: " →"))
+            }
+            let failed = outcome["error"] as? Bool ?? false
+            let done = Item.Kind.tool(callID: str("id"), title: title, summary: summary, failed: failed, running: false)
+            if let i = items.lastIndex(where: { if case .tool(str("id"), _, _, _, true) = $0.kind { true } else { false } }) {
+                items[i].kind = done
+            } else {
+                items.append(Item(kind: done))
+            }
+        case "checkpoint":
+            let n = (e["changes"] as? [Any])?.count ?? 0
+            items.append(Item(kind: .mark("checkpoint #\(e["n"] as? Int ?? 0) · \(n) changed")))
+        case "notice":
+            items.append(Item(kind: .note(str("text"))))
+        case "approval":
+            let input = (try? JSONSerialization.data(withJSONObject: e["input"] ?? [:], options: [.prettyPrinted, .sortedKeys]))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            items.append(Item(kind: .approval(id: e["id"] as? Int ?? 0, tool: str("tool"), title: str("title"), input: input)))
+        case "question":
+            let qs = (e["questions"] as? [[String: Any]] ?? []).map {
+                Question(question: $0["question"] as? String ?? "", options: $0["options"] as? [String] ?? [],
+                         multiple: $0["multiple"] as? Bool ?? false)
+            }
+            items.append(Item(kind: .question(id: e["id"] as? Int ?? 0, questions: qs)))
+        case "replied":
+            let id = e["id"] as? Int
+            items.removeAll {
+                switch $0.kind {
+                case .approval(let i, _, _, _), .question(let i, _): i == id
+                default: false
+                }
+            }
+        case "interrupted":
+            items.removeAll { if case .approval = $0.kind { true } else if case .question = $0.kind { true } else { false } }
+            items.append(Item(kind: .note("Stopped.")))
+        case "done":
+            busy = false
+        case "error":
+            items.append(Item(kind: .note(str("text"))))
+            busy = false
+        default:
+            break
+        }
+    }
+}
