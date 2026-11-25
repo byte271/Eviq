@@ -501,11 +501,14 @@ impl Agent {
             i += 1;
         }
         let mut blocks = Vec::with_capacity(results.len());
+        let mut images = Vec::new();
         for (id, title, o) in results {
             let text = if o.summary.starts_with(&title) { o.summary.clone() } else { format!("{title} → {}", o.summary) };
             self.session.record(Record::Summary { id: id.clone(), text })?;
+            images.extend(o.image.map(|(media_type, data)| Block::Image { media_type, data }));
             blocks.push(Block::ToolResult { id, content: o.content, is_error: o.error });
         }
+        blocks.extend(images);
         if !changed && let Some(note) = repeat_note {
             host.event(Event::Notice { text: "The model is repeating identical calls; asking it to change course.".into() });
             blocks.push(Block::Text { text: note });
@@ -891,8 +894,10 @@ impl Host for Confined {
     fn event(&mut self, _: Event) {}
     fn approve(&mut self, tool: &str, _: &str, input: &Value) -> Approval {
         let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-        if tool == "fetch" || input["network"] == true || crate::policy::installs(cmd) {
-            return Approval::Deny("subagents cannot install software or use the network; report what is needed instead".into());
+        if tool == "fetch" || tool == "computer" || input["network"] == true || crate::policy::installs(cmd) {
+            return Approval::Deny(
+                "subagents cannot install software, use the network or control the computer; report what is needed instead".into(),
+            );
         }
         Approval::Once
     }

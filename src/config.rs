@@ -43,6 +43,8 @@ pub struct Config {
     pub sandbox: Option<bool>,
     /// Let sandboxed commands use the network without asking per call (default false).
     pub network: Option<bool>,
+    /// Give the model the `computer` tool (screenshots, mouse, keyboard). Off by default.
+    pub computer: Option<bool>,
     /// `ask` (default) asks before each subagent starts; `auto` starts them without asking.
     pub subagents: Option<String>,
     /// MCP servers by name, started over stdio.

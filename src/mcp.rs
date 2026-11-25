@@ -221,6 +221,7 @@ impl Tool for McpTool {
                 summary: format!("{}.{} → {first}", self.client.name, self.remote),
                 error,
                 diff: None,
+                image: None,
             })
         })
     }

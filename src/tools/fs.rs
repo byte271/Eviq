@@ -365,6 +365,7 @@ impl Tool for Edit {
                 summary: format!("edit {rel} (+{add} -{del})"),
                 error: false,
                 diff: Some(Diff { path: rel, before, after: applied.text }),
+                image: None,
             })
         })
     }
@@ -428,6 +429,7 @@ impl Tool for Write {
                 summary: format!("write {rel} ({lines} lines)"),
                 error: false,
                 diff: Some(Diff { path: rel, before, after: a.content }),
+                image: None,
             })
         })
     }

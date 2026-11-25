@@ -94,6 +94,7 @@ thinking = 8000                 # extended-thinking budget (Anthropic), 0 = off
 reasoning_effort = "medium"     # OpenAI reasoning models
 context = 120000                # history token budget before folding
 check = "cargo check -q"        # run after every step that changes files
+computer = false                # true = `computer` tool: screenshots, mouse, keyboard (X11, macOS)
 subagents = "ask"               # ask | auto
 system_prompt = "@my-rules.md"  # extra instructions, inline or @file in this directory
 system_prompt_replace = false   # true = use them instead of Eviq's own prompt
@@ -186,7 +187,7 @@ matches), `edit` (anchored ranges, inserts, or unique exact replacements; atomic
 ANSI-cleaned and clipped output, `background: true` for long-running processes), `jobs` (poll, wait,
 kill background processes), `outline` (declarations of a file or a whole tree across 20+ languages,
 as anchors usable by `edit`), `fetch` (HTTP GET, HTML to readable text; approval is remembered per
-host), `plan`, `focus`, `remember` (saves a habit, like, dislike or fact to local memory), `ask` (questions with free-text, single-choice or multiple-choice answers; non-interactive runs tell the model to assume and say so), `task` (subagent roles), and any tools from configured MCP servers.
+host), `plan`, `focus`, `computer` (screenshots, mouse and keyboard when `computer = true`; X11 via `xdotool` and ImageMagick or `scrot`, macOS via `screencapture`, `osascript` and `cliclick`, not yet tested on a Mac), `remember` (saves a habit, like, dislike or fact to local memory), `ask` (questions with free-text, single-choice or multiple-choice answers; non-interactive runs tell the model to assume and say so), `task` (subagent roles), and any tools from configured MCP servers.
 
 ## Development
 

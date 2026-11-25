@@ -37,7 +37,23 @@ pub fn project(s: &Session) -> Vec<Message> {
         }
     }
     strip_stale_thinking(&mut out);
+    keep_recent_images(&mut out);
     out
+}
+
+/// Screenshots go stale as soon as the screen changes; only the newest few are worth their tokens.
+const KEEP_IMAGES: usize = 2;
+
+fn keep_recent_images(msgs: &mut [Message]) {
+    let mut seen = 0;
+    for b in msgs.iter_mut().rev().flat_map(|m| m.blocks.iter_mut().rev()) {
+        if let Block::Image { media_type, .. } = b {
+            seen += 1;
+            if seen > KEEP_IMAGES {
+                *b = Block::Text { text: format!("[older {media_type} image omitted]") };
+            }
+        }
+    }
 }
 
 /// Thinking is only required (and only useful) for the turn in progress.
@@ -138,6 +154,17 @@ pub fn rebalance(s: &Session, budget: usize) -> Option<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_newest_images_are_kept() {
+        let img = |d: &str| Block::Image { media_type: "image/png".into(), data: d.into() };
+        let mut msgs =
+            vec![Message { role: Role::User, blocks: vec![img("a"), img("b")] }, Message { role: Role::User, blocks: vec![img("c")] }];
+        keep_recent_images(&mut msgs);
+        assert!(matches!(&msgs[0].blocks[0], Block::Text { text } if text == "[older image/png image omitted]"));
+        assert!(matches!(&msgs[0].blocks[1], Block::Image { data, .. } if data == "b"));
+        assert!(matches!(&msgs[1].blocks[0], Block::Image { data, .. } if data == "c"));
+    }
     use serde_json::json;
 
     fn session(turns: usize, result_size: usize) -> Session {

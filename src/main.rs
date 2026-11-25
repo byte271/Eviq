@@ -339,6 +339,9 @@ async fn run(cli: Cli) -> Result<()> {
     if !found.is_empty() {
         agent.tools.add(skills::SkillTool(found));
     }
+    if cfg.computer.unwrap_or(false) {
+        agent.tools.add(tools::computer::Computer::new());
+    }
     if !cfg.mcp.is_empty() {
         let (tools, errors) = mcp::connect(&cfg.mcp, &root).await;
         for e in errors {

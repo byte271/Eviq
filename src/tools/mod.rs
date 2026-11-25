@@ -1,5 +1,6 @@
 //! Tools the model can call. Each declares its effect so policy can be decided before it runs.
 
+pub mod computer;
 mod diag;
 mod fs;
 mod jobs;
@@ -108,6 +109,9 @@ pub struct Outcome {
     pub error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<Diff>,
+    /// `(media type, base64)` shown to the model after the tool results, e.g. a screenshot.
+    #[serde(skip)]
+    pub image: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -125,7 +129,7 @@ impl Outcome {
     pub fn fail(msg: impl Into<String>) -> Self {
         let content = msg.into();
         let summary = content.lines().next().unwrap_or("error").chars().take(160).collect();
-        Self { content, summary, error: true, diff: None }
+        Self { content, summary, error: true, ..Self::default() }
     }
 }
 

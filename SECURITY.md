@@ -36,6 +36,7 @@ configure (it receives your prompts and the files the model reads).
 | A repository redirects API traffic or loosens permissions | Provider, keys, mode and allow-lists are read only from your config directory and environment, never from the workspace. | `src/config.rs` |
 | Stored API keys leak | `eviq setup` writes keys to `~/.config/eviq/keys.toml` with mode `0600`. | `src/setup.rs` |
 | Imported sessions run old commands | Tool calls in sessions imported from other agents become plain transcript text; they are never executed. Imports are redacted and deduplicated by BLAKE3 hash. | `src/import.rs` |
+| The model acts on your desktop | The `computer` tool exists only with `computer = true`. Every action asks in `ask` and `guarded` modes, is refused in `plan`, and runs without asking only in `auto` and `full`; "always" covers one action kind (`screenshot`, `click`, `type` …), not all of them. Subagents and race attempts are refused. | `src/tools/computer.rs` |
 | Deleted data lingers | `eviq sessions rm` deletes the log and every snapshot object no other session uses. | `src/store.rs` |
 
 ## Limits
@@ -52,6 +53,10 @@ These are real gaps. They are listed so you can decide what to trust.
   container.
 - **Built-in tools run in the Eviq process,** not in the sandbox. They are confined by path checks
   and the permission policy instead.
+- **Computer use acts outside the sandbox and the time machine.** Clicks and keystrokes reach your
+  real apps and cannot be undone by `/undo`; screenshots show the model whatever is on screen. Use
+  `guarded` mode and keep unrelated windows closed. Linux support is X11 only; the macOS backend
+  has not been tested on a Mac yet.
 - **MCP servers run with your full privileges.** Only configure servers you trust.
 - **Prompt-injection fencing reduces risk; it does not eliminate it.** Keep `guarded` mode when the
   model reads content you do not control.

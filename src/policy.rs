@@ -99,6 +99,7 @@ impl Policy {
 pub fn rule(tool: &str, input: &Value) -> String {
     match tool {
         "fetch" => format!("fetch {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
+        "computer" => format!("computer {}", input.get("action").and_then(Value::as_str).unwrap_or("")),
         _ => tool.to_string(),
     }
 }

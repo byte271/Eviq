@@ -115,6 +115,7 @@ impl Tool for Shell {
                         summary: format!("$ {short} → exit {code} ({lines} lines, {secs:.1}s)"),
                         error: !s.success(),
                         diff: None,
+                        image: None,
                     }
                 }
                 Err(why) => Outcome {
@@ -122,6 +123,7 @@ impl Tool for Shell {
                     summary: format!("$ {short} → {why}"),
                     error: true,
                     diff: None,
+                    image: None,
                 },
             })
         })

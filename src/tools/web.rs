@@ -89,6 +89,7 @@ impl Tool for Fetch {
                 summary: format!("fetch {url} → {} ({lines} lines)", status.as_u16()),
                 error: !status.is_success(),
                 diff: None,
+                image: None,
             })
         })
     }
