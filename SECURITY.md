@@ -37,7 +37,7 @@ configure (it receives your prompts and the files the model reads).
 | Stored API keys leak | `eviq setup` writes keys to `~/.config/eviq/keys.toml` with mode `0600`. | `src/setup.rs` |
 | Imported sessions run old commands | Tool calls in sessions imported from other agents become plain transcript text; they are never executed. Imports are redacted and deduplicated by BLAKE3 hash. | `src/import.rs` |
 | The model acts on your desktop | The `computer` tool exists only with `computer = true`. Every action asks in `ask` and `guarded` modes, is refused in `plan`, and runs without asking only in `auto` and `full`; "always" covers one action kind (`screenshot`, `click`, `type` …), not all of them. Subagents and race attempts are refused. | `src/tools/computer.rs` |
-| Someone else drives your agent | `eviq serve` binds to `127.0.0.1` by default and every request needs the 256-bit bearer token (compared in constant time, stored with mode `0600`); `--rotate` revokes it. Approvals still come from the connected device. | `src/serve.rs` |
+| Someone else drives your agent | `eviq serve` serves plain HTTP only on `127.0.0.1`. `--lan` accepts TLS 1.3 only, with a self-signed certificate the client pins by SHA-256 fingerprint from the pairing link, so a machine in the middle cannot read or replay traffic. Every request needs the 256-bit bearer token (compared in constant time). Token, certificate and key are mode `0600`; `--rotate` replaces all three. Approvals still come from the connected device. | `src/serve.rs` |
 | Deleted data lingers | `eviq sessions rm` deletes the log and every snapshot object no other session uses. | `src/store.rs` |
 
 ## Limits
@@ -58,9 +58,10 @@ These are real gaps. They are listed so you can decide what to trust.
   real apps and cannot be undone by `/undo`; screenshots show the model whatever is on screen. Use
   `guarded` mode and keep unrelated windows closed. Linux support is X11 only; the macOS backend
   has not been tested on a Mac yet.
-- **`eviq serve --lan` is plain HTTP.** Anyone on the network path can read the session and the
-  token. Encrypted pairing is not built yet; until then use `--lan` only on networks you trust, or
-  keep the default loopback address and tunnel over SSH.
+- **The pairing link is the key.** Anyone who sees it (or the token) can drive this workspace
+  within your approval settings until you run `eviq serve --rotate`. Treat it like a password.
+- **A browser on another machine cannot pin the certificate**; it shows a certificate warning
+  for `--lan`. The pinning guarantee applies to clients that check the fingerprint.
 - **MCP servers run with your full privileges.** Only configure servers you trust.
 - **Prompt-injection fencing reduces risk; it does not eliminate it.** Keep `guarded` mode when the
   model reads content you do not control.

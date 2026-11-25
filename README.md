@@ -156,8 +156,11 @@ app (black and white, works on a phone too) with the token in the URL fragment. 
 fragment in requests; the app moves the token to local storage and sends it only in the
 `Authorization` header of its own API calls. The same server has an HTTP API that
 accepts prompts, streams events (server-sent events), and asks that device for approvals and
-answers. It listens on `127.0.0.1:7420` unless you pass `--lan`; `--rotate` replaces the token
-(`~/.config/eviq/remote.token`, mode 0600). There is no account and no relay.
+answers. It listens on `127.0.0.1:7420`. `--lan` adds a TLS 1.3 listener on port 7421 for other
+devices, with a self-signed certificate that clients pin by its SHA-256 fingerprint, and prints a
+pairing link `eviq://pair?...` that carries the address, the fingerprint and the token. `--rotate`
+replaces the token and the certificate (all in `~/.config/eviq`, mode 0600), which locks out every
+paired device. There is no account and no relay.
 
 ```sh
 eviq serve
@@ -168,7 +171,7 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"text":"run the tests"}' localhost:7
 
 Endpoints: `GET /api/state`, `GET /api/events`, `POST /api/prompt`, `POST /api/reply`
 (`{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`), and
-`POST /api/interrupt`. With `--lan`, traffic is plain HTTP; use it only on networks you trust.
+`POST /api/interrupt`, plus `GET /api/pair` with `--lan`.
 
 ## Memory
 

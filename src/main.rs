@@ -108,10 +108,10 @@ enum Command {
     Serve {
         #[arg(long, default_value_t = 7420)]
         port: u16,
-        /// Listen on every interface instead of 127.0.0.1. Traffic is not encrypted yet.
+        /// Also listen on every interface at PORT+1, over TLS with a pinned self-signed certificate.
         #[arg(long)]
         lan: bool,
-        /// Replace the token, so every device that had it is locked out.
+        /// Replace the token (and the --lan certificate), so every paired device is locked out.
         #[arg(long)]
         rotate: bool,
     },
@@ -365,19 +365,26 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     if let Some(Command::Serve { port, lan, rotate }) = cli.command {
-        let token = serve::token(&config::config_dir().context("no config directory")?, rotate)?;
-        let ip = if lan { "0.0.0.0" } else { "127.0.0.1" };
-        let listener = tokio::net::TcpListener::bind((ip, port)).await.with_context(|| format!("binding {ip}:{port}"))?;
-        let host = if lan { "<this machine's address>" } else { "127.0.0.1" };
-        println!("Eviq is listening. Open http://{host}:{port}/#token={token}");
-        if lan {
-            println!(
-                "{}",
-                ui::paint("33", "--lan: anyone on this network can reach the port, and traffic is plain HTTP. Use trusted networks only.")
-            );
-        }
+        let dir = config::config_dir().context("no config directory")?;
+        let token = serve::token(&dir, rotate)?;
+        let local = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("binding 127.0.0.1:{port}"))?;
+        println!("Eviq is listening. Open http://127.0.0.1:{port}/#token={token}");
+        let lan = match lan {
+            false => None,
+            true => {
+                let tls = serve::tls(&dir, rotate)?;
+                let lan_port = port.checked_add(1).context("--port is too high for --lan")?;
+                let listener =
+                    tokio::net::TcpListener::bind(("0.0.0.0", lan_port)).await.with_context(|| format!("binding 0.0.0.0:{lan_port}"))?;
+                let ip = serve::lan_ip().context("no network address found for --lan")?;
+                let link = format!("eviq://pair?v=1&h={ip}&p={lan_port}&f={}&t={token}", tls.fingerprint);
+                println!("Other devices: TLS on {ip}:{lan_port}, certificate SHA-256 {}", tls.fingerprint);
+                println!("Pairing link (contains the token): {link}");
+                Some((listener, tls.acceptor, link))
+            }
+        };
         let info = serde_json::json!({"workspace": root.display().to_string(), "mode": format!("{mode:?}").to_lowercase()});
-        return serve::run(agent, listener, token, info).await;
+        return serve::run(agent, local, lan, token, info).await;
     }
     if cli.print {
         let prompt = match cli.prompt {

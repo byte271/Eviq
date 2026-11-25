@@ -1,7 +1,9 @@
 //! `eviq serve`: drive this workspace's agent from another device (the desktop app, the iOS app,
-//! `curl`). It binds to 127.0.0.1 unless `--lan` is given, and every request must carry the bearer
-//! token stored in `~/.config/eviq/remote.token` (mode 0600). Nothing is relayed through a third
-//! party; there is no account.
+//! `curl`). It always serves plain HTTP on 127.0.0.1; `--lan` adds a TLS 1.3 listener on every
+//! interface, using a self-signed certificate that clients pin by its SHA-256 fingerprint (carried
+//! in the pairing link). Every request must carry the bearer token stored in
+//! `~/.config/eviq/remote.token` (mode 0600). Nothing is relayed through a third party; there is no
+//! account.
 //!
 //! `GET /` is the web app (no data, so no token); everything under `/api` needs the token.
 //!
@@ -12,6 +14,7 @@
 //! - `POST /api/prompt`     `{"text": "..."}`; 409 while another prompt runs
 //! - `POST /api/reply`      `{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`
 //! - `POST /api/interrupt`  stop the running prompt
+//! - `GET  /api/pair`       `{"link": "eviq://pair?..."}` with `--lan`, for showing the pairing code
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -40,6 +43,7 @@ const MAX_BODY: usize = 1 << 20;
 
 struct Shared {
     token: String,
+    pair: Option<String>,
     info: Value,
     events: broadcast::Sender<String>,
     recent: Mutex<VecDeque<String>>,
@@ -115,12 +119,60 @@ pub fn token(config_dir: &Path, rotate: bool) -> Result<String> {
     Ok(t)
 }
 
+/// The LAN listener's certificate, created on first use and kept in the config directory.
+pub struct Tls {
+    pub acceptor: tokio_rustls::TlsAcceptor,
+    /// Base64url SHA-256 of the certificate's DER encoding.
+    pub fingerprint: String,
+}
+
+pub fn tls(config_dir: &Path, rotate: bool) -> Result<Tls> {
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let (cert_path, key_path) = (config_dir.join("remote-cert.pem"), config_dir.join("remote-key.pem"));
+    if rotate || !cert_path.exists() || !key_path.exists() {
+        let made = rcgen::generate_simple_self_signed(vec!["eviq.local".to_string()])?;
+        std::fs::create_dir_all(config_dir)?;
+        crate::setup::write_private(&key_path, &made.signing_key.serialize_pem())?;
+        crate::setup::write_private(&cert_path, &made.cert.pem())?;
+    }
+    let cert = CertificateDer::from_pem_file(&cert_path).map_err(|e| anyhow::anyhow!("{}: {e}", cert_path.display()))?;
+    let key = PrivateKeyDer::from_pem_file(&key_path).map_err(|e| anyhow::anyhow!("{}: {e}", key_path.display()))?;
+    let fingerprint = fingerprint(&cert);
+    let config = tokio_rustls::rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert], key)?;
+    Ok(Tls { acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)), fingerprint })
+}
+
+pub fn fingerprint(der: &[u8]) -> String {
+    use base64::Engine;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref())
+}
+
+/// This machine's address on its default route, found without sending a packet.
+pub fn lan_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+}
+
 /// Serves until the process is stopped. Prompts run here, on the caller's task; connections are
-/// handled on spawned tasks.
-pub async fn run(mut agent: Agent, listener: TcpListener, token: String, info: Value) -> Result<()> {
+/// handled on spawned tasks. `lan` is a TLS listener plus the pairing link that pins it.
+pub async fn run(
+    mut agent: Agent,
+    local: TcpListener,
+    lan: Option<(TcpListener, tokio_rustls::TlsAcceptor, String)>,
+    token: String,
+    info: Value,
+) -> Result<()> {
     let (prompts, mut queue) = mpsc::channel(4);
+    let (lan, pair) = match lan {
+        Some((l, acceptor, link)) => (Some((l, acceptor)), Some(link)),
+        None => (None, None),
+    };
     let shared = Arc::new(Shared {
         token,
+        pair,
         info,
         events: broadcast::channel(256).0,
         recent: Mutex::default(),
@@ -132,14 +184,23 @@ pub async fn run(mut agent: Agent, listener: TcpListener, token: String, info: V
     });
     let s = shared.clone();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let s = s.clone();
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |req| handle(s.clone(), req));
-                let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
-            });
+        while let Ok((stream, _)) = local.accept().await {
+            tokio::spawn(connection(s.clone(), stream));
         }
     });
+    if let Some((listener, acceptor)) = lan {
+        let s = shared.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (s, acceptor) = (s.clone(), acceptor.clone());
+                tokio::spawn(async move {
+                    if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                        connection(s, tls).await;
+                    }
+                });
+            }
+        });
+    }
     let mut host = Remote(shared.clone());
     while let Some(text) = queue.recv().await {
         *shared.cancel.lock().unwrap() = Some(agent.arm());
@@ -152,6 +213,11 @@ pub async fn run(mut agent: Agent, listener: TcpListener, token: String, info: V
         }
     }
     Ok(())
+}
+
+async fn connection<I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(s: Arc<Shared>, io: I) {
+    let service = hyper::service::service_fn(move |req| handle(s.clone(), req));
+    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(io), service).await;
 }
 
 const PAGE: &str = include_str!("../web/index.html");
@@ -191,6 +257,10 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
             reply(StatusCode::OK, v)
         }
         (Method::GET, "/api/events") => events(&s),
+        (Method::GET, "/api/pair") => match &s.pair {
+            Some(link) => reply(StatusCode::OK, json!({"link": link})),
+            None => reply(StatusCode::NOT_FOUND, json!({"error": "start `eviq serve --lan` to pair another device"})),
+        },
         (Method::POST, "/api/prompt") => match input["text"].as_str().filter(|t| !t.trim().is_empty()) {
             None => reply(StatusCode::BAD_REQUEST, json!({"error": "`text` is required"})),
             Some(_) if s.busy.swap(true, Ordering::SeqCst) => reply(StatusCode::CONFLICT, json!({"error": "a prompt is already running"})),
@@ -317,10 +387,37 @@ mod tests {
         };
         let client = tokio::spawn(client);
         tokio::select! {
-            r = run(a, listener, "t".repeat(64), json!({"workspace": "ws"})) => panic!("server stopped: {r:?}"),
+            r = run(a, listener, None, "t".repeat(64), json!({"workspace": "ws"})) => panic!("server stopped: {r:?}"),
             r = client => r.unwrap(),
         }
         assert_eq!(std::fs::read_to_string(ws.join("r.txt")).unwrap(), "remote\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lan_listener_speaks_tls_with_the_pinned_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = tls(dir.path(), false).unwrap();
+        assert_eq!(tls(dir.path(), false).unwrap().fingerprint, cert.fingerprint);
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lan.local_addr().unwrap();
+        let (pin, cert_pin) = (cert.fingerprint.clone(), cert.fingerprint.clone());
+        let client = tokio::spawn(async move {
+            let http = reqwest::Client::builder().tls_danger_accept_invalid_certs(true).tls_info(true).build().unwrap();
+            let res = http.get(format!("https://{addr}/api/pair")).bearer_auth("t".repeat(64)).send().await.unwrap();
+            let der = res.extensions().get::<reqwest::tls::TlsInfo>().unwrap().peer_certificate().unwrap().to_vec();
+            assert_eq!(fingerprint(&der), pin);
+            let v: Value = res.json().await.unwrap();
+            assert_eq!(v["link"], "eviq://pair?test");
+            let plain = reqwest::get(format!("http://{addr}/api/state")).await;
+            assert!(plain.is_err() || plain.unwrap().status() != 200);
+        });
+        let a = agent(dir.path(), vec![]);
+        tokio::select! {
+            r = run(a, local, Some((lan, cert.acceptor, "eviq://pair?test".into())), "t".repeat(64), json!({})) => panic!("{r:?}"),
+            r = client => r.unwrap(),
+        }
+        assert_ne!(super::tls(dir.path(), true).unwrap().fingerprint, cert_pin);
     }
 
     #[test]
