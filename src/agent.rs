@@ -294,7 +294,7 @@ impl Agent {
             ctx: Ctx { root: self.ctx.root.clone(), state: Arc::new(Mutex::new(state)), cancel: self.ctx.cancel.clone() },
             depth: self.depth + 1,
         };
-        let mut sink = Silent::default();
+        let mut sink = Silent;
         sub.session.messages.push(Message::user_text(prompt));
         let result = sub.run(&mut sink).await;
         let report = sub.session.messages.iter().rev().find(|m| m.role == Role::Assistant).map(Message::text).unwrap_or_default();
@@ -413,7 +413,6 @@ impl Clone for Settings {
     }
 }
 
-#[derive(Default)]
 struct Silent;
 
 impl Host for Silent {

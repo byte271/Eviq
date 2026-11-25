@@ -1,3 +1,5 @@
+//! Keel: a coding agent with an exact workspace time machine and a deterministic context.
+
 mod agent;
 mod anchor;
 mod cancel;
@@ -7,8 +9,152 @@ mod model;
 mod policy;
 mod prompt;
 mod provider;
+mod repl;
 mod session;
 mod sse;
 mod store;
 mod tools;
-fn main() {}
+mod ui;
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+use agent::{Agent, Settings};
+use config::Config;
+use policy::{Mode, Policy};
+use session::Session;
+use store::Store;
+
+#[derive(Parser)]
+#[command(name = "keel", version, about = "A coding agent that can rewind anything. No telemetry, ever.")]
+struct Cli {
+    /// Prompt to start with. With --print, read from stdin when omitted.
+    prompt: Option<String>,
+    /// Run one prompt non-interactively and exit.
+    #[arg(short, long)]
+    print: bool,
+    /// With --print, emit NDJSON events instead of text.
+    #[arg(long, requires = "print")]
+    json: bool,
+    /// Continue the most recent session in this workspace.
+    #[arg(short = 'c', long = "continue")]
+    resume_last: bool,
+    /// Resume a session by id.
+    #[arg(short, long, value_name = "ID")]
+    resume: Option<String>,
+    /// Permission mode.
+    #[arg(long, value_enum)]
+    mode: Option<Mode>,
+    #[arg(short, long)]
+    model: Option<String>,
+    /// Workspace directory (default: current directory).
+    #[arg(short = 'C', long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+    /// Replay a scripted model from a JSON file instead of calling an API (offline demos, tests).
+    #[arg(long, value_name = "FILE", hide = true)]
+    script: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List sessions for this workspace.
+    Sessions,
+}
+
+/// Per-workspace data lives outside the workspace, keyed by its canonical path.
+fn project_dir(root: &Path) -> Result<PathBuf> {
+    let key = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+    Ok(config::data_dir()?.join("projects").join(&key[..16]))
+}
+
+fn workspace(dir: Option<&Path>) -> Result<PathBuf> {
+    let dir = match dir {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let root = dir.canonicalize().with_context(|| format!("workspace {}", dir.display()))?;
+    if root.parent().is_none() || dirs::home_dir().is_some_and(|h| h == root) {
+        bail!("refusing to use {} as a workspace; run keel inside a project directory", root.display());
+    }
+    Ok(root)
+}
+
+#[tokio::main]
+async fn main() {
+    ui::init_color();
+    if let Err(e) = run(Cli::parse()).await {
+        eprintln!("{} {e:#}", ui::paint("1;31", "error:"));
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let root = workspace(cli.dir.as_deref())?;
+    let data = project_dir(&root)?;
+    let sessions = data.join("sessions");
+    if let Some(Command::Sessions) = cli.command {
+        for path in session::list(&sessions) {
+            let s = Session::open(&path)?;
+            println!("{}  {}  {}", s.id, ui::dim(&session::timestamp(s.created)), s.title().lines().next().unwrap_or(""));
+        }
+        return Ok(());
+    }
+
+    let cfg = Config::load()?;
+    let mut provider = cfg.provider(cli.script.as_deref())?;
+    if let Some(m) = &cli.model {
+        provider.set_model(m);
+    }
+    let session = if let Some(id) = &cli.resume {
+        Session::open(&sessions.join(format!("{id}.jsonl")))?
+    } else if cli.resume_last {
+        let last = session::list(&sessions).into_iter().next().context("no previous session in this workspace")?;
+        Session::open(&last)?
+    } else {
+        Session::create(&sessions, &root)?
+    };
+    let store = Store::open(&root, &data)?;
+    let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
+    let settings = Settings {
+        system: prompt::system(&root, config::config_dir().as_deref()),
+        max_tokens: cfg.max_tokens.unwrap_or(32_000),
+        thinking: cfg.thinking.filter(|&t| t > 0),
+        context: cfg.context.unwrap_or(120_000),
+        max_steps: cfg.max_steps.unwrap_or(200),
+    };
+    let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+
+    if cli.print {
+        let prompt = match cli.prompt {
+            Some(p) => p,
+            None => {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            }
+        };
+        if prompt.trim().is_empty() {
+            bail!("empty prompt");
+        }
+        let mut host = ui::Headless { json: cli.json, auto: mode == Mode::Auto, usage: Default::default(), open: false };
+        let cancel = agent.arm();
+        let watch = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.fire();
+            }
+        });
+        let result = agent.prompt(&prompt, &mut host).await;
+        watch.abort();
+        if host.open {
+            println!();
+        }
+        return result;
+    }
+    repl::run(agent, cli.prompt).await
+}

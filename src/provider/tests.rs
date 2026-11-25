@@ -1,0 +1,132 @@
+//! Wire-level tests against a local mock HTTP server speaking SSE.
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use super::*;
+use crate::model::{Block, Message, Role, Stop};
+
+/// Serves one canned response per connection, in order; returns the base URL and the request bodies.
+async fn serve(responses: Vec<(u16, String)>) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let body_start = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+            while buf.len() < body_start + len {
+                let n = sock.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            bodies.push(serde_json::from_slice(&buf[body_start..body_start + len]).unwrap());
+            let kind = if status == 200 { "text/event-stream" } else { "application/json" };
+            let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            // Dribble the body to exercise chunk boundaries.
+            for piece in resp.as_bytes().chunks(7) {
+                sock.write_all(piece).await.unwrap();
+            }
+        }
+        bodies
+    });
+    (base, task)
+}
+
+fn sse(events: &[Value]) -> String {
+    events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or("message"))).collect()
+}
+
+fn request() -> Request {
+    Request {
+        system: "sys".into(),
+        messages: vec![Message::user_text("hi")],
+        tools: vec![crate::tools::spec("read", "Read a file.", json!({"type": "object"}))],
+        max_tokens: 100,
+        thinking_budget: None,
+        live: Some("<keel-live>focus</keel-live>".into()),
+    }
+}
+
+async fn run(p: Provider) -> (Completion, String) {
+    let mut text = String::new();
+    let done = p.complete(&request(), &mut |d| if let Delta::Text(t) = d { text.push_str(&t) }, &Cancel::default()).await.unwrap();
+    (done, text)
+}
+
+#[tokio::test]
+async fn anthropic_stream_with_tool_call_and_retry() {
+    let stream = sse(&[
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 0}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Héllo "}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "world"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "tu1", "name": "read", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"sr"}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "c/main.rs\"}"}}),
+        json!({"type": "content_block_stop", "index": 1}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 7}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let overloaded = json!({"error": {"message": "Overloaded"}}).to_string();
+    let (base, server) = serve(vec![(529, overloaded), (200, stream)]).await;
+    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "k".into(), model: "m".into() });
+    let (done, text) = run(p).await;
+    assert_eq!(text, "Héllo world");
+    assert_eq!(done.stop, Stop::ToolUse);
+    assert_eq!(done.usage.cache_read, 90);
+    assert_eq!(done.usage.output, 7);
+    assert_eq!(done.message.role, Role::Assistant);
+    assert_eq!(done.message.blocks[1], Block::ToolUse { id: "tu1".into(), name: "read".into(), input: json!({"path": "src/main.rs"}) });
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 2, "the overloaded response was retried");
+    let body = &bodies[1];
+    assert_eq!(body["stream"], true);
+    let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
+    assert_eq!(last.last().unwrap()["text"], "<keel-live>focus</keel-live>", "live view goes after the cached history");
+    assert!(body.to_string().contains("cache_control"));
+}
+
+#[tokio::test]
+async fn openai_stream_with_fragmented_tool_calls() {
+    let chunks = [
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Let me "}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "check."}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"pa"}}]}}]}),
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "th\": \"a.txt\"}"}}]}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 40}}}),
+    ];
+    let mut stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    stream.push_str("data: [DONE]\n\n");
+    let (base, server) = serve(vec![(200, stream)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), reasoning_effort: None });
+    let (done, text) = run(p).await;
+    assert_eq!(text, "Let me check.");
+    assert_eq!(done.stop, Stop::ToolUse);
+    assert_eq!(done.message.tool_uses().next().unwrap(), ("c1", "read", &json!({"path": "a.txt"})));
+    assert_eq!(done.usage.cache_read, 40);
+    let body = &server.await.unwrap()[0];
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["tools"][0]["function"]["name"], "read");
+}
+
+#[tokio::test]
+async fn client_errors_are_not_retried() {
+    let (base, server) = serve(vec![(401, json!({"error": {"message": "invalid x-api-key"}}).to_string())]).await;
+    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "bad".into(), model: "m".into() });
+    let err = p.complete(&request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
+    assert_eq!(err.to_string(), "HTTP 401: invalid x-api-key");
+    assert_eq!(server.await.unwrap().len(), 1);
+}

@@ -1,0 +1,276 @@
+//! Interactive loop and slash commands.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Result, anyhow, bail};
+use rustyline::DefaultEditor;
+use rustyline::error::ReadlineError;
+
+use crate::agent::{Agent, list_changes};
+use crate::policy::Mode;
+use crate::session::timestamp;
+use crate::store::{self, ChangeKind};
+use crate::tools::render_plan;
+use crate::ui::{Term, dim, paint, usage_line};
+
+const HELP: &str = "\
+/undo                 revert the last prompt: files and conversation
+/rewind [N] [code|chat]  list checkpoints, or restore checkpoint N (both by default)
+/diff [N]             changes since checkpoint N (default: start of the last prompt)
+/mode [guarded|ask|auto]  show or set the permission mode
+/model NAME           switch model
+/plan                 show the current plan
+/focus [+path] [-path]  show or edit the focus set
+/context              show context usage and fold state
+/usage                token usage for this session
+/new                  start a fresh conversation (the time machine keeps history)
+/exit                 quit
+End a line with \\ to continue on the next line. Ctrl-C interrupts the agent.";
+
+pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
+    let mut term = Term::new();
+    let mut rl = DefaultEditor::new()?;
+    let history = crate::config::data_dir()?.join("history.txt");
+    let _ = rl.load_history(&history);
+    println!(
+        "{} {} · {} · {}\n{}",
+        paint("1;35", "keel"),
+        dim(env!("CARGO_PKG_VERSION")),
+        agent.provider.label(),
+        mode_name(agent.policy.mode),
+        dim(&format!("{} · /help for commands · nothing leaves this machine except your model requests", agent.root().display()))
+    );
+    if !agent.session.messages.is_empty() {
+        println!("{}", dim(&format!("resumed session {} ({} messages)", agent.session.id, agent.session.messages.len())));
+    }
+    let mut pending = first;
+    let mut prefill = String::new();
+    loop {
+        let line = match pending.take() {
+            Some(p) => p,
+            None => match read(&mut rl, &std::mem::take(&mut prefill)) {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            },
+        };
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        let _ = rl.add_history_entry(&line);
+        if let Some(cmd) = line.strip_prefix('/') {
+            match command(&mut agent, cmd) {
+                Ok(Flow::Continue) => {}
+                Ok(Flow::Prefill(p)) => prefill = p,
+                Ok(Flow::Exit) => break,
+                Err(e) => println!("{}", paint("31", &format!("{e:#}"))),
+            }
+            continue;
+        }
+        let cancel = agent.arm();
+        term.cancel = Some(cancel.clone());
+        term.turn_usage = Default::default();
+        let watch = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.fire();
+            }
+        });
+        println!();
+        let result = agent.prompt(&line, &mut term).await;
+        watch.abort();
+        term.settle();
+        match result {
+            Ok(()) => println!("{}", dim(&format!("  {}", usage_line(&term.turn_usage)))),
+            Err(e) => println!("{}", paint("33", &format!("  {e:#}"))),
+        }
+        println!();
+    }
+    let _ = std::fs::create_dir_all(history.parent().unwrap());
+    let _ = rl.save_history(&history);
+    Ok(())
+}
+
+fn read(rl: &mut DefaultEditor, prefill: &str) -> Result<Option<String>> {
+    let mut text = String::new();
+    let mut prompt = paint("1;35", "› ");
+    let mut initial = prefill.to_string();
+    loop {
+        match rl.readline_with_initial(&prompt, (&initial, "")) {
+            Ok(line) => {
+                initial.clear();
+                if let Some(head) = line.strip_suffix('\\') {
+                    text.push_str(head);
+                    text.push('\n');
+                    prompt = dim("… ");
+                    continue;
+                }
+                text.push_str(&line);
+                return Ok(Some(text));
+            }
+            Err(ReadlineError::Interrupted) => {
+                text.clear();
+                prompt = paint("1;35", "› ");
+            }
+            Err(ReadlineError::Eof) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+enum Flow {
+    Continue,
+    Prefill(String),
+    Exit,
+}
+
+fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Guarded => "guarded",
+        Mode::Ask => "ask",
+        Mode::Auto => "auto",
+    }
+}
+
+fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
+    let mut words = cmd.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let args: Vec<&str> = words.collect();
+    match name {
+        "help" | "?" => println!("{HELP}"),
+        "exit" | "quit" | "q" => return Ok(Flow::Exit),
+        "undo" => {
+            let prompt = agent.undo()?;
+            println!("{}", paint("32", "Reverted files and conversation to before the last prompt."));
+            return Ok(prompt.map_or(Flow::Continue, Flow::Prefill));
+        }
+        "rewind" => {
+            let Some(n) = args.first() else {
+                list_checkpoints(agent);
+                return Ok(Flow::Continue);
+            };
+            let n: usize = n.trim_start_matches('#').parse().map_err(|_| anyhow!("usage: /rewind N [code|chat]"))?;
+            let (code, chat) = match args.get(1).copied() {
+                None | Some("both") => (true, true),
+                Some("code") => (true, false),
+                Some("chat") => (false, true),
+                Some(other) => bail!("unknown rewind target `{other}`; use code, chat or both"),
+            };
+            let prompt = agent.rewind(n, code, chat)?;
+            let what = match (code, chat) {
+                (true, true) => "files and conversation",
+                (true, false) => "files",
+                _ => "conversation",
+            };
+            println!("{}", paint("32", &format!("Restored {what} to checkpoint #{n}.")));
+            return Ok(prompt.map_or(Flow::Continue, Flow::Prefill));
+        }
+        "checkpoints" => list_checkpoints(agent),
+        "diff" => print_diff(agent, args.first().copied())?,
+        "mode" => {
+            if let Some(m) = args.first() {
+                agent.policy.mode = match *m {
+                    "guarded" => Mode::Guarded,
+                    "ask" => Mode::Ask,
+                    "auto" => Mode::Auto,
+                    other => bail!("unknown mode `{other}`"),
+                };
+            }
+            println!("mode: {}", mode_name(agent.policy.mode));
+        }
+        "model" => {
+            let m = args.first().ok_or_else(|| anyhow!("usage: /model NAME"))?;
+            std::sync::Arc::get_mut(&mut agent.provider).ok_or_else(|| anyhow!("provider is busy"))?.set_model(m);
+            println!("model: {}", agent.provider.label());
+        }
+        "plan" => {
+            let plan = render_plan(&agent.session.plan);
+            println!("{}", if plan.is_empty() { "No plan yet.".into() } else { plan });
+        }
+        "focus" => {
+            let mut focus: BTreeSet<String> = agent.session.focus.clone();
+            for a in &args {
+                match (a.strip_prefix('+'), a.strip_prefix('-')) {
+                    (Some(p), _) => {
+                        if !agent.root().join(p).is_file() {
+                            bail!("{p} is not a file");
+                        }
+                        focus.insert(p.to_string());
+                    }
+                    (_, Some(p)) => {
+                        focus.remove(p);
+                    }
+                    _ => bail!("usage: /focus +path -path"),
+                }
+            }
+            if !args.is_empty() {
+                agent.reset_focus(focus)?;
+            }
+            let list: Vec<&str> = agent.session.focus.iter().map(String::as_str).collect();
+            println!("focus: {}", if list.is_empty() { "(empty)".into() } else { list.join(", ") });
+        }
+        "context" => {
+            let s = &agent.session;
+            let tokens = crate::context::size(&crate::context::project(s));
+            println!(
+                "history ≈ {tokens} tokens of {} budget · {} messages · folded below #{} · condensed below #{}",
+                agent.settings.context,
+                s.messages.len(),
+                s.fold,
+                s.drop
+            );
+        }
+        "usage" => println!("{}", usage_line(&agent.session.usage)),
+        "new" | "clear" => {
+            let dir = agent.session.dir.clone().ok_or_else(|| anyhow!("this session is not persisted"))?;
+            agent.session = crate::session::Session::create(&dir, agent.root())?;
+            agent.reset_focus(BTreeSet::new())?;
+            println!("Started session {}.", agent.session.id);
+        }
+        other => bail!("unknown command /{other}; try /help"),
+    }
+    Ok(Flow::Continue)
+}
+
+fn list_checkpoints(agent: &Agent) {
+    let cps = &agent.session.checkpoints;
+    if cps.is_empty() {
+        println!("No checkpoints yet.");
+        return;
+    }
+    for c in cps.iter().rev().take(30).rev() {
+        let kind = if c.prompt { paint("1", "prompt") } else { dim("step  ") };
+        println!("  #{:<4} {}  {kind}  {}", c.n, dim(&timestamp(c.time)[11..]), c.label);
+    }
+    println!("{}", dim("  /rewind N restores files and conversation; add `code` or `chat` for one side."));
+}
+
+fn print_diff(agent: &Agent, n: Option<&str>) -> Result<()> {
+    let store = agent.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
+    let cp = match n {
+        Some(n) => {
+            let n: usize = n.trim_start_matches('#').parse()?;
+            agent.session.checkpoints.iter().find(|c| c.n == n)
+        }
+        None => agent.session.checkpoints.iter().rev().find(|c| c.prompt),
+    }
+    .ok_or_else(|| anyhow!("no such checkpoint"))?;
+    let old = store.manifest(cp.snap)?;
+    let (_, now) = store.snapshot()?;
+    let changes = store::changes(&old, &now);
+    if changes.is_empty() {
+        println!("No changes since checkpoint #{}.", cp.n);
+        return Ok(());
+    }
+    print!("{}", list_changes(&changes, 100));
+    let text = |m: &store::Manifest, p: &str| -> String {
+        m.get(p).and_then(|e| store.get(e.hash).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    };
+    for c in &changes {
+        println!("\n{}", paint("1", &c.path));
+        let before = if c.kind == ChangeKind::Added { String::new() } else { text(&old, &c.path) };
+        let after = if c.kind == ChangeKind::Deleted { String::new() } else { text(&now, &c.path) };
+        print!("{}", crate::ui::diff(&c.path, &before, &after, 200));
+    }
+    Ok(())
+}

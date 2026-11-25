@@ -146,3 +146,6 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
     }
     serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({ "_invalid_json": raw }))
 }
+
+#[cfg(test)]
+mod tests;

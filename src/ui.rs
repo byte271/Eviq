@@ -1,0 +1,427 @@
+//! Terminal rendering: streaming Markdown, tool activity, diffs and approval prompts.
+
+use std::io::{IsTerminal, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
+use serde_json::Value;
+use similar::{ChangeTag, TextDiff};
+
+use crate::agent::{Approval, Event, Host, list_changes};
+use crate::cancel::Cancel;
+use crate::model::Usage;
+
+static COLOR: AtomicBool = AtomicBool::new(false);
+
+pub fn init_color() {
+    let on = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").map_or(true, |t| t != "dumb");
+    COLOR.store(on, Ordering::Relaxed);
+}
+
+/// Wraps `s` in an SGR sequence when color is enabled.
+pub fn paint(code: &str, s: &str) -> String {
+    if COLOR.load(Ordering::Relaxed) { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+}
+
+pub fn dim(s: &str) -> String {
+    paint("2", s)
+}
+
+fn set(code: &str) -> &str {
+    if COLOR.load(Ordering::Relaxed) { code } else { "" }
+}
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const CODE: &str = "\x1b[36m";
+const HEAD: &str = "\x1b[1;35m";
+const QUOTE: &str = "\x1b[2;3m";
+
+/// Streaming Markdown renderer: decides each line's style from its first characters, then styles
+/// inline code and bold as text arrives, so output never waits for a full paragraph.
+#[derive(Default)]
+struct Markdown {
+    head: String,
+    line_start: bool,
+    /// Inside a ``` block.
+    fenced: bool,
+    /// The whole line has one style (fence, code, heading); no inline parsing.
+    verbatim: bool,
+    code: bool,
+    bold: bool,
+    star: bool,
+}
+
+impl Markdown {
+    fn new() -> Self {
+        Self { line_start: true, ..Self::default() }
+    }
+
+    fn push(&mut self, text: &str, out: &mut String) {
+        for c in text.chars() {
+            if self.line_start {
+                if c == '\n' {
+                    let head = std::mem::take(&mut self.head);
+                    self.begin(&head, out);
+                    self.newline(out);
+                    continue;
+                }
+                self.head.push(c);
+                let t = self.head.trim_start();
+                let undecided = t.is_empty() || (t.len() < 3 && t.chars().all(|c| matches!(c, '#' | '`' | '>')));
+                if !undecided {
+                    let head = std::mem::take(&mut self.head);
+                    self.begin(&head, out);
+                }
+            } else if c == '\n' {
+                self.newline(out);
+            } else {
+                self.inline(c, out);
+            }
+        }
+    }
+
+    fn begin(&mut self, head: &str, out: &mut String) {
+        self.line_start = false;
+        let t = head.trim_start();
+        let style = if t.starts_with("```") {
+            self.fenced = !self.fenced;
+            Some("\x1b[2m")
+        } else if self.fenced {
+            Some(CODE)
+        } else if t.starts_with('#') {
+            Some(HEAD)
+        } else {
+            None
+        };
+        if let Some(style) = style {
+            self.verbatim = true;
+            out.push_str(set(style));
+            out.push_str(head);
+            return;
+        }
+        if t.starts_with('>') {
+            out.push_str(set(QUOTE));
+        }
+        for c in head.chars() {
+            self.inline(c, out);
+        }
+    }
+
+    fn inline(&mut self, c: char, out: &mut String) {
+        if self.verbatim {
+            out.push(c);
+            return;
+        }
+        if self.star && c != '*' {
+            out.push('*');
+        }
+        let star = std::mem::take(&mut self.star);
+        match c {
+            '`' => {
+                self.code = !self.code;
+                out.push_str(set(if self.code { CODE } else { RESET }));
+                if !self.code && self.bold {
+                    out.push_str(set(BOLD));
+                }
+            }
+            '*' if self.code => out.push('*'),
+            '*' if star => {
+                self.bold = !self.bold;
+                out.push_str(set(if self.bold { BOLD } else { RESET }));
+            }
+            '*' => self.star = true,
+            c => out.push(c),
+        }
+    }
+
+    fn newline(&mut self, out: &mut String) {
+        if self.star {
+            out.push('*');
+        }
+        out.push_str(set(RESET));
+        out.push('\n');
+        *self = Self { fenced: self.fenced, ..Self::new() };
+    }
+
+    /// Ends any partial line.
+    fn finish(&mut self, out: &mut String) {
+        if !self.head.is_empty() {
+            let head = std::mem::take(&mut self.head);
+            self.begin(&head, out);
+        }
+        if !self.line_start {
+            self.newline(out);
+        }
+        *self = Self::new();
+    }
+}
+
+/// Colored unified diff, capped at `max` lines.
+pub fn diff(path: &str, before: &str, after: &str, max: usize) -> String {
+    let d = TextDiff::from_lines(before, after);
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut hidden = 0;
+    for group in d.grouped_ops(2) {
+        for op in group {
+            for ch in d.iter_changes(&op) {
+                if shown >= max {
+                    hidden += 1;
+                    continue;
+                }
+                let line = ch.value().trim_end_matches(['\n', '\r']);
+                let (n, mark, code) = match ch.tag() {
+                    ChangeTag::Delete => (ch.old_index(), '-', "31"),
+                    ChangeTag::Insert => (ch.new_index(), '+', "32"),
+                    ChangeTag::Equal => (ch.new_index(), ' ', "2"),
+                };
+                let num = n.map_or(String::new(), |n| (n + 1).to_string());
+                out.push_str(&format!("    {} {}\n", dim(&format!("{num:>4}")), paint(code, &format!("{mark} {line}"))));
+                shown += 1;
+            }
+        }
+    }
+    if hidden > 0 {
+        out.push_str(&dim(&format!("    … {hidden} more diff lines in {path}\n")));
+    }
+    out
+}
+
+fn tokens(n: u64) -> String {
+    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{:.1}k", n as f64 / 1e3) } else { n.to_string() }
+}
+
+pub fn usage_line(u: &Usage) -> String {
+    let input = u.input + u.cache_read + u.cache_write;
+    let mut s = format!("{} in · {} out", tokens(input), tokens(u.output));
+    if input > 0 && u.cache_read > 0 {
+        s.push_str(&format!(" · {}% cached", u.cache_read * 100 / input));
+    }
+    s
+}
+
+/// The interactive terminal host.
+pub struct Term {
+    md: Markdown,
+    thinking: bool,
+    last_call: Option<String>,
+    pub cancel: Option<Cancel>,
+    pub turn_usage: Usage,
+    pub show_thinking: bool,
+}
+
+impl Term {
+    pub fn new() -> Self {
+        Self { md: Markdown::new(), thinking: false, last_call: None, cancel: None, turn_usage: Usage::default(), show_thinking: true }
+    }
+
+    fn print(&self, s: &str) {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(s.as_bytes());
+        let _ = out.flush();
+    }
+
+    /// Closes any open text or thinking stream so the next item starts on a fresh line.
+    pub fn settle(&mut self) {
+        let mut out = String::new();
+        self.md.finish(&mut out);
+        if self.thinking {
+            out.push_str(set(RESET));
+            out.push('\n');
+            self.thinking = false;
+        }
+        self.print(&out);
+    }
+
+    fn key(&self) -> Approval {
+        if !std::io::stdin().is_terminal() || terminal::enable_raw_mode().is_err() {
+            return Approval::Deny("no terminal available to approve this".into());
+        }
+        let answer = loop {
+            let Ok(Key::Key(k)) = event::read() else { continue };
+            if k.kind != KeyEventKind::Press {
+                continue;
+            }
+            match k.code {
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(c) = &self.cancel {
+                        c.fire();
+                    }
+                    break Approval::Deny("the user interrupted".into());
+                }
+                KeyCode::Char('y') | KeyCode::Enter => break Approval::Once,
+                KeyCode::Char('a') => break Approval::Always,
+                KeyCode::Char('n') | KeyCode::Esc => break Approval::Deny(String::new()),
+                _ => {}
+            }
+        };
+        let _ = terminal::disable_raw_mode();
+        answer
+    }
+}
+
+impl Host for Term {
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Text { text } => {
+                if self.thinking {
+                    self.settle();
+                }
+                let mut out = String::new();
+                self.md.push(&text, &mut out);
+                self.print(&out);
+            }
+            Event::Thinking { text } => {
+                if !self.show_thinking {
+                    return;
+                }
+                if !self.thinking {
+                    self.settle();
+                    self.thinking = true;
+                    self.print(&format!("{}✻ ", set("\x1b[2;3m")));
+                }
+                self.print(&text);
+            }
+            Event::Call { id, title, .. } => {
+                self.settle();
+                self.print(&format!("{} {}\n", paint("35", "●"), paint("1", &title)));
+                self.last_call = Some(id);
+            }
+            Event::Result { id, title, outcome } => {
+                let label = if self.last_call.as_deref() == Some(&id) { String::new() } else { format!("{title} → ") };
+                let summary = format!("{label}{}", outcome.summary);
+                let line = if outcome.error { paint("31", &summary) } else { dim(&summary) };
+                let mut out = format!("  {} {line}\n", dim("⎿"));
+                if let Some(d) = &outcome.diff {
+                    out.push_str(&diff(&d.path, &d.before, &d.after, 40));
+                }
+                self.print(&out);
+            }
+            Event::External { changes } => {
+                self.settle();
+                self.print(&paint("33", &format!("  Files changed outside Keel since the last step:\n{}", list_changes(&changes, 12))));
+            }
+            Event::Checkpoint { n, changes } => {
+                let s = if changes.len() == 1 { "" } else { "s" };
+                self.print(&dim(&format!("  ◆ checkpoint #{n} · {} file{s} changed · /undo reverts the whole prompt\n", changes.len())));
+            }
+            Event::Context { tokens: t, .. } => {
+                self.settle();
+                self.print(&dim(&format!("  ◇ older history folded deterministically · ~{} tokens\n", tokens(t as u64))));
+            }
+            Event::Usage { usage } => self.turn_usage.add(usage),
+            Event::Notice { text } => {
+                self.settle();
+                self.print(&paint("33", &format!("  {text}\n")));
+            }
+        }
+    }
+
+    fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
+        self.settle();
+        let what = match input.get("command").and_then(Value::as_str) {
+            Some(cmd) => cmd.lines().map(|l| format!("    {}", paint("1", l))).collect::<Vec<_>>().join("\n"),
+            None => format!("    {}", paint("1", title)),
+        };
+        let hint = match crate::policy::prefix(input.get("command").and_then(Value::as_str).unwrap_or("")) {
+            Some(p) if tool == "shell" => format!("always `{p}`"),
+            _ if tool == "shell" => "always (this exact command)".into(),
+            _ => format!("always {tool}"),
+        };
+        self.print(&format!(
+            "{} Keel wants to run {tool}:\n{what}\n  {} yes  {} {hint}  {} no ",
+            paint("33", "?"),
+            paint("1;32", "[y]"),
+            paint("1;36", "[a]"),
+            paint("1;31", "[n]"),
+        ));
+        let answer = self.key();
+        self.print(&format!("{}\n", match &answer {
+            Approval::Once => "yes",
+            Approval::Always => "always",
+            Approval::Deny(_) => "no",
+        }));
+        answer
+    }
+}
+
+/// Non-interactive host: streams the answer to stdout and activity to stderr, or NDJSON events.
+pub struct Headless {
+    pub json: bool,
+    pub auto: bool,
+    pub usage: Usage,
+    /// Text was printed without a trailing newline.
+    pub open: bool,
+}
+
+impl Host for Headless {
+    fn event(&mut self, e: Event) {
+        if let Event::Usage { usage } = &e {
+            self.usage.add(*usage);
+        }
+        if self.json {
+            let mut out = std::io::stdout().lock();
+            let _ = serde_json::to_writer(&mut out, &e);
+            let _ = out.write_all(b"\n");
+            let _ = out.flush();
+            return;
+        }
+        match e {
+            Event::Text { text } => {
+                print!("{text}");
+                let _ = std::io::stdout().flush();
+                self.open = !text.ends_with('\n');
+            }
+            Event::Call { title, .. } => {
+                if std::mem::take(&mut self.open) {
+                    println!();
+                }
+                eprintln!("● {title}");
+            }
+            Event::Result { outcome, .. } => eprintln!("  ⎿ {}", outcome.summary),
+            Event::Checkpoint { n, changes } => eprintln!("  ◆ checkpoint #{n} · {} changed", changes.len()),
+            Event::Notice { text } => eprintln!("  {text}"),
+            Event::External { changes } => eprint!("  changed outside Keel:\n{}", list_changes(&changes, 12)),
+            _ => {}
+        }
+    }
+
+    fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
+        if self.auto {
+            Approval::Once
+        } else {
+            Approval::Deny("Keel is running non-interactively and this needs approval; the user can rerun with --mode auto".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(chunks: &[&str]) -> String {
+        COLOR.store(true, Ordering::Relaxed);
+        let mut md = Markdown::new();
+        let mut out = String::new();
+        for c in chunks {
+            md.push(c, &mut out);
+        }
+        md.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn markdown_is_independent_of_chunking() {
+        let text = "# Title\nSome `code` and **bold** text, 2*3.\n```rust\nlet a = `x`;\n```\n> quote";
+        let whole = render(&[text]);
+        let chars: Vec<String> = text.chars().map(String::from).collect();
+        let split = render(&chars.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(whole, split);
+        assert!(whole.contains("\x1b[1mbold\x1b[0m"));
+        assert!(whole.contains("2*3."));
+        assert!(whole.contains("let a = `x`;"), "code blocks are verbatim");
+        assert!(!whole.contains("**"));
+    }
+}

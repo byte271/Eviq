@@ -57,6 +57,8 @@ pub struct Session {
     pub fold: usize,
     pub drop: usize,
     pub usage: Usage,
+    /// Directory of the log, for starting sibling sessions.
+    pub dir: Option<PathBuf>,
     file: Option<File>,
 }
 
@@ -92,7 +94,7 @@ impl Session {
         let created = now();
         let id = format!("{}-{:04x}", timestamp(created).replace(['-', ':'], "").replace(' ', "-"), std::process::id() & 0xffff);
         let file = OpenOptions::new().create_new(true).append(true).open(dir.join(format!("{id}.jsonl")))?;
-        let mut s = Self { id, created, file: Some(file), ..Self::default() };
+        let mut s = Self { id, created, dir: Some(dir.to_path_buf()), file: Some(file), ..Self::default() };
         s.record(Record::Meta { root: root.to_path_buf(), created })?;
         Ok(s)
     }
@@ -112,6 +114,7 @@ impl Session {
             }
         }
         s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        s.dir = path.parent().map(Path::to_path_buf);
         s.file = Some(OpenOptions::new().append(true).open(path)?);
         Ok(s)
     }

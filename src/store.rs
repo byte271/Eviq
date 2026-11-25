@@ -159,10 +159,13 @@ impl Store {
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_nanos() as u64);
-                if let Some(s) = index.get(rel) {
-                    if s.mtime_ns == mtime_ns && s.size == meta.len() && s.kind == kind && mtime_ns < racy_after {
-                        return Some((rel.clone(), *s));
-                    }
+                if let Some(s) = index.get(rel)
+                    && s.mtime_ns == mtime_ns
+                    && s.size == meta.len()
+                    && s.kind == kind
+                    && mtime_ns < racy_after
+                {
+                    return Some((rel.clone(), *s));
                 }
                 let bytes = if kind == Kind::Link {
                     fs::read_link(&path).ok()?.into_os_string().into_encoded_bytes()

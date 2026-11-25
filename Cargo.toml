@@ -22,7 +22,11 @@ serde_json = "1.0.154"
 similar = "3.2.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "signal", "time", "sync", "io-util", "net", "fs"] }
 toml = "1.2.3"
-unicode-width = "0.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
