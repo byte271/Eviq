@@ -152,8 +152,9 @@ impl Host for Remote {
                     let preview = if d.before.len() + d.after.len() > 256 * 1024 {
                         "Open the file locally to review this large change.".into()
                     } else {
-                        let diff = similar::TextDiff::configure().timeout(Duration::from_millis(80)).diff_lines(&d.before, &d.after);
-                        crate::tools::clip(&crate::redact::redact(&diff.unified_diff().context_radius(2).to_string()), 8_000)
+                        let (before, after) = (crate::redact::redact(&d.before), crate::redact::redact(&d.after));
+                        let diff = similar::TextDiff::configure().timeout(Duration::from_millis(80)).diff_lines(&before, &after);
+                        crate::tools::clip(&diff.unified_diff().context_radius(2).to_string(), 8_000)
                     };
                     json!({"path":d.path,"preview":preview})
                 });

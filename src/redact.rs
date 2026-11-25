@@ -1,6 +1,4 @@
-//! Secrets never reach the model. Tool output is scrubbed of credentials before it is recorded
-//! or sent, using high-precision token shapes plus the literal values of secret-looking
-//! environment variables in this process.
+//! Best-effort credential redaction for text using known formats and environment values.
 
 use regex::{Captures, Regex};
 use std::sync::LazyLock;

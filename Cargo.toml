@@ -3,7 +3,7 @@ name = "eviq"
 version = "0.1.0"
 edition = "2024"
 authors = ["Eusophic"]
-description = "Eviq by Eusophic: a coding agent that can rewind anything. No telemetry, ever."
+description = "A coding agent with workspace checkpoints, local session history and remote review."
 license = "Apache-2.0"
 
 [dependencies]

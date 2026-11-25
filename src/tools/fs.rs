@@ -86,7 +86,8 @@ impl Tool for Read {
             if is_binary(&bytes) {
                 return Ok(Outcome::ok(format!("{rel} is a binary file ({} bytes)", bytes.len()), format!("read {rel} (binary)")));
             }
-            let text = String::from_utf8_lossy(&bytes);
+            let raw = String::from_utf8_lossy(&bytes);
+            let text = crate::redact::redact(&raw);
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
             if total == 0 {
@@ -113,7 +114,7 @@ impl Tool for Read {
                 }
                 out.push_str(")\n");
             }
-            if start == 1 && end == total && lines.iter().all(|line| line.len() <= LINE_CHARS) {
+            if start == 1 && end == total && text == raw && lines.iter().all(|line| line.len() <= LINE_CHARS) {
                 cx.state.lock().unwrap().seen.insert(path, Digest::of(&bytes));
             }
             Ok(Outcome::ok(out, format!("read {rel} ({start}-{end} of {total} lines)")))
@@ -247,11 +248,20 @@ impl Tool for Grep {
                 .par_iter()
                 .filter(|p| glob.as_ref().is_none_or(|g| g.is_match(p.as_str())))
                 .filter_map(|p| {
-                    let bytes = stdfs::read(cx.root.join(p)).ok()?;
+                    let path = cx.root.join(p);
+                    let meta = stdfs::metadata(&path).ok()?;
+                    if !meta.is_file() || meta.len() > MAX_FILE {
+                        return None;
+                    }
+                    let bytes = stdfs::read(path).ok()?;
                     if bytes.len() as u64 > MAX_FILE || is_binary(&bytes) {
                         return None;
                     }
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let raw = String::from_utf8_lossy(&bytes);
+                    if !raw.lines().any(|line| re.is_match(line)) {
+                        return None;
+                    }
+                    let text = crate::redact::redact(&raw);
                     let hits: Vec<usize> = text.lines().enumerate().filter(|(_, l)| re.is_match(l)).map(|(i, _)| i).collect();
                     (!hits.is_empty()).then(|| (p.clone(), text, hits))
                 })
@@ -269,6 +279,7 @@ impl Tool for Grep {
                 let lines: Vec<&str> = text.lines().collect();
                 let mut shown: Vec<usize> =
                     hits.iter().flat_map(|&h| h.saturating_sub(ctx_lines)..=(h + ctx_lines).min(lines.len() - 1)).collect();
+                shown.sort_unstable();
                 shown.dedup();
                 let _ = writeln!(out, "{path}");
                 let mut prev: Option<usize> = None;
@@ -357,11 +368,18 @@ impl Tool for Edit {
             }
             let before = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
             let applied = anchor::apply(&before, &a.edits)?;
+            if applied.text.len() as u64 > MAX_FILE {
+                bail!("the edited file would exceed the snapshot size limit");
+            }
             if applied.text == before {
                 bail!("the edits leave {rel} unchanged");
             }
             replace_file(&path, applied.text.as_bytes())?;
-            cx.state.lock().unwrap().seen.insert(path, Digest::of(applied.text.as_bytes()));
+            let mut st = cx.state.lock().unwrap();
+            if st.seen.remove(&path) == Some(Digest::of(before.as_bytes())) {
+                st.seen.insert(path, Digest::of(applied.text.as_bytes()));
+            }
+            drop(st);
             let (add, del) = line_delta(&before, &applied.text);
             let echo = anchor::echo(&applied.text, &applied.touched);
             let warn: String = applied.warnings.iter().map(|w| format!("\n{w}")).collect();
@@ -410,6 +428,9 @@ impl Tool for Write {
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let a: WriteArgs = args(input)?;
+            if a.content.len() as u64 > MAX_FILE {
+                bail!("content exceeds the snapshot size limit");
+            }
             let path = cx.writable(&a.path)?;
             let rel = cx.rel(&path);
             let before = match stdfs::read(&path) {
@@ -418,7 +439,11 @@ impl Tool for Write {
                     if seen != Some(Digest::of(&bytes)) {
                         bail!("{rel} exists and has changed since you last read it in full; read it first");
                     }
-                    Some(String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?)
+                    let text = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
+                    if crate::redact::redact(&text) != text {
+                        bail!("cannot replace {rel} in full because it contains redacted text; use a targeted edit");
+                    }
+                    Some(text)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e).with_context(|| format!("cannot read {rel} before writing")),
@@ -518,6 +543,29 @@ mod tests {
         assert!(read.content.contains('…'));
         assert!(run(&Write, &cx, json!({"path":"one.txt","content":"shortened"})).await.error);
         assert_eq!(stdfs::read_to_string(dir.path().join("one.txt")).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn a_targeted_edit_is_not_a_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        stdfs::write(dir.path().join("draft"), "title\nnotes").unwrap();
+        assert!(!run(&Edit, &cx, json!({"path":"draft","edits":[{"old":"title","new":"heading"}]})).await.error);
+        assert!(run(&Write, &cx, json!({"path":"draft","content":"heading"})).await.error);
+        assert_eq!(stdfs::read_to_string(dir.path().join("draft")).unwrap(), "heading\nnotes");
+    }
+
+    #[tokio::test]
+    async fn a_redacted_read_preserves_the_original_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let file = dir.path().join("settings");
+        let original = "BUILD_TOKEN=TestValue12345\nprofile=local";
+        stdfs::write(&file, original).unwrap();
+        let read = run(&Read, &cx, json!({"path":"settings"})).await;
+        assert!(read.content.contains(crate::redact::MARK) && !read.content.contains("TestValue12345"));
+        assert!(run(&Write, &cx, json!({"path":"settings","content":"profile=local"})).await.error);
+        assert_eq!(stdfs::read_to_string(file).unwrap(), original);
     }
 
     #[tokio::test]

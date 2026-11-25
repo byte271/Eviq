@@ -269,11 +269,13 @@ impl Agent {
         let (images, mentioned): (Vec<String>, Vec<String>) = self.mentions(&text).into_iter().partition(|p| image_type(p).is_some());
         let mut message = Message::user_text(text);
         for rel in &images {
-            let bytes = std::fs::read(self.ctx.path(rel))?;
-            if bytes.len() > MAX_IMAGE {
-                host.event(Event::Notice { text: format!("Skipped {rel}: images are limited to {} MB", MAX_IMAGE >> 20) });
-                continue;
-            }
+            let bytes = match self.ctx.attachment(rel, MAX_IMAGE as u64) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    host.event(Event::Notice { text: format!("Skipped {rel}: {e}") });
+                    continue;
+                }
+            };
             use base64::Engine;
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             message.blocks.push(Block::Image { media_type: image_type(rel).unwrap().into(), data });
@@ -773,17 +775,30 @@ impl Agent {
             let _ = write!(out, "\n## Plan\n{}", render_plan(&st.plan));
         }
         let focus: Vec<String> = st.focus.iter().cloned().collect();
+        let mut remaining = crate::tools::FOCUS_BUDGET;
         for rel in focus {
-            let path = self.ctx.root.join(&rel);
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), crate::anchor::render(1, text.lines()));
-                    st.seen.insert(path, Digest::of(&bytes));
+            let path = self.ctx.path(&rel);
+            match self.ctx.attachment(&rel, remaining).and_then(|bytes| {
+                if crate::tools::is_binary(&bytes) {
+                    bail!("binary file");
+                }
+                Ok(String::from_utf8(bytes)?)
+            }) {
+                Ok(raw) => {
+                    remaining -= raw.len() as u64;
+                    let text = redact::redact(&raw);
+                    if text == raw {
+                        st.seen.insert(path, Digest::of(raw.as_bytes()));
+                        let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), crate::anchor::render(1, text.lines()));
+                    } else {
+                        st.seen.remove(&path);
+                        let _ = writeln!(out, "\n## {rel} (redacted; use targeted edits)\n{text}");
+                    }
                 }
                 Err(e) => {
                     let _ = write!(out, "\n## {rel}\n(unreadable: {e}; dropped from focus)\n");
                     st.focus.remove(&rel);
+                    st.seen.remove(&path);
                 }
             }
         }
@@ -1307,6 +1322,36 @@ pub(crate) mod tests {
         a.prompt("look at @a.txt, and @missing.rs", &mut Recorder::default()).await.unwrap();
         assert_eq!(a.session.focus.iter().collect::<Vec<_>>(), ["a.txt"]);
         assert!(script(&a).seen.lock().unwrap()[0].live.as_deref().unwrap().contains("|one"));
+    }
+
+    #[tokio::test]
+    async fn focus_checks_raw_text_before_adding_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }]]);
+        let file = a.ctx.root.join("config.txt");
+        std::fs::write(&file, "SERVICE_TOKEN=ExampleValue123456\nmode=local").unwrap();
+        a.prompt("describe @config.txt", &mut Recorder::default()).await.unwrap();
+        let requests = script(&a).seen.lock().unwrap();
+        let live = requests[0].live.as_deref().unwrap();
+        assert!(live.contains(redact::MARK) && live.contains("mode=local"));
+        assert!(!live.contains("ExampleValue123456"));
+        assert!(!a.ctx.state.lock().unwrap().seen.contains_key(&file));
+    }
+
+    #[test]
+    fn focus_rechecks_size_and_type_on_each_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(dir.path(), vec![]);
+        let file = a.ctx.root.join("a.txt");
+        a.ctx.state.lock().unwrap().focus.insert("a.txt".into());
+        assert!(a.live().unwrap().contains("|one"));
+        std::fs::write(&file, vec![b'x'; crate::tools::FOCUS_BUDGET as usize + 1]).unwrap();
+        assert!(a.live().unwrap().contains("dropped from focus"));
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nonexistent"), &file).unwrap();
+        a.ctx.state.lock().unwrap().focus.insert("a.txt".into());
+        assert!(a.live().unwrap().contains("dropped from focus"));
+        assert!(!a.ctx.state.lock().unwrap().seen.contains_key(&file));
     }
 
     #[tokio::test]

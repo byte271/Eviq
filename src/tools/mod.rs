@@ -26,7 +26,7 @@ use crate::store::Digest;
 
 pub use fs::line_delta;
 pub use jobs::Jobs;
-pub use meta::render_plan;
+pub use meta::{FOCUS_BUDGET, render_plan};
 pub use shell::is_read_only;
 pub use web::host;
 
@@ -106,6 +106,24 @@ impl Ctx {
 
     pub fn rel(&self, p: &Path) -> String {
         p.strip_prefix(&self.root).map_or_else(|_| p.display().to_string(), |r| r.display().to_string())
+    }
+
+    /// Files automatically attached to a request must stay inside the workspace.
+    pub fn attachment(&self, rel: &str, limit: u64) -> Result<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.writable(rel)?;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > limit {
+            bail!("not a regular file within the remaining {limit}-byte budget");
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            bail!("file grew beyond the remaining budget");
+        }
+        Ok(bytes)
     }
 }
 

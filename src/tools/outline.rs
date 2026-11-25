@@ -109,15 +109,18 @@ impl Tool for Outline {
         Box::pin(async move {
             let a: OutlineArgs = args(input)?;
             let target = cx.path(a.path.as_deref().unwrap_or("."));
-            if target.is_file()
+            if std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() <= MAX_CHARS as u64)
                 && let Ok(text) = std::fs::read_to_string(&target)
                 && text.lines().count() <= SHORT
             {
                 let rel = cx.rel(&target);
                 let n = text.lines().count();
-                cx.state.lock().unwrap().seen.insert(target.clone(), crate::store::Digest::of(text.as_bytes()));
+                let safe = crate::redact::redact(&text);
+                if safe == text {
+                    cx.state.lock().unwrap().seen.insert(target.clone(), crate::store::Digest::of(text.as_bytes()));
+                }
                 return Ok(Outcome::ok(
-                    format!("{rel} is short ({n} lines), so here is all of it:\n{}", crate::anchor::render(1, text.lines())),
+                    format!("{rel} ({n} lines):\n{}", crate::anchor::render(1, safe.lines())),
                     format!("outline {rel} (whole file, {n} lines)"),
                 ));
             }

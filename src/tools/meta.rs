@@ -134,12 +134,11 @@ impl Tool for Focus {
                 next.remove(&cx.rel(&cx.path(p)));
             }
             for p in &a.add {
-                let path = cx.writable(p)?;
-                let bytes = std::fs::read(&path).map_err(|e| anyhow::anyhow!("{p}: {e}"))?;
+                let bytes = cx.attachment(p, FOCUS_BUDGET)?;
                 if is_binary(&bytes) {
                     bail!("{p} is binary and cannot be focused");
                 }
-                next.insert(cx.rel(&path));
+                next.insert(cx.rel(&cx.path(p)));
             }
             let mut total = 0;
             let mut listing = String::new();
