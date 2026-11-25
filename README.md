@@ -181,7 +181,7 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"text":"run the tests"}' localhost:7
 
 Endpoints: `GET /api/state`, `GET /api/events`, `POST /api/prompt`, `POST /api/reply`
 (`{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`), and
-`POST /api/interrupt`, plus `GET /api/pair` with `--lan` (`{"link": ..., "code": hex}`; `code` is
+`POST /api/interrupt`, `POST /api/model` (`{"model": "..."}`, applied between prompts), plus `GET /api/pair` with `--lan` (`{"link": ..., "code": hex}`; `code` is
 absent when the LAN address is not IPv4).
 
 ## Memory
