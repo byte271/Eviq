@@ -25,6 +25,7 @@ pub const HELP: &str = "\
 /plan                 show the current plan
 /focus [+path] [-path]  show or edit the focus set
 /context              show context usage and fold state
+/memory [rm N]        show what Eviq remembers about you, or forget entry N
 /usage                token usage for this session
 /new                  start a fresh conversation (the time machine keeps history)
 /exit                 quit
@@ -241,6 +242,18 @@ fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
     let args: Vec<&str> = words.collect();
     match name {
         "help" | "?" => println!("{HELP}"),
+        "memory" => {
+            let m = agent.memory.as_ref().ok_or_else(|| anyhow!("memory is unavailable: no config directory"))?;
+            match args.as_slice() {
+                [] if m.entries().is_empty() => println!("Nothing remembered yet."),
+                [] => print!("{}", m.render()),
+                ["rm", n] => {
+                    let (k, note) = m.remove(n.parse().map_err(|_| anyhow!("usage: /memory rm N"))?)?;
+                    println!("Forgot [{k}] {note}");
+                }
+                _ => bail!("usage: /memory [rm N]"),
+            }
+        }
         "exit" | "quit" | "q" => return Ok(Flow::Exit),
         "undo" => {
             let prompt = agent.undo()?;

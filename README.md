@@ -37,7 +37,7 @@ update check, account, or remote logging. Sessions, history and snapshots stay o
 `eviq sessions rm` deletes them for real:
 
 - `~/.local/share/eviq/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
-- `~/.config/eviq/` — your configuration
+- `~/.config/eviq/` — your configuration, and `memory.md` (see [Memory](#memory))
 
 Configuration is read only from your own config directory and environment, never from the
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
@@ -145,6 +145,16 @@ GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
 `Ctrl-C` interrupts the agent mid-stream or mid-command (the whole process group is killed); the
 workspace is checkpointed, so nothing is lost.
 
+## Memory
+
+When you state a lasting preference ("from now on, run the full test suite after each change",
+"no emoji in commit messages"), the model saves it with the `remember` tool as a `habit`, `like`,
+`dislike` or `fact` in `~/.config/eviq/memory.md` (mode 0600, secrets redacted). Every session
+puts that list in the system prompt, so habits apply without repeating them. The file is plain
+Markdown: read it with `eviq memory` or `/memory`, delete an entry with `eviq memory rm N` or
+`/memory rm N`, delete everything with `eviq memory clear`, or edit it by hand. Like the rest of
+the prompt, it is sent only to the model endpoint you configure.
+
 ## Skills
 
 A skill is a directory with a `SKILL.md` (front matter `name` and `description`, then
@@ -173,7 +183,7 @@ matches), `edit` (anchored ranges, inserts, or unique exact replacements; atomic
 ANSI-cleaned and clipped output, `background: true` for long-running processes), `jobs` (poll, wait,
 kill background processes), `outline` (declarations of a file or a whole tree across 20+ languages,
 as anchors usable by `edit`), `fetch` (HTTP GET, HTML to readable text; approval is remembered per
-host), `plan`, `focus`, `ask` (questions with free-text, single-choice or multiple-choice answers; non-interactive runs tell the model to assume and say so), `task` (subagent roles), and any tools from configured MCP servers.
+host), `plan`, `focus`, `remember` (saves a habit, like, dislike or fact to local memory), `ask` (questions with free-text, single-choice or multiple-choice answers; non-interactive runs tell the model to assume and say so), `task` (subagent roles), and any tools from configured MCP servers.
 
 ## Development
 

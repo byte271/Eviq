@@ -7,6 +7,7 @@ mod config;
 mod context;
 mod import;
 mod mcp;
+mod memory;
 mod model;
 mod pip;
 mod policy;
@@ -93,6 +94,11 @@ enum Command {
     Setup,
     /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
     Import { source: Option<String> },
+    /// Show what Eviq remembers about you (~/.config/eviq/memory.md), or remove entries.
+    Memory {
+        #[command(subcommand)]
+        action: Option<MemoryAction>,
+    },
     /// Manage skills installed in ~/.config/eviq/skills.
     Skill {
         #[command(subcommand)]
@@ -109,6 +115,14 @@ enum SessionAction {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// Delete entry N as numbered by `eviq memory`.
+    Rm { n: usize },
+    /// Delete the whole memory file.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -173,6 +187,22 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             SkillAction::Remove { name } => skills::remove(name, &dest)?,
+        }
+        return Ok(());
+    }
+    if let Some(Command::Memory { action }) = &cli.command {
+        let m = memory::Memory::new(&config::config_dir().context("no config directory")?);
+        match action {
+            None if m.entries().is_empty() => println!("nothing remembered yet; {}", ui::dim(&m.path().display().to_string())),
+            None => println!("{}{}", m.render(), ui::dim(&m.path().display().to_string())),
+            Some(MemoryAction::Rm { n }) => {
+                let (k, n) = m.remove(*n)?;
+                println!("forgot [{k}] {n}");
+            }
+            Some(MemoryAction::Clear) => {
+                m.clear()?;
+                println!("memory cleared");
+            }
         }
         return Ok(());
     }
@@ -294,6 +324,7 @@ async fn run(cli: Cli) -> Result<()> {
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+    agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
     agent.roles = roles::discover(&roles::roots(&root, config::config_dir().as_deref()));
     if !found.is_empty() {
         agent.tools.add(skills::SkillTool(found));

@@ -107,7 +107,7 @@ fn save_key(provider: &str, key: &str) -> Result<()> {
     write_private(&path, &toml::to_string(&table)?)
 }
 
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]

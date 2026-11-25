@@ -86,6 +86,8 @@ pub struct Agent {
     pub tools: Toolbox,
     /// Roles the `task` tool can delegate to.
     pub roles: Vec<AgentRole>,
+    /// Where `remember` keeps habits and preferences; `None` disables the tool.
+    pub memory: Option<crate::memory::Memory>,
     ctx: Ctx,
     depth: u8,
 }
@@ -99,7 +101,18 @@ impl Agent {
         let state = State { plan: session.plan.clone(), focus: session.focus.clone(), ..State::default() };
         let ctx =
             Ctx { root: store.root().to_path_buf(), state: Arc::new(Mutex::new(state)), cancel: Cancel::default(), jobs: Arc::default() };
-        Self { provider, session, policy, settings, store: Some(store), tools: Toolbox::standard(), roles: roles::builtin(), ctx, depth: 0 }
+        Self {
+            provider,
+            session,
+            policy,
+            settings,
+            store: Some(store),
+            tools: Toolbox::standard(),
+            roles: roles::builtin(),
+            memory: None,
+            ctx,
+            depth: 0,
+        }
     }
 
     /// A fresh cancellation token for the next prompt; fire it to interrupt.
@@ -137,6 +150,22 @@ impl Agent {
                         }
                     },
                     "required": ["questions"]
+                }),
+            ));
+        }
+        if self.depth == 0 && self.memory.is_some() {
+            specs.push(spec(
+                "remember",
+                "Save a lasting fact about the user to local memory, applied in every future session: a `habit` \
+                 (something to do every time, e.g. \"after each task, run the full test suite\"), a `like`, a `dislike`, \
+                 or a `fact`. Pass `forget` with an entry number to delete one instead.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": crate::memory::KINDS},
+                        "note": {"type": "string", "description": "One short sentence in the user's terms"},
+                        "forget": {"type": "integer", "description": "Entry number to delete"}
+                    }
                 }),
             ));
         }
@@ -416,6 +445,7 @@ impl Agent {
                     refused.push(match name.as_str() {
                         "task" => self.ask_spawn(&title, input, host),
                         "ask" if self.depth == 0 => Some(ask_user(input, host)),
+                        "remember" if self.depth == 0 => self.memory.as_ref().map(|m| remember(m, input)),
                         _ => None,
                     });
                 }
@@ -572,6 +602,7 @@ impl Agent {
             store: data.map(|d| Store::open(root, d)).transpose()?,
             tools,
             roles: Vec::new(),
+            memory: None,
             ctx: Ctx {
                 root: root.to_path_buf(),
                 state: Arc::default(),
@@ -812,6 +843,21 @@ impl Host for Silent {
     fn event(&mut self, _: Event) {}
     fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
         Approval::Deny("subagents are read-only".into())
+    }
+}
+
+fn remember(m: &crate::memory::Memory, input: &Value) -> Outcome {
+    let result = match input.get("forget").and_then(Value::as_u64) {
+        Some(n) => m.remove(n as usize).map(|(k, n)| format!("Forgot [{k}] {n}.")),
+        None => {
+            let kind = input.get("kind").and_then(Value::as_str).unwrap_or("fact");
+            let note = input.get("note").and_then(Value::as_str).unwrap_or("");
+            m.add(kind, note).map(|new| if new { format!("Remembered [{kind}].") } else { "Already remembered.".into() })
+        }
+    };
+    match result {
+        Ok(s) => Outcome::ok(format!("{s}\nMemory now:\n{}", m.render()), s),
+        Err(e) => Outcome::fail(format!("{e:#}")),
     }
 }
 
@@ -1162,6 +1208,23 @@ mod tests {
         let mut b = agent(&dir.path().join("2"), turns());
         b.prompt("set up", &mut Recorder::default()).await.unwrap();
         assert!(result(&b).starts_with("Nobody can answer"));
+    }
+
+    #[tokio::test]
+    async fn remember_saves_and_forgets_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = vec![
+            vec![tool("1", "remember", json!({"kind": "habit", "note": "Run the tests after every change"}))],
+            vec![tool("2", "remember", json!({"kind": "dislike", "note": "emoji"}))],
+            vec![tool("3", "remember", json!({"forget": 1}))],
+            vec![Block::Text { text: "Noted.".into() }],
+        ];
+        let mut a = agent(&dir.path().join("ws"), turns);
+        a.memory = Some(crate::memory::Memory::new(&dir.path().join("cfg")));
+        a.prompt("from now on run tests; and I hate emoji", &mut Recorder::default()).await.unwrap();
+        assert_eq!(a.memory.as_ref().unwrap().render(), "1. [dislike] emoji\n");
+        let prompt = crate::prompt::system(&dir.path().join("ws"), Some(&dir.path().join("cfg")), None, false);
+        assert!(prompt.contains("# What you know about this user") && prompt.contains("[dislike] emoji"));
     }
 
     #[tokio::test]
