@@ -126,6 +126,22 @@ GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
 `Ctrl-C` interrupts the agent mid-stream or mid-command (the whole process group is killed); the
 workspace is checkpointed, so nothing is lost.
 
+## Skills
+
+A skill is a directory with a `SKILL.md` (front matter `name` and `description`, then
+instructions). Eviq lists only names and descriptions in the system prompt and loads a skill's body
+when the model calls `skill`, so hundreds of skills cost almost no context.
+
+```sh
+eviq skill add https://github.com/anthropics/skills   # every SKILL.md in the repo
+eviq skill add ./my-skills/release                    # or a local directory
+eviq skill list
+eviq skill remove release
+```
+
+Installed skills live in `~/.config/eviq/skills`; projects can ship their own in `.eviq/skills`
+(`.agents/skills` and `.claude/skills` are read too).
+
 ## Tools the model gets
 
 `read` (anchored lines, directories), `find` (gitignore-aware globs), `grep` (parallel regex, anchored

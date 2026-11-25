@@ -13,6 +13,7 @@ mod provider;
 mod race;
 mod repl;
 mod session;
+mod skills;
 mod sse;
 mod store;
 mod tools;
@@ -73,6 +74,21 @@ struct Cli {
 enum Command {
     /// List sessions for this workspace.
     Sessions,
+    /// Manage skills installed in ~/.config/eviq/skills.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Install every skill (directory with a SKILL.md) found in a local directory or git URL.
+    Add { source: String },
+    /// List skills available in this workspace.
+    List,
+    /// Remove an installed skill.
+    Remove { name: String },
 }
 
 /// Per-workspace data lives outside the workspace, keyed by its canonical path.
@@ -106,6 +122,23 @@ async fn run(cli: Cli) -> Result<()> {
     let root = workspace(cli.dir.as_deref())?;
     let data = project_dir(&root)?;
     let sessions = data.join("sessions");
+    if let Some(Command::Skill { action }) = &cli.command {
+        let dest = config::config_dir().context("no config directory")?.join("skills");
+        match action {
+            SkillAction::Add { source } => {
+                for name in skills::install(source, &dest)? {
+                    println!("installed {name}");
+                }
+            }
+            SkillAction::List => {
+                for s in skills::discover(&skills::roots(&root, config::config_dir().as_deref())) {
+                    println!("{}  {}  {}", s.name, s.description, ui::dim(&s.dir.display().to_string()));
+                }
+            }
+            SkillAction::Remove { name } => skills::remove(name, &dest)?,
+        }
+        return Ok(());
+    }
     if let Some(Command::Sessions) = cli.command {
         for path in session::list(&sessions) {
             let s = Session::open(&path)?;
@@ -129,8 +162,9 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let store = Store::open(&root, &data)?;
     let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
+    let found = skills::discover(&skills::roots(&root, config::config_dir().as_deref()));
     let settings = Settings {
-        system: prompt::system(&root, config::config_dir().as_deref()),
+        system: prompt::system(&root, config::config_dir().as_deref()) + &skills::prompt_section(&found),
         max_tokens: cfg.max_tokens.unwrap_or(32_000),
         thinking: cfg.thinking.filter(|&t| t > 0),
         context: cfg.context.unwrap_or(120_000),
@@ -138,6 +172,9 @@ async fn run(cli: Cli) -> Result<()> {
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+    if !found.is_empty() {
+        agent.tools.add(skills::SkillTool(found));
+    }
     if !cfg.mcp.is_empty() {
         let (tools, errors) = mcp::connect(&cfg.mcp, &root).await;
         for e in errors {
