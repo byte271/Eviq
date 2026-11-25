@@ -4,60 +4,73 @@ struct ChatView: View {
     @State var session: Session
     let unpair: () -> Void
     @State private var draft = ""
+    @State private var settings = false
     @FocusState private var typing: Bool
 
+    private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider().overlay(Look.line)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if session.items.isEmpty {
-                            VStack(spacing: 14) {
-                                Pip(size: 52)
-                                Text("Ask for anything in this workspace.").foregroundStyle(Look.faint)
-                            }
-                            .frame(maxWidth: .infinity).padding(.top, 140)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if session.items.isEmpty {
+                        VStack(spacing: 12) {
+                            Pip(size: 56)
+                            Text("What should we build?").font(.title3.weight(.semibold)).padding(.top, 6)
+                            Text("Eviq works in this folder and asks before anything risky.")
+                                .font(.subheadline).foregroundStyle(Look.dim).multilineTextAlignment(.center)
                         }
-                        ForEach(session.items) { item in
-                            Row(item: item, session: session).id(item.id).transition(.disintegrate)
-                        }
+                        .frame(maxWidth: .infinity).padding(.top, 150).padding(.horizontal, 24)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
-                    .padding(.horizontal, 18).padding(.vertical, 20)
-                    .animation(.easeOut(duration: 0.6), value: session.items)
+                    ForEach(session.items) { item in
+                        Row(item: item, session: session).id(item.id).transition(.disintegrate)
+                    }
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: session.items.last) { _, last in
-                    if let last { withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(last.id, anchor: .bottom) } }
-                }
+                .padding(.horizontal, 18).padding(.vertical, 20)
+                .animation(Look.spring, value: session.items)
             }
-            composer
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: session.items.last) { _, last in
+                if let last { withAnimation(Look.spring) { proxy.scrollTo(last.id, anchor: .bottom) } }
+            }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { header }
+        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .background(.black)
         .task { await session.run() }
         .onChange(of: session.lostPairing) { _, lost in if lost { unpair() } }
+        .sheet(isPresented: $settings) {
+            SettingsSheet(session: session, unpair: unpair)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(32)
+                .glassSheet()
+        }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
+            Pip(size: 22)
             Text("Eviq").fontWeight(.semibold)
-            Text(session.workspace).font(Look.mono).foregroundStyle(Look.dim).lineLimit(1).truncationMode(.head)
+            Text(session.workspace).font(.footnote).foregroundStyle(Look.dim).lineLimit(1).truncationMode(.head)
             Spacer(minLength: 8)
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 HStack(spacing: 6) {
                     Circle().fill(session.busy ? .white : Look.faint).frame(width: 6, height: 6)
                     Text(status(ctx.date)).font(.caption).foregroundStyle(Look.dim).monospacedDigit()
+                        .contentTransition(.numericText())
                 }
             }
-            Menu {
-                if !session.mode.isEmpty { Text("Mode: \(session.mode)") }
-                Button("Unpair this iPhone", action: unpair)
-            } label: {
-                Image(systemName: "ellipsis").foregroundStyle(Look.dim).frame(width: 28, height: 28)
+            Button { settings = true } label: {
+                Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(Look.dim)
+                    .frame(width: 32, height: 32).contentShape(Rectangle())
             }
+            .accessibilityLabel("Settings")
         }
-        .padding(.horizontal, 18).padding(.vertical, 12)
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) { Rectangle().fill(Look.line).frame(height: 0.5) }
     }
 
     private func status(_ now: Date) -> String {
@@ -69,32 +82,126 @@ struct ChatView: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message Eviq", text: $draft, axis: .vertical)
-                .lineLimit(1...6).focused($typing).padding(.vertical, 8)
-            Button {
-                if session.busy {
-                    Task { await session.stop() }
-                } else {
-                    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return }
-                    draft = ""
-                    Task { await session.send(text) }
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Ask Eviq anything", text: $draft, axis: .vertical)
+                .lineLimit(1...6).focused($typing).padding(.horizontal, 6).padding(.top, 4)
+            HStack(spacing: 6) {
+                Button { settings = true } label: {
+                    HStack(spacing: 4) {
+                        Text(session.model.isEmpty ? "Model" : session.model).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+                    }
+                    .font(.footnote.weight(.medium)).foregroundStyle(Look.dim)
+                    .padding(.horizontal, 10).frame(height: 30)
+                    .background(Color.white.opacity(0.07), in: Capsule())
                 }
-            } label: {
-                Image(systemName: session.busy ? "stop.fill" : "arrow.up")
-                    .font(.system(size: 14, weight: .bold)).foregroundStyle(.black)
-                    .frame(width: 34, height: 34)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                if !session.mode.isEmpty {
+                    Text(session.mode).font(.footnote).foregroundStyle(Look.faint).padding(.horizontal, 6)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    if session.busy {
+                        Task { await session.stop() }
+                    } else {
+                        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { return }
+                        draft = ""
+                        Task { await session.send(text) }
+                    }
+                } label: {
+                    Image(systemName: session.busy ? "stop.fill" : "arrow.up")
+                        .font(.system(size: 14, weight: .bold)).foregroundStyle(.black)
+                        .frame(width: 32, height: 32).background(.white, in: Circle())
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .disabled(!session.busy && empty)
+                .opacity(!session.busy && empty ? 0.25 : 1)
+                .animation(Look.spring, value: empty)
+                .accessibilityLabel(session.busy ? "Stop" : "Send")
             }
-            .disabled(!session.busy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .opacity(!session.busy && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.3 : 1)
-            .accessibilityLabel(session.busy ? "Stop" : "Send")
         }
-        .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 6)
-        .background(Look.panel, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(typing ? Color(white: 0.4) : Look.line))
-        .padding(.horizontal, 14).padding(.bottom, 8).padding(.top, 6)
+        .padding(10)
+        .glass(26)
+        .padding(.horizontal, 12).padding(.bottom, 6).padding(.top, 6)
+        .sensoryFeedback(.impact(weight: .light), trigger: session.items.count)
+    }
+}
+
+/// Model, mode and pairing, in one sheet that rises from the bottom.
+private struct SettingsSheet: View {
+    let session: Session
+    let unpair: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var other = ""
+    @State private var shown = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Model").font(.footnote.weight(.medium)).foregroundStyle(Look.dim).padding(.leading, 6)
+                VStack(spacing: 0) {
+                    ForEach(Array(session.recentModels.enumerated()), id: \.element) { i, m in
+                        Button { choose(m) } label: {
+                            HStack {
+                                Text(m).lineLimit(1)
+                                Spacer()
+                                if m == session.model { Image(systemName: "checkmark").font(.footnote.weight(.semibold)) }
+                            }
+                            .padding(.horizontal, 16).frame(height: 48).contentShape(Rectangle())
+                        }
+                        .buttonStyle(RowPress())
+                        .opacity(shown ? 1 : 0).offset(y: shown ? 0 : 10)
+                        .animation(Look.spring.delay(Double(i) * 0.035), value: shown)
+                    }
+                    TextField("Other model id", text: $other)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done)
+                        .onSubmit { choose(other) }
+                        .padding(.horizontal, 16).frame(height: 48)
+                }
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                if !session.mode.isEmpty {
+                    HStack {
+                        Text("Permission mode")
+                        Spacer()
+                        Text(session.mode).foregroundStyle(Look.dim)
+                    }
+                    .padding(.horizontal, 16).frame(height: 48)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .padding(.top, 12)
+                }
+
+                Button {
+                    dismiss()
+                    unpair()
+                } label: {
+                    Text("Unpair this iPhone").frame(maxWidth: .infinity).frame(height: 48)
+                }
+                .buttonStyle(RowPress())
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .padding(.top, 12)
+            }
+            .padding(.horizontal, 20).padding(.top, 28).padding(.bottom, 20)
+        }
+        .onAppear { shown = true }
+        .sensoryFeedback(.selection, trigger: session.model)
+    }
+
+    private func choose(_ name: String) {
+        let m = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !m.isEmpty else { return }
+        other = ""
+        if m != session.model { Task { await session.setModel(m) } }
+        dismiss()
+    }
+}
+
+private struct RowPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.white)
+            .background(Color.white.opacity(configuration.isPressed ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 
@@ -108,7 +215,7 @@ private struct Row: View {
             HStack {
                 Spacer(minLength: 48)
                 Text(t).padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(Look.raise, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(Look.raise, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             }
         case .text(let t):
             Text(markdown(t)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -123,11 +230,15 @@ private struct Row: View {
                     Text(title).foregroundStyle(.white)
                 }
                 if let summary, !summary.isEmpty {
-                    Text("└ " + summary).foregroundStyle(failed ? .white : Look.dim).underline(failed, pattern: .dot)
+                    Text(summary).foregroundStyle(failed ? .white : Look.dim).underline(failed, pattern: .dot)
                         .padding(.leading, 14)
                 }
             }
             .font(Look.mono)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Look.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Look.line, lineWidth: 0.5))
         case .mark(let t):
             HStack(spacing: 10) {
                 Rectangle().fill(Look.line).frame(height: 1)
@@ -164,13 +275,14 @@ private struct Card<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(kind.uppercased()).font(.system(size: 11, design: .monospaced)).tracking(0.8).foregroundStyle(Look.dim)
+            Text(kind).font(.caption.weight(.medium)).foregroundStyle(Look.dim)
             content
         }
-        .padding(16)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Look.panel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Look.line))
+        .background(Look.panel, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Look.line, lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.6), radius: 24, y: 12)
     }
 }
 
@@ -187,7 +299,7 @@ private struct QuestionCard: View {
                     Text(q.question).fontWeight(.semibold)
                     if q.options.isEmpty {
                         TextField("Your answer", text: binding(i)).textFieldStyle(.plain).padding(10)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Look.line))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Look.line))
                     } else {
                         Flow(options: q.options, picked: picked.indices.contains(i) ? picked[i] : []) { o in
                             toggle(i, o, multiple: q.multiple)

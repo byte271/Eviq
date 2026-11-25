@@ -8,6 +8,29 @@ enum Look {
     static let dim = Color(white: 0.55)
     static let faint = Color(white: 0.36)
     static let mono = Font.system(size: 13, design: .monospaced)
+    /// One spring for everything that moves, close to the system's own sheet and menu motion.
+    static let spring = Animation.spring(response: 0.42, dampingFraction: 0.86)
+}
+
+extension View {
+    /// Liquid Glass on iOS 26, a thin material with a hairline edge before that.
+    @ViewBuilder func glass(_ radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular, in: shape)
+        } else {
+            background(.ultraThinMaterial, in: shape).overlay(shape.stroke(Color.white.opacity(0.12), lineWidth: 0.5))
+        }
+    }
+
+    /// Sheets keep the system glass on iOS 26 and use a thin material before that.
+    @ViewBuilder func glassSheet() -> some View {
+        if #available(iOS 26.0, *) {
+            self
+        } else {
+            presentationBackground(.ultraThinMaterial)
+        }
+    }
 }
 
 /// Pip, the same 8x8 sprite as the terminal and the web app, on a light tile.

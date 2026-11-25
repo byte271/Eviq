@@ -33,6 +33,8 @@ final class Session {
     private(set) var started = Date()
     private(set) var workspace = ""
     private(set) var mode = ""
+    private(set) var model = ""
+    private(set) var recentModels = UserDefaults.standard.stringArray(forKey: "models") ?? []
     private(set) var link: Link = .connecting
     private(set) var lostPairing = false
 
@@ -49,6 +51,7 @@ final class Session {
                 let s = try await client.state()
                 workspace = s["workspace"] as? String ?? ""
                 mode = s["mode"] as? String ?? ""
+                remember(s["model"] as? String ?? "")
                 busy = s["busy"] as? Bool ?? false
                 items.removeAll()
                 link = .live
@@ -73,6 +76,19 @@ final class Session {
     func send(_ text: String) async {
         let code = try? await client.post("prompt", ["text": text])
         if code == 409 { items.append(Item(kind: .note("Eviq is still working on the last message."))) }
+    }
+
+    func setModel(_ m: String) async {
+        let code = try? await client.post("model", ["model": m])
+        if code == 409 { items.append(Item(kind: .note("Wait for the current task to finish before switching models."))) }
+    }
+
+    /// The model list is a convenience kept on this phone; the computer decides what a name means.
+    private func remember(_ m: String) {
+        guard !m.isEmpty else { return }
+        model = m
+        recentModels = Array(([m] + recentModels.filter { $0 != m }).prefix(6))
+        UserDefaults.standard.set(recentModels, forKey: "models")
     }
 
     func stop() async { _ = try? await client.post("interrupt", [:]) }
@@ -136,6 +152,9 @@ final class Session {
         case "interrupted":
             items.removeAll { if case .approval = $0.kind { true } else if case .question = $0.kind { true } else { false } }
             items.append(Item(kind: .note("Stopped.")))
+        case "model":
+            remember(str("model"))
+            items.append(Item(kind: .mark("Model · \(str("model"))")))
         case "done":
             busy = false
         case "error":
