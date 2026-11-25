@@ -23,6 +23,8 @@ struct ShellArgs {
     command: String,
     #[serde(default)]
     timeout: Option<u64>,
+    #[serde(default)]
+    background: bool,
 }
 
 impl Tool for Shell {
@@ -33,12 +35,15 @@ impl Tool for Shell {
              code. Each call starts a fresh shell (use `cd dir && ...`). Default timeout 120s, max \
              1800s. There is no stdin: pass flags like `--yes`, and never start an interactive program \
              or an editor. Use it to build, test, run git and inspect the system. Prefer `read`, \
-             `grep` and `find` for files. Every change a command makes is captured by checkpoints.",
+             `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
+             Set `background: true` for servers, watchers and anything long-running: it returns after \
+             `timeout` seconds (default 3) with the output so far and a job id for `jobs`.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"}
+                    "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
+                    "background": {"type": "boolean"}
                 },
                 "required": ["command"]
             }),
@@ -58,20 +63,16 @@ impl Tool for Shell {
             let a: ShellArgs = args(input)?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
-            let mut child = tokio::process::Command::new("bash")
-                .arg("-c")
-                .arg(&a.command)
-                .current_dir(&cx.root)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .env("PAGER", "cat")
-                .env("GIT_PAGER", "cat")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("ULVO", "1")
-                .process_group(0)
-                .kill_on_drop(true)
-                .spawn()?;
+            if a.background {
+                let id = cx.jobs.start(cx, &a.command)?;
+                cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
+                let (text, state) = cx.jobs.read(id, false)?;
+                return Ok(Outcome::ok(
+                    format!("{text}\n[job {id}: {state}; read more with `jobs`]"),
+                    format!("$ {} → job {id} {state}", short(&a.command)),
+                ));
+            }
+            let mut child = command(cx, &a.command).spawn()?;
             let pgid = child.id().map(|p| p as i32);
             let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
             let readers = [
@@ -98,7 +99,7 @@ impl Tool for Shell {
             let text = clip(&clean(&raw), OUTPUT_CHARS);
             let secs = started.elapsed().as_secs_f64();
             let lines = text.lines().count();
-            let short: String = a.command.lines().next().unwrap_or("").chars().take(80).collect();
+            let short = short(&a.command);
             Ok(match status {
                 Ok(s) => {
                     let code = s.code().map_or_else(|| "signal".to_string(), |c| c.to_string());
@@ -121,6 +122,27 @@ impl Tool for Shell {
     }
 }
 
+pub(super) fn command(cx: &Ctx, cmd: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new("bash");
+    c.arg("-c")
+        .arg(cmd)
+        .current_dir(&cx.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("ULVO", "1")
+        .process_group(0)
+        .kill_on_drop(true);
+    c
+}
+
+fn short(cmd: &str) -> String {
+    cmd.lines().next().unwrap_or("").chars().take(80).collect()
+}
+
 async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = r.read(&mut chunk).await {
@@ -135,7 +157,7 @@ async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
 }
 
 /// Strips terminal escapes and collapses carriage-return progress bars to their final state.
-fn clean(raw: &str) -> String {
+pub(super) fn clean(raw: &str) -> String {
     static ANSI: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-B]").unwrap());
     let stripped = ANSI.replace_all(raw, "");

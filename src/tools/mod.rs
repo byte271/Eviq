@@ -1,6 +1,7 @@
 //! Tools the model can call. Each declares its effect so policy can be decided before it runs.
 
 mod fs;
+mod jobs;
 mod meta;
 mod shell;
 
@@ -18,6 +19,7 @@ use crate::cancel::Cancel;
 use crate::model::ToolSpec;
 use crate::store::Digest;
 
+pub use jobs::Jobs;
 pub use meta::render_plan;
 pub use shell::is_read_only;
 
@@ -56,6 +58,7 @@ pub struct Ctx {
     pub root: PathBuf,
     pub state: Arc<Mutex<State>>,
     pub cancel: Cancel,
+    pub jobs: Arc<Jobs>,
 }
 
 impl Ctx {
@@ -154,6 +157,7 @@ impl Toolbox {
                 Box::new(fs::Edit),
                 Box::new(fs::Write),
                 Box::new(shell::Shell),
+                Box::new(jobs::JobsTool),
                 Box::new(meta::Plan),
                 Box::new(meta::Focus),
             ],
@@ -208,5 +212,5 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 pub(crate) fn test_ctx(root: &Path) -> Ctx {
-    Ctx { root: root.to_path_buf(), state: Arc::default(), cancel: Cancel::default() }
+    Ctx { root: root.to_path_buf(), state: Arc::default(), cancel: Cancel::default(), jobs: Arc::default() }
 }

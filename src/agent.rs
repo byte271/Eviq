@@ -69,7 +69,8 @@ const TASK_LIMIT: usize = 24_000;
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
         let state = State { plan: session.plan.clone(), focus: session.focus.clone(), ..State::default() };
-        let ctx = Ctx { root: store.root().to_path_buf(), state: Arc::new(Mutex::new(state)), cancel: Cancel::default() };
+        let ctx =
+            Ctx { root: store.root().to_path_buf(), state: Arc::new(Mutex::new(state)), cancel: Cancel::default(), jobs: Arc::default() };
         Self { provider, session, policy, settings, store: Some(store), tools: Toolbox::standard(), ctx, depth: 0 }
     }
 
@@ -182,7 +183,7 @@ impl Agent {
                 return Ok(());
             }
             let changed = self.execute(calls, host).await?;
-            if changed {
+            if changed || self.ctx.jobs.any_running() {
                 self.checkpoint_step(host)?;
             }
             if cancel.is_fired() {
@@ -298,7 +299,12 @@ impl Agent {
             },
             store: None,
             tools: Toolbox::read_only(),
-            ctx: Ctx { root: self.ctx.root.clone(), state: Arc::new(Mutex::new(state)), cancel: self.ctx.cancel.clone() },
+            ctx: Ctx {
+                root: self.ctx.root.clone(),
+                state: Arc::new(Mutex::new(state)),
+                cancel: self.ctx.cancel.clone(),
+                jobs: self.ctx.jobs.clone(),
+            },
             depth: self.depth + 1,
         };
         let mut sink = Silent;
