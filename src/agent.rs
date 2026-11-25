@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -475,38 +476,23 @@ impl Agent {
             return Outcome::fail(format!("Unknown agent role; available: {}", names.join(", ")));
         };
         if role.writes {
-            return self.isolated(role, prompt, &what).await.unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
+            let steps: Option<Vec<&AgentRole>> = if role.steps.is_empty() {
+                Some(vec![role])
+            } else {
+                role.steps.iter().map(|s| self.roles.iter().find(|r| &r.name == s && r.steps.is_empty())).collect()
+            };
+            let Some(steps) = steps else {
+                return Outcome::fail(format!("Team `{}` names a role that does not exist: {}", role.name, role.steps.join(", ")));
+            };
+            return self
+                .crew(&steps, role.rounds, prompt, &what)
+                .await
+                .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
         }
-        let mut tools = self.tools.read_only();
-        if let Some(names) = &role.tools {
-            tools.retain(names);
-        }
-        let state = State::default();
-        let mut sub = Agent {
-            provider: self.provider.clone(),
-            session: Session::ephemeral(),
-            policy: Policy::new(Mode::Auto, []),
-            settings: Settings {
-                system: subagent_system(&self.settings.system, role),
-                thinking: self.settings.thinking,
-                max_steps: self.settings.max_steps.min(60),
-                ..self.settings.clone()
-            },
-            store: None,
-            tools,
-            roles: Vec::new(),
-            ctx: Ctx {
-                root: self.ctx.root.clone(),
-                state: Arc::new(Mutex::new(state)),
-                cancel: self.ctx.cancel.clone(),
-                jobs: self.ctx.jobs.clone(),
-            },
-            depth: self.depth + 1,
+        let (result, report) = match self.member(role, self.root(), None, prompt).await {
+            Ok(r) => r,
+            Err(e) => return Outcome::fail(format!("The subagent failed: {e:#}")),
         };
-        let mut sink = Silent;
-        sub.session.messages.push(Message::user_text(prompt));
-        let result = sub.run(&mut sink).await;
-        let report = sub.session.messages.iter().rev().find(|m| m.role == Role::Assistant).map(Message::text).unwrap_or_default();
         match result {
             Ok(()) if !report.trim().is_empty() => {
                 let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
@@ -517,48 +503,92 @@ impl Agent {
         }
     }
 
-    /// Runs a role that changes files in a private copy of the workspace, then merges its changes
-    /// back. A file the parent changed meanwhile is left alone and reported as a conflict.
-    async fn isolated(&self, role: &AgentRole, prompt: String, what: &str) -> Result<Outcome> {
-        let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
-        let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
-        let ws = dir.path().join("ws");
-        std::fs::create_dir(&ws)?;
-        crate::race::copy_tree(self.root(), &ws).await?;
-        let copy = Store::open(&ws, &dir.path().join("data"))?;
-        let (_, before) = copy.snapshot()?;
-        let root = self.root().display().to_string();
-        let settings = Settings {
-            system: subagent_system(&self.settings.system, role).replace(&root, &ws.display().to_string()),
-            max_steps: self.settings.max_steps.min(80),
-            check: self.settings.check.clone(),
-            ..self.settings.clone()
-        };
-        let mut sub =
-            Agent::new(self.provider.clone(), copy, Session::ephemeral(), Policy::new(Mode::Auto, self.policy.commands.clone()), settings);
-        sub.tools = self.tools.clone();
-        if let Some(names) = &role.tools {
-            sub.tools.retain(names);
+    /// Runs one subagent in `root` and returns how it ended and its final message. `data` is the
+    /// snapshot store for roles that write; read-only roles get none.
+    async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, brief: String) -> Result<(Result<()>, String)> {
+        let mut system = subagent_system(&self.settings.system, role);
+        if root != self.root() {
+            system = system.replace(&self.root().display().to_string(), &root.display().to_string());
         }
-        sub.roles = Vec::new();
-        sub.depth = self.depth + 1;
-        let mine = sub.arm();
-        let (parent, child) = (self.ctx.cancel.clone(), mine.clone());
+        let mut tools = if role.writes { self.tools.clone() } else { self.tools.read_only() };
+        if let Some(names) = &role.tools {
+            tools.retain(names);
+        }
+        let mut sub = Agent {
+            provider: self.provider.clone(),
+            session: Session::ephemeral(),
+            policy: Policy::new(Mode::Auto, self.policy.commands.clone()),
+            settings: Settings {
+                system,
+                max_steps: self.settings.max_steps.min(if role.writes { 80 } else { 60 }),
+                ..self.settings.clone()
+            },
+            store: data.map(|d| Store::open(root, d)).transpose()?,
+            tools,
+            roles: Vec::new(),
+            ctx: Ctx {
+                root: root.to_path_buf(),
+                state: Arc::default(),
+                cancel: Cancel::default(),
+                jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
+            },
+            depth: self.depth + 1,
+        };
+        let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {
             parent.fired().await;
             child.fire();
         });
-        let result = sub.prompt(&prompt, &mut Confined).await;
+        let result = if sub.store.is_some() {
+            sub.prompt(&brief, &mut Confined).await
+        } else {
+            sub.session.messages.push(Message::user_text(brief));
+            sub.run(&mut Silent).await
+        };
         relay.abort();
         let report = sub.session.messages.iter().rev().find(|m| m.role == Role::Assistant).map(Message::text).unwrap_or_default();
-        let (_, after) = sub.store.as_ref().unwrap().snapshot()?;
+        Ok((result, report))
+    }
+
+    /// Runs `steps` in order in one private copy of the workspace, then merges the changed files
+    /// back. When the last step reports `VERDICT: changes needed`, the work goes back to the first
+    /// writing step, at most `rounds` times. A file the parent changed meanwhile is left alone and
+    /// reported as a conflict.
+    async fn crew(&self, steps: &[&AgentRole], rounds: usize, prompt: String, what: &str) -> Result<Outcome> {
+        let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
+        let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
+        let (ws, data) = (dir.path().join("ws"), dir.path().join("data"));
+        std::fs::create_dir(&ws)?;
+        crate::race::copy_tree(self.root(), &ws).await?;
+        let (_, before) = Store::open(&ws, &data)?.snapshot()?;
+        let rework = steps.iter().position(|r| r.writes).unwrap_or(0);
+        let (mut log, mut last, mut result, mut unresolved) = (String::new(), String::new(), Ok(()), false);
+        'work: for round in 0..=rounds {
+            for role in &steps[if round == 0 { 0 } else { rework }..] {
+                let brief = if log.is_empty() {
+                    prompt.clone()
+                } else {
+                    format!("{prompt}\n\n# The team's work so far (its changes are in this workspace)\n{log}")
+                };
+                let (r, report) = self.member(role, &ws, role.writes.then_some(data.as_path()), brief).await?;
+                let _ = write!(log, "## {} (round {})\n{}\n\n", role.name, round + 1, clip(report.trim(), 6_000));
+                last = report;
+                if let Err(e) = r {
+                    result = Err(e);
+                    break 'work;
+                }
+            }
+            unresolved = steps.len() > 1 && last.contains("VERDICT: changes needed");
+            if !unresolved {
+                break;
+            }
+        }
+        let (_, after) = Store::open(&ws, &data)?.snapshot()?;
         let (_, now) = store.snapshot()?;
         let (merge, conflicts): (Vec<Change>, Vec<Change>) = store::changes(&before, &after)
             .into_iter()
             .partition(|c| now.get(&c.path).map(|e| e.hash) == before.get(&c.path).map(|e| e.hash));
-        if result.is_ok() || !merge.is_empty() {
-            crate::race::apply_changes(&ws, &merge, self.root())?;
-        }
+        crate::race::apply_changes(&ws, &merge, self.root())?;
         let mut out = String::new();
         if merge.is_empty() {
             out.push_str("The subagent changed no files.\n");
@@ -574,10 +604,17 @@ impl Agent {
                 let _ = writeln!(out, "  {}", c.path);
             }
         }
+        if unresolved {
+            let _ = writeln!(out, "The review still asks for changes after {rounds} rework rounds.");
+        }
         if let Err(e) = &result {
             let _ = writeln!(out, "The subagent stopped early: {e:#}");
         }
-        let _ = write!(out, "\nReport:\n{}", report.trim());
+        if steps.len() == 1 {
+            let _ = write!(out, "\nReport:\n{}", last.trim());
+        } else {
+            let _ = write!(out, "\nTeam log:\n{}", log.trim());
+        }
         let summary = format!(
             "{what}: {} merged{}",
             merge.len(),
@@ -1001,6 +1038,40 @@ mod tests {
         drop(seen);
         a.undo().unwrap();
         assert!(!a.root().join("b.txt").exists(), "a merged subagent change rewinds like any other step");
+    }
+
+    #[tokio::test]
+    async fn teams_rework_until_review_approves_then_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = |t: &str| vec![Block::Text { text: t.into() }];
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "fix", "description": "add b", "prompt": "create b.txt"}))],
+                text("a.txt has one line."),
+                vec![tool("i1", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![tool("i2", "shell", json!({"command": "cat b.txt"}))],
+                text("Created b.txt."),
+                text("cat b.txt shows two."),
+                vec![tool("t1", "shell", json!({"command": "test -f b.txt"}))],
+                text("test -f b.txt passes."),
+                text("b.txt needs a header.\nVERDICT: changes needed"),
+                text("The header is optional; no change."),
+                text("Still passes."),
+                text("VERDICT: approve"),
+                text("Finished."),
+            ],
+        );
+        a.prompt("add b", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[9].system.contains("# Subagent: implement"));
+        assert!(seen[9].messages[0].text().contains("VERDICT: changes needed"), "rework sees the review");
+        let Block::ToolResult { content, .. } = &seen[12].messages.last().unwrap().blocks[0] else { panic!() };
+        assert!(
+            content.contains("Merged into the workspace (1 files)") && content.contains("## review (round 2)\nVERDICT: approve"),
+            "{content}"
+        );
     }
 
     #[tokio::test]

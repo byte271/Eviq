@@ -17,6 +17,10 @@ One native Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
   work in a private copy of the workspace, and their changes are merged back as one rewindable step
   (files the workspace changed meanwhile are reported as conflicts, not overwritten). Eviq asks
   before each subagent starts unless `subagents = "auto"`. Add roles in `.eviq/agents/*.md`.
+- **Teams** run roles in order in one private copy: `fix` is explore → implement → test → review,
+  and `docs` is implement → review. A review ending in `VERDICT: changes needed` sends the work back
+  (2 and 3 times at most); the result is merged once. A file in `.eviq/agents/` with
+  `steps: implement, review` and `rounds: 1` defines a team.
 - **`/race N`.** N attempts at the same prompt run concurrently, each in a private copy of the workspace, ranked by your `check` command. Inspect any attempt's diff, adopt one, and it lands as a single step that `/undo` reverts. The real workspace is untouched until you choose.
 - **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed.
 - **Auto-verify.** A `check` command (`cargo check -q`, `tsc --noEmit`, `pytest -q`) runs after every step that changed files; failures go straight back to the model in the same turn.

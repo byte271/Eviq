@@ -14,8 +14,8 @@ it is now.
 3. **Be exact.** Real names, flags, paths, defaults and limits. No marketing words, no claims about
    other products, nothing that is planned but not shipped.
 4. **Review pass, then a second pass.** Check each claim, path, flag and code block against the
-   source (`grep`, `read`, run it). If `task` subagents are available, give one the draft and the
-   instruction to list every statement that is unverified or wrong; fix and repeat until it finds
-   nothing.
+   source (`grep`, `read`, run it). If `task` is available, give the draft to the `review` role with
+   the instruction to list every statement that is unverified or wrong; fix and repeat until it
+   approves. The `docs` team does this loop for you.
 5. **Keep it consistent** with the existing docs' tone, headings and terminology; update every
    place a changed fact appears.

@@ -98,6 +98,9 @@ workspace and run concurrently. Roles that write or run commands get a private c
 where the filesystem allows), run under `auto` policy without network or installs, and on return
 their changed files are copied back unless the parent's copy changed since the subagent started;
 those are reported as conflicts. The merge is one parent step, so `/undo` removes it.
+A team (`steps:`) runs its roles in order in one copy; each step sees the task plus the earlier
+steps' reports, and a final `VERDICT: changes needed` restarts from the first writing step, up to
+`rounds` times, before the single merge.
 
 ### 6. Providers
 

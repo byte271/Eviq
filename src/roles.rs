@@ -13,12 +13,20 @@ pub struct Role {
     pub tools: Option<Vec<String>>,
     /// Changes files or runs commands, so it works in an isolated copy.
     pub writes: bool,
+    /// A team: these roles run in order in one private copy. Empty for a single role.
+    pub steps: Vec<String>,
+    /// For a team: how many times a `VERDICT: changes needed` review sends the work back.
+    pub rounds: usize,
 }
 
 const MUTATING: [&str; 4] = ["write", "edit", "shell", "jobs"];
 
 fn role(name: &str, description: &str, writes: bool, prompt: &str) -> Role {
-    Role { name: name.into(), description: description.into(), prompt: prompt.into(), tools: None, writes }
+    Role { name: name.into(), description: description.into(), prompt: prompt.into(), tools: None, writes, steps: Vec::new(), rounds: 0 }
+}
+
+fn team(name: &str, description: &str, steps: &[&str], rounds: usize) -> Role {
+    Role { steps: steps.iter().map(|s| s.to_string()).collect(), rounds, ..role(name, description, true, "") }
 }
 
 pub fn builtin() -> Vec<Role> {
@@ -54,6 +62,18 @@ pub fn builtin() -> Vec<Role> {
             "You are the test subagent, working in a private copy of the workspace. Reproduce the problem or exercise the \
              behavior you were given, write or update tests if asked, and run them. Do not change non-test code unless \
              the instructions say so. Reply with the exact commands you ran and their results.",
+        ),
+        team(
+            "fix",
+            "team: explore → implement → test → review in one private copy; review sends the work back (up to 2 times), then it is merged",
+            &["explore", "implement", "test", "review"],
+            2,
+        ),
+        team(
+            "docs",
+            "team: write documentation, then review every claim against the code, repeating until review approves (up to 3 times)",
+            &["implement", "review"],
+            3,
         ),
     ]
 }
@@ -91,16 +111,26 @@ fn parse(text: &str, path: &Path) -> Option<Role> {
     let (front, body) = crate::skills::split(text);
     let name =
         crate::skills::field(front, "name").filter(|n| !n.is_empty()).or_else(|| Some(path.file_stem()?.to_string_lossy().into_owned()))?;
-    let tools: Option<Vec<String>> = crate::skills::field(front, "tools").map(|t| {
-        t.trim_matches(['[', ']']).split(',').map(|s| s.trim().trim_matches(['"', '\'']).to_string()).filter(|s| !s.is_empty()).collect()
-    });
-    let writes = tools.as_ref().is_none_or(|t| t.iter().any(|n| MUTATING.contains(&n.as_str())));
+    let list = |k: &str| -> Option<Vec<String>> {
+        crate::skills::field(front, k).map(|t| {
+            t.trim_matches(['[', ']'])
+                .split(',')
+                .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+    };
+    let tools = list("tools");
+    let steps = list("steps").unwrap_or_default();
+    let writes = !steps.is_empty() || tools.as_ref().is_none_or(|t| t.iter().any(|n| MUTATING.contains(&n.as_str())));
     Some(Role {
         name,
         description: crate::skills::field(front, "description").unwrap_or_default(),
         prompt: body.trim().to_string(),
         tools,
         writes,
+        steps,
+        rounds: crate::skills::field(front, "rounds").and_then(|r| r.parse().ok()).unwrap_or(2),
     })
 }
 
@@ -124,5 +154,9 @@ mod tests {
         assert!(get("review").writes, "a custom role without a tool list may use every tool");
         assert_eq!(roles.iter().filter(|r| r.name == "review").count(), 1);
         assert!(get("implement").writes && !get("explore").writes);
+        std::fs::write(agents.join("ship.md"), "---\nsteps: implement, review\nrounds: 1\n---\n").unwrap();
+        let ship = discover(&roots(dir.path(), None)).into_iter().find(|r| r.name == "ship").unwrap();
+        assert_eq!(ship.steps, ["implement", "review"]);
+        assert_eq!((ship.rounds, ship.writes), (1, true));
     }
 }
