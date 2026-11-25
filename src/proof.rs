@@ -21,8 +21,15 @@ pub(crate) enum Proof {
     Shown,
     /// The check passes even with the task's code changes reverted; the paths reverted.
     NotShown(Vec<String>),
-    /// Nothing to prove, or the check cannot run in a private copy.
-    Skipped(String),
+    Skipped,
+}
+
+/// What Eviq itself can state at completion, from snapshots and its own tool executions: the
+/// files this task changed, and whether the passing check proves they work. Nothing here is the
+/// model's say-so.
+pub(crate) struct Receipt {
+    pub changed: Vec<String>,
+    pub proof: Proof,
 }
 
 impl Agent {
@@ -34,21 +41,24 @@ impl Agent {
         format!("[Eviq] The project check `{cmd}` {status}")
     }
 
-    /// Runs `cmd` in a private copy of the workspace with this task's non-test changes reverted,
-    /// then with them restored. The workspace itself is never touched.
-    pub(crate) async fn prove(&self, cmd: &str) -> Result<Proof> {
-        let Some(store) = &self.store else { return Ok(Proof::Skipped("no workspace store".into())) };
+    /// Compares the workspace now to when this task began, and, when `cmd` is given, runs it in a
+    /// private copy with the task's non-test changes reverted, then with them restored. The
+    /// workspace itself is never touched.
+    pub(crate) async fn verify(&self, cmd: Option<&str>) -> Result<Receipt> {
+        let Some(store) = &self.store else { return Ok(Receipt { changed: vec![], proof: Proof::Skipped }) };
         let Some(start) = self.session.checkpoints.iter().rev().find(|c| c.prompt) else {
-            return Ok(Proof::Skipped("no task checkpoint".into()));
+            return Ok(Receipt { changed: vec![], proof: Proof::Skipped });
         };
         let (base, (_, now)) = (store.manifest(start.snap)?, store.snapshot()?);
-        let code: Vec<String> = store::changes(&base, &now).into_iter().map(|c| c.path).filter(|p| !is_test(p)).collect();
+        let changed: Vec<String> = store::changes(&base, &now).into_iter().map(|c| c.path).collect();
+        let code: Vec<String> = changed.iter().filter(|p| !is_test(p)).cloned().collect();
+        let Some(cmd) = cmd else { return Ok(Receipt { changed, proof: Proof::Skipped }) };
         if code.is_empty() {
-            return Ok(Proof::Skipped("no code changed".into()));
+            return Ok(Receipt { changed, proof: Proof::Skipped });
         }
         let mut without: Manifest = now.clone();
         for p in &code {
-            match base.get(p) {
+            match base.get(p.as_str()) {
                 Some(e) => without.insert(p.clone(), *e),
                 None => without.remove(p),
             };
@@ -62,13 +72,14 @@ impl Agent {
         let input = json!({"command": cmd, "timeout": 300});
         copy.restore_from(&now, &without)?;
         if !shell.run(input.clone(), &ctx).await.is_ok_and(|o| o.error) {
-            return Ok(Proof::NotShown(code));
+            return Ok(Receipt { changed, proof: Proof::NotShown(code) });
         }
         copy.restore_from(&without, &now)?;
-        Ok(match shell.run(input, &ctx).await {
+        let proof = match shell.run(input, &ctx).await {
             Ok(o) if !o.error => Proof::Shown,
-            _ => Proof::Skipped("the check does not pass in a private copy of the workspace".into()),
-        })
+            _ => Proof::Skipped,
+        };
+        Ok(Receipt { changed, proof })
     }
 }
 

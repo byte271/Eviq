@@ -360,18 +360,18 @@ impl Agent {
                 if evidence == Evidence::CheckFailed {
                     bail!("Incomplete: the configured project check has not passed.");
                 }
-                if self.depth == 0
-                    && self.session.dir.is_some()
-                    && evidence == Evidence::Clear
-                    && let Some(cmd) = self.settings.check.clone()
-                {
-                    match self.prove(&cmd).await? {
+                if self.depth == 0 && self.session.dir.is_some() && evidence == Evidence::Clear {
+                    let receipt = self.verify(self.settings.check.as_deref()).await?;
+                    if !receipt.changed.is_empty() {
+                        host.event(Event::Notice { text: format!("Verification · changed: {}", receipt.changed.join(", ")) });
+                    }
+                    match receipt.proof {
                         proof::Proof::Shown => {
                             host.event(Event::Notice {
                                 text: "Fix proved: the project check fails with the new code reverted and passes with it.".into(),
                             });
                         }
-                        proof::Proof::Skipped(why) => host.event(Event::Notice { text: format!("Fix proof skipped: {why}.") }),
+                        proof::Proof::Skipped => {}
                         proof::Proof::NotShown(paths) => {
                             if !proof_requested {
                                 proof_requested = true;
