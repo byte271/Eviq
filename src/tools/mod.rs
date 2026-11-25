@@ -1,5 +1,6 @@
 //! Tools the model can call. Each declares its effect so policy can be decided before it runs.
 
+mod diag;
 mod fs;
 mod jobs;
 mod meta;
@@ -160,6 +161,7 @@ impl Toolbox {
                 Arc::new(fs::Find),
                 Arc::new(fs::Grep),
                 Arc::new(outline::Outline),
+                Arc::new(diag::Diagnostics),
                 Arc::new(fs::Edit),
                 Arc::new(fs::Write),
                 Arc::new(shell::Shell),
