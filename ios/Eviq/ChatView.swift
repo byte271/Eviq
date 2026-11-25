@@ -6,7 +6,7 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var settings = false
     @State private var sheetHeight: CGFloat = 460
-    @State private var detent: PresentationDetent = .height(460)
+    @State private var sheetExpanded = false
     @FocusState private var typing: Bool
 
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -43,8 +43,12 @@ struct ChatView: View {
         .task { await session.run() }
         .onChange(of: session.lostPairing) { _, lost in if lost { unpair() } }
         .sheet(isPresented: $settings) {
+            let rest = PresentationDetent.height(sheetHeight)
             SettingsSheet(session: session, unpair: unpair, height: $sheetHeight)
-                .presentationDetents([.height(sheetHeight), .large], selection: $detent)
+                .presentationDetents([rest, .large], selection: Binding(
+                    get: { sheetExpanded ? .large : rest },
+                    set: { sheetExpanded = $0 == .large }
+                ))
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(32)
                 .glassSheet()
@@ -77,7 +81,7 @@ struct ChatView: View {
     }
 
     private func open() {
-        detent = .height(sheetHeight)
+        sheetExpanded = false
         settings = true
     }
 
