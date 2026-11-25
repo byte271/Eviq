@@ -69,6 +69,7 @@ pub struct Agent {
 }
 
 const TASK_LIMIT: usize = 24_000;
+const LOOP_AT: usize = 3;
 
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
@@ -190,6 +191,8 @@ impl Agent {
         // Files changed and nothing has run since that could show whether the change works.
         let mut unverified = false;
         let mut gated = false;
+        // Identical read-only calls since the workspace last changed; their results cannot differ.
+        let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for _ in 0..self.settings.max_steps {
             while let Some(r) = context::rebalance(&self.session, self.settings.context) {
                 self.session.record(r)?;
@@ -269,7 +272,26 @@ impl Agent {
                 }
                 return Ok(());
             }
-            let changed = self.execute(calls, host).await?;
+            let looping: Vec<String> = calls
+                .iter()
+                .filter(|(_, name, input)| self.effect(name, input) == Effect::Read)
+                .filter_map(|(_, name, input)| {
+                    let n = repeats.entry(format!("{name} {input}")).or_insert(0);
+                    *n += 1;
+                    (*n == LOOP_AT).then(|| self.title(name, input))
+                })
+                .collect();
+            let note = (!looping.is_empty()).then(|| {
+                format!(
+                    "[Eviq] You have now run `{}` {LOOP_AT} times with nothing changed in between, so the result is the same. \
+                     Use what you already have, or take a different approach.",
+                    looping.join("`, `")
+                )
+            });
+            let changed = self.execute(calls, note, host).await?;
+            if changed {
+                repeats.clear();
+            }
             if changed || self.ctx.jobs.any_running() {
                 self.checkpoint_step(host)?;
             }
@@ -283,7 +305,8 @@ impl Agent {
 
     /// Runs tool calls in order, parallelizing consecutive read-only calls. Returns whether any
     /// call could have changed the workspace.
-    async fn execute(&mut self, calls: Vec<(String, String, Value)>, host: &mut dyn Host) -> Result<bool> {
+    /// `repeat_note` is appended when nothing changed, to break a loop of identical calls.
+    async fn execute(&mut self, calls: Vec<(String, String, Value)>, repeat_note: Option<String>, host: &mut dyn Host) -> Result<bool> {
         let cancel = self.ctx.cancel.clone();
         let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(calls.len());
         let mut changed = false;
@@ -348,6 +371,10 @@ impl Agent {
             let text = if o.summary.starts_with(&title) { o.summary.clone() } else { format!("{title} → {}", o.summary) };
             self.session.record(Record::Summary { id: id.clone(), text })?;
             blocks.push(Block::ToolResult { id, content: o.content, is_error: o.error });
+        }
+        if !changed && let Some(note) = repeat_note {
+            host.event(Event::Notice { text: "The model is repeating identical calls; asking it to change course.".into() });
+            blocks.push(Block::Text { text: note });
         }
         if changed
             && !cancel.is_fired()
@@ -661,6 +688,16 @@ mod tests {
     fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[tokio::test]
+    async fn identical_reads_with_nothing_changed_are_called_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || vec![tool("1", "read", json!({"path": "a.txt"}))];
+        let mut a = agent(dir.path(), vec![read(), read(), read(), vec![Block::Text { text: "Done.".into() }]]);
+        a.prompt("look", &mut Recorder::default()).await.unwrap();
+        let nudges = a.session.messages.iter().filter(|m| m.text().contains("3 times with nothing changed")).count();
+        assert_eq!(nudges, 1);
     }
 
     #[tokio::test]
