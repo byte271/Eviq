@@ -143,32 +143,37 @@ pub fn spec(name: &str, description: &str, schema: Value) -> ToolSpec {
     ToolSpec { name: name.into(), description: description.trim().into(), schema }
 }
 
+#[derive(Clone)]
 pub struct Toolbox {
-    tools: Vec<Box<dyn Tool>>,
+    tools: Vec<Arc<dyn Tool>>,
 }
 
 impl Toolbox {
     pub fn standard() -> Self {
         Self {
             tools: vec![
-                Box::new(fs::Read),
-                Box::new(fs::Find),
-                Box::new(fs::Grep),
-                Box::new(fs::Edit),
-                Box::new(fs::Write),
-                Box::new(shell::Shell),
-                Box::new(jobs::JobsTool),
-                Box::new(meta::Plan),
-                Box::new(meta::Focus),
+                Arc::new(fs::Read),
+                Arc::new(fs::Find),
+                Arc::new(fs::Grep),
+                Arc::new(fs::Edit),
+                Arc::new(fs::Write),
+                Arc::new(shell::Shell),
+                Arc::new(jobs::JobsTool),
+                Arc::new(meta::Plan),
+                Arc::new(meta::Focus),
             ],
         }
     }
 
     /// Tools without side effects on the workspace, for exploration subagents.
-    pub fn read_only() -> Self {
-        let mut tb = Self::standard();
-        tb.tools.retain(|t| t.effect(&Value::Null) == Effect::Read && t.spec().name != "plan");
+    pub fn read_only(&self) -> Self {
+        let mut tb = self.clone();
+        tb.tools.retain(|t| t.effect(&Value::Null) == Effect::Read && !["plan", "jobs"].contains(&t.spec().name.as_str()));
         tb
+    }
+
+    pub fn add(&mut self, tool: impl Tool + 'static) {
+        self.tools.push(Arc::new(tool));
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {

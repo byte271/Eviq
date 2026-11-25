@@ -31,6 +31,9 @@ pub struct Config {
     /// Token budget for conversation history before folding starts.
     pub context: Option<usize>,
     pub max_steps: Option<usize>,
+    /// MCP servers by name, started over stdio.
+    #[serde(default)]
+    pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
 }
 
 pub fn config_dir() -> Option<PathBuf> {

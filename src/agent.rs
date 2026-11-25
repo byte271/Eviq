@@ -59,7 +59,7 @@ pub struct Agent {
     pub settings: Settings,
     /// `None` for subagents, which cannot change the workspace.
     pub store: Option<Store>,
-    tools: Toolbox,
+    pub tools: Toolbox,
     ctx: Ctx,
     depth: u8,
 }
@@ -298,7 +298,7 @@ impl Agent {
                 ..self.settings.clone()
             },
             store: None,
-            tools: Toolbox::read_only(),
+            tools: self.tools.read_only(),
             ctx: Ctx {
                 root: self.ctx.root.clone(),
                 state: Arc::new(Mutex::new(state)),

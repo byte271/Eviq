@@ -5,6 +5,7 @@ mod anchor;
 mod cancel;
 mod config;
 mod context;
+mod mcp;
 mod model;
 mod policy;
 mod prompt;
@@ -129,6 +130,15 @@ async fn run(cli: Cli) -> Result<()> {
         max_steps: cfg.max_steps.unwrap_or(200),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+    if !cfg.mcp.is_empty() {
+        let (tools, errors) = mcp::connect(&cfg.mcp, &root).await;
+        for e in errors {
+            eprintln!("{} {e}", ui::paint("33", "warning:"));
+        }
+        for t in tools {
+            agent.tools.add(t);
+        }
+    }
 
     if cli.print {
         let prompt = match cli.prompt {
