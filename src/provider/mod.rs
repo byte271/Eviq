@@ -37,8 +37,56 @@ impl std::error::Error for Transient {}
 
 const ATTEMPTS: u32 = 6;
 
+/// Endpoints that turned out to speak the other wire protocol; later requests go straight to it.
+static FLIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// 404/405 on the first request means the endpoint does not serve this protocol's route.
+fn wrong_protocol(e: &anyhow::Error) -> bool {
+    let m = e.to_string();
+    m.starts_with("HTTP 404") || m.starts_with("HTTP 405")
+}
+
 impl Provider {
+    fn base(&self) -> &str {
+        match self {
+            Provider::Anthropic(p) => &p.base,
+            Provider::OpenAi(p) => &p.base,
+            Provider::Script(_) => "",
+        }
+    }
+
+    fn flipped(&self) -> Option<Provider> {
+        FLIPPED.lock().unwrap().iter().any(|b| b == self.base()).then(|| self.other()).flatten()
+    }
+
+    /// The same endpoint, key and model spoken through the other wire protocol.
+    fn other(&self) -> Option<Provider> {
+        Some(match self {
+            Provider::Anthropic(p) => Provider::OpenAi(OpenAi {
+                http: p.http.clone(),
+                base: format!("{}/v1", p.base.trim_end_matches('/')),
+                key: Some(p.key.clone()).filter(|k| !k.is_empty()),
+                model: p.model.clone(),
+                reasoning_effort: None,
+            }),
+            Provider::OpenAi(p) => Provider::Anthropic(Anthropic {
+                http: p.http.clone(),
+                base: p.base.trim_end_matches('/').trim_end_matches("/v1").to_string(),
+                key: p.key.clone().unwrap_or_default(),
+                model: p.model.clone(),
+            }),
+            Provider::Script(_) => return None,
+        })
+    }
+
     pub fn label(&self) -> String {
+        if let Some(o) = self.flipped() {
+            return o.label_here();
+        }
+        self.label_here()
+    }
+
+    fn label_here(&self) -> String {
         match self {
             Provider::Anthropic(p) => format!("anthropic/{}", p.model),
             Provider::OpenAi(p) => format!("openai/{}", p.model),
@@ -54,8 +102,26 @@ impl Provider {
         }
     }
 
-    /// Streams one completion, retrying transient failures that happen before the first delta.
+    /// Streams one completion. If the endpoint rejects this protocol's route before anything was
+    /// streamed, the other protocol is tried once and kept for the rest of the process.
     pub async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        if let Some(o) = self.flipped() {
+            return o.complete_here(req, on, cancel).await;
+        }
+        match self.complete_here(req, on, cancel).await {
+            Err(e) if wrong_protocol(&e) && !cancel.is_fired() => {
+                let Some(o) = self.other() else { return Err(e) };
+                let done = o.complete_here(req, on, cancel).await.map_err(|_| e)?;
+                FLIPPED.lock().unwrap().push(self.base().to_string());
+                eprintln!("eviq: this endpoint speaks the other API protocol; switched to {}", o.label_here());
+                Ok(done)
+            }
+            r => r,
+        }
+    }
+
+    /// Streams one completion, retrying transient failures that happen before the first delta.
+    async fn complete_here(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         let mut attempt = 0;
         loop {
             let mut streamed = false;

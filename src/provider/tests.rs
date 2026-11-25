@@ -197,3 +197,21 @@ fn images_serialize_for_both_wire_formats() {
     assert_eq!(parts[0]["text"], "hi");
     assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
 }
+
+#[tokio::test]
+async fn wrong_protocol_switches_once_and_sticks() {
+    let chunks = [
+        json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ];
+    let stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+    let missing = json!({"error": {"message": "Not Found"}}).to_string();
+    let (base, server) = serve(vec![(404, missing), (200, stream.clone()), (200, stream)]).await;
+    let p = Provider::Anthropic(Anthropic { http: http(), base: base.clone(), key: "k".into(), model: "m".into() });
+    assert_eq!(run(p).await.1, "hi");
+    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "k".into(), model: "m".into() });
+    assert!(p.label().starts_with("openai/"));
+    assert_eq!(run(p).await.1, "hi", "later requests go straight to the working protocol");
+    let bodies = server.await.unwrap();
+    assert!(bodies[0].get("system").is_some() && bodies[1].get("system").is_none());
+}

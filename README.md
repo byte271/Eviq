@@ -56,6 +56,12 @@ Configuration is read only from your own config directory and environment, never
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
 Eviq at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
 
+## Any endpoint, either protocol
+
+Eviq speaks the Anthropic Messages and OpenAI Chat Completions protocols. Claude keys
+(`sk-ant-…`) and `/anthropic` endpoints are recognized up front; if an endpoint still rejects the
+protocol's route, Eviq tries the other one once and keeps whichever works.
+
 ## Bring your sessions
 
 `eviq import` lists the Claude Code and Codex sessions recorded for the current directory;

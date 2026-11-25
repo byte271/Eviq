@@ -53,6 +53,12 @@ pub fn data_dir() -> Result<PathBuf> {
         .context("no data directory; set EVIQ_DATA_DIR")
 }
 
+/// Claude keys and Anthropic-protocol endpoints (Anthropic, and `/anthropic` routes offered by
+/// other vendors) are recognizable before any request is made.
+fn speaks_anthropic(key: Option<&str>, base: Option<&str>) -> bool {
+    key.is_some_and(|k| k.starts_with("sk-ant-")) || base.is_some_and(|b| b.contains("anthropic"))
+}
+
 impl Config {
     pub fn load() -> Result<Self> {
         let Some(path) = config_dir().map(|d| d.join("config.toml")) else { return Ok(Self::default()) };
@@ -80,6 +86,10 @@ impl Config {
         let key = |default: &str| env("EVIQ_API_KEY").or_else(|| env(self.api_key_env.as_deref().unwrap_or(default)));
         let model = env("EVIQ_MODEL").or_else(|| self.model.clone());
         let base = env("EVIQ_BASE_URL").or_else(|| self.base_url.clone());
+        let kind = match kind.as_deref() {
+            Some("openai") if speaks_anthropic(key("OPENAI_API_KEY").as_deref(), base.as_deref()) => Some("anthropic".into()),
+            _ => kind,
+        };
         match kind.as_deref() {
             Some("anthropic") => Ok(Provider::Anthropic(Anthropic {
                 http: http(),
