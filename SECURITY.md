@@ -67,7 +67,7 @@ These are real gaps. They are listed so you can decide what to trust.
 - **MCP servers run with your full privileges.** Only configure servers you trust.
 - **Prompt-injection fencing reduces risk; it does not eliminate it.** Keep `guarded` mode when the
   model reads content you do not control.
-- **Snapshots are not a backup.** They skip Git metadata, ignored files and files larger than 16 MiB. They record regular files, basic Unix permission bits and symlink targets, not ACLs, ownership, hard-link relationships or extended attributes. Old snapshots without full mode information restore with owner-only permissions. Each file is replaced atomically; a multi-file restore is not a filesystem transaction. Do not run restores while other processes are modifying the workspace.
+- **Snapshots are not a backup.** They skip Git metadata, ignored files and files larger than 16 MiB. They record regular files, basic Unix permission bits and symlink targets, not ACLs, ownership, hard-link relationships or extended attributes. Old snapshots without full mode information restore with owner-only permissions. Regular file contents are written by atomic rename; a multi-file restore is not a filesystem transaction. Do not run restores while other processes are modifying the workspace.
 
 ## Supply chain
 

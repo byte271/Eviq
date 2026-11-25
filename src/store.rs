@@ -363,7 +363,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> 
 }
 
 fn check_directory(root: &Path, dir: &Path, tracked: &Manifest) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
+    let mut entries = fs::read_dir(dir)?.peekable();
+    if entries.peek().is_none() {
+        bail!("restore would remove an untracked empty directory: {}", dir.display());
+    }
+    for entry in entries {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
@@ -501,6 +505,10 @@ mod tests {
         assert!(err.to_string().contains("untracked"));
         assert_eq!(fs::read_to_string(w.join("notes/draft.local")).unwrap(), "only copy");
         assert!(w.join("another.txt").exists());
+        fs::remove_file(w.join("notes/draft.local")).unwrap();
+        fs::create_dir(w.join("notes/empty")).unwrap();
+        assert!(store.restore(&saved).is_err());
+        assert!(w.join("notes/empty").is_dir() && w.join("another.txt").exists());
     }
 
     #[test]

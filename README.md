@@ -8,7 +8,7 @@ One Rust binary serves the terminal and browser. Apache-2.0; no telemetry.
 
 ## Design
 
-- **Workspace checkpoints.** Eviq snapshots non-ignored files up to 16 MiB using BLAKE3 before each prompt and after mutating steps. `/undo` and `/rewind` restore captured contents, permission bits and symlinks. Restore refuses to remove untracked files that obstruct a checkpoint.
+- **Workspace checkpoints.** Eviq snapshots non-ignored files up to 16 MiB using BLAKE3 before each prompt and after mutating steps. `/undo` and `/rewind` restore captured contents, permission bits and symlinks. Rewinding removes captured files created after the selected checkpoint, even if another program created them. If an ignored or oversized file blocks a restore, Eviq reports a conflict instead of deleting it.
 - **Anchored edits.** Every line the model reads carries a content hash (`12:a3f|text`). Edits cite anchors; a stale anchor is rejected with fresh context instead of corrupting the file. Multi-edit calls are atomic. CRLF and missing final newlines are preserved.
 - **Fresh views.** Files in the *focus set* are re-read from disk for every request and appended after the cached history. Changes you make in your editor between prompts are detected from the snapshot and reported to the model.
 - **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls.
