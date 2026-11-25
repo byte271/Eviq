@@ -56,6 +56,13 @@ Configuration is read only from your own config directory and environment, never
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
 Eviq at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
 
+## Bring your sessions
+
+`eviq import` lists the Claude Code and Codex sessions recorded for the current directory;
+`eviq import latest` (or a log path) converts one into an Eviq session you continue with
+`eviq --resume <id>`. Conversion is local: secrets are redacted, foreign tool calls become compact
+transcript lines, and each source log is hashed so it is never imported twice.
+
 ## Sandbox
 
 Every command the model runs is confined by the operating system: it can read the machine but

@@ -29,17 +29,47 @@ pub struct Checkpoint {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Record {
-    Meta { root: PathBuf, created: u64 },
-    Msg { m: Message },
-    Summary { id: String, text: String },
-    Checkpoint { c: Checkpoint },
-    Baseline { snap: Digest },
-    Plan { steps: Vec<Step> },
-    Focus { paths: BTreeSet<String> },
-    Fold { at: usize },
-    Drop { at: usize },
-    Truncate { len: usize },
-    Usage { u: Usage },
+    Meta {
+        root: PathBuf,
+        created: u64,
+    },
+    Msg {
+        m: Message,
+    },
+    Summary {
+        id: String,
+        text: String,
+    },
+    Checkpoint {
+        c: Checkpoint,
+    },
+    Baseline {
+        snap: Digest,
+    },
+    Plan {
+        steps: Vec<Step>,
+    },
+    Focus {
+        paths: BTreeSet<String>,
+    },
+    Fold {
+        at: usize,
+    },
+    Drop {
+        at: usize,
+    },
+    Truncate {
+        len: usize,
+    },
+    Usage {
+        u: Usage,
+    },
+    /// Conversation brought in from another app; `hash` is the BLAKE3 of the source log.
+    Import {
+        app: String,
+        source: PathBuf,
+        hash: String,
+    },
 }
 
 #[derive(Default)]
@@ -54,6 +84,7 @@ pub struct Session {
     pub baseline: Option<Digest>,
     pub plan: Vec<Step>,
     pub focus: BTreeSet<String>,
+    pub imported: Option<String>,
     pub fold: usize,
     pub drop: usize,
     pub usage: Usage,
@@ -148,6 +179,7 @@ impl Session {
                 self.drop = self.drop.min(len);
             }
             Record::Usage { u } => self.usage.add(u),
+            Record::Import { hash, .. } => self.imported = Some(hash),
         }
     }
 

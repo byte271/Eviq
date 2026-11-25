@@ -5,6 +5,7 @@ mod anchor;
 mod cancel;
 mod config;
 mod context;
+mod import;
 mod mcp;
 mod model;
 mod policy;
@@ -79,6 +80,8 @@ struct Cli {
 enum Command {
     /// List sessions for this workspace.
     Sessions,
+    /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
+    Import { source: Option<String> },
     /// Manage skills installed in ~/.config/eviq/skills.
     Skill {
         #[command(subcommand)]
@@ -148,6 +151,39 @@ async fn run(cli: Cli) -> Result<()> {
             }
             SkillAction::Remove { name } => skills::remove(name, &dest)?,
         }
+        return Ok(());
+    }
+    if let Some(Command::Import { source }) = &cli.command {
+        let path = match source.as_deref() {
+            None => {
+                let found = import::discover(&root);
+                if found.is_empty() {
+                    println!("no Claude Code or Codex sessions recorded in {}", root.display());
+                }
+                for f in found {
+                    println!("{}  {}  {}", f.app, f.title, ui::dim(&f.path.display().to_string()));
+                }
+                return Ok(());
+            }
+            Some("latest") => import::discover(&root).into_iter().next().context("no importable session in this workspace")?.path,
+            Some(p) => PathBuf::from(p),
+        };
+        let (app, messages, hash) = import::load(&path)?;
+        for p in session::list(&sessions) {
+            if let Ok(s) = Session::open(&p)
+                && s.imported.as_deref() == Some(hash.as_str())
+            {
+                println!("already imported as {}; continue with `eviq --resume {}`", s.id, s.id);
+                return Ok(());
+            }
+        }
+        let mut s = Session::create(&sessions, &root)?;
+        s.record(session::Record::Import { app: app.into(), source: path, hash })?;
+        let n = messages.len();
+        for m in messages {
+            s.record(session::Record::Msg { m })?;
+        }
+        println!("imported {n} messages from {app} as {}; continue with `eviq --resume {}`", s.id, s.id);
         return Ok(());
     }
     if let Some(Command::Sessions) = cli.command {
