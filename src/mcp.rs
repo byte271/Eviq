@@ -209,10 +209,10 @@ impl Tool for McpTool {
                 }
                 text.push_str(&piece);
             }
-            if text.is_empty() {
-                if let Some(s) = result.get("structuredContent") {
-                    text = s.to_string();
-                }
+            if text.is_empty()
+                && let Some(s) = result.get("structuredContent")
+            {
+                text = s.to_string();
             }
             let error = result["isError"].as_bool() == Some(true);
             let first: String = text.lines().next().unwrap_or("").chars().take(100).collect();
