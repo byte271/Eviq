@@ -1,53 +1,33 @@
 # Eviq
 
-**Eviq by Eusophic** · open source CLI and desktop app
+**Eviq by Eusophic**
 
+A terminal coding agent built from first principles: every change to the workspace can be rewound,
+edits based on stale file contents are refused, and history is never rewritten by a summary call.
+One native Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
 
-A terminal coding agent built from first principles: it can rewind **anything**, it never reasons
-from stale file contents, and its context never gets "compacted" by a lossy summary call.
-One static Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
+## Design
 
-```
-$ eviq
-eviq 0.1.0 · anthropic/claude-sonnet-4-5 · guarded
-› the add() function returns wrong results, fix it and prove it
-● read calc.py
-● grep return
-  ⎿ read calc.py (1-2 of 2 lines)
-  ⎿ grep /return/ (1 matches in 1 files)
-● edit calc.py
-  ⎿ (+1 -1)
-       2 -     return a - b
-       2 +     return a + b
-  ◆ checkpoint #2 · 1 file changed · /undo reverts the whole prompt
-● $ python3 -c 'import calc; assert calc.add(2,3)==5'
-  ⎿ exit 0 (0 lines, 0.1s)
-Fixed `add` in calc.py: it subtracted instead of adding.
-```
-
-## What is different
-
-| Problem in today's agents | What Eviq does |
-|---|---|
-| Checkpoints only cover the agent's own edit tool; `npm install`, codegen, `sed -i` and subagents escape rewind | **Whole-tree time machine.** A content-addressed (BLAKE3) snapshot of the workspace is taken before every prompt and after every mutating step. `/undo` and `/rewind` restore files, executable bits, symlinks and deletions exactly, no matter what changed them. Rewinds are themselves checkpointed, so they can be undone. |
-| Edits target text the model remembers; if the file changed, the patch lands in the wrong place or fails confusingly | **Anchored edits.** Every line the model reads carries a content hash (`12:a3f|text`). Edits cite anchors; a stale anchor is rejected with fresh context instead of corrupting the file. Multi-edit calls are atomic. CRLF and missing final newlines are preserved. |
-| The model reasons over old tool output after files changed | **Fresh views.** Files in the *focus set* are re-read from disk for every request and appended after the cached history. Changes you make in your editor between prompts are detected from the snapshot and reported to the model. |
-| "Compaction" asks the model to summarize itself, loses instructions, and costs a full extra call | **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls. |
-| Permission prompts for everything, or nothing | **Effects-based policy.** Every tool declares `read`, `write` or `exec`. In the default `guarded` mode, reads and (rewindable) edits run freely; shell commands ask unless they are provably read-only (`git status`, `ls`, `rg` … with no redirection or substitution). "Always" approvals remember a command *prefix* (`cargo test`), never an interpreter (`python3 …`). Five modes: `plan` (read-only), `ask`, `guarded`, `auto`, `full` (no approvals, no sandbox). Package installs (`pip install`, `npm i`, `curl … \| sh`, …) ask in every mode but `full`. |
-| Subagents bloat the main context or edit behind your back | **Read-only `task` subagents** run in parallel with a fresh context and return only their report. |
-| One sample per task: if the model takes a wrong turn, you pay for it and clean up | **`/race N`.** N attempts at the same prompt run concurrently, each in a private copy of the workspace, ranked by your `check` command. Inspect any attempt's diff, adopt one, and it lands as a single step that `/undo` reverts. The real workspace is untouched until you choose. |
-| Long-running commands block the agent or get killed by a timeout | **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed. |
-| "Done!" with a broken build | **Auto-verify.** A `check` command (`cargo check -q`, `tsc --noEmit`, `pytest -q`) runs after every step that changed files; failures go straight back to the model in the same turn. |
-| Small and local models emit tool calls as plain text, and the agent stalls | **Tolerant tool calls.** `<tool_call>` tags, fenced JSON and bare JSON naming a known tool are recovered as real calls, so local models via Ollama or llama.cpp actually work. |
-| Heavy runtimes, SDKs, background services | One native binary. Raw HTTPS + SSE; no vendor SDKs, no Node, no daemon. |
+- **Whole-tree time machine.** A content-addressed (BLAKE3) snapshot of the workspace is taken before every prompt and after every mutating step. `/undo` and `/rewind` restore files, executable bits, symlinks and deletions exactly, no matter what changed them. Rewinds are themselves checkpointed, so they can be undone.
+- **Anchored edits.** Every line the model reads carries a content hash (`12:a3f|text`). Edits cite anchors; a stale anchor is rejected with fresh context instead of corrupting the file. Multi-edit calls are atomic. CRLF and missing final newlines are preserved.
+- **Fresh views.** Files in the *focus set* are re-read from disk for every request and appended after the cached history. Changes you make in your editor between prompts are detected from the snapshot and reported to the model.
+- **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls.
+- **Effects-based policy.** Every tool declares `read`, `write` or `exec`. In the default `guarded` mode, reads and (rewindable) edits run freely; shell commands ask unless they are provably read-only (`git status`, `ls`, `rg` … with no redirection or substitution). "Always" approvals remember a command *prefix* (`cargo test`), never an interpreter (`python3 …`). Five modes: `plan` (read-only), `ask`, `guarded`, `auto`, `full` (no approvals, no sandbox). Package installs (`pip install`, `npm i`, `curl … \| sh`, …) ask in every mode but `full`.
+- **Read-only `task` subagents** run in parallel with a fresh context and return only their report.
+- **`/race N`.** N attempts at the same prompt run concurrently, each in a private copy of the workspace, ranked by your `check` command. Inspect any attempt's diff, adopt one, and it lands as a single step that `/undo` reverts. The real workspace is untouched until you choose.
+- **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed.
+- **Auto-verify.** A `check` command (`cargo check -q`, `tsc --noEmit`, `pytest -q`) runs after every step that changed files; failures go straight back to the model in the same turn.
+- **Tolerant tool calls.** `<tool_call>` tags, fenced JSON and bare JSON naming a known tool are recovered as real calls; misnamed tools (`read_file`, `Bash`), aliased arguments (`file_path`, `cmd`), stringified arguments and string-typed numbers are repaired against each tool's schema.
+- **One native binary.** Raw HTTPS + SSE; no vendor SDKs, no Node, no daemon.
 
 The research behind these choices is in [DESIGN.md](DESIGN.md).
 
 ## Privacy
 
-Eviq sends network requests to exactly one place: the model endpoint you configure. There is no
-telemetry, analytics, crash reporting, update check, account, or remote logging. Sessions, history
-and snapshots stay on your disk:
+Eviq sends network requests only to the model endpoint you configure, the URLs you approve for
+`fetch`, and the MCP servers you configure. There is no telemetry, analytics, crash reporting,
+update check, account, or remote logging. Sessions, history and snapshots stay on your disk, and
+`eviq sessions rm` deletes them for real:
 
 - `~/.local/share/eviq/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
 - `~/.config/eviq/` — your configuration
@@ -55,19 +35,6 @@ and snapshots stay on your disk:
 Configuration is read only from your own config directory and environment, never from the
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
 Eviq at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
-
-## What Eviq never does
-
-- **No telemetry, analytics or crash reporting.** There is no such code to switch off.
-- **No reads of other tools' credentials.** `eviq import` parses session logs only; it never opens
-  `~/.claude.json`, `~/.codex/auth.json` or any key file.
-- **No process scanning.** Eviq never lists other processes or their command lines.
-- **No hidden instructions.** `eviq prompt` prints the exact system prompt. `system_prompt` in
-  `config.toml` (text or `@file`) is appended to it, or replaces it with `system_prompt_replace = true`.
-- **No fake deletion.** `eviq sessions rm <id>` removes the log and every snapshot object no other
-  session needs; `eviq sessions rm --all` removes everything Eviq stored for the workspace.
-- **No stalls on broken MCP servers.** Servers start in parallel once, with a 15 s limit; a dead
-  server is reported and skipped.
 
 ## Any endpoint, either protocol
 
@@ -114,12 +81,14 @@ Optional `~/.config/eviq/config.toml`:
 ```toml
 provider = "anthropic"          # or "openai"
 model = "claude-sonnet-4-5"
-mode = "guarded"                # guarded | ask | auto
+mode = "guarded"                # plan | ask | guarded | auto | full
 allow = ["cargo test", "npm run"]  # command prefixes that never ask
 thinking = 8000                 # extended-thinking budget (Anthropic), 0 = off
 reasoning_effort = "medium"     # OpenAI reasoning models
 context = 120000                # history token budget before folding
 check = "cargo check -q"        # run after every step that changes files
+system_prompt = "@my-rules.md"  # extra instructions, inline or @file in this directory
+system_prompt_replace = false   # true = use them instead of Eviq's own prompt
 
 [mcp.github]                    # MCP servers over stdio; tools appear as github__<tool>
 command = "github-mcp-server"
@@ -129,7 +98,8 @@ trusted = false                 # true = treat every tool as read-only (no appro
 ```
 
 Project instructions are read from `EVIQ.md`, `AGENTS.md` or `CLAUDE.md` in the workspace root, and
-personal instructions from `~/.config/eviq/EVIQ.md`.
+personal instructions from `~/.config/eviq/EVIQ.md`. `eviq prompt` prints the exact system prompt
+the model receives.
 
 ## Use
 
@@ -141,6 +111,8 @@ eviq -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
 eviq -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
 eviq -p --race 4 --check "cargo test -q" "fix the flaky parser test"   # 4 attempts, adopt the best passing one
 eviq sessions                # list sessions
+eviq sessions rm <id>        # delete a session and the snapshots only it used (--all: everything)
+eviq setup                   # choose endpoint, key, model and mode
 ```
 
 | Command | |
@@ -198,6 +170,10 @@ cargo clippy --all-targets
 The code is organized bottom-up: `store` (time machine) → `anchor` (edit engine) → `tools` →
 `provider` (Anthropic, OpenAI-compatible, scripted) → `session` (append-only log) → `context`
 (compiler) → `policy` → `agent` (loop) → `ui` / `repl`.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the threat model, the defenses, and their limits.
 
 ## License
 
