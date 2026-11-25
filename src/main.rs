@@ -43,7 +43,7 @@ use session::Session;
 use store::Store;
 
 #[derive(Parser)]
-#[command(name = "eviq", version, about = "Eviq by Eusophic. A coding agent that can rewind anything. No telemetry, ever.")]
+#[command(name = "eviq", version, about)]
 struct Cli {
     /// Prompt to start with. With --print, read from stdin when omitted.
     prompt: Option<String>,
@@ -372,6 +372,7 @@ async fn run(cli: Cli) -> Result<()> {
         let dir = config::config_dir().context("no config directory")?;
         let token = serve::token(&dir, rotate)?;
         let local = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("binding 127.0.0.1:{port}"))?;
+        let port = local.local_addr()?.port();
         println!("Eviq is listening. Open http://127.0.0.1:{port}/#token={token}");
         let lan = match lan {
             false => None,

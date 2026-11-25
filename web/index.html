@@ -64,7 +64,7 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 #turns .jump:first-child { color: var(--fg); background: #242424; }
 .rail-foot { font-size: 12px; color: var(--dim); border-top: 1px solid var(--line); padding-top: 12px; }
 #review { grid-area: review; overflow: auto; background: #101010; border-left: 1px solid var(--line); }
-#review[inert] { visibility: hidden; }
+#review[inert] { visibility: hidden; border: 0; }
 .review-inner { min-width: 245px; padding: 20px 16px; }
 .review-inner h2 { font-size: 17px; margin: 2px 0 20px; letter-spacing: -.025em; }
 .review-inner h3 { margin: 22px 0 6px; }
@@ -156,7 +156,7 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
 .send:not(:disabled):active { transform: scale(.9); }
 .hint { max-width: 720px; margin: 9px auto 0; color: var(--faint); font-size: 11.5px; text-align: center; }
 
-.pop { position: absolute; left: 8px; bottom: calc(100% + 10px); width: 300px; padding: 6px; border-radius: 18px; z-index: 5;
+.pop { position: absolute; left: 8px; bottom: calc(100% + 10px); width: min(300px,calc(100% - 16px)); padding: 6px; border-radius: 18px; z-index: 5;
   background: rgba(22,22,22,.72); backdrop-filter: saturate(180%) blur(28px); -webkit-backdrop-filter: saturate(180%) blur(28px);
   box-shadow: 0 0 0 1px var(--line2), 0 24px 60px -12px rgba(0,0,0,.85); transform-origin: 20px 100%;
   transition: opacity .18s ease, transform .42s var(--spring), visibility .42s; }
@@ -165,7 +165,8 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
 .pop .item { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 10px; border: 0; border-radius: 11px; background: transparent;
   text-align: left; font-size: 13.5px; }
 .pop .item:hover, .pop .item:focus-visible { background: rgba(255,255,255,.08); outline: none; }
-.pop .item .check { margin-left: auto; opacity: 0; } .pop .item[aria-checked="true"] .check { opacity: 1; }
+.pop .item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop .item .check { flex: none; margin-left: auto; opacity: 0; } .pop .item[aria-current="true"] .check { opacity: 1; }
 .pop input { width: 100%; height: 36px; margin-top: 4px; padding: 0 10px; border: 0; border-radius: 11px; outline: none; background: rgba(255,255,255,.06);
   font-size: 13px; }
 .pop input::placeholder { color: var(--faint); }
@@ -243,7 +244,7 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
     <form class="composer sq" id="composer">
       <textarea id="input" rows="1" placeholder="Ask Eviq anything" aria-label="Message"></textarea>
       <div class="bar">
-        <button class="chip" id="model-btn" type="button" aria-haspopup="menu" aria-expanded="false"><span id="model-name">Model</span>
+        <button class="chip" id="model-btn" type="button" aria-haspopup="dialog" aria-controls="model-pop" aria-expanded="false"><span id="model-name">Model</span>
           <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2.5 4 5 6.5 7.5 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         <span class="chip" id="mode" title="Permission mode"></span>
         <span class="grow"></span>
@@ -251,7 +252,7 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
           <svg id="send-icon" width="14" height="14" viewBox="0 0 14 14"><path d="M7 12V2M2.5 6.5 7 2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </div>
-      <div class="pop sq" id="model-pop" role="menu" data-open="false">
+      <div class="pop sq" id="model-pop" role="dialog" aria-label="Choose model" data-open="false" inert>
         <div class="lbl">Model</div>
         <div id="model-list"></div>
         <input id="model-input" placeholder="Other model id, then Enter" spellcheck="false" aria-label="Model id">
@@ -383,7 +384,7 @@ function nearBottom() { return scroller.scrollHeight - scroller.scrollTop - scro
 function add(node) { const stick = nearBottom(); $("empty")?.remove(); log.append(node); if (stick) scroller.scrollTop = scroller.scrollHeight; return node; }
 function setBusy(b) {
   busy = b; $("status").classList.toggle("busy", b);
-  if (b) { started = Date.now(); verb = VERBS[Math.floor(Math.random() * VERBS.length)]; }
+  if (b) { openModels(false); started = Date.now(); verb = VERBS[Math.floor(Math.random() * VERBS.length)]; }
   $("send").setAttribute("aria-label", b ? "Stop" : "Send");
   $("send-icon").innerHTML = b ? '<rect x="3" y="3" width="8" height="8" rx="1.5" fill="currentColor"/>'
     : '<path d="M7 12V2M2.5 6.5 7 2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>';
@@ -411,7 +412,8 @@ function handle(ev) {
       $("pair-open").classList.toggle("hidden", !s.can_pair);
       localStorage.setItem("eviq-token", token); $("token").value = "";
       $("connect").classList.add("hidden"); $("app").classList.remove("hidden");
-      online = true; setBusy(s.busy); if (first) $("input").focus(); break;
+      online = true; for (const c of cards.values()) c.inert = false;
+      setBusy(s.busy); if (first) $("input").focus(); break;
     }
     case "busy": {
       speech = thought = null; edits.clear(); const node = add(el("div", "msg user", ev.prompt));
@@ -473,7 +475,7 @@ function approval(ev) {
     const b = el("button", "btn sq " + cls, label); b.type = "button";
     b.onclick = () => { if (answer !== "always" || confirm("Allow matching actions without asking for the rest of this session?")) reply({ id: ev.id, answer }); }; row.append(b);
   });
-  c.append(row); cards.set(ev.id, add(c)); attention();
+  c.append(row); c.inert = !online; cards.set(ev.id, add(c)); attention();
 }
 
 function question(ev) {
@@ -490,20 +492,20 @@ function question(ev) {
       };
       row.append(b);
     });
-    box.append(row); return () => [...picked].sort().map((i) => q.options[i]).join(", ");
+    box.append(row); return () => q.options.filter((_, i) => picked.has(i)).join(", ");
   });
   const row = el("div", "row"), send = el("button", "btn solid", "Answer"), skip = el("button", "btn", "Skip");
   send.type = skip.type = "button";
   send.onclick = () => reply({ id: ev.id, answers: reads.map((r) => r()) });
   skip.onclick = () => reply({ id: ev.id, answers: reads.map(() => "") });
-  row.append(send, skip); c.append(row); cards.set(ev.id, add(c)); attention();
+  row.append(send, skip); c.append(row); c.inert = !online; cards.set(ev.id, add(c)); attention();
 }
 
 async function reply(body) {
   const card = cards.get(body.id);
   if (!online || !card || card.inert) return;
   card.inert = true;
-  try { await api("reply", body); } catch (e) { card.inert = false; add(el("div", "note", e.message)); }
+  try { await api("reply", body); } catch (e) { card.inert = !online; add(el("div", "note", e.message)); }
 }
 
 async function connect(t) {
@@ -531,14 +533,20 @@ async function connect(t) {
         online = false; button.disabled = false; $("connect").classList.remove("hidden"); $("app").classList.add("hidden"); return;
       }
     }
-    online = false; clock(); syncSend();
+    online = false; for (const c of cards.values()) c.inert = true;
+    if ($("pair").open) $("pair").close();
+    openModels(false); clock(); syncSend();
     await new Promise((r) => setTimeout(r, wait));
   }
 }
 
 $("connect-form").onsubmit = (e) => { e.preventDefault(); const t = $("token").value.trim(); if (t) connect(t); };
 const input = $("input");
-function syncSend() { $("send").disabled = !online || submitting || (!busy && !input.value.trim()); $("model-btn").disabled = !online || busy; }
+function syncSend() {
+  $("send").disabled = !online || submitting || (!busy && !input.value.trim());
+  $("model-btn").disabled = !online || submitting || busy;
+  $("pair-open").disabled = !online;
+}
 empty.querySelectorAll("[data-prompt]").forEach(b => b.onclick = () => { if (!input.value) input.value = b.dataset.prompt; input.oninput(); input.focus(); });
 input.oninput = () => { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; syncSend(); };
 input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); } };
@@ -558,8 +566,7 @@ function drawOrb(hex) {
   const c = $("orb"), g = c.getContext("2d"), S = c.width, R = S * 0.42, cx = S / 2, cy = S / 2;
   const bits = [...hex.match(/../g)].flatMap((b) => [...parseInt(b, 16).toString(2).padStart(8, "0")].map(Number));
   const drift = Array.from({ length: 70 }, () => ({ a: Math.random() * 6.283, r: 1.03 + Math.random() * .16, s: .0006 + Math.random() * .0016, z: .4 + Math.random() }));
-  const pip = new Image(); pip.src = "data:image/svg+xml," + encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1.5 -1.5 11 11"><rect x="-1.5" y="-1.5" width="11" height="11" rx="2.4" fill="#f2f2f2"/>${PIP.flatMap((row, y) => [...row].map((ch, x) => ch === "." ? "" : `<rect x="${x}" y="${y}" width="1.02" height="1.02" fill="${{ K: "#000", W: "#fff", L: "#8c8c8c" }[ch]}"/>`)).join("")}</svg>`);
+  const pip = new Image(); pip.src = "data:image/svg+xml," + encodeURIComponent(new XMLSerializer().serializeToString($("pip-mark")));
   const frame = (t) => {
     g.fillStyle = "#000"; g.fillRect(0, 0, S, S);
     g.strokeStyle = "#fff"; g.lineWidth = .035 * R; g.lineCap = "round";
@@ -586,6 +593,7 @@ function drawOrb(hex) {
 }
 async function openPair() {
   const p = await (await api("pair")).json();
+  if (!online || $("pair").open) return;
   $("pair-link").textContent = p.link;
   $("orb").classList.toggle("hidden", !p.code);
   if (p.code) drawOrb(p.code);
@@ -604,7 +612,7 @@ if (saved) connect(saved);
 // Model picker: a glass menu that springs up from the composer.
 const pop = $("model-pop"), mbtn = $("model-btn");
 let model = "";
-const recent = () => { try { return JSON.parse(localStorage.getItem("eviq-models") || "[]"); } catch { return []; } };
+const recent = () => { try { return JSON.parse(localStorage.getItem("eviq-models")).filter(m => typeof m === "string").slice(0,6); } catch { return []; } };
 function setModel(m) {
   if (!m) return; model = m; $("model-name").textContent = m;
   localStorage.setItem("eviq-models", JSON.stringify([m, ...recent().filter((x) => x !== m)].slice(0, 6)));
@@ -612,23 +620,28 @@ function setModel(m) {
 function renderModels() {
   const list = $("model-list"); list.replaceChildren();
   recent().forEach((m) => {
-    const b = el("button", "item", m); b.type = "button"; b.setAttribute("role", "menuitemradio"); b.setAttribute("aria-checked", String(m === model));
+    const b = el("button", "item"); b.type = "button"; b.append(el("span","",m)); b.title = m; b.setAttribute("aria-current", String(m === model));
     b.insertAdjacentHTML("beforeend", '<svg class="check" width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>');
     b.onclick = () => choose(m); list.append(b);
   });
 }
 function openModels(open) {
   if (open) renderModels();
-  pop.dataset.open = String(open); mbtn.setAttribute("aria-expanded", String(open));
-  if (open) setTimeout(() => (pop.querySelector('[aria-checked="true"]') || $("model-input")).focus(), 30);
+  pop.inert = !open; pop.dataset.open = String(open); mbtn.setAttribute("aria-expanded", String(open));
+  if (open) (pop.querySelector('[aria-current="true"]') || $("model-input")).focus();
 }
 async function choose(m) {
   openModels(false);
-  if (m === model) return;
+  if (mbtn.disabled || m === model) { mbtn.focus(); return; }
+  submitting = true; syncSend();
   try { await api("model", { model: m }); } catch (err) { add(el("div","note",err.message)); }
+  finally { submitting = false; syncSend(); if (document.activeElement === document.body) mbtn.focus(); }
 }
 mbtn.onclick = () => openModels(pop.dataset.open !== "true");
-$("model-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.value.trim()) { e.preventDefault(); choose(e.target.value.trim()); e.target.value = ""; } });
+$("model-input").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault(); const m = e.target.value.trim(); if (m) { choose(m); e.target.value = ""; }
+});
 pop.addEventListener("keydown", (e) => {
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
   const items = [...pop.querySelectorAll(".item, input")], i = items.indexOf(document.activeElement);
