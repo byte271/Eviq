@@ -24,6 +24,8 @@ pub struct Config {
     /// when `system_prompt_replace = true`.
     pub system_prompt: Option<String>,
     pub system_prompt_replace: Option<bool>,
+    /// `warm` (default): natural tone with occasional light humor. `plain`: strictly matter-of-fact.
+    pub personality: Option<String>,
     /// Command prefixes that never ask, e.g. `["cargo test", "npm run"]`.
     #[serde(default)]
     pub allow: Vec<String>,

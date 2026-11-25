@@ -295,8 +295,14 @@ async fn run(cli: Cli) -> Result<()> {
     });
     let found = skills::with_guides(skills::discover(&skills::roots(&root, config::config_dir().as_deref())));
     let custom = cfg.custom_prompt()?;
-    let system = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), cfg.system_prompt_replace.unwrap_or(false))
-        + &skills::prompt_section(&found);
+    let replace = cfg.system_prompt_replace.unwrap_or(false);
+    let voice = match cfg.personality.as_deref() {
+        None | Some("warm") if !replace => prompt::VOICE,
+        None | Some("warm" | "plain") => "",
+        Some(other) => bail!("personality must be `warm` or `plain`, not `{other}`"),
+    };
+    let system =
+        prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace) + voice + &skills::prompt_section(&found);
     if let Some(Command::Prompt) = cli.command {
         println!("{system}");
         return Ok(());

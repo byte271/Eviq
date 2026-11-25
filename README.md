@@ -97,6 +97,7 @@ check = "cargo check -q"        # run after every step that changes files
 subagents = "ask"               # ask | auto
 system_prompt = "@my-rules.md"  # extra instructions, inline or @file in this directory
 system_prompt_replace = false   # true = use them instead of Eviq's own prompt
+personality = "warm"            # natural tone, occasional light humor; "plain" = matter-of-fact
 
 [mcp.github]                    # MCP servers over stdio; tools appear as github__<tool>
 command = "github-mcp-server"
