@@ -1,0 +1,199 @@
+//! First-run setup: pick an endpoint, store its key privately, verify it by listing models (no
+//! tokens spent), and choose a model and permission mode. Re-run any time with `eviq setup`.
+
+use std::fs;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+use crate::config::config_dir;
+use crate::ui::{dim, paint};
+
+const LOCAL: [(&str, &str); 3] =
+    [("Ollama", "http://localhost:11434/v1"), ("LM Studio", "http://localhost:1234/v1"), ("llama.cpp", "http://localhost:8080/v1")];
+
+pub fn keys_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("keys.toml"))
+}
+
+/// The stored key for `provider`, if setup saved one.
+pub fn stored_key(provider: &str) -> Option<String> {
+    let text = fs::read_to_string(keys_path()?).ok()?;
+    text.parse::<toml::Table>().ok()?.get(provider)?.as_str().map(str::to_string)
+}
+
+pub async fn run() -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!("setup needs an interactive terminal");
+    }
+    let dir = config_dir().context("no config directory")?;
+    println!(
+        "{}  {}\n",
+        paint("1", "Eviq setup"),
+        dim("nothing here leaves this machine except a model-list request to the endpoint you pick")
+    );
+    let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(600)).timeout(Duration::from_secs(15)).build()?;
+    let mut local = Vec::new();
+    for (name, base) in LOCAL {
+        if let Ok(models) = models(&http, "openai", base, None).await {
+            local.push((name, base, models));
+        }
+    }
+    let mut options = vec!["Anthropic (Claude)".to_string(), "OpenAI".to_string()];
+    options.extend(local.iter().map(|(n, b, m)| format!("{n} at {b} ({} models)", m.len())));
+    options.push("Other OpenAI- or Anthropic-compatible endpoint".into());
+    let pick = choose("Model endpoint", &options, 0)?;
+    let (provider, base, key, found) = if pick < 2 {
+        let (provider, base) = if pick == 0 { ("anthropic", "https://api.anthropic.com") } else { ("openai", "https://api.openai.com/v1") };
+        let key = secret(&format!("{} API key", if pick == 0 { "Anthropic" } else { "OpenAI" }))?;
+        let found = models(&http, provider, base, Some(&key)).await.context("the key was rejected")?;
+        (provider, None, Some(key), found)
+    } else if pick < 2 + local.len() {
+        let (_, base, found) = local.swap_remove(pick - 2);
+        ("openai", Some(base.to_string()), None, found)
+    } else {
+        let base = ask("Base URL", "")?;
+        let key = Some(secret("API key (empty for none)")?).filter(|k| !k.is_empty());
+        let provider =
+            if key.as_deref().is_some_and(|k| k.starts_with("sk-ant-")) || base.contains("anthropic") { "anthropic" } else { "openai" };
+        let found = models(&http, provider, &base, key.as_deref()).await.unwrap_or_default();
+        (provider, Some(base), key, found)
+    };
+    println!(
+        "{} {provider} endpoint verified{}",
+        paint("1", "✓"),
+        if found.is_empty() { String::new() } else { format!(", {} models", found.len()) }
+    );
+    let model = if found.is_empty() {
+        ask("Model", if provider == "anthropic" { "claude-sonnet-4-5" } else { "gpt-5" })?
+    } else {
+        let shown: Vec<String> = found.iter().take(15).cloned().collect();
+        let best = shown.iter().position(|m| m.contains("sonnet") || m.contains("coder") || m == "gpt-5").unwrap_or(0);
+        shown[choose("Model", &shown, best)?].clone()
+    };
+    let modes = [
+        "guarded  edits run freely (every one is rewindable), commands ask unless read-only",
+        "ask      every edit and command asks",
+        "auto     nothing asks except installs and network",
+        "plan     read-only",
+    ];
+    let mode = modes[choose("Permission mode", &modes.map(String::from), 0)?].split_whitespace().next().unwrap().to_string();
+
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("config.toml");
+    let mut table: toml::Table = fs::read_to_string(&path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
+    table.insert("provider".into(), provider.into());
+    table.insert("model".into(), model.clone().into());
+    table.insert("mode".into(), mode.into());
+    match base {
+        Some(b) => table.insert("base_url".into(), b.into()),
+        None => table.remove("base_url"),
+    };
+    fs::write(&path, toml::to_string(&table)?)?;
+    if let Some(key) = key {
+        save_key(provider, &key)?;
+    }
+    println!("{} saved {}\n\n{}", paint("1", "✓"), path.display(), dim(&format!("Run `eviq` in a project. Model: {model}.")));
+    Ok(())
+}
+
+fn save_key(provider: &str, key: &str) -> Result<()> {
+    let path = keys_path().context("no config directory")?;
+    let mut table: toml::Table = fs::read_to_string(&path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
+    table.insert(provider.into(), key.into());
+    write_private(&path, &toml::to_string(&table)?)
+}
+
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(text.as_bytes())?;
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Lists model ids; a successful list proves the endpoint, protocol and key without spending tokens.
+async fn models(http: &reqwest::Client, provider: &str, base: &str, key: Option<&str>) -> Result<Vec<String>> {
+    let base = base.trim_end_matches('/');
+    let mut req = if provider == "anthropic" {
+        http.get(format!("{base}/v1/models?limit=100")).header("x-api-key", key.unwrap_or("")).header("anthropic-version", "2023-06-01")
+    } else {
+        http.get(format!("{base}/models"))
+    };
+    if provider != "anthropic"
+        && let Some(k) = key
+    {
+        req = req.bearer_auth(k);
+    }
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        bail!("HTTP {}", resp.status().as_u16());
+    }
+    let v: Value = resp.json().await?;
+    let mut ids: Vec<String> = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+    if provider == "openai" && base.contains("api.openai.com") {
+        ids.retain(|m| m.starts_with("gpt-") || m.starts_with('o'));
+        ids.sort_by(|a, b| b.cmp(a));
+    }
+    Ok(ids)
+}
+
+fn ask(label: &str, default: &str) -> Result<String> {
+    let hint = if default.is_empty() { String::new() } else { format!(" {}", dim(&format!("[{default}]"))) };
+    print!("{label}{hint}: ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let line = line.trim();
+    Ok(if line.is_empty() { default.to_string() } else { line.to_string() })
+}
+
+fn choose(label: &str, options: &[String], default: usize) -> Result<usize> {
+    println!("{}", paint("1", label));
+    for (i, o) in options.iter().enumerate() {
+        println!("  {} {o}", if i == default { paint("1", &format!("{}.", i + 1)) } else { dim(&format!("{}.", i + 1)) });
+    }
+    loop {
+        let a = ask("Choose", &(default + 1).to_string())?;
+        match a.parse::<usize>() {
+            Ok(n) if (1..=options.len()).contains(&n) => {
+                println!();
+                return Ok(n - 1);
+            }
+            _ => println!("{}", dim(&format!("enter 1-{}", options.len()))),
+        }
+    }
+}
+
+/// Reads a line without echoing it.
+fn secret(label: &str) -> Result<String> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    print!("{label}: ");
+    std::io::stdout().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let mut s = String::new();
+    let result = loop {
+        let Ok(Event::Key(k)) = read() else { continue };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        match k.code {
+            KeyCode::Enter => break Ok(s.trim().to_string()),
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break Err(anyhow::anyhow!("setup cancelled")),
+            KeyCode::Backspace => {
+                s.pop();
+            }
+            KeyCode::Char(c) => s.push(c),
+            _ => {}
+        }
+    };
+    crossterm::terminal::disable_raw_mode()?;
+    println!("{}", dim(if result.as_ref().is_ok_and(|k| !k.is_empty()) { "(hidden)" } else { "" }));
+    result
+}

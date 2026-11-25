@@ -16,13 +16,14 @@ mod redact;
 mod repl;
 mod sandbox;
 mod session;
+mod setup;
 mod skills;
 mod sse;
 mod store;
 mod tools;
 mod ui;
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -80,6 +81,8 @@ struct Cli {
 enum Command {
     /// List sessions for this workspace.
     Sessions,
+    /// Choose a model endpoint, key, model and permission mode.
+    Setup,
     /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
     Import { source: Option<String> },
     /// Manage skills installed in ~/.config/eviq/skills.
@@ -194,7 +197,14 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let cfg = Config::load()?;
+    if let Some(Command::Setup) = cli.command {
+        return setup::run().await;
+    }
+    let mut cfg = Config::load()?;
+    if cli.script.is_none() && !cli.print && cfg.provider(None).is_err() && std::io::stdin().is_terminal() {
+        setup::run().await?;
+        cfg = Config::load()?;
+    }
     let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
     sandbox::full_access(mode == Mode::Full);
     sandbox::set(sandbox::Sandbox {

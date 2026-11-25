@@ -94,19 +94,21 @@ impl Config {
             Some("anthropic") => Ok(Provider::Anthropic(Anthropic {
                 http: http(),
                 base: base.unwrap_or_else(|| "https://api.anthropic.com".into()),
-                key: key("ANTHROPIC_API_KEY").context("set ANTHROPIC_API_KEY (or EVIQ_API_KEY)")?,
+                key: key("ANTHROPIC_API_KEY")
+                    .or_else(|| crate::setup::stored_key("anthropic"))
+                    .context("no Anthropic key; run `eviq setup` or set ANTHROPIC_API_KEY")?,
                 model: model.unwrap_or_else(|| "claude-sonnet-4-5".into()),
             })),
             Some("openai") => Ok(Provider::OpenAi(OpenAi {
                 http: http(),
                 base: base.unwrap_or_else(|| "https://api.openai.com/v1".into()),
-                key: key("OPENAI_API_KEY"),
+                key: key("OPENAI_API_KEY").or_else(|| crate::setup::stored_key("openai")),
                 model: model.unwrap_or_else(|| "gpt-5".into()),
                 reasoning_effort: self.reasoning_effort.clone(),
             })),
             Some(other) => bail!("unknown provider `{other}`; use `anthropic` or `openai`"),
             None => bail!(
-                "no model provider configured.\n  Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for a local model:\n    EVIQ_PROVIDER=openai EVIQ_BASE_URL=http://localhost:11434/v1 EVIQ_MODEL=qwen3-coder eviq"
+                "no model provider configured.\n  Run `eviq setup`, or set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for a local model:\n    EVIQ_PROVIDER=openai EVIQ_BASE_URL=http://localhost:11434/v1 EVIQ_MODEL=qwen3-coder eviq"
             ),
         }
     }
