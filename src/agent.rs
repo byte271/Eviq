@@ -216,6 +216,17 @@ impl Agent {
             if message.blocks.is_empty() {
                 message.blocks.push(Block::Text { text: "(no response)".into() });
             }
+            for b in &mut message.blocks {
+                if let Block::ToolUse { name, input, .. } = b
+                    && name != "task"
+                {
+                    let (n, v, notes) = self.tools.repair(name, std::mem::take(input));
+                    if !notes.is_empty() {
+                        host.event(Event::Notice { text: format!("Repaired a malformed tool call: {}.", notes.join(", ")) });
+                    }
+                    (*name, *input) = (n, v);
+                }
+            }
             let calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
             let stalled = calls.is_empty() && done.stop != Stop::MaxTokens && announces_action(&message.text());

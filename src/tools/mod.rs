@@ -5,6 +5,7 @@ mod fs;
 mod jobs;
 mod meta;
 mod outline;
+mod repair;
 mod shell;
 mod web;
 

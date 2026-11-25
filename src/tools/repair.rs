@@ -1,0 +1,168 @@
+//! Small models misname tools and arguments in predictable ways. Each call is repaired against
+//! the tool's own schema before it runs and before it is recorded, so the model sees (and learns
+//! from) the corrected call. Repairs never guess between two candidates: ambiguity is left alone
+//! and the tool reports it.
+
+use serde_json::{Map, Value};
+
+use super::Toolbox;
+
+const NAMES: &[(&str, &[&str])] = &[
+    ("read", &["read_file", "readfile", "cat", "view", "open", "open_file", "view_file", "read_files"]),
+    ("write", &["write_file", "create_file", "create", "save", "save_file", "new_file"]),
+    ("edit", &["edit_file", "str_replace", "replace", "apply_edit", "modify", "patch", "str_replace_editor"]),
+    ("shell", &["bash", "sh", "run", "exec", "execute", "terminal", "run_command", "command", "cmd", "run_shell"]),
+    ("grep", &["search", "rg", "ripgrep", "grep_search", "search_code", "find_in_files"]),
+    ("find", &["glob", "ls", "list", "list_files", "list_dir", "find_files", "file_search"]),
+    ("fetch", &["fetch_url", "web_fetch", "browse", "curl", "get_url", "open_url"]),
+];
+
+const KEYS: &[(&str, &[&str])] = &[
+    ("path", &["file", "filename", "file_path", "filepath", "file_name", "target", "dir", "directory"]),
+    ("command", &["cmd", "script", "bash", "shell", "code"]),
+    ("pattern", &["query", "regex", "search", "term", "expr"]),
+    ("old", &["old_str", "old_string", "old_text", "search_text", "find", "from"]),
+    ("new", &["new_str", "new_string", "new_text", "replacement", "replace", "to"]),
+    ("content", &["contents", "text", "data", "body", "file_text"]),
+    ("url", &["link", "href", "uri"]),
+];
+
+impl Toolbox {
+    /// Returns the canonical tool name and repaired arguments, plus a note per repair.
+    pub fn repair(&self, name: &str, input: Value) -> (String, Value, Vec<String>) {
+        let mut notes = Vec::new();
+        let name = match self.resolve(name) {
+            Some(n) if n != name => {
+                notes.push(format!("tool `{name}` → `{n}`"));
+                n
+            }
+            _ => name.to_string(),
+        };
+        let mut input = match input {
+            Value::String(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(v @ Value::Object(_)) => {
+                    notes.push("arguments were a JSON string".into());
+                    v
+                }
+                _ => Value::String(s),
+            },
+            Value::Null => Value::Object(Map::new()),
+            v => v,
+        };
+        let Some(tool) = self.get(&name) else { return (name, input, notes) };
+        let schema = tool.spec().schema;
+        let Some(props) = schema.get("properties").and_then(Value::as_object) else { return (name, input, notes) };
+        let Value::Object(args) = &mut input else { return (name, input, notes) };
+
+        for (canon, aliases) in KEYS {
+            if !props.contains_key(*canon) || args.contains_key(*canon) {
+                continue;
+            }
+            let hits: Vec<&str> = aliases.iter().copied().filter(|a| !props.contains_key(*a) && args.contains_key(*a)).collect();
+            if let [alias] = hits[..] {
+                let v = args.remove(alias).unwrap();
+                args.insert(canon.to_string(), v);
+                notes.push(format!("`{alias}` → `{canon}`"));
+            }
+        }
+        for (key, v) in args.iter_mut() {
+            let Some(ty) = props.get(key).and_then(|p| p.get("type")).and_then(Value::as_str) else { continue };
+            if let Some(fixed) = coerce(v, ty) {
+                notes.push(format!("`{key}` as {ty}"));
+                *v = fixed;
+            }
+        }
+        (name, input, notes)
+    }
+
+    fn resolve(&self, name: &str) -> Option<String> {
+        if self.get(name).is_some() {
+            return Some(name.to_string());
+        }
+        let key = name.trim().rsplit(['.', ':', '/']).next().unwrap_or(name).to_ascii_lowercase().replace('-', "_");
+        let names: Vec<String> = self.tools.iter().map(|t| t.spec().name).collect();
+        if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(&key)) {
+            return Some(n.clone());
+        }
+        if let Some((n, _)) = NAMES.iter().find(|(_, a)| a.contains(&key.as_str()))
+            && names.iter().any(|x| x == n)
+        {
+            return Some(n.to_string());
+        }
+        let close: Vec<&String> = names.iter().filter(|n| distance(n, &key) <= 1 + n.len() / 6).collect();
+        match close[..] {
+            [n] => Some(n.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn coerce(v: &Value, ty: &str) -> Option<Value> {
+    match (ty, v) {
+        ("integer", Value::String(s)) => s.trim().parse::<i64>().ok().map(Value::from),
+        ("integer", Value::Number(n)) if n.is_f64() => n.as_f64().filter(|f| f.fract() == 0.0).map(|f| Value::from(f as i64)),
+        ("number", Value::String(s)) => s.trim().parse::<f64>().ok().map(Value::from),
+        ("boolean", Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Some(Value::Bool(true)),
+            "false" | "no" | "0" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        ("array", Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(a @ Value::Array(_)) => Some(a),
+            _ => Some(Value::Array(vec![v.clone()])),
+        },
+        ("string", Value::Number(_) | Value::Bool(_)) => Some(Value::String(v.to_string())),
+        _ => None,
+    }
+}
+
+/// Edit distance where swapping two adjacent letters counts once (optimal string alignment).
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    d[0] = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn repairs_names_keys_and_types() {
+        let tb = Toolbox::standard();
+        let (n, v, notes) = tb.repair("read_file", json!({"file_path": "a.rs", "offset": "10"}));
+        assert_eq!(n, "read");
+        assert_eq!(v, json!({"path": "a.rs", "offset": 10}));
+        assert_eq!(notes.len(), 3);
+        assert_eq!(tb.repair("functions.Bash", json!({"cmd": "ls"})).0, "shell");
+        assert_eq!(tb.repair("grpe", json!({})).0, "grep");
+        assert_eq!(tb.repair("shell", json!("{\"command\":\"ls\"}")).1, json!({"command": "ls"}));
+        let (_, v, _) = tb.repair("grep", json!({"query": "x", "ignore_case": "true"}));
+        assert_eq!(v, json!({"pattern": "x", "ignore_case": true}));
+    }
+
+    #[test]
+    fn leaves_correct_and_ambiguous_calls_alone() {
+        let tb = Toolbox::standard();
+        let (n, v, notes) = tb.repair("read", json!({"path": "a"}));
+        assert_eq!((n.as_str(), v, notes.len()), ("read", json!({"path": "a"}), 0));
+        let (_, v, _) = tb.repair("read", json!({"file": "a", "filename": "b"}));
+        assert_eq!(v, json!({"file": "a", "filename": "b"}));
+        assert_eq!(tb.repair("frobnicate", json!({})).0, "frobnicate");
+    }
+}
