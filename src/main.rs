@@ -18,6 +18,7 @@ mod redact;
 mod repl;
 mod roles;
 mod sandbox;
+mod serve;
 mod session;
 mod setup;
 mod skills;
@@ -102,6 +103,17 @@ enum Command {
     Memory {
         #[command(subcommand)]
         action: Option<MemoryAction>,
+    },
+    /// Let another device drive this workspace over HTTP, authenticated by a bearer token.
+    Serve {
+        #[arg(long, default_value_t = 7420)]
+        port: u16,
+        /// Listen on every interface instead of 127.0.0.1. Traffic is not encrypted yet.
+        #[arg(long)]
+        lan: bool,
+        /// Replace the token, so every device that had it is locked out.
+        #[arg(long)]
+        rotate: bool,
     },
     /// Manage skills installed in ~/.config/eviq/skills.
     Skill {
@@ -352,6 +364,21 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
 
+    if let Some(Command::Serve { port, lan, rotate }) = cli.command {
+        let token = serve::token(&config::config_dir().context("no config directory")?, rotate)?;
+        let ip = if lan { "0.0.0.0" } else { "127.0.0.1" };
+        let listener = tokio::net::TcpListener::bind((ip, port)).await.with_context(|| format!("binding {ip}:{port}"))?;
+        println!("Eviq remote listening on http://{ip}:{port}");
+        println!("token  {token}");
+        if lan {
+            println!(
+                "{}",
+                ui::paint("33", "--lan: anyone on this network can reach the port, and traffic is plain HTTP. Use trusted networks only.")
+            );
+        }
+        let info = serde_json::json!({"workspace": root.display().to_string(), "mode": format!("{mode:?}").to_lowercase()});
+        return serve::run(agent, listener, token, info).await;
+    }
     if cli.print {
         let prompt = match cli.prompt {
             Some(p) => p,

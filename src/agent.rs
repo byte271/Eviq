@@ -994,7 +994,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn tool(id: &str, name: &str, input: Value) -> Block {
+    pub(crate) fn tool(id: &str, name: &str, input: Value) -> Block {
         Block::ToolUse { id: id.into(), name: name.into(), input }
     }
 

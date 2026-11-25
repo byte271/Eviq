@@ -1,0 +1,312 @@
+//! `eviq serve`: drive this workspace's agent from another device (the desktop app, the iOS app,
+//! `curl`). It binds to 127.0.0.1 unless `--lan` is given, and every request must carry the bearer
+//! token stored in `~/.config/eviq/remote.token` (mode 0600). Nothing is relayed through a third
+//! party; there is no account.
+//!
+//! API (JSON over HTTP/1.1):
+//! - `GET  /api/state`      workspace, model, mode, whether a prompt is running
+//! - `GET  /api/events`     server-sent events: agent events (`text` arrives as streamed deltas), `approval` and `question` requests,
+//!   `busy`, `done`, `error`; recent events are replayed to late joiners
+//! - `POST /api/prompt`     `{"text": "..."}`; 409 while another prompt runs
+//! - `POST /api/reply`      `{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`
+//! - `POST /api/interrupt`  stop the running prompt
+
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::agent::{Agent, Approval, Event, Host, Question};
+use crate::cancel::Cancel;
+
+type Body = BoxBody<Bytes, Infallible>;
+
+const REPLAY: usize = 1000;
+const MAX_BODY: usize = 1 << 20;
+
+struct Shared {
+    token: String,
+    info: Value,
+    events: broadcast::Sender<String>,
+    recent: Mutex<VecDeque<String>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    next: AtomicU64,
+    busy: AtomicBool,
+    cancel: Mutex<Option<Cancel>>,
+    prompts: mpsc::Sender<String>,
+}
+
+impl Shared {
+    fn emit(&self, v: Value) {
+        let line = v.to_string();
+        let mut recent = self.recent.lock().unwrap();
+        if recent.len() == REPLAY {
+            recent.pop_front();
+        }
+        recent.push_back(line.clone());
+        let _ = self.events.send(line);
+    }
+
+    /// Publishes a request and blocks this worker until a client replies or the prompt is interrupted.
+    fn request(&self, mut v: Value) -> Option<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        v["id"] = json!(id);
+        self.emit(v);
+        tokio::task::block_in_place(|| rx.blocking_recv().ok())
+    }
+}
+
+struct Remote(Arc<Shared>);
+
+impl Host for Remote {
+    fn event(&mut self, e: Event) {
+        if let Ok(v) = serde_json::to_value(&e) {
+            self.0.emit(v);
+        }
+    }
+
+    fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
+        let Some(reply) = self.0.request(json!({"type": "approval", "tool": tool, "title": title, "input": input})) else {
+            return Approval::Deny("the user interrupted".into());
+        };
+        match reply["answer"].as_str() {
+            Some("once") => Approval::Once,
+            Some("always") => Approval::Always,
+            _ => Approval::Deny(reply["reason"].as_str().unwrap_or("").into()),
+        }
+    }
+
+    fn ask(&mut self, questions: &[Question]) -> Option<Vec<String>> {
+        let reply = self.0.request(json!({"type": "question", "questions": questions}))?;
+        serde_json::from_value(reply.get("answers")?.clone()).ok()
+    }
+}
+
+/// Loads the token, creating it on first use (or with `rotate`).
+pub fn token(config_dir: &Path, rotate: bool) -> Result<String> {
+    let path = config_dir.join("remote.token");
+    if !rotate
+        && let Ok(t) = std::fs::read_to_string(&path)
+        && t.trim().len() >= 32
+    {
+        return Ok(t.trim().to_string());
+    }
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("no system randomness: {e}"))?;
+    let t: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(config_dir)?;
+    crate::setup::write_private(&path, &t)?;
+    Ok(t)
+}
+
+/// Serves until the process is stopped. Prompts run here, on the caller's task; connections are
+/// handled on spawned tasks.
+pub async fn run(mut agent: Agent, listener: TcpListener, token: String, info: Value) -> Result<()> {
+    let (prompts, mut queue) = mpsc::channel(4);
+    let shared = Arc::new(Shared {
+        token,
+        info,
+        events: broadcast::channel(256).0,
+        recent: Mutex::default(),
+        pending: Mutex::default(),
+        next: AtomicU64::new(1),
+        busy: AtomicBool::new(false),
+        cancel: Mutex::default(),
+        prompts,
+    });
+    let s = shared.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |req| handle(s.clone(), req));
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
+            });
+        }
+    });
+    let mut host = Remote(shared.clone());
+    while let Some(text) = queue.recv().await {
+        *shared.cancel.lock().unwrap() = Some(agent.arm());
+        shared.emit(json!({"type": "busy", "prompt": text}));
+        let result = agent.prompt(&text, &mut host).await;
+        shared.busy.store(false, Ordering::SeqCst);
+        match result {
+            Ok(()) => shared.emit(json!({"type": "done"})),
+            Err(e) => shared.emit(json!({"type": "error", "text": format!("{e:#}")})),
+        }
+    }
+    Ok(())
+}
+
+async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let authorized = req
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| same(t.as_bytes(), s.token.as_bytes()));
+    if !authorized {
+        return Ok(reply(StatusCode::UNAUTHORIZED, json!({"error": "missing or wrong bearer token"})));
+    }
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(_) => return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "body too large"}))),
+    };
+    let input: Value = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap_or(Value::Null) };
+    Ok(match (method, path.as_str()) {
+        (Method::GET, "/api/state") => {
+            let mut v = s.info.clone();
+            v["busy"] = json!(s.busy.load(Ordering::SeqCst));
+            reply(StatusCode::OK, v)
+        }
+        (Method::GET, "/api/events") => events(&s),
+        (Method::POST, "/api/prompt") => match input["text"].as_str().filter(|t| !t.trim().is_empty()) {
+            None => reply(StatusCode::BAD_REQUEST, json!({"error": "`text` is required"})),
+            Some(_) if s.busy.swap(true, Ordering::SeqCst) => reply(StatusCode::CONFLICT, json!({"error": "a prompt is already running"})),
+            Some(t) => {
+                let _ = s.prompts.send(t.to_string()).await;
+                reply(StatusCode::ACCEPTED, json!({"ok": true}))
+            }
+        },
+        (Method::POST, "/api/reply") => {
+            let waiting = input["id"].as_u64().and_then(|id| s.pending.lock().unwrap().remove(&id));
+            match waiting {
+                Some(tx) => {
+                    let _ = tx.send(input);
+                    reply(StatusCode::OK, json!({"ok": true}))
+                }
+                None => reply(StatusCode::NOT_FOUND, json!({"error": "no request with that id is waiting"})),
+            }
+        }
+        (Method::POST, "/api/interrupt") => {
+            if let Some(c) = s.cancel.lock().unwrap().as_ref() {
+                c.fire();
+            }
+            s.pending.lock().unwrap().clear();
+            reply(StatusCode::OK, json!({"ok": true}))
+        }
+        _ => reply(StatusCode::NOT_FOUND, json!({"error": "not found"})),
+    })
+}
+
+fn events(s: &Shared) -> Response<Body> {
+    let live = s.events.subscribe();
+    let backlog: VecDeque<String> = s.recent.lock().unwrap().clone();
+    let stream = futures_util::stream::unfold((backlog, live), |(mut backlog, mut live)| async move {
+        let chunk = match backlog.pop_front() {
+            Some(line) => format!("data: {line}\n\n"),
+            None => match tokio::time::timeout(Duration::from_secs(15), live.recv()).await {
+                Ok(Ok(line)) => format!("data: {line}\n\n"),
+                Ok(Err(broadcast::error::RecvError::Lagged(n))) => format!("data: {}\n\n", json!({"type": "lagged", "missed": n})),
+                Ok(Err(broadcast::error::RecvError::Closed)) => return None,
+                Err(_) => ": ping\n\n".to_string(),
+            },
+        };
+        Some((Ok::<_, Infallible>(Frame::data(Bytes::from(chunk))), (backlog, live)))
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-store")
+        .body(StreamBody::new(stream).boxed())
+        .unwrap()
+}
+
+fn reply(status: StatusCode, v: Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .body(Full::new(Bytes::from(v.to_string())).boxed())
+        .unwrap()
+}
+
+/// Constant-time comparison, so the token cannot be guessed byte by byte from response timing.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{agent, tool};
+    use crate::model::Block;
+
+    async fn next_event(lines: &mut (impl futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin), want: &str) -> Value {
+        use futures_util::StreamExt;
+        let mut buf = String::new();
+        loop {
+            while let Some(i) = buf.find("\n\n") {
+                let chunk: String = buf.drain(..i + 2).collect();
+                if let Some(data) = chunk.strip_prefix("data: ") {
+                    let v: Value = serde_json::from_str(data.trim()).unwrap();
+                    if v["type"] == want {
+                        return v;
+                    }
+                }
+            }
+            buf.push_str(&String::from_utf8_lossy(&lines.next().await.unwrap().unwrap()));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_prompt_approval_and_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns =
+            vec![vec![tool("1", "shell", json!({"command": "echo remote > r.txt"}))], vec![Block::Text { text: "Wrote it.".into() }]];
+        let a = agent(dir.path(), turns);
+        let ws = dir.path().join("ws");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = async move {
+            let http = reqwest::Client::new();
+            let api = |p: &str| format!("{base}/api/{p}");
+            assert_eq!(http.get(api("state")).send().await.unwrap().status(), 401);
+            assert_eq!(http.get(api("state")).bearer_auth("wrong").send().await.unwrap().status(), 401);
+            let state: Value = http.get(api("state")).bearer_auth("t".repeat(64)).send().await.unwrap().json().await.unwrap();
+            assert_eq!(state["busy"], false);
+            let mut events = http.get(api("events")).bearer_auth("t".repeat(64)).send().await.unwrap().bytes_stream();
+            let sent = http.post(api("prompt")).bearer_auth("t".repeat(64)).json(&json!({"text": "write r.txt"})).send().await.unwrap();
+            assert_eq!(sent.status(), 202);
+            let again = http.post(api("prompt")).bearer_auth("t".repeat(64)).json(&json!({"text": "again"})).send().await.unwrap();
+            assert_eq!(again.status(), 409);
+            let ask = next_event(&mut events, "approval").await;
+            assert_eq!(ask["tool"], "shell");
+            let ok =
+                http.post(api("reply")).bearer_auth("t".repeat(64)).json(&json!({"id": ask["id"], "answer": "once"})).send().await.unwrap();
+            assert_eq!(ok.status(), 200);
+            assert_eq!(next_event(&mut events, "result").await["outcome"]["error"], false);
+            next_event(&mut events, "done").await;
+        };
+        let client = tokio::spawn(client);
+        tokio::select! {
+            r = run(a, listener, "t".repeat(64), json!({"workspace": "ws"})) => panic!("server stopped: {r:?}"),
+            r = client => r.unwrap(),
+        }
+        assert_eq!(std::fs::read_to_string(ws.join("r.txt")).unwrap(), "remote\n");
+    }
+
+    #[test]
+    fn tokens_persist_and_rotate() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = token(dir.path(), false).unwrap();
+        assert_eq!(t.len(), 64);
+        assert_eq!(token(dir.path(), false).unwrap(), t);
+        assert_ne!(token(dir.path(), true).unwrap(), t);
+        assert!(same(b"abc", b"abc") && !same(b"abc", b"abd") && !same(b"abc", b"ab"));
+    }
+}

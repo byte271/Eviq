@@ -149,6 +149,24 @@ GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
 `Ctrl-C` interrupts the agent mid-stream or mid-command (the whole process group is killed); the
 workspace is checkpointed, so nothing is lost.
 
+## Remote
+
+`eviq serve` lets another device drive this workspace: it prints a URL and a bearer token, and
+accepts prompts, streams events (server-sent events), and asks that device for approvals and
+answers. It listens on `127.0.0.1:7420` unless you pass `--lan`; `--rotate` replaces the token
+(`~/.config/eviq/remote.token`, mode 0600). There is no account and no relay.
+
+```sh
+eviq serve
+curl -H "Authorization: Bearer $TOKEN" localhost:7420/api/state
+curl -N -H "Authorization: Bearer $TOKEN" localhost:7420/api/events
+curl -H "Authorization: Bearer $TOKEN" -d '{"text":"run the tests"}' localhost:7420/api/prompt
+```
+
+Endpoints: `GET /api/state`, `GET /api/events`, `POST /api/prompt`, `POST /api/reply`
+(`{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`), and
+`POST /api/interrupt`. With `--lan`, traffic is plain HTTP; use it only on networks you trust.
+
 ## Memory
 
 When you state a lasting preference ("from now on, run the full test suite after each change",
