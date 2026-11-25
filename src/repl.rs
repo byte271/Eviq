@@ -20,6 +20,7 @@ pub const HELP: &str = "\
 /diff [N]             changes since checkpoint N (default: start of the last prompt)
 /check [CMD|off]      show, set, or clear the command run after every change
 /race [N] PROMPT      run N attempts in private workspace copies, then adopt the best
+/max [N] PROMPT       Eviq Max: N parallel attempts (default 4), each a full subagent team; heavy token use
 /mode [plan|ask|guarded|auto|full]  show or set the permission mode
 /model NAME           switch model
 /plan                 show the current plan
@@ -72,8 +73,9 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
             continue;
         }
         let _ = rl.add_history_entry(&line);
-        if let Some(rest) = line.strip_prefix("/race") {
-            if let Err(e) = race(&mut agent, &mut term, &mut rl, rest).await {
+        let raced = line.strip_prefix("/race").map(|r| (r, false)).or_else(|| line.strip_prefix("/max").map(|r| (r, true)));
+        if let Some((rest, max)) = raced.filter(|(r, _)| r.is_empty() || r.starts_with(char::is_whitespace)) {
+            if let Err(e) = race(&mut agent, &mut term, &mut rl, rest, max).await {
                 println!("{}", paint("31", &format!("{e:#}")));
             }
             println!();
@@ -159,14 +161,31 @@ fn mode_name(m: Mode) -> &'static str {
     }
 }
 
-async fn race(agent: &mut Agent, term: &mut Term, rl: &mut Line, rest: &str) -> Result<()> {
+async fn race(agent: &mut Agent, term: &mut Term, rl: &mut Line, rest: &str, max: bool) -> Result<()> {
     let rest = rest.trim();
     let (n, prompt) = match rest.split_once(char::is_whitespace) {
         Some((k, p)) if k.parse::<usize>().is_ok() => (k.parse::<usize>()?, p.trim()),
-        _ => (3, rest),
+        _ => (if max { 4 } else { 3 }, rest),
     };
+    let name = if max { "max" } else { "race" };
     if prompt.is_empty() || !(2..=8).contains(&n) {
-        bail!("usage: /race [2-8] PROMPT");
+        bail!("usage: /{name} [2-8] PROMPT");
+    }
+    if max {
+        println!(
+            "{}",
+            paint(
+                "33",
+                &format!(
+                    "Eviq Max runs {n} attempts at once, each with its own subagent team that starts without asking.\n\
+                     Expect many times the tokens of a normal prompt; on a paid API that is real money."
+                )
+            )
+        );
+        if !rl.readline("Start? [y/N] ")?.trim().eq_ignore_ascii_case("y") {
+            println!("{}", dim("Cancelled."));
+            return Ok(());
+        }
     }
     let cancel = agent.arm();
     let fire = cancel.clone();
@@ -182,7 +201,7 @@ async fn race(agent: &mut Agent, term: &mut Term, rl: &mut Line, rest: &str) -> 
         .map_or("no check configured; set one with /check to rank by it".into(), |c| format!("ranked by `{c}`"));
     println!("{}", dim(&format!("Racing {n} attempts in private copies of the workspace ({how})…")));
     let show = |a: &crate::race::Attempt| println!("{}", dim(&format!("  attempt {} finished: {}", a.n, outcome(a))));
-    let attempts = crate::race::run(agent, n, prompt, &cancel, &show).await;
+    let attempts = crate::race::run(agent, n, prompt, max, &cancel, &show).await;
     watch.abort();
     let attempts = attempts?;
     println!();

@@ -68,6 +68,10 @@ struct Cli {
     /// With --print, run N attempts in private workspace copies and adopt the best one that passes --check.
     #[arg(long, value_name = "N", requires = "print", value_parser = clap::value_parser!(u8).range(2..=8))]
     race: Option<u8>,
+    /// With --print, Eviq Max: run --race attempts (default 4) at once, each a full subagent team that
+    /// starts without asking. Uses many times the tokens of a normal run.
+    #[arg(long, requires = "print")]
+    max: bool,
     /// Run commands without the OS sandbox (they can then write anywhere and use the network).
     #[arg(long)]
     no_sandbox: bool,
@@ -365,9 +369,9 @@ async fn run(cli: Cli) -> Result<()> {
                 cancel.fire();
             }
         });
-        let result = match cli.race {
-            Some(n) => race(&mut agent, n.into(), &prompt, &cancel_for_race, &mut host).await,
-            None => agent.prompt(&prompt, &mut host).await,
+        let result = match (cli.race, cli.max) {
+            (None, false) => agent.prompt(&prompt, &mut host).await,
+            (n, max) => race(&mut agent, n.map_or(4, usize::from), &prompt, max, &cancel_for_race, &mut host).await,
         };
         watch.abort();
         if host.open {
@@ -379,7 +383,7 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).
-async fn race(agent: &mut Agent, n: usize, prompt: &str, cancel: &cancel::Cancel, host: &mut ui::Headless) -> Result<()> {
+async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &cancel::Cancel, host: &mut ui::Headless) -> Result<()> {
     let show = |a: &race::Attempt| {
         let check = a.check.map_or("no check", |ok| if ok { "check passed" } else { "check failed" });
         eprintln!(
@@ -391,7 +395,7 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, cancel: &cancel::Cancel
             a.error.as_deref().map(|e| format!(", {e}")).unwrap_or_default()
         );
     };
-    let attempts = race::run(agent, n, prompt, cancel, &show).await?;
+    let attempts = race::run(agent, n, prompt, max, cancel, &show).await?;
     let best = attempts.first().filter(|a| a.error.is_none() && a.check != Some(false) && !a.changes.is_empty());
     let Some(a) = best else { bail!("no attempt succeeded; the workspace is unchanged") };
     let root = agent.root().to_path_buf();

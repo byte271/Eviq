@@ -117,6 +117,12 @@ passes first, then clean exits, then the smallest diff. Adopting an attempt copi
 paths into the real workspace between two checkpoints, so one `/undo` reverts it. Sampling
 diversity becomes a feature instead of a risk.
 
+Eviq Max (`/max N`, `-p --max`) is a race where cost is not the constraint. Each attempt is told to
+fan out parallel `explore` subagents, verify its change, and iterate with the `review` role until it
+approves; its subagents start without asking and its step budget doubles. Attempts after the first
+are asked to take a different approach where a sound one exists, so the ranking chooses between
+genuinely different solutions. `/max` states the cost and asks before it starts.
+
 ### 8. Verification and weak-model tolerance
 
 A `check` command runs after every step that changed the tree; a failure is appended to that

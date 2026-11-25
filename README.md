@@ -119,6 +119,7 @@ eviq -c                      # continue the last session in this workspace
 eviq -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
 eviq -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
 eviq -p --race 4 --check "cargo test -q" "fix the flaky parser test"   # 4 attempts, adopt the best passing one
+eviq -p --max --check "cargo test -q" "fix the flaky parser test"      # same, each attempt a full subagent team
 eviq sessions                # list sessions
 eviq sessions rm <id>        # delete a session and the snapshots only it used (--all: everything)
 eviq setup                   # choose endpoint, key, model and mode
@@ -131,6 +132,7 @@ eviq setup                   # choose endpoint, key, model and mode
 | `/diff [N]` | what changed since checkpoint N |
 | `/check [CMD\|off]` | show or set the auto-verify command |
 | `/race [N] PROMPT` | N parallel attempts in private workspace copies; adopt the best |
+| `/max [N] PROMPT` | Eviq Max: like `/race` (default 4), but every attempt is a full subagent team; asks first because it uses many times the tokens |
 | `/mode guarded\|ask\|auto` | permission mode |
 | `/model NAME` | switch model |
 | `/plan`, `/focus +a -b`, `/context`, `/usage` | inspect working state |

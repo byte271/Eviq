@@ -965,7 +965,7 @@ fn untrusted(source: &str, content: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::provider::{Provider, Script};
 
@@ -993,7 +993,7 @@ mod tests {
         Block::ToolUse { id: id.into(), name: name.into(), input }
     }
 
-    fn agent(dir: &std::path::Path, turns: Vec<Vec<Block>>) -> Agent {
+    pub(crate) fn agent(dir: &std::path::Path, turns: Vec<Vec<Block>>) -> Agent {
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("a.txt"), "one\n").unwrap();
@@ -1011,7 +1011,7 @@ mod tests {
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
     }
 
-    fn script(a: &Agent) -> &Script {
+    pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
     }

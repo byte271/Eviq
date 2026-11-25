@@ -48,10 +48,34 @@ impl Host for Quiet {
     }
 }
 
+/// What each Eviq Max attempt is told on top of the user's request.
+fn brief(k: usize, n: usize, prompt: &str) -> String {
+    let angle = if k == 1 {
+        "Take the most direct sound approach."
+    } else {
+        "The other attempts take the most direct approach, so where a genuinely different sound approach exists, take it."
+    };
+    format!(
+        "[Eviq Max: attempt {k} of {n}, running in parallel in a private copy of the workspace. Token cost is no object; \
+         quality is. Start `explore` subagents in parallel for independent questions, make the change, verify it, then \
+         have the `review` role check it and keep fixing until it approves. {angle}]\n\n{prompt}"
+    )
+}
+
 /// Runs `n` attempts concurrently and returns them best first. `done` is told about each as it finishes.
-pub async fn run(main: &Agent, n: usize, prompt: &str, cancel: &Cancel, done: &(dyn Fn(&Attempt) + Sync)) -> Result<Vec<Attempt>> {
+/// `max` turns each attempt into a full team (Eviq Max): subagents start without asking and the step
+/// budget doubles.
+pub async fn run(
+    main: &Agent,
+    n: usize,
+    prompt: &str,
+    max: bool,
+    cancel: &Cancel,
+    done: &(dyn Fn(&Attempt) + Sync),
+) -> Result<Vec<Attempt>> {
     let attempts = (1..=n).map(|k| async move {
-        let a = attempt(main, k, prompt, cancel).await;
+        let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
+        let a = attempt(main, k, &task, max, cancel).await;
         if let Ok(a) = &a {
             done(a);
         }
@@ -62,7 +86,7 @@ pub async fn run(main: &Agent, n: usize, prompt: &str, cancel: &Cancel, done: &(
     Ok(out)
 }
 
-async fn attempt(main: &Agent, n: usize, prompt: &str, cancel: &Cancel) -> Result<Attempt> {
+async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cancel) -> Result<Attempt> {
     let dir = tempfile::Builder::new().prefix("eviq-race-").tempdir()?;
     let ws = dir.path().join("ws");
     fs::create_dir(&ws)?;
@@ -70,9 +94,14 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, cancel: &Cancel) -> Resul
     let store = Store::open(&ws, &dir.path().join("data"))?;
     let (_, before) = store.snapshot()?;
     let mut settings = main.settings.clone();
+    if max {
+        settings.ask_subagents = false;
+        settings.max_steps *= 2;
+    }
     settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
     let mut agent = Agent::new(main.provider.clone(), store, Session::ephemeral(), Policy::new(Mode::Auto, []), settings);
     agent.tools = main.tools.clone();
+    agent.roles = main.roles.clone();
     let mine = agent.arm();
     let (parent, child) = (cancel.clone(), mine.clone());
     let relay = tokio::spawn(async move {
@@ -193,5 +222,18 @@ mod tests {
         assert!(!root.path().join("gone.txt").exists());
         assert_eq!(fs::read_to_string(root.path().join("keep.txt")).unwrap(), "same\n");
         assert!(passes("test -f sub/added.txt", &a.ws).await && !passes("false", &a.ws).await);
+    }
+
+    #[tokio::test]
+    async fn max_attempts_get_the_brief_and_a_team() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = crate::agent::tests::agent(dir.path(), vec![vec![crate::model::Block::Text { text: "done".into() }]]);
+        let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
+        assert_eq!(got[0].report, "done");
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        let first = seen[0].messages[0].text();
+        assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.ends_with("fix the bug"), "{first}");
+        assert!(seen[0].tools.iter().any(|t| t.name == "task"));
+        assert!(!brief(2, 3, "x").contains("most direct sound approach."));
     }
 }
