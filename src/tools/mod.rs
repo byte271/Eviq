@@ -80,7 +80,7 @@ impl Ctx {
     pub fn writable(&self, p: &str) -> Result<PathBuf> {
         let path = self.path(p);
         if !path.starts_with(&self.root) || path == self.root {
-            bail!("{p} is outside the workspace; Keel only writes where it can rewind");
+            bail!("{p} is outside the workspace; Palinode only writes where it can rewind");
         }
         Ok(path)
     }

@@ -34,7 +34,7 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let _ = rl.load_history(&history);
     println!(
         "{} {} · {} · {}\n{}",
-        paint("1;35", "keel"),
+        paint("1;35", "palinode"),
         dim(env!("CARGO_PKG_VERSION")),
         agent.provider.label(),
         mode_name(agent.policy.mode),

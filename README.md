@@ -1,12 +1,15 @@
-# Keel
+# Palinode
+
+> *palinode* (n.): a poem in which the poet retracts what an earlier poem said.
+
 
 A terminal coding agent built from first principles: it can rewind **anything**, it never reasons
 from stale file contents, and its context never gets "compacted" by a lossy summary call.
 One static Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
 
 ```
-$ keel
-keel 0.1.0 · anthropic/claude-sonnet-4-5 · guarded
+$ palinode
+palinode 0.1.0 · anthropic/claude-sonnet-4-5 · guarded
 › the add() function returns wrong results, fix it and prove it
 ● read calc.py
 ● grep return
@@ -24,7 +27,7 @@ Fixed `add` in calc.py: it subtracted instead of adding.
 
 ## What is different
 
-| Problem in today's agents | What Keel does |
+| Problem in today's agents | What Palinode does |
 |---|---|
 | Checkpoints only cover the agent's own edit tool; `npm install`, codegen, `sed -i` and subagents escape rewind | **Whole-tree time machine.** A content-addressed (BLAKE3) snapshot of the workspace is taken before every prompt and after every mutating step. `/undo` and `/rewind` restore files, executable bits, symlinks and deletions exactly, no matter what changed them. Rewinds are themselves checkpointed, so they can be undone. |
 | Edits target text the model remembers; if the file changed, the patch lands in the wrong place or fails confusingly | **Anchored edits.** Every line the model reads carries a content hash (`12:a3f|text`). Edits cite anchors; a stale anchor is rejected with fresh context instead of corrupting the file. Multi-edit calls are atomic. CRLF and missing final newlines are preserved. |
@@ -38,37 +41,37 @@ The research behind these choices is in [DESIGN.md](DESIGN.md).
 
 ## Privacy
 
-Keel sends network requests to exactly one place: the model endpoint you configure. There is no
+Palinode sends network requests to exactly one place: the model endpoint you configure. There is no
 telemetry, analytics, crash reporting, update check, account, or remote logging. Sessions, history
 and snapshots stay on your disk:
 
-- `~/.local/share/keel/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
-- `~/.config/keel/` — your configuration
+- `~/.local/share/palinode/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
+- `~/.config/palinode/` — your configuration
 
 Configuration is read only from your own config directory and environment, never from the
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
-Keel at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
+Palinode at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
 
 ## Install
 
 ```sh
 cargo install --git <this repository> --locked
 # or from a checkout
-cargo build --release && cp target/release/keel ~/.local/bin/
+cargo build --release && cp target/release/palinode ~/.local/bin/
 ```
 
 ## Configure
 
-Set one environment variable and run `keel` in a project directory:
+Set one environment variable and run `palinode` in a project directory:
 
 ```sh
 export ANTHROPIC_API_KEY=...        # Anthropic
 export OPENAI_API_KEY=...           # or OpenAI
 # or any OpenAI-compatible endpoint, including local models:
-export KEEL_PROVIDER=openai KEEL_BASE_URL=http://localhost:11434/v1 KEEL_MODEL=qwen3-coder
+export PALINODE_PROVIDER=openai PALINODE_BASE_URL=http://localhost:11434/v1 PALINODE_MODEL=qwen3-coder
 ```
 
-Optional `~/.config/keel/config.toml`:
+Optional `~/.config/palinode/config.toml`:
 
 ```toml
 provider = "anthropic"          # or "openai"
@@ -80,18 +83,18 @@ reasoning_effort = "medium"     # OpenAI reasoning models
 context = 120000                # history token budget before folding
 ```
 
-Project instructions are read from `KEEL.md`, `AGENTS.md` or `CLAUDE.md` in the workspace root, and
-personal instructions from `~/.config/keel/KEEL.md`.
+Project instructions are read from `PALINODE.md`, `AGENTS.md` or `CLAUDE.md` in the workspace root, and
+personal instructions from `~/.config/palinode/PALINODE.md`.
 
 ## Use
 
 ```sh
-keel                         # interactive
-keel "add a --verbose flag"  # interactive, starting with a prompt
-keel -c                      # continue the last session in this workspace
-keel -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
-keel -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
-keel sessions                # list sessions
+palinode                         # interactive
+palinode "add a --verbose flag"  # interactive, starting with a prompt
+palinode -c                      # continue the last session in this workspace
+palinode -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
+palinode -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
+palinode sessions                # list sessions
 ```
 
 | Command | |

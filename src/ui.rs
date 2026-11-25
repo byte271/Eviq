@@ -313,7 +313,7 @@ impl Host for Term {
             }
             Event::External { changes } => {
                 self.settle();
-                self.print(&paint("33", &format!("  Files changed outside Keel since the last step:\n{}", list_changes(&changes, 12))));
+                self.print(&paint("33", &format!("  Files changed outside Palinode since the last step:\n{}", list_changes(&changes, 12))));
             }
             Event::Checkpoint { n, changes } => {
                 let s = if changes.len() == 1 { "" } else { "s" };
@@ -343,7 +343,7 @@ impl Host for Term {
             _ => format!("always {tool}"),
         };
         self.print(&format!(
-            "{} Keel wants to run {tool}:\n{what}\n  {} yes  {} {hint}  {} no ",
+            "{} Palinode wants to run {tool}:\n{what}\n  {} yes  {} {hint}  {} no ",
             paint("33", "?"),
             paint("1;32", "[y]"),
             paint("1;36", "[a]"),
@@ -398,7 +398,7 @@ impl Host for Headless {
             Event::Result { outcome, .. } => eprintln!("  ⎿ {}", outcome.summary),
             Event::Checkpoint { n, changes } => eprintln!("  ◆ checkpoint #{n} · {} changed", changes.len()),
             Event::Notice { text } => eprintln!("  {text}"),
-            Event::External { changes } => eprint!("  changed outside Keel:\n{}", list_changes(&changes, 12)),
+            Event::External { changes } => eprint!("  changed outside Palinode:\n{}", list_changes(&changes, 12)),
             _ => {}
         }
     }
@@ -407,7 +407,7 @@ impl Host for Headless {
         if self.auto {
             Approval::Once
         } else {
-            Approval::Deny("Keel is running non-interactively and this needs approval; the user can rerun with --mode auto".into())
+            Approval::Deny("Palinode is running non-interactively and this needs approval; the user can rerun with --mode auto".into())
         }
     }
 }

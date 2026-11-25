@@ -271,7 +271,7 @@ pub fn walk(root: &Path, dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
-        .add_custom_ignore_filename(".keelignore")
+        .add_custom_ignore_filename(".palinodeignore")
         .filter_entry(|e| e.file_name() != ".git")
         .build()
         .filter_map(|e| e.ok())
@@ -286,7 +286,7 @@ pub fn walk(root: &Path, dir: &Path) -> Vec<String> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_file_name(format!(".{}.keel-tmp-{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("f"), std::process::id()));
+    let tmp = path.with_file_name(format!(".{}.palinode-tmp-{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("f"), std::process::id()));
     let mut f = fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
     f.write_all(bytes)?;
     drop(f);

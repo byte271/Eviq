@@ -68,7 +68,7 @@ impl Tool for Shell {
                 .env("PAGER", "cat")
                 .env("GIT_PAGER", "cat")
                 .env("GIT_TERMINAL_PROMPT", "0")
-                .env("KEEL", "1")
+                .env("PALINODE", "1")
                 .process_group(0)
                 .kill_on_drop(true)
                 .spawn()?;
