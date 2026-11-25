@@ -83,6 +83,13 @@ impl OpenAi {
         })
         .await?;
 
+        if tools.is_empty() {
+            let (calls, rest) = super::calls_in_text(&text, &req.tools);
+            if !calls.is_empty() {
+                text = rest;
+                tools = calls.into_iter().map(|(name, args)| (String::new(), name, args.to_string())).collect();
+            }
+        }
         let mut blocks = Vec::new();
         if !text.is_empty() {
             blocks.push(Block::Text { text });

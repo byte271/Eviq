@@ -143,5 +143,32 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
     serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({ "_invalid_json": raw }))
 }
 
+/// Tool calls some local models write into their text instead of the tool-call channel:
+/// `<tool_call>{...}</tool_call>` or a fenced JSON object naming a known tool. Returns the calls
+/// and the text with them removed.
+pub(crate) fn calls_in_text(text: &str, tools: &[crate::model::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
+    use std::sync::LazyLock;
+    static CALL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>|```(?:json)?\s*(\{.*?\})\s*```").unwrap());
+    let mut calls = Vec::new();
+    let mut rest = String::new();
+    let mut last = 0;
+    for c in CALL.captures_iter(text) {
+        let json = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
+        let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n)) else { continue };
+        let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(s) = args.as_str() {
+            args = tool_input(s);
+        }
+        let m = c.get(0).unwrap();
+        rest.push_str(&text[last..m.start()]);
+        last = m.end();
+        calls.push((name.to_string(), args));
+    }
+    rest.push_str(&text[last..]);
+    (calls, rest.trim().to_string())
+}
+
 #[cfg(test)]
 mod tests;

@@ -124,7 +124,10 @@ fn html_to_text(html: &str, base: &reqwest::Url) -> String {
     let s = TAG.replace_all(&s, "");
     let s = decode(&s);
     let lines: Vec<String> = s.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
-    BLANK.replace_all(lines.join("\n").trim(), "\n\n").into_owned()
+    static HASHES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(#+)\s*\n+\s*").unwrap());
+    let joined = lines.join("\n");
+    let s = BLANK.replace_all(joined.trim(), "\n\n");
+    HASHES.replace_all(&s, "$1 ").into_owned()
 }
 
 fn decode(s: &str) -> String {
@@ -163,7 +166,7 @@ mod tests {
     fn html_becomes_readable_text() {
         let base = reqwest::Url::parse("https://docs.example.com/guide/").unwrap();
         let html = "<html><head><title>x</title><style>p{}</style></head><body><nav>menu</nav>\
-                    <h2>Install</h2><p>Run <code>make</code> &amp; see <a href=\"../api\">the API</a>.</p>\
+                    <h2>\n  Install</h2><p>Run <code>make</code> &amp; see <a href=\"../api\">the API</a>.</p>\
                     <ul><li>one</li><li>two</li></ul><script>alert(1)</script></body></html>";
         assert_eq!(html_to_text(html, &base), "## Install\nRun make & see the API (https://docs.example.com/api).\n\n- one\n- two");
     }

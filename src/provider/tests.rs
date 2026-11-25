@@ -142,3 +142,13 @@ async fn client_errors_are_not_retried() {
     assert_eq!(err.to_string(), "HTTP 401: invalid x-api-key");
     assert_eq!(server.await.unwrap().len(), 1);
 }
+
+#[test]
+fn tool_calls_written_as_text_are_recovered() {
+    let tools = vec![crate::tools::spec("read", "", serde_json::json!({}))];
+    let text = "Reading it.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"a.py\"}}\n</tool_call>\n\
+                ```json\n{\"name\": \"nope\", \"arguments\": {}}\n```";
+    let (calls, rest) = super::calls_in_text(text, &tools);
+    assert_eq!(calls, [("read".to_string(), serde_json::json!({"path": "a.py"}))]);
+    assert!(rest.starts_with("Reading it.") && rest.contains("nope"), "{rest}");
+}
