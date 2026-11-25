@@ -340,7 +340,7 @@ impl Host for Term {
         let hint = match crate::policy::prefix(input.get("command").and_then(Value::as_str).unwrap_or("")) {
             Some(p) if tool == "shell" => format!("always `{p}`"),
             _ if tool == "shell" => "always (this exact command)".into(),
-            _ => format!("always {tool}"),
+            _ => format!("always {}", crate::policy::rule(tool, input)),
         };
         self.print(&format!(
             "{} Ulvo wants to run {tool}:\n{what}\n  {} yes  {} {hint}  {} no ",

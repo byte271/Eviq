@@ -4,6 +4,7 @@ mod fs;
 mod jobs;
 mod meta;
 mod shell;
+mod web;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +23,7 @@ use crate::store::Digest;
 pub use jobs::Jobs;
 pub use meta::render_plan;
 pub use shell::is_read_only;
+pub use web::host;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -159,6 +161,7 @@ impl Toolbox {
                 Arc::new(fs::Write),
                 Arc::new(shell::Shell),
                 Arc::new(jobs::JobsTool),
+                Arc::new(web::Fetch),
                 Arc::new(meta::Plan),
                 Arc::new(meta::Focus),
             ],

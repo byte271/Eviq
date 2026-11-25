@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tools::{Effect, is_read_only};
+use crate::tools::{Effect, host, is_read_only};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -43,10 +43,12 @@ impl Policy {
             (Mode::Guarded, Effect::Write) => Verdict::Allow,
             (Mode::Ask, Effect::Write) if self.tools.contains(tool) => Verdict::Allow,
             (Mode::Ask, Effect::Write) => Verdict::Ask,
-            (_, Effect::Exec) => {
+            (_, Effect::Exec) if tool == "shell" => {
                 let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
                 if is_read_only(cmd) || self.command_allowed(cmd) { Verdict::Allow } else { Verdict::Ask }
             }
+            (_, Effect::Exec) if self.tools.contains(&rule(tool, input)) => Verdict::Allow,
+            (_, Effect::Exec) => Verdict::Ask,
         }
     }
 
@@ -58,18 +60,27 @@ impl Policy {
     /// Remembers an approval so equivalent calls stop asking for the rest of the session.
     pub fn remember(&mut self, tool: &str, effect: Effect, input: &Value) -> Option<String> {
         match effect {
-            Effect::Exec => {
+            Effect::Exec if tool == "shell" => {
                 let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
                 let rule = prefix(cmd).unwrap_or_else(|| cmd.to_string());
                 self.commands.insert(rule.clone());
                 Some(rule)
             }
-            Effect::Write => {
-                self.tools.insert(tool.to_string());
-                Some(tool.to_string())
+            Effect::Write | Effect::Exec => {
+                let rule = rule(tool, input);
+                self.tools.insert(rule.clone());
+                Some(rule)
             }
             Effect::Read => None,
         }
+    }
+}
+
+/// What an "always" approval of a non-shell tool covers: fetches are approved per host.
+pub fn rule(tool: &str, input: &Value) -> String {
+    match tool {
+        "fetch" => format!("fetch {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
+        _ => tool.to_string(),
     }
 }
 
@@ -102,6 +113,12 @@ mod tests {
         let ask = Policy::new(Mode::Ask, []);
         assert_eq!(ask.check("edit", Effect::Write, &json!({})), Verdict::Ask);
         assert_eq!(Policy::new(Mode::Auto, []).check("shell", Effect::Exec, &json!({"command": "rm x"})), Verdict::Allow);
+        let mut p = Policy::new(Mode::Guarded, []);
+        assert_eq!(p.check("gh__create_issue", Effect::Exec, &json!({})), Verdict::Ask, "non-shell exec never looks read-only");
+        let docs = json!({"url": "https://docs.rs/x"});
+        assert_eq!(p.remember("fetch", Effect::Exec, &docs).as_deref(), Some("fetch docs.rs"));
+        assert_eq!(p.check("fetch", Effect::Exec, &json!({"url": "https://docs.rs/y"})), Verdict::Allow);
+        assert_eq!(p.check("fetch", Effect::Exec, &json!({"url": "https://evil.test/"})), Verdict::Ask);
     }
 
     #[test]

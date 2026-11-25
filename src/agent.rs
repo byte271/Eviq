@@ -141,8 +141,31 @@ impl Agent {
             self.session.checkpoint(snap, label(&text), true)?;
             self.session.record(Record::Baseline { snap })?;
         }
+        let mentioned = self.mentions(&text);
+        if !mentioned.is_empty() {
+            self.ctx.state.lock().unwrap().focus.extend(mentioned.iter().cloned());
+            self.sync_state()?;
+            host.event(Event::Notice { text: format!("Focused {}", mentioned.join(", ")) });
+        }
         self.session.record(Record::Msg { m: Message::user_text(text) })?;
         self.run(host).await
+    }
+
+    /// Workspace files named as `@path` in a prompt; they join the focus set so the model sees them fresh.
+    fn mentions(&self, text: &str) -> Vec<String> {
+        static AT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|\s)@([\w./-]+)").unwrap());
+        let mut out: Vec<String> = Vec::new();
+        for c in AT.captures_iter(text) {
+            let rel = c[1].trim_end_matches(['.', ',']);
+            let path = self.ctx.path(rel);
+            if path.starts_with(&self.ctx.root) && path.is_file() {
+                let rel = self.ctx.rel(&path);
+                if !out.contains(&rel) {
+                    out.push(rel);
+                }
+            }
+        }
+        out
     }
 
     async fn run(&mut self, host: &mut dyn Host) -> Result<()> {
@@ -570,6 +593,15 @@ mod tests {
         assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn mentions_focus_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }]]);
+        a.prompt("look at @a.txt, and @missing.rs", &mut Recorder::default()).await.unwrap();
+        assert_eq!(a.session.focus.iter().collect::<Vec<_>>(), ["a.txt"]);
+        assert!(script(&a).seen.lock().unwrap()[0].live.as_deref().unwrap().contains("|one"));
     }
 
     #[tokio::test]
