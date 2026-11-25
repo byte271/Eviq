@@ -6,6 +6,7 @@ enum Look {
     static let raise = Color(white: 0.08)
     static let line = Color(white: 0.17)
     static let dim = Color(white: 0.55)
+    static let soft = Color(white: 0.72)
     static let faint = Color(white: 0.36)
     static let mono = Font.system(size: 13, design: .monospaced)
     /// One spring for everything that moves, close to the system's own sheet and menu motion.

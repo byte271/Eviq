@@ -5,7 +5,8 @@ struct ChatView: View {
     let unpair: () -> Void
     @State private var draft = ""
     @State private var settings = false
-    @State private var sheetHeight: CGFloat = 460
+    // Remembered so the sheet opens at its settled height instead of growing into it.
+    @AppStorage("sheetHeight") private var sheetHeight: Double = 460
     @State private var sheetExpanded = false
     @FocusState private var typing: Bool
 
@@ -43,8 +44,8 @@ struct ChatView: View {
         .task { await session.run() }
         .onChange(of: session.lostPairing) { _, lost in if lost { unpair() } }
         .sheet(isPresented: $settings) {
-            let rest = PresentationDetent.height(sheetHeight)
-            SettingsSheet(session: session, unpair: unpair, height: $sheetHeight)
+            let rest = PresentationDetent.height(CGFloat(sheetHeight))
+            SettingsSheet(session: session, unpair: unpair, height: Binding(get: { CGFloat(sheetHeight) }, set: { sheetHeight = Double($0) }))
                 .presentationDetents([rest, .large], selection: Binding(
                     get: { sheetExpanded ? .large : rest },
                     set: { sheetExpanded = $0 == .large }
@@ -191,7 +192,7 @@ private struct SettingsSheet: View {
                     }
                     .padding(.horizontal, 16).frame(height: 48)
                     Divider().overlay(Look.line).padding(.leading, 16)
-                    Text(session.workspace).font(.footnote).foregroundStyle(Look.dim).lineLimit(2).truncationMode(.head)
+                    Text(session.workspace).font(.footnote).foregroundStyle(Look.soft).lineLimit(2).truncationMode(.head)
                         .textSelection(.enabled)
                         .padding(.horizontal, 16).padding(.vertical, 13)
                 }
@@ -319,7 +320,7 @@ private struct Details: View {
                     Text("Details")
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
                 }
-                .font(.footnote).foregroundStyle(Look.dim)
+                .font(.footnote).foregroundStyle(Look.soft)
                 .frame(minHeight: 32).padding(.trailing, 16).contentShape(Rectangle())
             }
             if open {
