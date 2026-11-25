@@ -342,7 +342,7 @@ function handle(ev) {
       if (asks.delete(ev.id)) break;
       const t = calls.get(ev.id) || add(Object.assign(el("div", "msg tool"), { innerHTML: "" }));
       if (!t.firstChild) t.append(el("div", "t", ev.title));
-      t.classList.remove("run"); t.classList.toggle("bad", ev.outcome.error);
+      t.classList.remove("run", "hidden"); t.classList.toggle("bad", ev.outcome.error);
       const s = ev.outcome.summary.startsWith(ev.title + " ") ? ev.outcome.summary.slice(ev.title.length).replace(/^\s*→?\s*/, "") : ev.outcome.summary;
       if (s) t.append(el("div", "s", s));
       const d = ev.outcome.diff && diffView(ev.outcome.diff.before, ev.outcome.diff.after); if (d) t.append(d);
@@ -362,6 +362,8 @@ function handle(ev) {
 }
 
 function approval(ev) {
+  const last = [...calls.values()].pop();
+  if (last && last.classList.contains("run") && last.firstChild.textContent === ev.title) last.classList.add("hidden");
   const c = el("div", "msg card sq");
   c.append(el("div", "k", "Approve " + ev.tool), el("div", "h", ev.title));
   const raw = JSON.stringify(ev.input, null, 2);

@@ -36,7 +36,7 @@ final class Session {
     private(set) var model = ""
     /// `ask` calls show as question cards, so their tool rows are left out.
     private var asks: Set<String> = []
-    private(set) var recentModels = UserDefaults.standard.stringArray(forKey: "models") ?? []
+    private(set) var recentModels = UserDefaults.standard.stringArray(forKey: "recentModels") ?? []
     private(set) var link: Link = .connecting
     private(set) var lostPairing = false
 
@@ -90,7 +90,7 @@ final class Session {
         guard !m.isEmpty else { return }
         model = m
         recentModels = Array(([m] + recentModels.filter { $0 != m }).prefix(6))
-        UserDefaults.standard.set(recentModels, forKey: "models")
+        UserDefaults.standard.set(recentModels, forKey: "recentModels")
     }
 
     func stop() async { _ = try? await client.post("interrupt", [:]) }
@@ -138,6 +138,10 @@ final class Session {
         case "notice":
             items.append(Item(kind: .note(str("text"))))
         case "approval":
+            // The card names the command, so a pending row with the same title would repeat it.
+            if let i = items.lastIndex(where: { if case .tool(_, str("title"), _, _, true) = $0.kind { true } else { false } }) {
+                items.remove(at: i)
+            }
             let input = (try? JSONSerialization.data(withJSONObject: e["input"] ?? [:], options: [.prettyPrinted, .sortedKeys]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? ""
             items.append(Item(kind: .approval(id: e["id"] as? Int ?? 0, tool: str("tool"), title: str("title"), input: input)))

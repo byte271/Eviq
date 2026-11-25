@@ -6,6 +6,7 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var settings = false
     @State private var sheetHeight: CGFloat = 460
+    @State private var detent: PresentationDetent = .height(460)
     @FocusState private var typing: Bool
 
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -43,7 +44,7 @@ struct ChatView: View {
         .onChange(of: session.lostPairing) { _, lost in if lost { unpair() } }
         .sheet(isPresented: $settings) {
             SettingsSheet(session: session, unpair: unpair, height: $sheetHeight)
-                .presentationDetents([.height(sheetHeight), .large])
+                .presentationDetents([.height(sheetHeight), .large], selection: $detent)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(32)
                 .glassSheet()
@@ -64,7 +65,7 @@ struct ChatView: View {
                 }
                 .frame(minWidth: 96, alignment: .trailing)
             }
-            Button { settings = true } label: {
+            Button { open() } label: {
                 Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(Look.dim)
                     .frame(width: 32, height: 32).contentShape(Rectangle())
             }
@@ -73,6 +74,11 @@ struct ChatView: View {
         .padding(.horizontal, 18).padding(.vertical, 10)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) { Rectangle().fill(Look.line).frame(height: 0.5) }
+    }
+
+    private func open() {
+        detent = .height(sheetHeight)
+        settings = true
     }
 
     private func status(_ now: Date) -> String {
@@ -88,7 +94,7 @@ struct ChatView: View {
             TextField("", text: $draft, prompt: Text("Ask Eviq anything").foregroundStyle(Look.dim), axis: .vertical)
                 .lineLimit(1...6).focused($typing).padding(.horizontal, 10).padding(.top, 4)
             HStack(spacing: 6) {
-                Button { settings = true } label: {
+                Button { open() } label: {
                     HStack(spacing: 4) {
                         Text(session.model.isEmpty ? "Model" : session.model).lineLimit(1)
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
@@ -202,6 +208,7 @@ private struct SettingsSheet: View {
             .padding(.horizontal, 20).padding(.top, 24).padding(.bottom, 24)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
+        .background(Color.black.opacity(0.35))
         .scrollBounceBehavior(.basedOnSize)
         .onAppear { shown = true }
         .sensoryFeedback(.selection, trigger: session.model)
@@ -309,6 +316,7 @@ private struct Details: View {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
                 }
                 .font(.footnote).foregroundStyle(Look.dim)
+                .frame(minHeight: 32).padding(.trailing, 16).contentShape(Rectangle())
             }
             if open {
                 Text(text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.dim).lineLimit(12)
