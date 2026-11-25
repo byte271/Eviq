@@ -99,6 +99,29 @@ thinking) and any OpenAI-compatible Chat Completions endpoint (OpenAI, OpenRoute
 LM Studio). Retries with backoff on 429/5xx before the first token. A scripted provider replays a
 JSON file for tests and demos.
 
+### 7. Race
+
+`/race N` (and `-p --race N`) copies the workspace N times (reflinks where the filesystem allows),
+runs one agent per copy concurrently with its own time machine, and ranks the results: check
+passes first, then clean exits, then the smallest diff. Adopting an attempt copies its changed
+paths into the real workspace between two checkpoints, so one `/undo` reverts it. Sampling
+diversity becomes a feature instead of a risk.
+
+### 8. Verification and weak-model tolerance
+
+A `check` command runs after every step that changed the tree; a failure is appended to that
+step's tool results, so the model sees it before it can claim success. For models that are not
+fluent in tool calling, text-embedded calls (`<tool_call>`, fenced or bare JSON naming a known
+tool) are recovered and hidden from the stream, a range replacement that overruns into the
+following lines is flagged, and a turn that ends by announcing an action it did not take is
+nudged (at most twice per prompt).
+
+### 9. Extensions
+
+MCP servers (stdio, JSON-RPC 2.0) contribute namespaced tools; they are `exec` unless marked
+`readOnlyHint` or trusted. `fetch` is approved per host. Background jobs run in their own process
+groups with bounded output buffers and die with the session.
+
 ## Non-goals
 
 - No cloud, no accounts, no plugin marketplace, no telemetry.
