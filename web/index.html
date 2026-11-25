@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Eviq</title>
+<style>
+:root {
+  --bg: #000; --panel: #0b0b0b; --raise: #141414; --line: #1f1f1f; --line2: #2c2c2c;
+  --fg: #f2f2f2; --dim: #8c8c8c; --faint: #5a5a5a;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased; }
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+::selection { background: #fff; color: #000; }
+.hidden { display: none !important; }
+
+/* Connect */
+#connect { position: fixed; inset: 0; display: grid; place-items: center; }
+#connect .box { width: min(360px, 88vw); display: grid; gap: 22px; justify-items: center; text-align: center;
+  animation: rise .7s var(--ease); }
+#connect h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -.02em; }
+#connect p { margin: -14px 0 0; color: var(--dim); }
+#connect form { width: 100%; display: grid; gap: 10px; }
+.field { width: 100%; background: var(--panel); border: 1px solid var(--line2); border-radius: 12px; padding: 12px 14px;
+  outline: none; transition: border-color .2s; font-family: var(--mono); font-size: 13px; }
+.field:focus { border-color: #fff; }
+.btn { border: 1px solid var(--line2); background: transparent; border-radius: 10px; padding: 8px 14px;
+  transition: background .15s, border-color .15s, color .15s, transform .1s; }
+.btn:hover { border-color: #fff; }
+.btn:active { transform: scale(.97); }
+.btn.solid { background: #fff; color: #000; border-color: #fff; font-weight: 600; }
+.btn.solid:hover { background: #d9d9d9; }
+#connect .err { color: var(--fg); font-size: 13px; min-height: 1.6em; }
+
+/* App */
+#app { height: 100%; display: grid; grid-template-rows: auto 1fr auto; }
+header { display: flex; align-items: center; gap: 14px; padding: 14px 22px; border-bottom: 1px solid var(--line);
+  padding-top: max(14px, env(safe-area-inset-top)); }
+header .mark { font-weight: 600; letter-spacing: -.01em; }
+header .ws { color: var(--dim); font: 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.pill { font: 11px var(--mono); color: var(--dim); border: 1px solid var(--line2); border-radius: 99px; padding: 2px 9px; }
+.status { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); white-space: nowrap; }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.busy .dot { background: #fff; animation: pulse 1.2s ease-in-out infinite; }
+
+main { overflow-y: auto; scroll-behavior: smooth; scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+#log { max-width: 760px; margin: 0 auto; padding: 28px 22px 40px; display: grid; gap: 16px; }
+.empty { color: var(--faint); text-align: center; padding: 18vh 0 0; display: grid; justify-items: center; gap: 16px; }
+.msg { animation: rise .35s var(--ease); }
+.user { justify-self: end; max-width: 85%; background: var(--raise); border: 1px solid var(--line); border-radius: 14px;
+  padding: 9px 14px; white-space: pre-wrap; }
+.say p { margin: 0 0 .7em; } .say p:last-child { margin: 0; }
+.say code { font: 12.5px var(--mono); background: var(--raise); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
+.say pre { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; overflow-x: auto; }
+.say pre code { background: none; border: 0; padding: 0; }
+.say ul { margin: 0 0 .7em; padding-left: 1.2em; }
+.think { color: var(--faint); font-style: italic; white-space: pre-wrap; font-size: 13px; }
+.tool { font: 12.5px/1.55 var(--mono); color: var(--dim); }
+.tool .t { color: var(--fg); }
+.tool .t::before { content: "●"; margin-right: 8px; color: var(--faint); }
+.tool.run .t::before { color: #fff; animation: pulse 1s infinite; }
+.tool .s { padding-left: 18px; }
+.tool .s::before { content: "└ "; color: var(--faint); }
+.tool.bad .s { color: var(--fg); text-decoration: underline wavy var(--faint); text-underline-offset: 3px; }
+.diff { margin: 6px 0 0 18px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; max-height: 320px; overflow-y: auto; }
+.diff div { padding: 0 10px; white-space: pre; }
+.diff .a { background: #161616; color: #fff; } .diff .a::before { content: "+ "; color: var(--dim); }
+.diff .d { color: var(--faint); text-decoration: line-through; text-decoration-color: #333; } .diff .d::before { content: "- "; }
+.mark-line { display: flex; align-items: center; gap: 10px; color: var(--faint); font: 11px var(--mono); }
+.mark-line::before, .mark-line::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.note { color: var(--dim); font-size: 13px; }
+
+.card { border: 1px solid var(--line2); background: var(--panel); border-radius: 14px; padding: 16px; display: grid; gap: 12px;
+  box-shadow: 0 0 0 1px #000, 0 20px 40px -20px #000; animation: rise .4s var(--ease); }
+.card .k { font: 11px var(--mono); color: var(--dim); text-transform: uppercase; letter-spacing: .08em; }
+.card .h { font-weight: 600; }
+.card pre { margin: 0; font: 12px var(--mono); color: var(--dim); white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+.opt { border: 1px solid var(--line2); border-radius: 99px; padding: 5px 13px; background: transparent; transition: background .15s, color .15s, border-color .15s; }
+.opt:hover { border-color: #fff; }
+.opt[aria-pressed="true"] { background: #fff; color: #000; border-color: #fff; }
+.q { display: grid; gap: 8px; }
+
+footer { padding: 14px 22px max(18px, env(safe-area-inset-bottom)); }
+.composer { max-width: 760px; margin: 0 auto; display: flex; align-items: flex-end; gap: 10px; background: var(--panel);
+  border: 1px solid var(--line2); border-radius: 16px; padding: 8px 8px 8px 16px; transition: border-color .2s; }
+.composer:focus-within { border-color: #6a6a6a; }
+.composer textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent; max-height: 200px; padding: 6px 0; line-height: 1.5; }
+.composer textarea::placeholder { color: var(--faint); }
+.send { width: 34px; height: 34px; border-radius: 10px; border: 0; background: #fff; color: #000; display: grid; place-items: center;
+  transition: opacity .15s, transform .1s; }
+.send:disabled { opacity: .25; cursor: default; }
+.send:active { transform: scale(.94); }
+.hint { max-width: 760px; margin: 8px auto 0; color: var(--faint); font-size: 11px; text-align: center; }
+
+#dust { position: fixed; inset: 0; pointer-events: none; }
+.pip { image-rendering: pixelated; }
+.pip.bob { animation: bob 1.6s ease-in-out infinite; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes pulse { 50% { opacity: .3; } }
+@keyframes bob { 50% { transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<section id="connect">
+  <div class="box">
+    <svg class="pip bob" id="pip-big" width="96" height="96"></svg>
+    <h1>Eviq</h1>
+    <p>Enter the token that <code>eviq serve</code> printed.</p>
+    <form id="connect-form" autocomplete="off">
+      <input class="field" id="token" type="password" placeholder="Token" spellcheck="false" aria-label="Token">
+      <button class="btn solid" type="submit">Connect</button>
+    </form>
+    <div class="err" id="connect-err" role="alert"></div>
+  </div>
+</section>
+
+<section id="app" class="hidden">
+  <header>
+    <span class="mark">Eviq</span>
+    <span class="ws" id="ws"></span>
+    <span class="pill" id="mode"></span>
+    <span class="status" id="status"><span class="dot"></span><span id="status-text">Idle</span></span>
+  </header>
+  <main id="scroll"><div id="log">
+    <div class="empty" id="empty"><svg class="pip" id="pip-small" width="48" height="48"></svg><div>Ask for anything in this workspace.</div></div>
+  </div></main>
+  <footer>
+    <form class="composer" id="composer">
+      <textarea id="input" rows="1" placeholder="Message Eviq" aria-label="Message"></textarea>
+      <button class="send" id="send" type="submit" aria-label="Send" disabled>
+        <svg id="send-icon" width="14" height="14" viewBox="0 0 14 14"><path d="M7 12V2M2.5 6.5 7 2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </form>
+    <div class="hint">Enter to send · Shift+Enter for a new line · Esc to stop</div>
+  </footer>
+</section>
+<canvas id="dust"></canvas>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// Pip: same sprite as the terminal, drawn as crisp pixels.
+const PIP = ["...K....", "..KKKK..", ".KWKKWK.", ".KKLLKK.", "KKWWWWKK", ".KWWWWK.", ".KWWWWK.", ".LL..LL."];
+function drawPip(svg) {
+  const shade = { K: "#000", W: "#fff", L: "#8c8c8c" };
+  svg.setAttribute("viewBox", "-1.5 -1.5 11 11");
+  svg.innerHTML = '<rect x="-1.5" y="-1.5" width="11" height="11" rx="2.4" fill="#f2f2f2"/>' + PIP.flatMap((row, y) => [...row].map((c, x) => c === "." ? "" :
+    `<rect x="${x}" y="${y}" width="1.02" height="1.02" fill="${shade[c]}"/>`)).join("");
+}
+drawPip($("pip-big")); drawPip($("pip-small"));
+
+// Particle dissolve for anything that leaves the screen.
+const dust = $("dust"), ctx = dust.getContext("2d");
+let motes = [], running = false;
+function fit() { dust.width = innerWidth * devicePixelRatio; dust.height = innerHeight * devicePixelRatio; }
+addEventListener("resize", fit); fit();
+function vanish(node) {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) { node.remove(); return; }
+  const r = node.getBoundingClientRect(), d = devicePixelRatio, n = Math.min(700, (r.width * r.height) / 80);
+  for (let i = 0; i < n; i++) {
+    const x = r.left + Math.random() * r.width, y = r.top + Math.random() * r.height;
+    motes.push({ x: x * d, y: y * d, vx: (Math.random() * 1.6 + .4) * d, vy: (-Math.random() * 1.2 - .2) * d,
+      life: 1, delay: ((x - r.left) / r.width) * 12 + Math.random() * 6, s: (Math.random() * 1.4 + .6) * d });
+  }
+  node.style.transition = "opacity .45s, filter .45s"; node.style.opacity = "0"; node.style.filter = "blur(2px)";
+  setTimeout(() => node.remove(), 460);
+  if (!running) { running = true; requestAnimationFrame(tick); }
+}
+function tick() {
+  ctx.clearRect(0, 0, dust.width, dust.height);
+  motes = motes.filter((m) => {
+    if (m.delay-- > 0) return true;
+    m.x += m.vx; m.y += m.vy; m.vy -= .02; m.life -= .03;
+    ctx.globalAlpha = Math.max(0, m.life); ctx.fillStyle = "#fff"; ctx.fillRect(m.x, m.y, m.s, m.s);
+    return m.life > 0;
+  });
+  if (motes.length) requestAnimationFrame(tick); else { running = false; ctx.clearRect(0, 0, dust.width, dust.height); }
+}
+
+// Minimal, escaped Markdown: fenced code, inline code, bold, bullet lists, paragraphs.
+function md(src) {
+  const out = []; const parts = src.split(/```[^\n]*\n?/);
+  parts.forEach((part, i) => {
+    if (i % 2) { out.push(`<pre><code>${esc(part.replace(/\n$/, ""))}</code></pre>`); return; }
+    for (const block of part.split(/\n{2,}/)) {
+      if (!block.trim()) continue;
+      const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      const lines = block.split("\n");
+      if (lines.every((l) => /^\s*[-*] /.test(l))) out.push("<ul>" + lines.map((l) => `<li>${inline(l.replace(/^\s*[-*] /, ""))}</li>`).join("") + "</ul>");
+      else out.push(`<p>${lines.map(inline).join("<br>")}</p>`);
+    }
+  });
+  return out.join("");
+}
+
+function diffView(before, after) {
+  const a = before.split("\n"), b = after.split("\n");
+  let s = 0; while (s < a.length && s < b.length && a[s] === b[s]) s++;
+  let e = 0; while (e < a.length - s && e < b.length - s && a[a.length - 1 - e] === b[b.length - 1 - e]) e++;
+  const box = el("div", "diff");
+  a.slice(s, a.length - e).forEach((l) => box.append(el("div", "d", l)));
+  b.slice(s, b.length - e).forEach((l) => box.append(el("div", "a", l)));
+  return box.childElementCount ? box : null;
+}
+
+// State
+let token = "", busy = false, started = 0, speech = null, thought = null;
+const calls = new Map(), cards = new Map();
+const log = $("log"), scroller = $("scroll");
+const VERBS = ["Cooking", "Brewing", "Pondering", "Tinkering", "Simmering", "Untangling", "Whisking", "Noodling"];
+let verb = VERBS[0];
+
+function nearBottom() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120; }
+function add(node) { const stick = nearBottom(); $("empty")?.remove(); log.append(node); if (stick) scroller.scrollTop = scroller.scrollHeight; return node; }
+function setBusy(b) {
+  busy = b; $("status").classList.toggle("busy", b);
+  if (b) { started = Date.now(); verb = VERBS[Math.floor(Math.random() * VERBS.length)]; }
+  $("send").setAttribute("aria-label", b ? "Stop" : "Send");
+  $("send-icon").innerHTML = b ? '<rect x="3" y="3" width="8" height="8" rx="1.5" fill="currentColor"/>'
+    : '<path d="M7 12V2M2.5 6.5 7 2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>';
+  syncSend(); clock();
+}
+function clock() { $("status-text").textContent = busy ? `${verb}… ${Math.floor((Date.now() - started) / 1000)}s` : "Idle"; }
+setInterval(() => busy && clock(), 1000);
+
+async function api(path, body) {
+  const res = await fetch("/api/" + path, { method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  if (res.status === 401) throw new Error("That token was not accepted.");
+  return res;
+}
+
+function handle(ev) {
+  switch (ev.type) {
+    case "busy": speech = thought = null; add(el("div", "msg user", ev.prompt)); setBusy(true); break;
+    case "text":
+      if (!speech) { speech = add(el("div", "msg say")); speech.raw = ""; }
+      speech.raw += ev.text; speech.innerHTML = md(speech.raw); if (nearBottom()) scroller.scrollTop = scroller.scrollHeight; break;
+    case "thinking":
+      if (!thought) thought = add(el("div", "msg think", "")); thought.textContent += ev.text; break;
+    case "call": {
+      speech = thought = null;
+      const t = add(el("div", "msg tool run")); t.append(el("div", "t", ev.title)); calls.set(ev.id, t); break;
+    }
+    case "result": {
+      const t = calls.get(ev.id) || add(Object.assign(el("div", "msg tool"), { innerHTML: "" }));
+      if (!t.firstChild) t.append(el("div", "t", ev.title));
+      t.classList.remove("run"); t.classList.toggle("bad", ev.outcome.error);
+      const s = ev.outcome.summary.startsWith(ev.title + " ") ? ev.outcome.summary.slice(ev.title.length).replace(/^\s*→?\s*/, "") : ev.outcome.summary;
+      if (s) t.append(el("div", "s", s));
+      const d = ev.outcome.diff && diffView(ev.outcome.diff.before, ev.outcome.diff.after); if (d) t.append(d);
+      break;
+    }
+    case "checkpoint": add(el("div", "mark-line", `checkpoint #${ev.n} · ${ev.changes.length} changed`)); break;
+    case "external": add(el("div", "note", `Changed outside Eviq: ${ev.changes.map((c) => c.path).join(", ")}`)); break;
+    case "notice": add(el("div", "note", ev.text)); break;
+    case "approval": approval(ev); break;
+    case "question": question(ev); break;
+    case "replied": { const c = cards.get(ev.id); if (c) { cards.delete(ev.id); vanish(c); } break; }
+    case "interrupted": cards.forEach((c) => vanish(c)); cards.clear(); add(el("div", "note", "Stopped.")); break;
+    case "done": speech = thought = null; setBusy(false); break;
+    case "error": add(el("div", "note", ev.text)); setBusy(false); break;
+  }
+}
+
+function approval(ev) {
+  const c = el("div", "msg card");
+  c.append(el("div", "k", "Approve " + ev.tool), el("div", "h", ev.title));
+  const raw = JSON.stringify(ev.input, null, 2); if (raw && raw.length > 2) c.append(el("pre", "", raw));
+  const row = el("div", "row");
+  [["Allow once", "once", "solid"], ["Always", "always", ""], ["Deny", "deny", ""]].forEach(([label, answer, cls]) => {
+    const b = el("button", "btn " + cls, label); b.type = "button";
+    b.onclick = () => reply({ id: ev.id, answer }); row.append(b);
+  });
+  c.append(row); cards.set(ev.id, add(c));
+}
+
+function question(ev) {
+  const c = el("div", "msg card"); c.append(el("div", "k", ev.questions.length > 1 ? "Questions" : "Question"));
+  const reads = ev.questions.map((q) => {
+    const box = el("div", "q"); box.append(el("div", "h", q.question)); c.append(box);
+    if (!q.options.length) { const f = el("input", "field"); f.placeholder = "Your answer"; box.append(f); return () => f.value; }
+    const row = el("div", "row"), picked = new Set();
+    q.options.forEach((o, i) => {
+      const b = el("button", "opt", o); b.type = "button"; b.setAttribute("aria-pressed", "false");
+      b.onclick = () => {
+        if (!q.multiple) { picked.clear(); row.querySelectorAll(".opt").forEach((x) => x.setAttribute("aria-pressed", "false")); }
+        picked.has(i) ? picked.delete(i) : picked.add(i); b.setAttribute("aria-pressed", String(picked.has(i)));
+      };
+      row.append(b);
+    });
+    box.append(row); return () => [...picked].sort().map((i) => q.options[i]).join(", ");
+  });
+  const row = el("div", "row"), send = el("button", "btn solid", "Answer"), skip = el("button", "btn", "Skip");
+  send.type = skip.type = "button";
+  send.onclick = () => reply({ id: ev.id, answers: reads.map((r) => r()) });
+  skip.onclick = () => reply({ id: ev.id, answers: reads.map(() => "") });
+  row.append(send, skip); c.append(row); cards.set(ev.id, add(c));
+}
+
+async function reply(body) { try { await api("reply", body); } catch (e) { add(el("div", "note", e.message)); } }
+
+async function listen() {
+  for (let wait = 500; ; wait = Math.min(wait * 2, 8000)) {
+    try {
+      const res = await api("events"); const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
+      log.querySelectorAll(".msg").forEach((n) => n.remove()); calls.clear(); cards.clear(); speech = thought = null; wait = 500;
+      for (;;) {
+        const { value, done } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf("\n\n")) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          if (chunk.startsWith("data: ")) handle(JSON.parse(chunk.slice(6)));
+        }
+      }
+    } catch (e) { if (e.message.includes("token")) return signOut(e.message); }
+    $("status-text").textContent = "Reconnecting…";
+    await new Promise((r) => setTimeout(r, wait));
+  }
+}
+
+async function connect(t) {
+  token = t;
+  try {
+    const res = await api("state"); const s = await res.json();
+    localStorage.setItem("eviq-token", t);
+    $("ws").textContent = s.workspace; $("ws").title = s.workspace; $("mode").textContent = s.mode;
+    vanish($("connect").querySelector(".box"));
+    setTimeout(() => { $("connect").classList.add("hidden"); $("app").classList.remove("hidden"); $("input").focus(); }, 380);
+    setBusy(!!s.busy); listen();
+  } catch (e) { signOut(e.message.includes("token") ? e.message : "Eviq is not reachable. Is `eviq serve` running?"); }
+}
+function signOut(msg) { localStorage.removeItem("eviq-token"); $("connect-err").textContent = msg; $("connect").classList.remove("hidden"); $("app").classList.add("hidden"); }
+
+$("connect-form").onsubmit = (e) => { e.preventDefault(); const t = $("token").value.trim(); if (t) connect(t); };
+const input = $("input");
+function syncSend() { $("send").disabled = !busy && !input.value.trim(); }
+input.oninput = () => { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; syncSend(); };
+input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); } };
+addEventListener("keydown", (e) => { if (e.key === "Escape" && busy) api("interrupt", {}); });
+$("composer").onsubmit = async (e) => {
+  e.preventDefault();
+  if (busy) { api("interrupt", {}); return; }
+  const text = input.value.trim(); if (!text) return;
+  input.value = ""; input.oninput();
+  const res = await api("prompt", { text }).catch((err) => ({ status: 0, err }));
+  if (res.status === 409) add(el("div", "note", "Eviq is still working on the last message."));
+};
+
+// A token in the URL fragment never reaches the server; it is moved to local storage and removed.
+const frag = new URLSearchParams(location.hash.slice(1)).get("token");
+if (frag) history.replaceState(null, "", location.pathname);
+const saved = frag || localStorage.getItem("eviq-token");
+if (saved) connect(saved);
+</script>
+</body>
+</html>

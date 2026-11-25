@@ -151,7 +151,9 @@ workspace is checkpointed, so nothing is lost.
 
 ## Remote
 
-`eviq serve` lets another device drive this workspace: it prints a URL and a bearer token, and
+`eviq serve` lets another device drive this workspace. It prints a link that opens the Eviq web
+app (black and white, works on a phone too) with the token in the URL fragment, which the browser
+keeps in local storage and never sends to the server. The same server has an HTTP API that
 accepts prompts, streams events (server-sent events), and asks that device for approvals and
 answers. It listens on `127.0.0.1:7420` unless you pass `--lan`; `--rotate` replaces the token
 (`~/.config/eviq/remote.token`, mode 0600). There is no account and no relay.

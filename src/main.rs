@@ -368,8 +368,8 @@ async fn run(cli: Cli) -> Result<()> {
         let token = serve::token(&config::config_dir().context("no config directory")?, rotate)?;
         let ip = if lan { "0.0.0.0" } else { "127.0.0.1" };
         let listener = tokio::net::TcpListener::bind((ip, port)).await.with_context(|| format!("binding {ip}:{port}"))?;
-        println!("Eviq remote listening on http://{ip}:{port}");
-        println!("token  {token}");
+        let host = if lan { "<this machine's address>" } else { "127.0.0.1" };
+        println!("Eviq is listening. Open http://{host}:{port}/#token={token}");
         if lan {
             println!(
                 "{}",

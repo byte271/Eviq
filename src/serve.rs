@@ -3,10 +3,12 @@
 //! token stored in `~/.config/eviq/remote.token` (mode 0600). Nothing is relayed through a third
 //! party; there is no account.
 //!
+//! `GET /` is the web app (no data, so no token); everything under `/api` needs the token.
+//!
 //! API (JSON over HTTP/1.1):
 //! - `GET  /api/state`      workspace, model, mode, whether a prompt is running
 //! - `GET  /api/events`     server-sent events: agent events (`text` arrives as streamed deltas), `approval` and `question` requests,
-//!   `busy`, `done`, `error`; recent events are replayed to late joiners
+//!   `replied`, `interrupted`, `busy`, `done`, `error`; recent events are replayed to late joiners
 //! - `POST /api/prompt`     `{"text": "..."}`; 409 while another prompt runs
 //! - `POST /api/reply`      `{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`
 //! - `POST /api/interrupt`  stop the running prompt
@@ -152,7 +154,21 @@ pub async fn run(mut agent: Agent, listener: TcpListener, token: String, info: V
     Ok(())
 }
 
+const PAGE: &str = include_str!("../web/index.html");
+const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
+img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    if req.method() == Method::GET && req.uri().path() == "/" {
+        return Ok(Response::builder()
+            .header("content-type", "text/html; charset=utf-8")
+            .header("content-security-policy", CSP)
+            .header("x-content-type-options", "nosniff")
+            .header("referrer-policy", "no-referrer")
+            .header("cache-control", "no-store")
+            .body(Full::new(Bytes::from_static(PAGE.as_bytes())).boxed())
+            .unwrap());
+    }
     let authorized = req
         .headers()
         .get(hyper::header::AUTHORIZATION)
@@ -184,10 +200,12 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
             }
         },
         (Method::POST, "/api/reply") => {
-            let waiting = input["id"].as_u64().and_then(|id| s.pending.lock().unwrap().remove(&id));
+            let id = input["id"].as_u64();
+            let waiting = id.and_then(|id| s.pending.lock().unwrap().remove(&id));
             match waiting {
                 Some(tx) => {
                     let _ = tx.send(input);
+                    s.emit(json!({"type": "replied", "id": id}));
                     reply(StatusCode::OK, json!({"ok": true}))
                 }
                 None => reply(StatusCode::NOT_FOUND, json!({"error": "no request with that id is waiting"})),
@@ -197,7 +215,9 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
             if let Some(c) = s.cancel.lock().unwrap().as_ref() {
                 c.fire();
             }
-            s.pending.lock().unwrap().clear();
+            if !std::mem::take(&mut *s.pending.lock().unwrap()).is_empty() || s.busy.load(Ordering::SeqCst) {
+                s.emit(json!({"type": "interrupted"}));
+            }
             reply(StatusCode::OK, json!({"ok": true}))
         }
         _ => reply(StatusCode::NOT_FOUND, json!({"error": "not found"})),
@@ -275,6 +295,9 @@ mod tests {
         let client = async move {
             let http = reqwest::Client::new();
             let api = |p: &str| format!("{base}/api/{p}");
+            let page = http.get(format!("{base}/")).send().await.unwrap();
+            assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("connect-src 'self'"));
+            assert!(page.text().await.unwrap().contains("<title>Eviq</title>"));
             assert_eq!(http.get(api("state")).send().await.unwrap().status(), 401);
             assert_eq!(http.get(api("state")).bearer_auth("wrong").send().await.unwrap().status(), 401);
             let state: Value = http.get(api("state")).bearer_auth("t".repeat(64)).send().await.unwrap().json().await.unwrap();
