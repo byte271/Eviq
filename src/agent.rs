@@ -144,13 +144,25 @@ impl Agent {
             self.session.checkpoint(snap, label(&text), true)?;
             self.session.record(Record::Baseline { snap })?;
         }
-        let mentioned = self.mentions(&text);
+        let (images, mentioned): (Vec<String>, Vec<String>) = self.mentions(&text).into_iter().partition(|p| image_type(p).is_some());
+        let mut message = Message::user_text(text);
+        for rel in &images {
+            let bytes = std::fs::read(self.ctx.path(rel))?;
+            if bytes.len() > MAX_IMAGE {
+                host.event(Event::Notice { text: format!("Skipped {rel}: images are limited to {} MB", MAX_IMAGE >> 20) });
+                continue;
+            }
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            message.blocks.push(Block::Image { media_type: image_type(rel).unwrap().into(), data });
+            host.event(Event::Notice { text: format!("Attached {rel}") });
+        }
         if !mentioned.is_empty() {
             self.ctx.state.lock().unwrap().focus.extend(mentioned.iter().cloned());
             self.sync_state()?;
             host.event(Event::Notice { text: format!("Focused {}", mentioned.join(", ")) });
         }
-        self.session.record(Record::Msg { m: Message::user_text(text) })?;
+        self.session.record(Record::Msg { m: message })?;
         self.run(host).await
     }
 
@@ -540,6 +552,20 @@ pub fn list_changes(changes: &[Change], max: usize) -> String {
     out
 }
 
+/// Largest image accepted by both hosted APIs.
+const MAX_IMAGE: usize = 5 << 20;
+
+fn image_type(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +730,17 @@ mod tests {
         a.prompt("look at @a.txt, and @missing.rs", &mut Recorder::default()).await.unwrap();
         assert_eq!(a.session.focus.iter().collect::<Vec<_>>(), ["a.txt"]);
         assert!(script(&a).seen.lock().unwrap()[0].live.as_deref().unwrap().contains("|one"));
+    }
+
+    #[tokio::test]
+    async fn mentioned_images_are_attached_not_focused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }]]);
+        std::fs::write(dir.path().join("ws/shot.png"), b"\x89PNG").unwrap();
+        a.prompt("what is wrong in @shot.png", &mut Recorder::default()).await.unwrap();
+        assert!(a.session.focus.is_empty());
+        let seen = script(&a).seen.lock().unwrap()[0].messages[0].blocks.clone();
+        assert!(matches!(&seen[1], Block::Image { media_type, data } if media_type == "image/png" && data == "iVBORw=="));
     }
 
     #[tokio::test]

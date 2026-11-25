@@ -154,6 +154,9 @@ fn message(m: &Message) -> Value {
             Block::ToolResult { id, content, is_error } => {
                 Some(json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error}))
             }
+            Block::Image { media_type, data } => {
+                Some(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}))
+            }
         })
         .collect();
     if content.is_empty() {

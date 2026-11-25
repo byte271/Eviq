@@ -32,7 +32,15 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
+    /// Base64-encoded image attached to a prompt with `@path`.
+    Image {
+        media_type: String,
+        data: String,
+    },
 }
+
+/// Budget charged for one image: providers bill roughly 1.5k tokens for a typical screenshot.
+pub const IMAGE_CHARS: usize = 6_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -78,6 +86,7 @@ impl Message {
                 Block::Thinking { text, .. } => text.len(),
                 Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
                 Block::ToolResult { content, .. } => content.len(),
+                Block::Image { .. } => IMAGE_CHARS,
             })
             .sum()
     }

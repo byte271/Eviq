@@ -54,6 +54,7 @@ fn fold(m: &Message, s: &Session) -> Message {
         .iter()
         .filter_map(|b| match b {
             Block::Thinking { .. } => None,
+            Block::Image { media_type, .. } => Some(Block::Text { text: format!("[folded {media_type} image]") }),
             Block::Text { text } if m.role == Role::Assistant => Some(Block::Text { text: truncate(text, FOLDED_TEXT) }),
             Block::ToolUse { id, name, input } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: elide(input) }),
             Block::ToolResult { id, content, is_error } => Some(Block::ToolResult {

@@ -131,16 +131,24 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
             }
             Role::User => {
                 let mut texts = Vec::new();
+                let mut images = Vec::new();
                 for b in &m.blocks {
                     match b {
                         Block::ToolResult { id, content, .. } => {
                             messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}))
                         }
                         Block::Text { text } if !text.is_empty() => texts.push(text.as_str()),
+                        Block::Image { media_type, data } => {
+                            images.push(json!({"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}}))
+                        }
                         _ => {}
                     }
                 }
-                if !texts.is_empty() {
+                if !images.is_empty() {
+                    let mut parts = vec![json!({"type": "text", "text": texts.join("\n\n")})];
+                    parts.extend(images);
+                    messages.push(json!({"role": "user", "content": parts}));
+                } else if !texts.is_empty() {
                     messages.push(json!({"role": "user", "content": texts.join("\n\n")}));
                 }
             }

@@ -120,7 +120,8 @@ eviq sessions                # list sessions
 | `/new` | fresh conversation (snapshots are kept) |
 
 Mention files with `@path` in a prompt to put them in the focus set: the model sees their current
-content on every request until you `/focus -path` them.
+content on every request until you `/focus -path` them. Mentioned images (`@shot.png`; PNG, JPEG,
+GIF or WebP up to 5 MB) are attached to the prompt for vision-capable models.
 
 `Ctrl-C` interrupts the agent mid-stream or mid-command (the whole process group is killed); the
 workspace is checkpointed, so nothing is lost.
