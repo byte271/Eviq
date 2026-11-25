@@ -31,6 +31,7 @@ impl OpenAi {
         let mut tools: Vec<(String, String, String)> = Vec::new();
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
+        let mut gate = super::Gate::new(&req.tools);
         events(resp, cancel, |ev| {
             if ev.data.trim() == "[DONE]" {
                 return Ok(false);
@@ -52,7 +53,10 @@ impl OpenAi {
             }
             if let Some(s) = d["content"].as_str().filter(|s| !s.is_empty()) {
                 text.push_str(s);
-                on(Delta::Text(s.to_string()));
+                let shown = gate.push(s);
+                if !shown.is_empty() {
+                    on(Delta::Text(shown));
+                }
             }
             for call in d["tool_calls"].as_array().into_iter().flatten() {
                 let i = call["index"].as_u64().unwrap_or(tools.len() as u64) as usize;
@@ -82,6 +86,10 @@ impl OpenAi {
             Ok(true)
         })
         .await?;
+        let tail = gate.finish();
+        if !tail.is_empty() {
+            on(Delta::Text(tail));
+        }
 
         if tools.is_empty() {
             let (calls, rest) = super::calls_in_text(&text, &req.tools);

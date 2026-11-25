@@ -160,3 +160,18 @@ fn bare_json_tool_calls_are_recovered() {
     assert_eq!(calls, [("find".to_string(), serde_json::json!({"pattern": "calc.py"}))]);
     assert!(rest.is_empty());
 }
+
+#[test]
+fn gate_hides_text_tool_calls_and_streams_the_rest() {
+    let tools = vec![crate::tools::spec("read", "", serde_json::json!({}))];
+    let run = |chunks: &[&str]| {
+        let mut g = super::Gate::new(&tools);
+        let mut out: String = chunks.iter().map(|c| g.push(c)).collect();
+        out.push_str(&g.finish());
+        out
+    };
+    assert_eq!(run(&["Reading.\n{\"name\": \"re", "ad\", \"arguments\": {}}\n", "Done."]), "Reading.\nDone.");
+    assert_eq!(run(&["See `x` and\n<b>bold</b>\n```python\nprint(1)\n```\n"]), "See `x` and\n<b>bold</b>\n```python\nprint(1)\n```\n");
+    assert_eq!(run(&["ok\n```json\n{\"a\": 1}\n```"]), "ok\n```json\n{\"a\": 1}\n```", "JSON that is not a call is shown");
+    assert_eq!(run(&["<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"a\"}}</tool_call>"]), "");
+}

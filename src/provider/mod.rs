@@ -186,5 +186,91 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::model::ToolSpec]) -> (Ve
     (calls, rest.trim().to_string())
 }
 
+/// Holds back streamed text that may be a text-embedded tool call (a line starting with `{`,
+/// `<tool_call>`, or a bare/`json` code fence) until it is complete, then hides it if it was one.
+/// Everything else streams through immediately.
+pub(crate) struct Gate<'a> {
+    tools: &'a [crate::model::ToolSpec],
+    held: String,
+    line_start: bool,
+    /// Drop the newline that ended a hidden call, so it leaves no blank line.
+    swallow_newline: bool,
+}
+
+impl<'a> Gate<'a> {
+    pub fn new(tools: &'a [crate::model::ToolSpec]) -> Self {
+        Self { tools, held: String::new(), line_start: true, swallow_newline: false }
+    }
+
+    pub fn push(&mut self, s: &str) -> String {
+        let mut out = String::new();
+        for ch in s.chars() {
+            if std::mem::take(&mut self.swallow_newline) && ch == '\n' {
+                continue;
+            }
+            if self.held.is_empty() {
+                if self.line_start && matches!(ch, '{' | '<' | '`') {
+                    self.held.push(ch);
+                    continue;
+                }
+                out.push(ch);
+                self.line_start = ch == '\n' || (self.line_start && ch.is_whitespace());
+                continue;
+            }
+            self.held.push(ch);
+            match self.verdict() {
+                Some(true) => out.push_str(&self.release()),
+                Some(false) => {
+                    self.line_start = false;
+                    out.push_str(&std::mem::take(&mut self.held));
+                }
+                None => {}
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        self.release()
+    }
+
+    /// `Some(true)`: complete candidate, `Some(false)`: cannot be a call, `None`: undecided.
+    fn verdict(&self) -> Option<bool> {
+        let h = self.held.as_str();
+        if h.len() > 20_000 {
+            return Some(false);
+        }
+        if h.starts_with('<') {
+            const TAG: &str = "<tool_call>";
+            if !(TAG.starts_with(h) || h.starts_with(TAG)) {
+                return Some(false);
+            }
+            return h.contains("</tool_call>").then_some(true);
+        }
+        if h.starts_with('`') {
+            if !("```".starts_with(h) || h.starts_with("```")) {
+                return Some(false);
+            }
+            let rest = h.get(3..)?;
+            let Some(nl) = rest.find('\n') else { return (rest.len() > 8).then_some(false) };
+            if !matches!(rest[..nl].trim(), "" | "json") {
+                return Some(false);
+            }
+            return rest[nl..].contains("```").then_some(true);
+        }
+        h.ends_with('\n').then_some(true)
+    }
+
+    fn release(&mut self) -> String {
+        let held = std::mem::take(&mut self.held);
+        let (calls, rest) = calls_in_text(&held, self.tools);
+        let hidden = !calls.is_empty();
+        let out = if hidden { rest } else { held };
+        self.line_start = out.is_empty() || out.ends_with('\n');
+        self.swallow_newline = hidden && out.is_empty();
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests;
