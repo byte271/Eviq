@@ -10,7 +10,7 @@ use crate::agent::{Agent, list_changes};
 use crate::policy::Mode;
 use crate::session::timestamp;
 use crate::store::{self, ChangeKind};
-use crate::tools::render_plan;
+use crate::tools::{is_binary, render_plan};
 use crate::ui::{Term, dim, paint, usage_line};
 
 const HELP: &str = "\
@@ -81,7 +81,8 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
         watch.abort();
         term.settle();
         match result {
-            Ok(()) => println!("{}", dim(&format!("  {}", usage_line(&term.turn_usage)))),
+            Ok(()) if term.turn_usage.output > 0 => println!("{}", dim(&format!("  {}", usage_line(&term.turn_usage)))),
+            Ok(()) => {}
             Err(e) => println!("{}", paint("33", &format!("  {e:#}"))),
         }
         println!();
@@ -263,14 +264,16 @@ fn print_diff(agent: &Agent, n: Option<&str>) -> Result<()> {
         return Ok(());
     }
     print!("{}", list_changes(&changes, 100));
-    let text = |m: &store::Manifest, p: &str| -> String {
-        m.get(p).and_then(|e| store.get(e.hash).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
-    };
+    let bytes = |m: &store::Manifest, p: &str| m.get(p).and_then(|e| store.get(e.hash).ok()).unwrap_or_default();
     for c in &changes {
         println!("\n{}", paint("1", &c.path));
-        let before = if c.kind == ChangeKind::Added { String::new() } else { text(&old, &c.path) };
-        let after = if c.kind == ChangeKind::Deleted { String::new() } else { text(&now, &c.path) };
-        print!("{}", crate::ui::diff(&c.path, &before, &after, 200));
+        let before = if c.kind == ChangeKind::Added { Vec::new() } else { bytes(&old, &c.path) };
+        let after = if c.kind == ChangeKind::Deleted { Vec::new() } else { bytes(&now, &c.path) };
+        if is_binary(&before) || is_binary(&after) {
+            println!("{}", dim(&format!("    binary · {} → {} bytes", before.len(), after.len())));
+            continue;
+        }
+        print!("{}", crate::ui::diff(&c.path, &String::from_utf8_lossy(&before), &String::from_utf8_lossy(&after), 200));
     }
     Ok(())
 }

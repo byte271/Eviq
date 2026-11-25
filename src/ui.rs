@@ -290,8 +290,13 @@ impl Host for Term {
                 self.last_call = Some(id);
             }
             Event::Result { id, title, outcome } => {
-                let label = if self.last_call.as_deref() == Some(&id) { String::new() } else { format!("{title} → ") };
-                let summary = format!("{label}{}", outcome.summary);
+                let adjacent = self.last_call.as_deref() == Some(&id);
+                let summary = match outcome.summary.strip_prefix(&title) {
+                    Some(rest) if adjacent => rest.trim_start_matches([' ', '→']).to_string(),
+                    Some(_) => outcome.summary.clone(),
+                    None if adjacent => outcome.summary.clone(),
+                    None => format!("{title} → {}", outcome.summary),
+                };
                 let line = if outcome.error { paint("31", &summary) } else { dim(&summary) };
                 let mut out = format!("  {} {line}\n", dim("⎿"));
                 if let Some(d) = &outcome.diff {

@@ -1,0 +1,130 @@
+# Keel
+
+A terminal coding agent built from first principles: it can rewind **anything**, it never reasons
+from stale file contents, and its context never gets "compacted" by a lossy summary call.
+One static Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
+
+```
+$ keel
+keel 0.1.0 · anthropic/claude-sonnet-4-5 · guarded
+› the add() function returns wrong results, fix it and prove it
+● read calc.py
+● grep return
+  ⎿ read calc.py (1-2 of 2 lines)
+  ⎿ grep /return/ (1 matches in 1 files)
+● edit calc.py
+  ⎿ (+1 -1)
+       2 -     return a - b
+       2 +     return a + b
+  ◆ checkpoint #2 · 1 file changed · /undo reverts the whole prompt
+● $ python3 -c 'import calc; assert calc.add(2,3)==5'
+  ⎿ exit 0 (0 lines, 0.1s)
+Fixed `add` in calc.py: it subtracted instead of adding.
+```
+
+## What is different
+
+| Problem in today's agents | What Keel does |
+|---|---|
+| Checkpoints only cover the agent's own edit tool; `npm install`, codegen, `sed -i` and subagents escape rewind | **Whole-tree time machine.** A content-addressed (BLAKE3) snapshot of the workspace is taken before every prompt and after every mutating step. `/undo` and `/rewind` restore files, executable bits, symlinks and deletions exactly, no matter what changed them. Rewinds are themselves checkpointed, so they can be undone. |
+| Edits target text the model remembers; if the file changed, the patch lands in the wrong place or fails confusingly | **Anchored edits.** Every line the model reads carries a content hash (`12:a3f|text`). Edits cite anchors; a stale anchor is rejected with fresh context instead of corrupting the file. Multi-edit calls are atomic. CRLF and missing final newlines are preserved. |
+| The model reasons over old tool output after files changed | **Fresh views.** Files in the *focus set* are re-read from disk for every request and appended after the cached history. Changes you make in your editor between prompts are detected from the snapshot and reported to the model. |
+| "Compaction" asks the model to summarize itself, loses instructions, and costs a full extra call | **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls. |
+| Permission prompts for everything, or nothing | **Effects-based policy.** Every tool declares `read`, `write` or `exec`. In the default `guarded` mode, reads and (rewindable) edits run freely; shell commands ask unless they are provably read-only (`git status`, `ls`, `rg` … with no redirection or substitution). "Always" approvals remember a command *prefix* (`cargo test`), never an interpreter (`python3 …`). |
+| Subagents bloat the main context or edit behind your back | **Read-only `task` subagents** run in parallel with a fresh context and return only their report. |
+| Heavy runtimes, SDKs, background services | One native binary. Raw HTTPS + SSE; no vendor SDKs, no Node, no daemon. |
+
+The research behind these choices is in [DESIGN.md](DESIGN.md).
+
+## Privacy
+
+Keel sends network requests to exactly one place: the model endpoint you configure. There is no
+telemetry, analytics, crash reporting, update check, account, or remote logging. Sessions, history
+and snapshots stay on your disk:
+
+- `~/.local/share/keel/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
+- `~/.config/keel/` — your configuration
+
+Configuration is read only from your own config directory and environment, never from the
+workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
+Keel at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
+
+## Install
+
+```sh
+cargo install --git <this repository> --locked
+# or from a checkout
+cargo build --release && cp target/release/keel ~/.local/bin/
+```
+
+## Configure
+
+Set one environment variable and run `keel` in a project directory:
+
+```sh
+export ANTHROPIC_API_KEY=...        # Anthropic
+export OPENAI_API_KEY=...           # or OpenAI
+# or any OpenAI-compatible endpoint, including local models:
+export KEEL_PROVIDER=openai KEEL_BASE_URL=http://localhost:11434/v1 KEEL_MODEL=qwen3-coder
+```
+
+Optional `~/.config/keel/config.toml`:
+
+```toml
+provider = "anthropic"          # or "openai"
+model = "claude-sonnet-4-5"
+mode = "guarded"                # guarded | ask | auto
+allow = ["cargo test", "npm run"]  # command prefixes that never ask
+thinking = 8000                 # extended-thinking budget (Anthropic), 0 = off
+reasoning_effort = "medium"     # OpenAI reasoning models
+context = 120000                # history token budget before folding
+```
+
+Project instructions are read from `KEEL.md`, `AGENTS.md` or `CLAUDE.md` in the workspace root, and
+personal instructions from `~/.config/keel/KEEL.md`.
+
+## Use
+
+```sh
+keel                         # interactive
+keel "add a --verbose flag"  # interactive, starting with a prompt
+keel -c                      # continue the last session in this workspace
+keel -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
+keel -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
+keel sessions                # list sessions
+```
+
+| Command | |
+|---|---|
+| `/undo` | revert the last prompt: files and conversation (the prompt is put back in the input line) |
+| `/rewind [N] [code\|chat]` | list checkpoints, or restore checkpoint N |
+| `/diff [N]` | what changed since checkpoint N |
+| `/mode guarded\|ask\|auto` | permission mode |
+| `/model NAME` | switch model |
+| `/plan`, `/focus +a -b`, `/context`, `/usage` | inspect working state |
+| `/new` | fresh conversation (snapshots are kept) |
+
+`Ctrl-C` interrupts the agent mid-stream or mid-command (the whole process group is killed); the
+workspace is checkpointed, so nothing is lost.
+
+## Tools the model gets
+
+`read` (anchored lines, directories), `find` (gitignore-aware globs), `grep` (parallel regex, anchored
+matches), `edit` (anchored ranges, inserts, or unique exact replacements; atomic), `write`
+(refuses to overwrite files it has not seen), `shell` (bash, timeouts, process-group cancellation,
+ANSI-cleaned and clipped output), `plan`, `focus`, and `task` (read-only subagents).
+
+## Development
+
+```sh
+cargo test       # unit tests plus wire tests against a mock SSE server
+cargo clippy --all-targets
+```
+
+The code is organized bottom-up: `store` (time machine) → `anchor` (edit engine) → `tools` →
+`provider` (Anthropic, OpenAI-compatible, scripted) → `session` (append-only log) → `context`
+(compiler) → `policy` → `agent` (loop) → `ui` / `repl`.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

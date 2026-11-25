@@ -250,7 +250,8 @@ impl Agent {
         }
         let mut blocks = Vec::with_capacity(results.len());
         for (id, title, o) in results {
-            self.session.record(Record::Summary { id: id.clone(), text: format!("{title} → {}", o.summary) })?;
+            let text = if o.summary.starts_with(&title) { o.summary.clone() } else { format!("{title} → {}", o.summary) };
+            self.session.record(Record::Summary { id: id.clone(), text })?;
             blocks.push(Block::ToolResult { id, content: o.content, is_error: o.error });
         }
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
