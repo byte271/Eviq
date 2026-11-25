@@ -9,6 +9,7 @@ mod import;
 mod mcp;
 mod memory;
 mod model;
+mod paircode;
 mod pip;
 mod policy;
 mod prompt;
@@ -383,7 +384,23 @@ async fn run(cli: Cli) -> Result<()> {
                 let link = format!("eviq://pair?v=1&h={ip}&p={lan_port}&f={}&t={token}", tls.fingerprint);
                 println!("Other devices: TLS on {ip}:{lan_port}, certificate SHA-256 {}", tls.fingerprint);
                 println!("Pairing link (contains the token): {link}");
-                Some((listener, tls.acceptor, link))
+                let code = match (ip, base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &tls.fingerprint)) {
+                    (std::net::IpAddr::V4(v4), Ok(fp)) => {
+                        let token_bytes: Option<Vec<u8>> =
+                            (0..token.len()).step_by(2).map(|i| u8::from_str_radix(token.get(i..i + 2)?, 16).ok()).collect();
+                        match (<[u8; 32]>::try_from(fp.as_slice()), token_bytes.as_deref().map(<[u8; 32]>::try_from)) {
+                            (Ok(fp), Some(Ok(t))) => Some(
+                                paircode::encode(&paircode::payload(v4, lan_port, &fp, &t))
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>(),
+                            ),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                Some((listener, tls.acceptor, serde_json::json!({"link": link, "code": code})))
             }
         };
         let _awake = match allow_sleep {

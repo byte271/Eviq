@@ -14,7 +14,8 @@
 //! - `POST /api/prompt`     `{"text": "..."}`; 409 while another prompt runs
 //! - `POST /api/reply`      `{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`
 //! - `POST /api/interrupt`  stop the running prompt
-//! - `GET  /api/pair`       `{"link": "eviq://pair?..."}` with `--lan`, for showing the pairing code
+//! - `GET  /api/pair`       `{"link": "eviq://pair?...", "code": hex}` with `--lan`; `code` is the
+//!   scannable pairing code (see `paircode`), absent when the address is not IPv4
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -43,7 +44,7 @@ const MAX_BODY: usize = 1 << 20;
 
 struct Shared {
     token: String,
-    pair: Option<String>,
+    pair: Option<Value>,
     info: Value,
     events: broadcast::Sender<String>,
     recent: Mutex<VecDeque<String>>,
@@ -188,7 +189,7 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
 pub async fn run(
     mut agent: Agent,
     local: TcpListener,
-    lan: Option<(TcpListener, tokio_rustls::TlsAcceptor, String)>,
+    lan: Option<(TcpListener, tokio_rustls::TlsAcceptor, Value)>,
     token: String,
     info: Value,
 ) -> Result<()> {
@@ -285,7 +286,7 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
         }
         (Method::GET, "/api/events") => events(&s),
         (Method::GET, "/api/pair") => match &s.pair {
-            Some(link) => reply(StatusCode::OK, json!({"link": link})),
+            Some(pair) => reply(StatusCode::OK, pair.clone()),
             None => reply(StatusCode::NOT_FOUND, json!({"error": "start `eviq serve --lan` to pair another device"})),
         },
         (Method::POST, "/api/prompt") => match input["text"].as_str().filter(|t| !t.trim().is_empty()) {
@@ -441,7 +442,7 @@ mod tests {
         });
         let a = agent(dir.path(), vec![]);
         tokio::select! {
-            r = run(a, local, Some((lan, cert.acceptor, "eviq://pair?test".into())), "t".repeat(64), json!({})) => panic!("{r:?}"),
+            r = run(a, local, Some((lan, cert.acceptor, json!({"link": "eviq://pair?test"}))), "t".repeat(64), json!({})) => panic!("{r:?}"),
             r = client => r.unwrap(),
         }
         assert_ne!(super::tls(dir.path(), true).unwrap().fingerprint, cert_pin);
