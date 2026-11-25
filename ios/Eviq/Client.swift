@@ -25,13 +25,13 @@ final class Client: Sendable {
         urlSession = URLSession(configuration: config, delegate: pinner, delegateQueue: nil)
     }
 
-    private func request(_ path: String, body: [String: Any]? = nil) throws -> URLRequest {
+    private func request(_ path: String, body: Data? = nil) -> URLRequest {
         var r = URLRequest(url: pairing.base.appendingPathComponent("api/\(path)"))
         r.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         if let body {
             r.httpMethod = "POST"
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            r.httpBody = try JSONSerialization.data(withJSONObject: body)
+            r.httpBody = body
         }
         return r
     }
@@ -69,7 +69,7 @@ final class Client: Sendable {
 
     /// Returns the HTTP status, so callers can tell "busy" (409) from success.
     @discardableResult
-    func post(_ path: String, _ body: [String: Any]) async throws -> Int {
+    func post(_ path: String, _ body: Data) async throws -> Int {
         let (_, response) = try await urlSession.data(for: request(path, body: body))
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw Failure.rejected }

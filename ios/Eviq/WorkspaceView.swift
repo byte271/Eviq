@@ -26,6 +26,7 @@ struct WorkspaceView: View {
                 Tab(role: .search) { search }
             }
             .searchable(text: $query, prompt: "Search this session")
+            .tabViewSearchActivation(.searchTabSelection)
         } else {
             TabView {
                 home.tabItem { Label("Home", systemImage: "house") }

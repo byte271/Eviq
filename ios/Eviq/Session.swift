@@ -104,7 +104,8 @@ final class Session {
     @discardableResult private func submit(_ route: String, _ body: [String: Any]) async -> Bool {
         guard link == .live else { requestError = "Reconnect to your computer, then try again."; return false }
         do {
-            let code = try await client.post(route, body)
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let code = try await client.post(route, data)
             switch code {
             case 200..<300: return true
             case 409: requestError = "Wait for the current task to finish."
