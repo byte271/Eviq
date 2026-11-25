@@ -54,6 +54,14 @@ Configuration is read only from your own config directory and environment, never
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
 Eviq at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
 
+## Sandbox
+
+Every command the model runs is confined by the operating system: it can read the machine but
+write only the workspace, temp directories and package caches (`~/.cargo`, `~/.npm`, `~/.cache`,
+...), and it has no network unless the call sets `network: true`, which shows up in the approval
+prompt. Linux uses Landlock (kernel 5.13+, network rules 6.7+); macOS uses Seatbelt. Turn it off
+with `--no-sandbox` or `sandbox = false`; allow network for every call with `network = true`.
+
 ## Install
 
 ```sh

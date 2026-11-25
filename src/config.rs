@@ -33,6 +33,10 @@ pub struct Config {
     pub max_steps: Option<usize>,
     /// Command run after every step that changes files; failures are fed back to the model.
     pub check: Option<String>,
+    /// Confine commands to writing the workspace, temp and cache directories (default true).
+    pub sandbox: Option<bool>,
+    /// Let sandboxed commands use the network without asking per call (default false).
+    pub network: Option<bool>,
     /// MCP servers by name, started over stdio.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,

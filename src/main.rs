@@ -12,6 +12,7 @@ mod prompt;
 mod provider;
 mod race;
 mod repl;
+mod sandbox;
 mod session;
 mod skills;
 mod sse;
@@ -60,6 +61,9 @@ struct Cli {
     /// With --print, run N attempts in private workspace copies and adopt the best one that passes --check.
     #[arg(long, value_name = "N", requires = "print", value_parser = clap::value_parser!(u8).range(2..=8))]
     race: Option<u8>,
+    /// Run commands without the OS sandbox (they can then write anywhere and use the network).
+    #[arg(long)]
+    no_sandbox: bool,
     /// Workspace directory (default: current directory).
     #[arg(short = 'C', long, value_name = "DIR")]
     dir: Option<PathBuf>,
@@ -109,10 +113,16 @@ fn workspace(dir: Option<&Path>) -> Result<PathBuf> {
     Ok(root)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__sandbox") {
+        sandbox::enter(&args[2..]);
+    }
+    drop(args);
     ui::init_color();
-    if let Err(e) = run(Cli::parse()).await {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    if let Err(e) = rt.block_on(run(Cli::parse())) {
         eprintln!("{} {e:#}", ui::paint("1;31", "error:"));
         std::process::exit(1);
     }
@@ -148,6 +158,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     let cfg = Config::load()?;
+    sandbox::set(sandbox::Sandbox {
+        enabled: !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos")),
+        network: cfg.network.unwrap_or(false),
+    });
     let mut provider = cfg.provider(cli.script.as_deref())?;
     if let Some(m) = &cli.model {
         provider.set_model(m);

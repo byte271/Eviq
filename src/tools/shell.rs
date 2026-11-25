@@ -25,6 +25,8 @@ struct ShellArgs {
     timeout: Option<u64>,
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    network: bool,
 }
 
 impl Tool for Shell {
@@ -37,13 +39,16 @@ impl Tool for Shell {
              or an editor. Use it to build, test, run git and inspect the system. Prefer `read`, \
              `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
              Set `background: true` for servers, watchers and anything long-running: it returns after \
-             `timeout` seconds (default 3) with the output so far and a job id for `jobs`.",
+             `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Commands are \
+             sandboxed: they can write only the workspace, temp and package-cache directories, and have \
+             no network unless you set `network: true` (for installs and downloads).",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
-                    "background": {"type": "boolean"}
+                    "background": {"type": "boolean"},
+                    "network": {"type": "boolean"}
                 },
                 "required": ["command"]
             }),
@@ -55,7 +60,8 @@ impl Tool for Shell {
     }
 
     fn title(&self, input: &Value) -> String {
-        format!("$ {}", str_arg(input, "command"))
+        let net = if input["network"].as_bool() == Some(true) { "  [network]" } else { "" };
+        format!("$ {}{net}", str_arg(input, "command"))
     }
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
@@ -64,7 +70,7 @@ impl Tool for Shell {
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
             if a.background {
-                let id = cx.jobs.start(cx, &a.command)?;
+                let id = cx.jobs.start(cx, &a.command, a.network)?;
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(
@@ -72,7 +78,7 @@ impl Tool for Shell {
                     format!("$ {} → job {id} {state}", short(&a.command)),
                 ));
             }
-            let mut child = command(cx, &a.command).spawn()?;
+            let mut child = command(cx, &a.command, a.network).spawn()?;
             let pgid = child.id().map(|p| p as i32);
             let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
             let readers = [
@@ -122,11 +128,9 @@ impl Tool for Shell {
     }
 }
 
-pub(super) fn command(cx: &Ctx, cmd: &str) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new("bash");
-    c.arg("-c")
-        .arg(cmd)
-        .current_dir(&cx.root)
+pub(super) fn command(cx: &Ctx, cmd: &str, network: bool) -> tokio::process::Command {
+    let mut c = crate::sandbox::command(&cx.root, cmd, network);
+    c.current_dir(&cx.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
