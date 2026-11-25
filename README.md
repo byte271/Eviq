@@ -1,6 +1,4 @@
-# Palinode
-
-> *palinode* (n.): a poem in which the poet retracts what an earlier poem said.
+# Ulvo
 
 
 A terminal coding agent built from first principles: it can rewind **anything**, it never reasons
@@ -8,8 +6,8 @@ from stale file contents, and its context never gets "compacted" by a lossy summ
 One static Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
 
 ```
-$ palinode
-palinode 0.1.0 · anthropic/claude-sonnet-4-5 · guarded
+$ ulvo
+ulvo 0.1.0 · anthropic/claude-sonnet-4-5 · guarded
 › the add() function returns wrong results, fix it and prove it
 ● read calc.py
 ● grep return
@@ -27,7 +25,7 @@ Fixed `add` in calc.py: it subtracted instead of adding.
 
 ## What is different
 
-| Problem in today's agents | What Palinode does |
+| Problem in today's agents | What Ulvo does |
 |---|---|
 | Checkpoints only cover the agent's own edit tool; `npm install`, codegen, `sed -i` and subagents escape rewind | **Whole-tree time machine.** A content-addressed (BLAKE3) snapshot of the workspace is taken before every prompt and after every mutating step. `/undo` and `/rewind` restore files, executable bits, symlinks and deletions exactly, no matter what changed them. Rewinds are themselves checkpointed, so they can be undone. |
 | Edits target text the model remembers; if the file changed, the patch lands in the wrong place or fails confusingly | **Anchored edits.** Every line the model reads carries a content hash (`12:a3f|text`). Edits cite anchors; a stale anchor is rejected with fresh context instead of corrupting the file. Multi-edit calls are atomic. CRLF and missing final newlines are preserved. |
@@ -41,37 +39,37 @@ The research behind these choices is in [DESIGN.md](DESIGN.md).
 
 ## Privacy
 
-Palinode sends network requests to exactly one place: the model endpoint you configure. There is no
+Ulvo sends network requests to exactly one place: the model endpoint you configure. There is no
 telemetry, analytics, crash reporting, update check, account, or remote logging. Sessions, history
 and snapshots stay on your disk:
 
-- `~/.local/share/palinode/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
-- `~/.config/palinode/` — your configuration
+- `~/.local/share/ulvo/projects/<hash>/` — snapshots and session logs (JSONL) per workspace
+- `~/.config/ulvo/` — your configuration
 
 Configuration is read only from your own config directory and environment, never from the
 workspace, so a cloned repository cannot redirect your API traffic or loosen permissions. Point
-Palinode at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
+Ulvo at a local model (Ollama, vLLM, LM Studio) and nothing leaves your machine at all.
 
 ## Install
 
 ```sh
 cargo install --git <this repository> --locked
 # or from a checkout
-cargo build --release && cp target/release/palinode ~/.local/bin/
+cargo build --release && cp target/release/ulvo ~/.local/bin/
 ```
 
 ## Configure
 
-Set one environment variable and run `palinode` in a project directory:
+Set one environment variable and run `ulvo` in a project directory:
 
 ```sh
 export ANTHROPIC_API_KEY=...        # Anthropic
 export OPENAI_API_KEY=...           # or OpenAI
 # or any OpenAI-compatible endpoint, including local models:
-export PALINODE_PROVIDER=openai PALINODE_BASE_URL=http://localhost:11434/v1 PALINODE_MODEL=qwen3-coder
+export ULVO_PROVIDER=openai ULVO_BASE_URL=http://localhost:11434/v1 ULVO_MODEL=qwen3-coder
 ```
 
-Optional `~/.config/palinode/config.toml`:
+Optional `~/.config/ulvo/config.toml`:
 
 ```toml
 provider = "anthropic"          # or "openai"
@@ -83,18 +81,18 @@ reasoning_effort = "medium"     # OpenAI reasoning models
 context = 120000                # history token budget before folding
 ```
 
-Project instructions are read from `PALINODE.md`, `AGENTS.md` or `CLAUDE.md` in the workspace root, and
-personal instructions from `~/.config/palinode/PALINODE.md`.
+Project instructions are read from `ULVO.md`, `AGENTS.md` or `CLAUDE.md` in the workspace root, and
+personal instructions from `~/.config/ulvo/ULVO.md`.
 
 ## Use
 
 ```sh
-palinode                         # interactive
-palinode "add a --verbose flag"  # interactive, starting with a prompt
-palinode -c                      # continue the last session in this workspace
-palinode -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
-palinode -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
-palinode sessions                # list sessions
+ulvo                         # interactive
+ulvo "add a --verbose flag"  # interactive, starting with a prompt
+ulvo -c                      # continue the last session in this workspace
+ulvo -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
+ulvo -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
+ulvo sessions                # list sessions
 ```
 
 | Command | |

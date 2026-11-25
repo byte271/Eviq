@@ -1,6 +1,6 @@
-# Palinode — Design
+# Ulvo — Design
 
-Palinode is a terminal coding agent. This document records the research behind it and the
+Ulvo is a terminal coding agent. This document records the research behind it and the
 decisions that follow. It is the contract the code is held to.
 
 ## What we studied
@@ -50,7 +50,7 @@ The limits below are quoted or paraphrased from those vendors' own docs.
 
 A content-addressed store (BLAKE3) under the user data directory — never inside the repo.
 A snapshot is a manifest of every non-ignored file in the workspace (respecting `.gitignore`),
-hashed in parallel, with an mtime/size index so unchanged files are not re-read. Palinode snapshots
+hashed in parallel, with an mtime/size index so unchanged files are not re-read. Ulvo snapshots
 before every prompt and after every tool batch. Because it captures the *whole tree*, it records
 shell side effects, subagent edits and edits you make in your editor. `/rewind` restores the tree
 byte-for-byte (including the executable bit) and can keep or drop the conversation.
@@ -59,13 +59,13 @@ byte-for-byte (including the executable bit) and can keep or drop the conversati
 
 The conversation is an append-only event log. Each request is *compiled* from it:
 
-- **Stable prefix**: system prompt, tool schemas, project rules (`PALINODE.md`, `AGENTS.md`, `CLAUDE.md`).
+- **Stable prefix**: system prompt, tool schemas, project rules (`ULVO.md`, `AGENTS.md`, `CLAUDE.md`).
 - **History**: past turns. Old tool output is *folded* to the one-line summary each tool already
   produces (`read src/lib.rs 1-240`, `shell cargo test → exit 101, 3 failed`). Folding happens in
   **epochs**: nothing changes until the history crosses its budget, then the oldest half is
   folded at once. Between epochs the prefix is byte-identical, so the provider cache keeps hitting.
 - **Live view** (last message, never cached): the plan, the *current* contents of focused files
-  read from disk at compile time, and a list of files changed outside Palinode since the last turn.
+  read from disk at compile time, and a list of files changed outside Ulvo since the last turn.
   The model never reasons about a stale copy of a focused file.
 
 When even folded history exceeds the window, whole early turns become a deterministic ledger
@@ -75,7 +75,7 @@ line (what was asked, what was touched). There is no summarization call and no t
 
 `read` prints each line as `LINE:TAG|text`, where `TAG` is three hex digits of the line's hash.
 `edit` addresses ranges by anchor (`"12:a3f"`). If the line moved or changed, the anchor fails
-and Palinode returns the fresh lines around it, so the model re-targets instead of corrupting the file.
+and Ulvo returns the fresh lines around it, so the model re-targets instead of corrupting the file.
 Exact-string replacement remains as a fallback for models trained on it.
 
 ### 4. Effects-based policy

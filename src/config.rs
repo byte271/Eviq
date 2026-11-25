@@ -34,14 +34,14 @@ pub struct Config {
 }
 
 pub fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("PALINODE_CONFIG_DIR").map(PathBuf::from).or_else(|| dirs::config_dir().map(|d| d.join("palinode")))
+    std::env::var_os("ULVO_CONFIG_DIR").map(PathBuf::from).or_else(|| dirs::config_dir().map(|d| d.join("ulvo")))
 }
 
 pub fn data_dir() -> Result<PathBuf> {
-    std::env::var_os("PALINODE_DATA_DIR")
+    std::env::var_os("ULVO_DATA_DIR")
         .map(PathBuf::from)
-        .or_else(|| dirs::data_local_dir().map(|d| d.join("palinode")))
-        .context("no data directory; set PALINODE_DATA_DIR")
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("ulvo")))
+        .context("no data directory; set ULVO_DATA_DIR")
 }
 
 impl Config {
@@ -59,7 +59,7 @@ impl Config {
             return Ok(Provider::Script(Script::load(path)?));
         }
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let kind = env("PALINODE_PROVIDER").or_else(|| self.provider.clone()).or_else(|| {
+        let kind = env("ULVO_PROVIDER").or_else(|| self.provider.clone()).or_else(|| {
             if env("ANTHROPIC_API_KEY").is_some() {
                 Some("anthropic".into())
             } else if env("OPENAI_API_KEY").is_some() || self.base_url.is_some() {
@@ -68,14 +68,14 @@ impl Config {
                 None
             }
         });
-        let key = |default: &str| env("PALINODE_API_KEY").or_else(|| env(self.api_key_env.as_deref().unwrap_or(default)));
-        let model = env("PALINODE_MODEL").or_else(|| self.model.clone());
-        let base = env("PALINODE_BASE_URL").or_else(|| self.base_url.clone());
+        let key = |default: &str| env("ULVO_API_KEY").or_else(|| env(self.api_key_env.as_deref().unwrap_or(default)));
+        let model = env("ULVO_MODEL").or_else(|| self.model.clone());
+        let base = env("ULVO_BASE_URL").or_else(|| self.base_url.clone());
         match kind.as_deref() {
             Some("anthropic") => Ok(Provider::Anthropic(Anthropic {
                 http: http(),
                 base: base.unwrap_or_else(|| "https://api.anthropic.com".into()),
-                key: key("ANTHROPIC_API_KEY").context("set ANTHROPIC_API_KEY (or PALINODE_API_KEY)")?,
+                key: key("ANTHROPIC_API_KEY").context("set ANTHROPIC_API_KEY (or ULVO_API_KEY)")?,
                 model: model.unwrap_or_else(|| "claude-sonnet-4-5".into()),
             })),
             Some("openai") => Ok(Provider::OpenAi(OpenAi {
@@ -87,7 +87,7 @@ impl Config {
             })),
             Some(other) => bail!("unknown provider `{other}`; use `anthropic` or `openai`"),
             None => bail!(
-                "no model provider configured.\n  Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for a local model:\n    PALINODE_PROVIDER=openai PALINODE_BASE_URL=http://localhost:11434/v1 PALINODE_MODEL=qwen3-coder palinode"
+                "no model provider configured.\n  Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for a local model:\n    ULVO_PROVIDER=openai ULVO_BASE_URL=http://localhost:11434/v1 ULVO_MODEL=qwen3-coder ulvo"
             ),
         }
     }

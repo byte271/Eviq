@@ -55,7 +55,7 @@ fn request() -> Request {
         tools: vec![crate::tools::spec("read", "Read a file.", json!({"type": "object"}))],
         max_tokens: 100,
         thinking_budget: None,
-        live: Some("<palinode-live>focus</palinode-live>".into()),
+        live: Some("<ulvo-live>focus</ulvo-live>".into()),
     }
 }
 
@@ -106,7 +106,7 @@ async fn anthropic_stream_with_tool_call_and_retry() {
     let body = &bodies[1];
     assert_eq!(body["stream"], true);
     let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
-    assert_eq!(last.last().unwrap()["text"], "<palinode-live>focus</palinode-live>", "live view goes after the cached history");
+    assert_eq!(last.last().unwrap()["text"], "<ulvo-live>focus</ulvo-live>", "live view goes after the cached history");
     assert!(body.to_string().contains("cache_control"));
 }
 

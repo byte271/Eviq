@@ -1061,31 +1061,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "palinode"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "crossterm",
- "dirs",
- "futures-util",
- "globset",
- "ignore",
- "libc",
- "rayon",
- "regex",
- "reqwest",
- "rustyline",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "tokio",
- "toml",
-]
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1961,6 +1936,31 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "ulvo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "crossterm",
+ "dirs",
+ "futures-util",
+ "globset",
+ "ignore",
+ "libc",
+ "rayon",
+ "regex",
+ "reqwest",
+ "rustyline",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "tokio",
+ "toml",
+]
 
 [[package]]
 name = "unicode-ident"

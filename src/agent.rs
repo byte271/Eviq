@@ -131,7 +131,7 @@ impl Agent {
                 if !changes.is_empty() {
                     let _ = write!(
                         text,
-                        "\n\n[Palinode] Changed outside Palinode since your last step (re-read before editing):\n{}",
+                        "\n\n[Ulvo] Changed outside Ulvo since your last step (re-read before editing):\n{}",
                         list_changes(&changes, 60)
                     );
                     host.event(Event::External { changes });
@@ -352,7 +352,7 @@ impl Agent {
         if st.plan.is_empty() && st.focus.is_empty() {
             return None;
         }
-        let mut out = String::from("<palinode-live>\nRegenerated from the workspace for this request; it supersedes earlier reads.\n");
+        let mut out = String::from("<ulvo-live>\nRegenerated from the workspace for this request; it supersedes earlier reads.\n");
         if !st.plan.is_empty() {
             let _ = write!(out, "\n## Plan\n{}", render_plan(&st.plan));
         }
@@ -371,7 +371,7 @@ impl Agent {
                 }
             }
         }
-        out.push_str("</palinode-live>");
+        out.push_str("</ulvo-live>");
         Some(out)
     }
 
@@ -392,7 +392,7 @@ impl Agent {
         }
         let removed = self.session.messages.get(c.at_msg).filter(|m| m.is_prompt()).map(Message::text);
         self.session.record(Record::Truncate { len: c.at_msg })?;
-        Ok(removed.map(|t| t.split("\n\n[Palinode] Changed outside Palinode").next().unwrap_or("").to_string()))
+        Ok(removed.map(|t| t.split("\n\n[Ulvo] Changed outside Ulvo").next().unwrap_or("").to_string()))
     }
 
     /// Undoes the last prompt: code and conversation.
@@ -537,7 +537,7 @@ mod tests {
         a.prompt("second", &mut host).await.unwrap();
         let seen = script(&a).seen.lock().unwrap();
         let last = seen[1].messages.last().unwrap().text();
-        assert!(last.contains("Changed outside Palinode") && last.contains("M a.txt"), "{last}");
+        assert!(last.contains("Changed outside Ulvo") && last.contains("M a.txt"), "{last}");
         drop(seen);
         let path = crate::session::list(&dir.path().join("data/sessions")).remove(0);
         let resumed = Session::open(&path).unwrap();
