@@ -1,0 +1,308 @@
+//! Anchored line addressing.
+//!
+//! Every line is shown to the model as `LINE:TAG|text`, where `TAG` is three hex digits of the
+//! line's hash. Edits name the anchors they target, so an edit against a stale view is rejected
+//! with the current lines instead of landing in the wrong place.
+
+use std::fmt::Write;
+
+use anyhow::{Result, anyhow, bail};
+use serde::Deserialize;
+
+pub fn tag(line: &str) -> String {
+    let h = blake3::hash(line.trim_end_matches('\r').as_bytes());
+    let b = h.as_bytes();
+    format!("{:03x}", (u16::from(b[0]) << 4) | u16::from(b[1] >> 4))
+}
+
+/// Renders `lines` (1-based numbering starting at `first`) in anchored form.
+pub fn render<'a>(first: usize, lines: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        let line = line.trim_end_matches('\r');
+        let _ = writeln!(out, "{}:{}|{}", first + i, tag(line), line);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Op {
+    /// Replace the inclusive line range `[from, to]`; empty `text` deletes it.
+    Replace { range: [String; 2], text: String },
+    /// Insert `text` after the anchored line, or at the top of the file for `"0"`.
+    Insert { after: String, text: String },
+    /// Replace an exact substring, which must be unique unless `all` is set.
+    Exact {
+        old: String,
+        new: String,
+        #[serde(default)]
+        all: bool,
+    },
+}
+
+pub struct Applied {
+    pub text: String,
+    /// 1-based inclusive line spans of the new text that were touched, for echoing back.
+    pub touched: Vec<(usize, usize)>,
+}
+
+struct Line {
+    start: usize,
+    end: usize,
+    next: usize,
+}
+
+struct Splice {
+    start: usize,
+    end: usize,
+    with: String,
+}
+
+fn index(text: &str) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let (end, next) = match text[start..].find('\n') {
+            Some(i) if text[..start + i].ends_with('\r') => (start + i - 1, start + i + 1),
+            Some(i) => (start + i, start + i + 1),
+            None => (text.len(), text.len()),
+        };
+        lines.push(Line { start, end, next });
+        start = next;
+    }
+    lines
+}
+
+fn eol(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn normalize(text: &str, eol: &str) -> String {
+    let lf = text.replace("\r\n", "\n");
+    if eol == "\n" { lf } else { lf.replace('\n', eol) }
+}
+
+fn context(text: &str, lines: &[Line], around: usize) -> String {
+    let lo = around.saturating_sub(4).max(1);
+    let hi = (around + 4).min(lines.len());
+    if lines.is_empty() || lo > hi {
+        return "(file is empty)\n".into();
+    }
+    render(lo, lines[lo - 1..hi].iter().map(|l| &text[l.start..l.end]))
+}
+
+fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
+    let anchor = anchor.trim();
+    let (num, want) = anchor
+        .split_once(':')
+        .ok_or_else(|| anyhow!("anchor {anchor:?} must look like LINE:TAG, e.g. \"12:a3f\""))?;
+    let n: usize = num.trim().parse().map_err(|_| anyhow!("anchor {anchor:?} has no line number"))?;
+    let want = want.split('|').next().unwrap_or("").trim();
+    if n == 0 || n > lines.len() {
+        bail!("anchor {anchor} is past the end of the file ({} lines)", lines.len());
+    }
+    let line = &text[lines[n - 1].start..lines[n - 1].end];
+    let have = tag(line);
+    if have != want {
+        bail!(
+            "anchor {anchor} is stale: line {n} is now {n}:{have}. Current lines:\n{}",
+            context(text, lines, n)
+        );
+    }
+    Ok(n)
+}
+
+/// Applies all operations atomically against the *original* text.
+pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
+    let lines = index(text);
+    let eol = eol(text);
+    let mut splices = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            Op::Replace { range: [from, to], text: with } => {
+                let (a, b) = (resolve(text, &lines, from)?, resolve(text, &lines, to)?);
+                if b < a {
+                    bail!("range {from}..{to} is reversed");
+                }
+                let last = &lines[b - 1];
+                let ends_with_eol = last.next > last.end;
+                let mut with = normalize(with, eol);
+                if !with.is_empty() && ends_with_eol && !with.ends_with('\n') {
+                    with.push_str(eol);
+                }
+                if with.is_empty() && !ends_with_eol && a > 1 {
+                    // Deleting the final lines: also drop the newline that preceded them.
+                    splices.push(Splice { start: lines[a - 2].end, end: last.next, with });
+                } else {
+                    splices.push(Splice { start: lines[a - 1].start, end: last.next, with });
+                }
+            }
+            Op::Insert { after, text: with } => {
+                let mut with = normalize(with, eol);
+                if after.trim() == "0" {
+                    if !with.ends_with('\n') && !text.is_empty() {
+                        with.push_str(eol);
+                    }
+                    splices.push(Splice { start: 0, end: 0, with });
+                    continue;
+                }
+                let n = resolve(text, &lines, after)?;
+                let line = &lines[n - 1];
+                if line.next == line.end {
+                    let body = with.strip_suffix(eol).unwrap_or(&with).to_string();
+                    splices.push(Splice { start: line.end, end: line.end, with: format!("{eol}{body}") });
+                } else {
+                    if !with.ends_with('\n') {
+                        with.push_str(eol);
+                    }
+                    splices.push(Splice { start: line.next, end: line.next, with });
+                }
+            }
+            Op::Exact { old, new, all } => {
+                if old.is_empty() {
+                    bail!("`old` must not be empty; use an insert to add text");
+                }
+                let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
+                match (hits.len(), all) {
+                    (0, _) => bail!("`old` text not found; read the file again and use anchors"),
+                    (n, false) if n > 1 => bail!(
+                        "`old` text matches {n} places (lines {}); add context or use anchors",
+                        hits.iter().map(|&i| (text[..i].matches('\n').count() + 1).to_string()).collect::<Vec<_>>().join(", ")
+                    ),
+                    _ => splices.extend(hits.into_iter().map(|i| Splice { start: i, end: i + old.len(), with: new.clone() })),
+                }
+            }
+        }
+    }
+
+    splices.sort_by_key(|s| (s.start, s.end));
+    for pair in splices.windows(2) {
+        if pair[1].start < pair[0].end {
+            bail!("edits overlap; merge them into one range");
+        }
+    }
+
+    let mut out = String::with_capacity(text.len() + splices.iter().map(|s| s.with.len()).sum::<usize>());
+    let mut touched = Vec::new();
+    let mut cursor = 0;
+    for s in &splices {
+        out.push_str(&text[cursor..s.start]);
+        let first = out.matches('\n').count() + 1;
+        out.push_str(&s.with);
+        let last = (out.matches('\n').count() + usize::from(!out.ends_with('\n'))).max(first);
+        touched.push((first, last));
+        cursor = s.end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(Applied { text: out, touched })
+}
+
+/// Anchored view of the touched regions of `text` with a little context, merged when close.
+pub fn echo(text: &str, touched: &[(usize, usize)]) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    if all.is_empty() {
+        return "(file is now empty)\n".into();
+    }
+    let mut spans: Vec<(usize, usize)> = touched
+        .iter()
+        .map(|&(a, b)| (a.saturating_sub(2).max(1), (b + 2).min(all.len())))
+        .collect();
+    spans.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let mut out = String::new();
+    for (i, (a, b)) in merged.into_iter().enumerate() {
+        if a > b {
+            continue;
+        }
+        if i > 0 {
+            out.push_str("…\n");
+        }
+        out.push_str(&render(a, all[a - 1..b].iter().copied()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(text: &str, n: usize) -> String {
+        format!("{n}:{}", tag(text.lines().nth(n - 1).unwrap()))
+    }
+
+    const SRC: &str = "fn main() {\n    one();\n    two();\n}\n";
+
+    #[test]
+    fn replace_insert_delete() {
+        let ops = vec![
+            Op::Replace { range: [a(SRC, 2), a(SRC, 2)], text: "    uno();".into() },
+            Op::Insert { after: a(SRC, 3), text: "    three();\n".into() },
+        ];
+        let r = apply(SRC, &ops).unwrap();
+        assert_eq!(r.text, "fn main() {\n    uno();\n    two();\n    three();\n}\n");
+        let del = apply(SRC, &[Op::Replace { range: [a(SRC, 2), a(SRC, 3)], text: String::new() }]).unwrap();
+        assert_eq!(del.text, "fn main() {\n}\n");
+        let top = apply(SRC, &[Op::Insert { after: "0".into(), text: "// head".into() }]).unwrap();
+        assert!(top.text.starts_with("// head\nfn main"));
+    }
+
+    #[test]
+    fn stale_anchor_is_rejected_with_fresh_view() {
+        let err = apply(SRC, &[Op::Replace { range: ["2:000".into(), "2:000".into()], text: "x".into() }])
+            .err()
+            .unwrap()
+            .to_string();
+        let fresh = if tag("    one();") == "000" { "unreachable" } else { "is stale" };
+        assert!(err.contains(fresh), "{err}");
+        assert!(err.contains(&a(SRC, 2)), "{err}");
+    }
+
+    #[test]
+    fn preserves_crlf_and_missing_final_newline() {
+        let src = "a\r\nb\r\nc";
+        let r = apply(src, &[Op::Replace { range: [a(src, 2), a(src, 2)], text: "B\nB2".into() }]).unwrap();
+        assert_eq!(r.text, "a\r\nB\r\nB2\r\nc");
+        let r = apply(src, &[Op::Insert { after: a(src, 3), text: "d\n".into() }]).unwrap();
+        assert_eq!(r.text, "a\r\nb\r\nc\r\nd");
+        let r = apply(src, &[Op::Replace { range: [a(src, 3), a(src, 3)], text: String::new() }]).unwrap();
+        assert_eq!(r.text, "a\r\nb");
+    }
+
+    #[test]
+    fn exact_requires_uniqueness_and_overlaps_fail() {
+        let src = "x = 1\nx = 1\n";
+        assert!(apply(src, &[Op::Exact { old: "x = 1".into(), new: "y".into(), all: false }]).is_err());
+        let r = apply(src, &[Op::Exact { old: "x = 1".into(), new: "y".into(), all: true }]).unwrap();
+        assert_eq!(r.text, "y\ny\n");
+        let ops = vec![
+            Op::Replace { range: [a(SRC, 1), a(SRC, 3)], text: "z".into() },
+            Op::Replace { range: [a(SRC, 2), a(SRC, 2)], text: "w".into() },
+        ];
+        assert!(apply(SRC, &ops).is_err());
+    }
+
+    #[test]
+    fn echo_shows_new_anchors() {
+        let r = apply(SRC, &[Op::Replace { range: [a(SRC, 2), a(SRC, 2)], text: "    uno();".into() }]).unwrap();
+        let view = echo(&r.text, &r.touched);
+        assert!(view.contains(&format!("2:{}|    uno();", tag("    uno();"))), "{view}");
+    }
+
+    #[test]
+    fn untagged_ops_deserialize() {
+        let ops: Vec<Op> = serde_json::from_str(
+            r#"[{"range":["1:abc","2:def"],"text":""},{"after":"0","text":"x"},{"old":"a","new":"b"}]"#,
+        )
+        .unwrap();
+        assert!(matches!(ops[0], Op::Replace { .. }));
+        assert!(matches!(ops[1], Op::Insert { .. }));
+        assert!(matches!(ops[2], Op::Exact { all: false, .. }));
+    }
+}

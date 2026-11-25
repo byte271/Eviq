@@ -1,0 +1,505 @@
+//! File tools: read, find, grep, edit, write.
+
+use std::fmt::Write as _;
+use std::fs as stdfs;
+
+use anyhow::{Context, Result, bail};
+use futures_util::future::BoxFuture;
+use rayon::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, spec, str_arg};
+use crate::anchor::{self, Op};
+use crate::model::ToolSpec;
+use crate::store::{Digest, MAX_FILE, walk};
+
+const READ_LINES: usize = 2000;
+const LINE_CHARS: usize = 2000;
+
+pub struct Read;
+
+#[derive(Deserialize)]
+struct ReadArgs {
+    path: String,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+impl Tool for Read {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "read",
+            "Read a text file. Each line is returned as `LINE:TAG|text`; `LINE:TAG` is the anchor \
+             that `edit` uses. Reads up to 2000 lines; use `offset` (1-based) and `limit` for more. \
+             A directory path lists its entries. Batch several reads in one turn when you need them.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative or absolute path"},
+                    "offset": {"type": "integer", "minimum": 1, "description": "First line to show"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Number of lines"}
+                },
+                "required": ["path"]
+            }),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Read
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("read {}", str_arg(input, "path"))
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let a: ReadArgs = args(input)?;
+            let path = cx.path(&a.path);
+            let rel = cx.rel(&path);
+            let meta = stdfs::metadata(&path).with_context(|| format!("{rel}: no such file or directory"))?;
+            if meta.is_dir() {
+                let mut names: Vec<String> = stdfs::read_dir(&path)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| {
+                        let dir = e.file_type().is_ok_and(|t| t.is_dir());
+                        format!("{}{}", e.file_name().to_string_lossy(), if dir { "/" } else { "" })
+                    })
+                    .collect();
+                names.sort();
+                let n = names.len();
+                names.truncate(500);
+                return Ok(Outcome::ok(names.join("\n"), format!("list {rel}/ ({n} entries)")));
+            }
+            if meta.len() > MAX_FILE {
+                bail!("{rel} is {} bytes; use grep or shell (head, sed -n) to inspect it", meta.len());
+            }
+            let bytes = stdfs::read(&path)?;
+            if is_binary(&bytes) {
+                return Ok(Outcome::ok(format!("{rel} is a binary file ({} bytes)", bytes.len()), format!("read {rel} (binary)")));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            let total = lines.len();
+            if total == 0 {
+                cx.state.lock().unwrap().seen.insert(path, Digest::of(&bytes));
+                return Ok(Outcome::ok(format!("{rel} is empty"), format!("read {rel} (empty)")));
+            }
+            let start = a.offset.unwrap_or(1).clamp(1, total);
+            let end = (start - 1 + a.limit.unwrap_or(READ_LINES).min(READ_LINES)).min(total);
+            let mut out = String::new();
+            for (i, line) in lines[start - 1..end].iter().enumerate() {
+                let line = line.trim_end_matches('\r');
+                let tag = anchor::tag(line);
+                if line.len() > LINE_CHARS {
+                    let cut = (0..=LINE_CHARS).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
+                    let _ = writeln!(out, "{}:{tag}|{}… [+{} chars]", start + i, &line[..cut], line.len() - cut);
+                } else {
+                    let _ = writeln!(out, "{}:{tag}|{line}", start + i);
+                }
+            }
+            if start > 1 || end < total {
+                let _ = write!(out, "(lines {start}-{end} of {total}");
+                if end < total {
+                    let _ = write!(out, "; continue with offset={}", end + 1);
+                }
+                out.push_str(")\n");
+            }
+            if start == 1 && end == total {
+                cx.state.lock().unwrap().seen.insert(path, Digest::of(&bytes));
+            }
+            Ok(Outcome::ok(out, format!("read {rel} ({start}-{end} of {total} lines)")))
+        })
+    }
+}
+
+pub struct Find;
+
+#[derive(Deserialize)]
+struct FindArgs {
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+impl Tool for Find {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "find",
+            "Find files by glob, e.g. `**/*.rs`, `src/**/test_*.py`, `Cargo.toml`. A pattern without \
+             `/` matches at any depth. Respects .gitignore. Returns up to 500 paths.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string", "description": "Directory to search (default: workspace root)"}
+                },
+                "required": ["pattern"]
+            }),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Read
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("find {}", str_arg(input, "pattern"))
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let a: FindArgs = args(input)?;
+            let dir = cx.path(a.path.as_deref().unwrap_or("."));
+            let pattern = if a.pattern.contains('/') { a.pattern.clone() } else { format!("**/{}", a.pattern) };
+            let glob = globset::GlobBuilder::new(&pattern).literal_separator(true).build()?.compile_matcher();
+            let base = cx.rel(&dir);
+            let hits: Vec<String> = walk(&cx.root, &dir)
+                .into_iter()
+                .filter(|p| {
+                    let local = if base.is_empty() { p.as_str() } else { p.strip_prefix(&base).map_or(p.as_str(), |s| s.trim_start_matches('/')) };
+                    glob.is_match(local) || glob.is_match(p)
+                })
+                .collect();
+            let n = hits.len();
+            let mut body = hits.into_iter().take(500).collect::<Vec<_>>().join("\n");
+            if n == 0 {
+                body = format!("no files match {}", a.pattern);
+            } else if n > 500 {
+                let _ = write!(body, "\n({n} matches; showing 500 — narrow the pattern)");
+            }
+            Ok(Outcome::ok(body, format!("find {} ({n} files)", a.pattern)))
+        })
+    }
+}
+
+pub struct Grep;
+
+#[derive(Deserialize)]
+struct GrepArgs {
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    ignore_case: bool,
+    #[serde(default)]
+    context: usize,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+impl Tool for Grep {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "grep",
+            "Search file contents with a Rust regex. Matches come back as anchored lines \
+             (`LINE:TAG|text`) grouped by file, so you can edit them directly. Respects .gitignore.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string", "description": "File or directory (default: workspace root)"},
+                    "glob": {"type": "string", "description": "Only search files matching this glob, e.g. `*.ts`"},
+                    "ignore_case": {"type": "boolean"},
+                    "context": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Lines of context"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Max matches (default 100)"}
+                },
+                "required": ["pattern"]
+            }),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Read
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("grep {}", str_arg(input, "pattern"))
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let a: GrepArgs = args(input)?;
+            let re = regex::RegexBuilder::new(&a.pattern).case_insensitive(a.ignore_case).build()?;
+            let target = cx.path(a.path.as_deref().unwrap_or("."));
+            let files = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target) };
+            let glob = match &a.glob {
+                Some(g) => {
+                    let g = if g.contains('/') { g.clone() } else { format!("**/{g}") };
+                    Some(globset::GlobBuilder::new(&g).literal_separator(true).build()?.compile_matcher())
+                }
+                None => None,
+            };
+            let ctx_lines = a.context.min(10);
+            let limit = a.limit.unwrap_or(100).max(1);
+            let mut found: Vec<(String, String, Vec<usize>)> = files
+                .par_iter()
+                .filter(|p| glob.as_ref().is_none_or(|g| g.is_match(p.as_str())))
+                .filter_map(|p| {
+                    let bytes = stdfs::read(cx.root.join(p)).ok()?;
+                    if bytes.len() as u64 > MAX_FILE || is_binary(&bytes) {
+                        return None;
+                    }
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let hits: Vec<usize> = text.lines().enumerate().filter(|(_, l)| re.is_match(l)).map(|(i, _)| i).collect();
+                    (!hits.is_empty()).then(|| (p.clone(), text, hits))
+                })
+                .collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            let total: usize = found.iter().map(|f| f.2.len()).sum();
+            let mut out = String::new();
+            let mut remaining = limit;
+            for (path, text, hits) in &found {
+                if remaining == 0 {
+                    break;
+                }
+                let hits = &hits[..hits.len().min(remaining)];
+                remaining -= hits.len();
+                let lines: Vec<&str> = text.lines().collect();
+                let mut shown: Vec<usize> = hits
+                    .iter()
+                    .flat_map(|&h| h.saturating_sub(ctx_lines)..=(h + ctx_lines).min(lines.len() - 1))
+                    .collect();
+                shown.dedup();
+                let _ = writeln!(out, "{path}");
+                let mut prev: Option<usize> = None;
+                for i in shown {
+                    if prev.is_some_and(|p| i > p + 1) {
+                        out.push_str("  …\n");
+                    }
+                    let line = lines[i].trim_end_matches('\r');
+                    let cut = (0..=line.len().min(300)).rev().find(|&c| line.is_char_boundary(c)).unwrap_or(0);
+                    let more = if cut < line.len() { "…" } else { "" };
+                    let _ = writeln!(out, "  {}:{}|{}{more}", i + 1, anchor::tag(line), &line[..cut]);
+                    prev = Some(i);
+                }
+            }
+            if total == 0 {
+                out = format!("no matches for /{}/", a.pattern);
+            } else if total > limit {
+                let _ = writeln!(out, "({total} matches in {} files; showing {limit} — narrow the search)", found.len());
+            }
+            Ok(Outcome::ok(out, format!("grep /{}/ ({total} matches in {} files)", a.pattern, found.len())))
+        })
+    }
+}
+
+pub struct Edit;
+
+#[derive(Deserialize)]
+struct EditArgs {
+    path: String,
+    edits: Vec<Op>,
+}
+
+impl Tool for Edit {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "edit",
+            "Edit an existing file with one or more operations, applied atomically against the \
+             version you last saw. Address lines with anchors from `read`/`grep` (`\"12:a3f\"`):\n\
+             - `{\"range\": [\"12:a3f\", \"15:0c1\"], \"text\": \"...\"}` replaces lines 12-15 inclusive (empty text deletes them)\n\
+             - `{\"after\": \"20:9be\", \"text\": \"...\"}` inserts after line 20 (`\"0\"` = top of file)\n\
+             - `{\"old\": \"exact text\", \"new\": \"...\", \"all\": false}` replaces a unique exact substring\n\
+             `text` is the complete new content of those lines, with indentation. If an anchor is \
+             stale the edit is rejected and the current lines are returned. The response shows fresh \
+             anchors around each change, so you can chain edits without re-reading.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "range": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2},
+                                "after": {"type": "string"},
+                                "text": {"type": "string"},
+                                "old": {"type": "string"},
+                                "new": {"type": "string"},
+                                "all": {"type": "boolean"}
+                            }
+                        }
+                    }
+                },
+                "required": ["path", "edits"]
+            }),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Write
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("edit {}", str_arg(input, "path"))
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let a: EditArgs = args(input)?;
+            let path = cx.writable(&a.path)?;
+            let rel = cx.rel(&path);
+            let bytes = stdfs::read(&path).with_context(|| format!("{rel} does not exist; use `write` to create it"))?;
+            if is_binary(&bytes) {
+                bail!("{rel} is binary");
+            }
+            let before = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
+            let applied = anchor::apply(&before, &a.edits)?;
+            if applied.text == before {
+                bail!("the edits leave {rel} unchanged");
+            }
+            stdfs::write(&path, &applied.text)?;
+            cx.state.lock().unwrap().seen.insert(path, Digest::of(applied.text.as_bytes()));
+            let (add, del) = line_delta(&before, &applied.text);
+            let echo = anchor::echo(&applied.text, &applied.touched);
+            Ok(Outcome {
+                content: format!("Edited {rel} (+{add} -{del}). Current lines around each change:\n{echo}"),
+                summary: format!("edit {rel} (+{add} -{del})"),
+                error: false,
+                diff: Some(Diff { path: rel, before, after: applied.text }),
+            })
+        })
+    }
+}
+
+pub struct Write;
+
+#[derive(Deserialize)]
+struct WriteArgs {
+    path: String,
+    content: String,
+}
+
+impl Tool for Write {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "write",
+            "Create a file, or replace one entirely. Parent directories are created. Replacing an \
+             existing file requires that you have read all of it and it has not changed since; \
+             prefer `edit` for changes to existing files.",
+            json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"]
+            }),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Write
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("write {}", str_arg(input, "path"))
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let a: WriteArgs = args(input)?;
+            let path = cx.writable(&a.path)?;
+            let rel = cx.rel(&path);
+            let before = match stdfs::read(&path) {
+                Ok(bytes) => {
+                    let seen = cx.state.lock().unwrap().seen.get(&path).copied();
+                    if seen != Some(Digest::of(&bytes)) {
+                        bail!("{rel} exists and has changed since you last read it in full; read it first");
+                    }
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                Err(_) => String::new(),
+            };
+            if let Some(parent) = path.parent() {
+                stdfs::create_dir_all(parent)?;
+            }
+            stdfs::write(&path, &a.content)?;
+            cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
+            let lines = a.content.lines().count();
+            let verb = if before.is_empty() { "Created" } else { "Rewrote" };
+            Ok(Outcome {
+                content: format!("{verb} {rel} ({lines} lines)"),
+                summary: format!("write {rel} ({lines} lines)"),
+                error: false,
+                diff: Some(Diff { path: rel, before, after: a.content }),
+            })
+        })
+    }
+}
+
+fn line_delta(before: &str, after: &str) -> (usize, usize) {
+    let diff = similar::TextDiff::from_lines(before, after);
+    diff.iter_all_changes().fold((0, 0), |(a, d), c| match c.tag() {
+        similar::ChangeTag::Insert => (a + 1, d),
+        similar::ChangeTag::Delete => (a, d + 1),
+        similar::ChangeTag::Equal => (a, d),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::test_ctx;
+
+    async fn run(tool: &dyn Tool, cx: &Ctx, input: Value) -> Outcome {
+        match tool.run(input, cx).await {
+            Ok(o) => o,
+            Err(e) => Outcome::fail(e.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_edit_roundtrip_with_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        stdfs::write(dir.path().join("a.py"), "def f():\n    return 1\n").unwrap();
+        let r = run(&Read, &cx, json!({"path": "a.py"})).await;
+        assert!(!r.error, "{}", r.content);
+        let anchor2 = r.content.lines().nth(1).unwrap().split('|').next().unwrap().to_string();
+        let e = run(&Edit, &cx, json!({"path": "a.py", "edits": [{"range": [anchor2, anchor2], "text": "    return 2"}]})).await;
+        assert!(!e.error, "{}", e.content);
+        assert_eq!(stdfs::read_to_string(dir.path().join("a.py")).unwrap(), "def f():\n    return 2\n");
+        assert!(e.content.contains("2:"), "{}", e.content);
+        let stale = run(&Edit, &cx, json!({"path": "a.py", "edits": [{"range": [anchor2, anchor2], "text": "x"}]})).await;
+        assert!(stale.error && stale.content.contains("stale"), "{}", stale.content);
+    }
+
+    #[tokio::test]
+    async fn write_refuses_unseen_overwrite_and_outside_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        stdfs::write(dir.path().join("keep.txt"), "mine").unwrap();
+        let w = run(&Write, &cx, json!({"path": "keep.txt", "content": "theirs"})).await;
+        assert!(w.error);
+        run(&Read, &cx, json!({"path": "keep.txt"})).await;
+        let w = run(&Write, &cx, json!({"path": "keep.txt", "content": "theirs"})).await;
+        assert!(!w.error, "{}", w.content);
+        let out = run(&Write, &cx, json!({"path": "../escape.txt", "content": "x"})).await;
+        assert!(out.error && out.content.contains("outside"));
+        let nested = run(&Write, &cx, json!({"path": "a/b/c.txt", "content": "x\n"})).await;
+        assert!(!nested.error && dir.path().join("a/b/c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn find_and_grep() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        stdfs::create_dir_all(dir.path().join("src/net")).unwrap();
+        stdfs::write(dir.path().join("src/net/http.rs"), "fn get() {}\nfn post() {}\n").unwrap();
+        stdfs::write(dir.path().join("src/lib.rs"), "mod net;\n").unwrap();
+        stdfs::write(dir.path().join("README.md"), "get started\n").unwrap();
+        let f = run(&Find, &cx, json!({"pattern": "*.rs"})).await;
+        assert_eq!(f.content, "src/lib.rs\nsrc/net/http.rs");
+        let g = run(&Grep, &cx, json!({"pattern": "fn (get|post)", "glob": "*.rs"})).await;
+        assert!(g.content.starts_with("src/net/http.rs\n  1:"), "{}", g.content);
+        assert!(g.summary.contains("2 matches in 1 files"), "{}", g.summary);
+        let none = run(&Grep, &cx, json!({"pattern": "nothing_here"})).await;
+        assert!(none.content.starts_with("no matches"));
+    }
+}

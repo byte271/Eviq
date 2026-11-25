@@ -1,0 +1,399 @@
+//! Time machine: content-addressed snapshots of the entire workspace.
+//!
+//! A snapshot covers every file that is not ignored, no matter what changed it — the agent's
+//! own edits, shell commands, subagents or the user's editor — so a restore is exact.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Files larger than this are left out of snapshots (and therefore never touched by a restore).
+pub const MAX_FILE: u64 = 16 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Digest([u8; 32]);
+
+impl Digest {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(*blake3::hash(bytes).as_bytes())
+    }
+
+    pub fn hex(&self) -> String {
+        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(Self(*blake3::Hash::from_hex(s).context("invalid digest")?.as_bytes()))
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.hex()[..12])
+    }
+}
+
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Digest({self})")
+    }
+}
+
+impl Serialize for Digest {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Digest::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    File,
+    Exec,
+    Link,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub hash: Digest,
+    pub size: u64,
+    pub kind: Kind,
+}
+
+/// Workspace-relative path (always `/`-separated) to entry.
+pub type Manifest = BTreeMap<String, Entry>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub kind: ChangeKind,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    pub written: usize,
+    pub deleted: usize,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Stat {
+    mtime_ns: u64,
+    size: u64,
+    kind: Kind,
+    hash: Digest,
+}
+
+pub struct Store {
+    root: PathBuf,
+    dir: PathBuf,
+    index: Mutex<HashMap<String, Stat>>,
+}
+
+impl Store {
+    /// Opens the store for `root`, kept under `data_dir` so the workspace itself is never touched.
+    pub fn open(root: &Path, data_dir: &Path) -> Result<Self> {
+        let dir = data_dir.join("objects");
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let index = fs::read(data_dir.join("index.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Ok(Self { root: root.to_path_buf(), dir, index: Mutex::new(index) })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Captures the current workspace. Returns the manifest's own digest and the manifest.
+    pub fn snapshot(&self) -> Result<(Digest, Manifest)> {
+        // Files modified within this window of the scan could change again without a visible
+        // mtime change, so their cached hash is not trusted ("racily clean" in git terms).
+        let racy_after = SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        let index = self.index.lock().unwrap().clone();
+
+        let entries: Vec<(String, Stat)> = walk(&self.root, &self.root)
+            .par_iter()
+            .filter_map(|rel| {
+                let path = self.root.join(rel);
+                let meta = fs::symlink_metadata(&path).ok()?;
+                let kind = if meta.file_type().is_symlink() {
+                    Kind::Link
+                } else if meta.permissions().mode() & 0o111 != 0 {
+                    Kind::Exec
+                } else {
+                    Kind::File
+                };
+                if meta.len() > MAX_FILE {
+                    return None;
+                }
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as u64);
+                if let Some(s) = index.get(rel) {
+                    if s.mtime_ns == mtime_ns && s.size == meta.len() && s.kind == kind && mtime_ns < racy_after {
+                        return Some((rel.clone(), *s));
+                    }
+                }
+                let bytes = if kind == Kind::Link {
+                    fs::read_link(&path).ok()?.into_os_string().into_encoded_bytes()
+                } else {
+                    fs::read(&path).ok()?
+                };
+                let hash = self.put(&bytes).ok()?;
+                Some((rel.clone(), Stat { mtime_ns, size: bytes.len() as u64, kind, hash }))
+            })
+            .collect();
+
+        let manifest: Manifest = entries
+            .iter()
+            .map(|(p, s)| (p.clone(), Entry { hash: s.hash, size: s.size, kind: s.kind }))
+            .collect();
+        let id = self.put(&serde_json::to_vec(&manifest)?)?;
+
+        let fresh: HashMap<String, Stat> = entries.into_iter().collect();
+        if let Ok(bytes) = serde_json::to_vec(&fresh) {
+            let _ = atomic_write(&self.dir.with_file_name("index.json"), &bytes);
+        }
+        *self.index.lock().unwrap() = fresh;
+        Ok((id, manifest))
+    }
+
+    pub fn manifest(&self, id: Digest) -> Result<Manifest> {
+        Ok(serde_json::from_slice(&self.get(id)?)?)
+    }
+
+    pub fn get(&self, id: Digest) -> Result<Vec<u8>> {
+        fs::read(self.object(id)).with_context(|| format!("missing object {id}"))
+    }
+
+    fn put(&self, bytes: &[u8]) -> Result<Digest> {
+        let id = Digest::of(bytes);
+        let path = self.object(id);
+        if !path.exists() {
+            fs::create_dir_all(path.parent().unwrap())?;
+            atomic_write(&path, bytes)?;
+        }
+        Ok(id)
+    }
+
+    fn object(&self, id: Digest) -> PathBuf {
+        let hex = id.hex();
+        self.dir.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Makes the workspace match `target` exactly. Ignored and oversized files are untouched.
+    pub fn restore(&self, target: &Manifest) -> Result<Restored> {
+        let (_, current) = self.snapshot()?;
+        let mut done = Restored::default();
+        for path in current.keys().filter(|p| !target.contains_key(*p)) {
+            let abs = self.resolve(path)?;
+            fs::remove_file(&abs).with_context(|| format!("removing {path}"))?;
+            prune_empty_dirs(&self.root, abs.parent());
+            done.deleted += 1;
+        }
+        for (path, entry) in target {
+            if current.get(path) == Some(entry) {
+                continue;
+            }
+            let abs = self.resolve(path)?;
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let bytes = self.get(entry.hash)?;
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir() || m.file_type().is_symlink()) {
+                remove_any(&abs)?;
+            }
+            match entry.kind {
+                Kind::Link => {
+                    let _ = fs::remove_file(&abs);
+                    symlink(PathBuf::from(String::from_utf8_lossy(&bytes).as_ref()), &abs)?;
+                }
+                Kind::File | Kind::Exec => {
+                    atomic_write(&abs, &bytes)?;
+                    let mode = if entry.kind == Kind::Exec { 0o755 } else { 0o644 };
+                    fs::set_permissions(&abs, fs::Permissions::from_mode(mode))?;
+                }
+            }
+            done.written += 1;
+        }
+        self.snapshot()?;
+        Ok(done)
+    }
+
+    fn resolve(&self, rel: &str) -> Result<PathBuf> {
+        let path = Path::new(rel);
+        if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+            bail!("refusing unsafe manifest path {rel:?}");
+        }
+        Ok(self.root.join(path))
+    }
+}
+
+pub fn changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
+    let mut out: Vec<Change> = to
+        .iter()
+        .filter_map(|(p, e)| match from.get(p) {
+            None => Some(Change { path: p.clone(), kind: ChangeKind::Added }),
+            Some(old) if old != e => Some(Change { path: p.clone(), kind: ChangeKind::Modified }),
+            _ => None,
+        })
+        .chain(
+            from.keys()
+                .filter(|p| !to.contains_key(*p))
+                .map(|p| Change { path: p.clone(), kind: ChangeKind::Deleted }),
+        )
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// All non-ignored files below `dir`, as sorted paths relative to `root`.
+pub fn walk(root: &Path, dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
+        .hidden(false)
+        .require_git(false)
+        .add_custom_ignore_filename(".keelignore")
+        .filter_entry(|e| e.file_name() != ".git")
+        .build()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file() || t.is_symlink()))
+        .filter_map(|e| {
+            let rel = e.path().strip_prefix(root).ok()?;
+            Some(rel.to_str()?.replace('\\', "/"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_file_name(format!(
+        ".{}.keel-tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
+        std::process::id()
+    ));
+    let mut f = fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    f.write_all(bytes)?;
+    drop(f);
+    fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    Ok(())
+}
+
+fn remove_any(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() { fs::remove_dir_all(path)? } else { fs::remove_file(path)? }
+    Ok(())
+}
+
+fn prune_empty_dirs(root: &Path, mut dir: Option<&Path>) {
+    while let Some(d) = dir {
+        if d == root || !d.starts_with(root) || fs::remove_dir(d).is_err() {
+            return;
+        }
+        dir = d.parent();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, tempfile::TempDir, Store) {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(ws.path(), data.path()).unwrap();
+        (ws, data, store)
+    }
+
+    #[test]
+    fn restores_every_kind_of_change() {
+        let (ws, _data, store) = setup();
+        let w = ws.path();
+        fs::write(w.join("a.txt"), "one").unwrap();
+        fs::create_dir_all(w.join("src/deep")).unwrap();
+        fs::write(w.join("src/deep/b.rs"), "fn b() {}").unwrap();
+        fs::write(w.join("run.sh"), "#!/bin/sh").unwrap();
+        fs::set_permissions(w.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("a.txt", w.join("link")).unwrap();
+        let (id, before) = store.snapshot().unwrap();
+        assert_eq!(before.len(), 4);
+        assert_eq!(before["run.sh"].kind, Kind::Exec);
+        assert_eq!(before["link"].kind, Kind::Link);
+
+        fs::write(w.join("a.txt"), "two").unwrap();
+        fs::remove_dir_all(w.join("src")).unwrap();
+        fs::write(w.join("new.txt"), "x").unwrap();
+        fs::set_permissions(w.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(w.join("link")).unwrap();
+        fs::write(w.join("link"), "now a file").unwrap();
+
+        let (_, after) = store.snapshot().unwrap();
+        let kinds: Vec<_> = changes(&before, &after).into_iter().map(|c| (c.path, c.kind)).collect();
+        assert!(kinds.contains(&("new.txt".into(), ChangeKind::Added)));
+        assert!(kinds.contains(&("src/deep/b.rs".into(), ChangeKind::Deleted)));
+
+        let report = store.restore(&store.manifest(id).unwrap()).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert_eq!(fs::read_to_string(w.join("a.txt")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(w.join("src/deep/b.rs")).unwrap(), "fn b() {}");
+        assert!(!w.join("new.txt").exists());
+        assert_ne!(fs::metadata(w.join("run.sh")).unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!(fs::read_link(w.join("link")).unwrap(), PathBuf::from("a.txt"));
+        assert_eq!(store.snapshot().unwrap().1, before);
+    }
+
+    #[test]
+    fn respects_gitignore_and_skips_dot_git() {
+        let (ws, _data, store) = setup();
+        let w = ws.path();
+        fs::write(w.join(".gitignore"), "target/\n").unwrap();
+        fs::create_dir_all(w.join("target")).unwrap();
+        fs::write(w.join("target/big.o"), "obj").unwrap();
+        fs::create_dir_all(w.join(".git")).unwrap();
+        fs::write(w.join(".git/HEAD"), "ref").unwrap();
+        fs::write(w.join("kept.rs"), "").unwrap();
+        let (_, m) = store.snapshot().unwrap();
+        assert_eq!(m.keys().cloned().collect::<Vec<_>>(), vec![".gitignore", "kept.rs"]);
+        fs::remove_file(w.join("kept.rs")).unwrap();
+        store.restore(&m).unwrap();
+        assert!(w.join("target/big.o").exists() && w.join(".git/HEAD").exists());
+    }
+
+    #[test]
+    fn identical_trees_share_a_digest() {
+        let (ws, _data, store) = setup();
+        fs::write(ws.path().join("f"), "same").unwrap();
+        let (a, _) = store.snapshot().unwrap();
+        let (b, _) = store.snapshot().unwrap();
+        assert_eq!(a, b);
+    }
+}

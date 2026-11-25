@@ -1,0 +1,212 @@
+//! Tools the model can call. Each declares its effect so policy can be decided before it runs.
+
+mod fs;
+mod meta;
+mod shell;
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow, bail};
+use futures_util::future::BoxFuture;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::cancel::Cancel;
+use crate::model::ToolSpec;
+use crate::store::Digest;
+
+pub use meta::render_plan;
+pub use shell::is_read_only;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    Read,
+    Write,
+    Exec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    pub text: String,
+    pub status: Status,
+}
+
+/// Mutable state the tools share with the agent, persisted through the session log.
+#[derive(Default)]
+pub struct State {
+    pub plan: Vec<Step>,
+    pub focus: BTreeSet<String>,
+    /// Content digest of each file as the model last saw it in full.
+    pub seen: HashMap<PathBuf, Digest>,
+}
+
+pub struct Ctx {
+    pub root: PathBuf,
+    pub state: Arc<Mutex<State>>,
+    pub cancel: Cancel,
+}
+
+impl Ctx {
+    /// Resolves a model-supplied path lexically (no symlink resolution).
+    pub fn path(&self, p: &str) -> PathBuf {
+        let p = p.trim();
+        let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { self.root.join(p) };
+        let mut out = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Like `path`, but only inside the workspace, where the time machine can undo changes.
+    pub fn writable(&self, p: &str) -> Result<PathBuf> {
+        let path = self.path(p);
+        if !path.starts_with(&self.root) || path == self.root {
+            bail!("{p} is outside the workspace; Keel only writes where it can rewind");
+        }
+        Ok(path)
+    }
+
+    pub fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.root).map_or_else(|_| p.display().to_string(), |r| r.display().to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Outcome {
+    /// What the model sees.
+    pub content: String,
+    /// One line that stands in for `content` once the turn is folded, and in the UI.
+    pub summary: String,
+    pub error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<Diff>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Diff {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+}
+
+impl Outcome {
+    pub fn ok(content: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self { content: content.into(), summary: summary.into(), ..Self::default() }
+    }
+
+    pub fn fail(msg: impl Into<String>) -> Self {
+        let content = msg.into();
+        let summary = content.lines().next().unwrap_or("error").chars().take(160).collect();
+        Self { content, summary, error: true, diff: None }
+    }
+}
+
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+    fn effect(&self, input: &Value) -> Effect;
+    /// Short human-readable description of a call, e.g. `read src/main.rs`.
+    fn title(&self, input: &Value) -> String;
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>>;
+}
+
+pub fn args<T: DeserializeOwned>(input: Value) -> Result<T> {
+    serde_json::from_value(input).map_err(|e| anyhow!("invalid arguments: {e}"))
+}
+
+pub fn str_arg<'a>(input: &'a Value, key: &str) -> &'a str {
+    input.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+pub fn spec(name: &str, description: &str, schema: Value) -> ToolSpec {
+    ToolSpec { name: name.into(), description: description.trim().into(), schema }
+}
+
+pub struct Toolbox {
+    tools: Vec<Box<dyn Tool>>,
+}
+
+impl Toolbox {
+    pub fn standard() -> Self {
+        Self {
+            tools: vec![
+                Box::new(fs::Read),
+                Box::new(fs::Find),
+                Box::new(fs::Grep),
+                Box::new(fs::Edit),
+                Box::new(fs::Write),
+                Box::new(shell::Shell),
+                Box::new(meta::Plan),
+                Box::new(meta::Focus),
+            ],
+        }
+    }
+
+    /// Tools without side effects on the workspace, for exploration subagents.
+    pub fn read_only() -> Self {
+        let mut tb = Self::standard();
+        tb.tools.retain(|t| t.effect(&Value::Null) == Effect::Read && t.spec().name != "plan");
+        tb
+    }
+
+    pub fn get(&self, name: &str) -> Option<&dyn Tool> {
+        self.tools.iter().find(|t| t.spec().name == name).map(|t| t.as_ref())
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.iter().map(|t| t.spec()).collect()
+    }
+}
+
+/// Keeps the head and tail of long output, which is where errors and summaries live.
+pub fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let half = max / 2;
+    let head = floor(text, half);
+    let tail = ceil(text, text.len() - half);
+    let skipped = text[head..tail].lines().count();
+    format!("{}\n… [{skipped} lines elided] …\n{}", &text[..head], &text[tail..])
+}
+
+fn floor(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil(s: &str, mut i: usize) -> usize {
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+pub fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|&b| b == 0)
+}
+
+#[cfg(test)]
+pub(crate) fn test_ctx(root: &Path) -> Ctx {
+    Ctx { root: root.to_path_buf(), state: Arc::default(), cancel: Cancel::default() }
+}
