@@ -9,7 +9,7 @@
 :root {
   --bg: #000; --s1: #0a0a0a; --s2: #121212; --s3: #1a1a1a;
   --line: rgba(255,255,255,.08); --line2: rgba(255,255,255,.14);
-  --fg: #ededed; --dim: #8f8f8f; --faint: #575757;
+  --fg: #ededed; --dim: #a5a5a5; --faint: #818181;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Geist, Inter, "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", "Geist Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --spring: cubic-bezier(.32, .72, 0, 1);
@@ -49,13 +49,36 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 #connect .foot { position: fixed; bottom: max(22px, env(safe-area-inset-bottom)); color: var(--faint); font-size: 12px; }
 
 /* App */
-#app { height: 100%; display: grid; grid-template-rows: auto 1fr auto; }
-header { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; height: 54px; padding: 0 18px;
+#app { height: 100dvh; display: grid; grid-template: "rail head head" 56px "rail chat review" minmax(0,1fr) "rail write review" auto / 214px minmax(0,1fr) 0; transition: grid-template-columns .24s var(--spring); }
+#app[data-review="true"] { grid-template-columns: 214px minmax(0,1fr) clamp(270px,23vw,360px); }
+#rail { grid-area: rail; min-height: 0; padding: 18px 14px; background: #101010; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 18px; }
+.brand { display: flex; gap: 9px; align-items: center; font-size: 16px; letter-spacing: -.04em; font-weight: 650; }
+.eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--dim); }
+.workspace { padding: 12px; background: #191919; border: 1px solid var(--line); border-radius: 12px; }
+.workspace strong,.workspace small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace small { font-size: 11px; color: var(--dim); }
+#turns { overflow: auto; flex: 1; }
+#turns p,.muted { font-size: 13px; color: var(--dim); }
+.jump { display: block; width: 100%; padding: 8px 10px; border: none; border-radius: 8px; background: transparent; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--dim); }
+.jump:hover,.jump:focus-visible { color: var(--fg); background: #202020; }
+#turns .jump:first-child { color: var(--fg); background: #242424; }
+.rail-foot { font-size: 12px; color: var(--dim); border-top: 1px solid var(--line); padding-top: 12px; }
+#review { grid-area: review; overflow: auto; background: #101010; border-left: 1px solid var(--line); }
+#review[inert] { visibility: hidden; }
+.review-inner { min-width: 245px; padding: 20px 16px; }
+.review-inner h2 { font-size: 17px; margin: 2px 0 20px; letter-spacing: -.025em; }
+.review-inner h3 { margin: 22px 0 6px; }
+.review-inner details { margin-top: 10px; }
+.review-inner summary { padding: 7px 0; font-size: 13px; cursor: pointer; }
+.file { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; font: 12px/1.55 var(--mono); }
+.file small { color: var(--dim); display: block; font: 11px/1.6 var(--sans); }
+#review-toggle[aria-expanded="true"] { background: var(--s3); color: var(--fg); }
+#scroll { grid-area: chat; min-width: 0; }
+#app footer { grid-area: write; min-width: 0; }
+header { grid-area: head; position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 0 18px;
   padding-top: env(safe-area-inset-top); background: rgba(0,0,0,.72); backdrop-filter: saturate(180%) blur(20px);
   -webkit-backdrop-filter: saturate(180%) blur(20px); border-bottom: 1px solid var(--line); }
-header .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: -.02em; font-size: 15px; }
-header .sep { color: var(--faint); }
-header .ws { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; direction: rtl; text-align: left; }
+.heading { min-width: 0; flex: 1; color: var(--fg); font-size: 14px; font-weight: 550; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .status { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--dim); white-space: nowrap;
   font-variant-numeric: tabular-nums; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); transition: background .3s; }
@@ -64,10 +87,13 @@ header .ws { color: var(--dim); font-size: 13px; overflow: hidden; text-overflow
 .ghost:hover { color: var(--fg); }
 
 main { overflow-y: auto; scrollbar-width: thin; scrollbar-color: #222 transparent; }
-#log { max-width: 720px; margin: 0 auto; padding: 36px 24px 48px; display: grid; gap: 18px; }
-.empty { color: var(--dim); text-align: center; padding: 20vh 0 0; display: grid; justify-items: center; gap: 14px; }
-.empty .h { color: var(--fg); font-size: 22px; font-weight: 600; letter-spacing: -.025em; }
-.empty .sub { font-size: 14px; margin-top: -8px; }
+#log { max-width: 720px; margin: 0 auto; padding: 36px 24px 48px; display: grid; grid-template-columns: minmax(0,1fr); gap: 18px; overflow-wrap: anywhere; }
+.empty { padding: clamp(16px,12vh,130px) 0 0; display: grid; justify-items: start; gap: 12px; }
+.empty h1 { margin: 0; color: var(--fg); font-size: clamp(25px,3vw,40px); font-weight: 580; line-height: 1.15; letter-spacing: -.05em; }
+.empty p { margin: 0; color: var(--dim); font-size: 15px; }
+.starters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.starters button { height: auto; padding: 9px 13px; border-radius: 10px; }
+:focus-visible { outline: 2px solid #ccc; outline-offset: 3px; }
 .msg { animation: rise .5s var(--spring); }
 .user { justify-self: end; max-width: 80%; background: var(--s3); border-radius: 22px; padding: 10px 17px; white-space: pre-wrap; }
 .say p { margin: 0 0 .8em; } .say p:last-child { margin: 0; }
@@ -85,10 +111,7 @@ main { overflow-y: auto; scrollbar-width: thin; scrollbar-color: #222 transparen
 .tool.run .t::before { background: #fff; animation: pulse 1s infinite; }
 .tool .s { padding-left: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool.bad .s { color: var(--fg); text-decoration: underline wavy var(--faint); text-underline-offset: 3px; }
-.diff { margin: 8px 0 2px; border-radius: 10px; overflow: hidden; max-height: 320px; overflow-y: auto; background: #050505; box-shadow: 0 0 0 1px var(--line); }
-.diff div { padding: 0 12px; white-space: pre; }
-.diff .a { background: #151515; color: #fff; } .diff .a::before { content: "+ "; color: var(--dim); }
-.diff .d { color: var(--faint); text-decoration: line-through; text-decoration-color: #333; } .diff .d::before { content: "- "; }
+.diff { margin: 8px 0 2px; padding: 8px; border-radius: 10px; overflow: auto; max-height: 320px; color: var(--fg); background: #050505; box-shadow: 0 0 0 1px var(--line); font: 12px/1.7 var(--mono); }
 .mark-line { display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: 11.5px; letter-spacing: .02em; }
 .mark-line::before, .mark-line::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .note { color: var(--dim); font-size: 13.5px; }
@@ -124,7 +147,9 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
 .chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent;
   color: var(--dim); font-size: 12.5px; font-weight: 500; transition: background .2s, color .2s; }
 .chip:hover, .chip[aria-expanded="true"] { background: var(--s3); color: var(--fg); }
-.chip svg { opacity: .7; }
+.chip svg { flex: none; opacity: .7; }
+#model-btn { min-width: 0; max-width: 65%; }
+#model-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .send { width: 32px; height: 32px; border-radius: 50%; border: 0; background: #fff; color: #000; display: grid; place-items: center;
   transition: opacity .2s, transform .3s var(--spring); }
 .send:disabled { opacity: .18; cursor: default; }
@@ -145,9 +170,9 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
   font-size: 13px; }
 .pop input::placeholder { color: var(--faint); }
 
-#dust { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
-#pair { position: fixed; inset: 0; z-index: 8; background: rgba(0,0,0,.82);
-  display: grid; place-items: center; animation: fade .3s ease; }
+#dust { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+#pair { padding: 0; border: 0; background: transparent; color: var(--fg); overflow: visible; }
+#pair::backdrop { background: rgba(0,0,0,.82); }
 #pair .sheet { display: grid; justify-items: center; gap: 12px; text-align: center; width: min(420px, 92vw); padding: 30px 28px 24px;
   background: #000; border-radius: 32px; box-shadow: var(--shadow); animation: pop .6s var(--spring); }
 #pair canvas { width: min(280px, 66vw); height: auto; margin-bottom: 6px; }
@@ -162,8 +187,14 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
 @keyframes pulse { 50% { opacity: .3; } }
 @keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(255,255,255,.45); } 100% { box-shadow: 0 0 0 7px rgba(255,255,255,0); } }
 @keyframes bob { 50% { transform: translateY(-4px); } }
+@media (max-width: 960px) {
+  #app, #app[data-review="true"] { grid-template-columns: 0 minmax(0,1fr) 0; }
+  #rail { display: none; }
+  #review:not([inert]) { position: absolute; z-index: 4; right: 0; top: 56px; bottom: 0; width: min(360px,100%); box-shadow: -15px 0 55px #0009; animation: rise .22s var(--spring); }
+}
 @media (max-width: 600px) {
   header { padding: 0 14px; } #log { padding: 22px 16px 36px; } footer { padding: 8px 10px max(10px, env(safe-area-inset-bottom)); }
+  #pair-open span { display: none; }
   .hint { display: none; } .user { max-width: 88%; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
@@ -185,15 +216,28 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
 </section>
 
 <section id="app" class="hidden">
+  <aside id="rail" aria-label="Session outline">
+    <div class="brand"><svg class="pip" id="pip-mark" width="25" height="25"></svg>Eviq</div>
+    <div class="workspace"><span class="eyebrow">Workspace</span><strong id="folder">Workspace</strong><small id="ws"></small></div>
+    <div class="eyebrow">This session</div><nav id="turns" aria-label="Tasks in this session"><p>No tasks yet.</p></nav>
+    <div class="rail-foot">Eviq by Eusophic</div>
+  </aside>
   <header>
-    <span class="brand"><svg class="pip" id="pip-mark" width="20" height="20"></svg>Eviq</span>
-    <span class="sep">/</span>
-    <span class="ws" id="ws"></span>
-    <button class="btn ghost hidden" id="pair-open" type="button">Pair iPhone</button>
+    <span class="heading" id="heading">Conversation</span>
     <span class="status" id="status"><span class="dot"></span><span id="status-text">Idle</span></span>
+    <button class="btn ghost hidden" id="pair-open" type="button" aria-label="Pair iPhone">Pair<span> iPhone</span></button>
+    <button class="btn ghost" id="review-toggle" type="button" aria-controls="review" aria-expanded="false">Review</button>
   </header>
+  <aside id="review" aria-label="Session review" inert><div class="review-inner">
+    <span class="eyebrow">Workspace</span><h2>Session review</h2>
+    <section><h3 class="eyebrow">Needs attention</h3><div id="requests"></div><p class="muted" id="no-requests">Nothing waiting for you.</p></section>
+    <section><h3 class="eyebrow">Changed files</h3><div id="changes"></div><p class="muted" id="no-changes">Files appear here when Eviq records a checkpoint.</p></section>
+  </div></aside>
   <main id="scroll"><div id="log">
-    <div class="empty" id="empty"><svg class="pip bob" id="pip-small" width="56" height="56"></svg><div class="h">What should we build?</div><div class="sub">Eviq works in this folder and asks before anything risky.</div></div>
+    <div class="empty" id="empty"><svg class="pip" id="pip-small" width="40" height="40"></svg><span class="eyebrow">Local workspace</span>
+      <h1>What are we working on?</h1><p>Start a task. Follow its commands and review the files it changes.</p>
+      <div class="starters"><button class="btn" data-prompt="Explain how this workspace is organized.">Explore workspace ↗</button><button class="btn" data-prompt="Review recent changes and flag anything that needs attention.">Review changes ↗</button></div>
+    </div>
   </div></main>
   <footer>
     <form class="composer sq" id="composer">
@@ -213,10 +257,10 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
         <input id="model-input" placeholder="Other model id, then Enter" spellcheck="false" aria-label="Model id">
       </div>
     </form>
-    <div class="hint">Enter to send · Shift+Enter for a new line · Esc to stop</div>
+    <div class="hint">Enter to send · Shift+Enter for a new line</div>
   </footer>
 </section>
-<section id="pair" class="hidden" role="dialog" aria-label="Pair iPhone">
+<dialog id="pair" aria-label="Pair iPhone">
   <div class="sheet sq">
     <canvas id="orb" width="520" height="520" aria-label="Pairing code"></canvas>
     <div class="h">Scan with Eviq on your iPhone</div>
@@ -224,7 +268,7 @@ footer { padding: 10px 20px max(16px, env(safe-area-inset-bottom)); }
     <code id="pair-link"></code>
     <button class="btn" id="pair-close" type="button">Done</button>
   </div>
-</section>
+</dialog>
 <canvas id="dust"></canvas>
 
 <script>
@@ -249,7 +293,7 @@ let motes = [], running = false;
 function fit() { dust.width = innerWidth * devicePixelRatio; dust.height = innerHeight * devicePixelRatio; }
 addEventListener("resize", fit); fit();
 function vanish(node) {
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) { node.remove(); return; }
+  if (!online || matchMedia("(prefers-reduced-motion: reduce)").matches) { node.remove(); return; }
   const r = node.getBoundingClientRect(), d = devicePixelRatio, n = Math.min(700, (r.width * r.height) / 80);
   for (let i = 0; i < n; i++) {
     const x = r.left + Math.random() * r.width, y = r.top + Math.random() * r.height;
@@ -287,20 +331,51 @@ function md(src) {
   return out.join("");
 }
 
-function diffView(before, after) {
-  const a = before.split("\n"), b = after.split("\n");
-  let s = 0; while (s < a.length && s < b.length && a[s] === b[s]) s++;
-  let e = 0; while (e < a.length - s && e < b.length - s && a[a.length - 1 - e] === b[b.length - 1 - e]) e++;
-  const box = el("div", "diff");
-  a.slice(s, a.length - e).forEach((l) => box.append(el("div", "d", l)));
-  b.slice(s, b.length - e).forEach((l) => box.append(el("div", "a", l)));
-  return box.childElementCount ? box : null;
-}
-
 // State
 let token = "", busy = false, started = 0, speech = null, thought = null;
 const calls = new Map(), cards = new Map(); const asks = new Set();
 const log = $("log"), scroller = $("scroll");
+const empty = $("empty"), edits = new Map();
+let online = false, submitting = false;
+function showReview(show) {
+  $("app").dataset.review = String(show);
+  $("review").inert = !show;
+  $("review-toggle").setAttribute("aria-expanded", String(show));
+}
+$("review-toggle").onclick = () => showReview($("review").inert);
+showReview(innerWidth >= 1180);
+
+function jump(label, node) {
+  const b = el("button", "jump", label);
+  b.type = "button"; b.title = label;
+  b.onclick = () => {
+    if (innerWidth <= 960) showReview(false);
+    node.tabIndex = -1; node.focus({preventScroll:true});
+    node.scrollIntoView({block:"center", behavior:matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"});
+  };
+  return b;
+}
+function attention() {
+  $("requests").replaceChildren(...[...cards.values()].map(c => jump(c.querySelector(".h")?.textContent || "Question", c)));
+  $("no-requests").hidden = cards.size > 0;
+  $("review-toggle").textContent = cards.size ? `Review · ${cards.size}` : "Review";
+  clock();
+}
+function checkpoint(ev) {
+  const label = `Checkpoint ${ev.n} · ${ev.changes.length} changed`;
+  add(el("div", "mark-line", label));
+  const group = el("details"); group.open = true; group.append(el("summary", "", label));
+  for (const {path, kind} of ev.changes) {
+    const file = el("div", "file", path); file.append(el("small", "", kind));
+    for (const preview of edits.get(path) || []) {
+      const details = el("details"); details.append(el("summary", "", "View edit"));
+      details.ontoggle = () => { if (details.open && details.childElementCount === 1) details.append(el("pre","diff",preview)); };
+      file.append(details);
+    }
+    group.append(file);
+  }
+  edits.clear(); $("no-changes").hidden = true; $("changes").prepend(group);
+}
 const VERBS = ["Cooking", "Brewing", "Pondering", "Tinkering", "Simmering", "Untangling", "Whisking", "Noodling"];
 let verb = VERBS[0];
 
@@ -314,23 +389,44 @@ function setBusy(b) {
     : '<path d="M7 12V2M2.5 6.5 7 2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>';
   syncSend(); clock();
 }
-function clock() { $("status-text").textContent = busy ? `${verb}… ${Math.floor((Date.now() - started) / 1000)}s` : "Idle"; }
+function clock() { $("status-text").textContent = !online ? "Reconnecting…" : cards.size ? "Needs review" : busy ? `${verb}… ${Math.floor((Date.now() - started) / 1000)}s` : "Idle"; }
 setInterval(() => busy && clock(), 1000);
 
 async function api(path, body) {
   const res = await fetch("/api/" + path, { method: body === undefined ? "GET" : "POST",
     headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body) });
-  if (res.status === 401) throw new Error("That token was not accepted.");
+  if (!res.ok) throw Object.assign(new Error(res.status === 401 ? "That token was not accepted." : res.status === 409 ? "Wait for the current task to finish." :
+    res.status === 404 ? "This request is no longer available." : `Request failed (HTTP ${res.status}).`), {status:res.status});
   return res;
 }
 
 function handle(ev) {
   switch (ev.type) {
-    case "busy": speech = thought = null; add(el("div", "msg user", ev.prompt)); setBusy(true); break;
-    case "text":
+    case "ready": {
+      const s = ev.state, first = $("app").classList.contains("hidden");
+      const folder = s.workspace.split(/[\\/]/).filter(Boolean).pop() || s.workspace;
+      $("folder").textContent = folder; $("heading").textContent = `${folder} / Conversation`;
+      $("ws").textContent = s.workspace; $("ws").title = s.workspace; $("mode").textContent = s.mode; setModel(s.model);
+      $("pair-open").classList.toggle("hidden", !s.can_pair);
+      localStorage.setItem("eviq-token", token); $("token").value = "";
+      $("connect").classList.add("hidden"); $("app").classList.remove("hidden");
+      online = true; setBusy(s.busy); if (first) $("input").focus(); break;
+    }
+    case "busy": {
+      speech = thought = null; edits.clear(); const node = add(el("div", "msg user", ev.prompt));
+      $("turns").querySelector("p")?.remove(); $("turns").prepend(jump(ev.prompt, node)); setBusy(true); break;
+    }
+    case "text": {
       if (!speech) { speech = add(el("div", "msg say")); speech.raw = ""; }
-      speech.raw += ev.text; speech.innerHTML = md(speech.raw); if (nearBottom()) scroller.scrollTop = scroller.scrollHeight; break;
+      const node = speech;
+      node.raw += ev.text;
+      if (!node.frame) node.frame = requestAnimationFrame(() => {
+        const stick = nearBottom(); node.frame = 0; node.innerHTML = md(node.raw);
+        if (stick) scroller.scrollTop = scroller.scrollHeight;
+      });
+      break;
+    }
     case "thinking":
       if (!thought) thought = add(el("div", "msg think", "")); thought.textContent += ev.text; break;
     case "call": {
@@ -340,21 +436,25 @@ function handle(ev) {
     }
     case "result": {
       if (asks.delete(ev.id)) break;
-      const t = calls.get(ev.id) || add(Object.assign(el("div", "msg tool"), { innerHTML: "" }));
+      const t = calls.get(ev.id) || add(el("div", "msg tool")); calls.delete(ev.id);
       if (!t.firstChild) t.append(el("div", "t", ev.title));
       t.classList.remove("run", "hidden"); t.classList.toggle("bad", ev.outcome.error);
       const s = ev.outcome.summary.startsWith(ev.title + " ") ? ev.outcome.summary.slice(ev.title.length).replace(/^\s*→?\s*/, "") : ev.outcome.summary;
       if (s) t.append(el("div", "s", s));
-      const d = ev.outcome.diff && diffView(ev.outcome.diff.before, ev.outcome.diff.after); if (d) t.append(d);
+      const diff = ev.outcome.diff;
+      if (diff?.preview) {
+        const detail = el("details"); detail.append(el("summary", "", "Edit preview"), el("pre","diff",diff.preview)); t.append(detail);
+        if (!edits.has(diff.path)) edits.set(diff.path, []); edits.get(diff.path).push(diff.preview);
+      }
       break;
     }
-    case "checkpoint": add(el("div", "mark-line", `checkpoint #${ev.n} · ${ev.changes.length} changed`)); break;
+    case "checkpoint": checkpoint(ev); break;
     case "external": add(el("div", "note", `Changed outside Eviq: ${ev.changes.map((c) => c.path).join(", ")}`)); break;
     case "notice": add(el("div", "note", ev.text)); break;
     case "approval": approval(ev); break;
     case "question": question(ev); break;
-    case "replied": { const c = cards.get(ev.id); if (c) { cards.delete(ev.id); vanish(c); } break; }
-    case "interrupted": cards.forEach((c) => vanish(c)); cards.clear(); add(el("div", "note", "Stopped.")); break;
+    case "replied": { const c = cards.get(ev.id); if (c) { cards.delete(ev.id); c.inert = true; vanish(c); attention(); } break; }
+    case "interrupted": cards.forEach((c) => { c.inert = true; vanish(c); }); cards.clear(); attention(); add(el("div", "note", "Stopped.")); break;
     case "model": setModel(ev.model); break;
     case "done": speech = thought = null; setBusy(false); break;
     case "error": add(el("div", "note", ev.text)); setBusy(false); break;
@@ -369,11 +469,11 @@ function approval(ev) {
   const raw = JSON.stringify(ev.input, null, 2);
   if (raw && raw.length > 2) { const d = el("details"); d.append(el("summary", "", "Details"), el("pre", "", raw)); c.append(d); }
   const row = el("div", "row");
-  [["Allow once", "once", "solid"], ["Always", "always", ""], ["Deny", "deny", ""]].forEach(([label, answer, cls]) => {
+  [["Allow once", "once", "solid"], ["Deny", "deny", ""], ["Always allow…", "always", ""]].forEach(([label, answer, cls]) => {
     const b = el("button", "btn sq " + cls, label); b.type = "button";
-    b.onclick = () => reply({ id: ev.id, answer }); row.append(b);
+    b.onclick = () => { if (answer !== "always" || confirm("Allow matching actions without asking for the rest of this session?")) reply({ id: ev.id, answer }); }; row.append(b);
   });
-  c.append(row); cards.set(ev.id, add(c));
+  c.append(row); cards.set(ev.id, add(c)); attention();
 }
 
 function question(ev) {
@@ -396,16 +496,25 @@ function question(ev) {
   send.type = skip.type = "button";
   send.onclick = () => reply({ id: ev.id, answers: reads.map((r) => r()) });
   skip.onclick = () => reply({ id: ev.id, answers: reads.map(() => "") });
-  row.append(send, skip); c.append(row); cards.set(ev.id, add(c));
+  row.append(send, skip); c.append(row); cards.set(ev.id, add(c)); attention();
 }
 
-async function reply(body) { try { await api("reply", body); } catch (e) { add(el("div", "note", e.message)); } }
+async function reply(body) {
+  const card = cards.get(body.id);
+  if (!online || !card || card.inert) return;
+  card.inert = true;
+  try { await api("reply", body); } catch (e) { card.inert = false; add(el("div", "note", e.message)); }
+}
 
-async function listen() {
+async function connect(t) {
+  token = t;
+  const button = $("connect-form").querySelector("button"); button.disabled = true;
   for (let wait = 500; ; wait = Math.min(wait * 2, 8000)) {
     try {
       const res = await api("events"); const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
-      log.querySelectorAll(".msg").forEach((n) => n.remove()); calls.clear(); cards.clear(); speech = thought = null; wait = 500;
+      log.replaceChildren(empty); $("turns").replaceChildren(el("p","","No tasks yet.")); $("changes").replaceChildren();
+      $("no-changes").hidden = false; calls.clear(); cards.clear(); asks.clear(); edits.clear(); attention(); speech = thought = null;
+      wait = 500;
       for (;;) {
         const { value, done } = await reader.read(); if (done) break;
         buf += dec.decode(value, { stream: true });
@@ -414,38 +523,33 @@ async function listen() {
           if (chunk.startsWith("data: ")) handle(JSON.parse(chunk.slice(6)));
         }
       }
-    } catch (e) { if (e.message.includes("token")) return signOut(e.message); }
-    $("status-text").textContent = "Reconnecting…";
+    } catch (e) {
+      if (e.status === 401 || $("app").classList.contains("hidden")) {
+        if (e.status === 401) localStorage.removeItem("eviq-token");
+        if ($("pair").open) $("pair").close();
+        $("connect-err").textContent = e.status === 401 ? e.message : "Eviq is not reachable. Check that `eviq serve` is running.";
+        online = false; button.disabled = false; $("connect").classList.remove("hidden"); $("app").classList.add("hidden"); return;
+      }
+    }
+    online = false; clock(); syncSend();
     await new Promise((r) => setTimeout(r, wait));
   }
 }
 
-async function connect(t) {
-  token = t;
-  try {
-    const res = await api("state"); const s = await res.json();
-    localStorage.setItem("eviq-token", t);
-    $("ws").textContent = s.workspace; $("ws").title = s.workspace; $("mode").textContent = s.mode; setModel(s.model);
-    vanish($("connect").querySelector(".box"));
-    setTimeout(() => { $("connect").classList.add("hidden"); $("app").classList.remove("hidden"); $("input").focus(); }, 380);
-    setBusy(!!s.busy); listen(); offerPairing();
-  } catch (e) { signOut(e.message.includes("token") ? e.message : "Eviq is not reachable. Is `eviq serve` running?"); }
-}
-function signOut(msg) { localStorage.removeItem("eviq-token"); $("connect-err").textContent = msg; $("connect").classList.remove("hidden"); $("app").classList.add("hidden"); }
-
 $("connect-form").onsubmit = (e) => { e.preventDefault(); const t = $("token").value.trim(); if (t) connect(t); };
 const input = $("input");
-function syncSend() { $("send").disabled = !busy && !input.value.trim(); }
+function syncSend() { $("send").disabled = !online || submitting || (!busy && !input.value.trim()); $("model-btn").disabled = !online || busy; }
+empty.querySelectorAll("[data-prompt]").forEach(b => b.onclick = () => { if (!input.value) input.value = b.dataset.prompt; input.oninput(); input.focus(); });
 input.oninput = () => { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; syncSend(); };
 input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); } };
-addEventListener("keydown", (e) => { if (e.key === "Escape" && busy) api("interrupt", {}); });
 $("composer").onsubmit = async (e) => {
   e.preventDefault();
-  if (busy) { api("interrupt", {}); return; }
-  const text = input.value.trim(); if (!text) return;
-  input.value = ""; input.oninput();
-  const res = await api("prompt", { text }).catch((err) => ({ status: 0, err }));
-  if (res.status === 409) add(el("div", "note", "Eviq is still working on the last message."));
+  if ($("send").disabled) return;
+  const text = input.value, stopping = busy; submitting = true; syncSend();
+  try {
+    await api(stopping ? "interrupt" : "prompt", stopping ? {} : {text:text.trim()});
+    if (!stopping && input.value === text) { input.value = ""; input.oninput(); }
+  } catch (err) { add(el("div", "note", err.message)); } finally { submitting = false; syncSend(); }
 };
 
 // Pairing code: the geometry is specified in src/paircode.rs and must not change here alone.
@@ -476,20 +580,20 @@ function drawOrb(hex) {
     }
     g.globalAlpha = 1;
     if (pip.complete) g.drawImage(pip, cx - .2 * R, cy - .2 * R, .4 * R, .4 * R);
-    orbTimer = requestAnimationFrame(frame);
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) orbTimer = requestAnimationFrame(frame);
   };
-  cancelAnimationFrame(orbTimer); orbTimer = requestAnimationFrame(frame);
+  cancelAnimationFrame(orbTimer); pip.onload = () => { if ($("pair").open) orbTimer = requestAnimationFrame(frame); };
 }
 async function openPair() {
   const p = await (await api("pair")).json();
   $("pair-link").textContent = p.link;
   $("orb").classList.toggle("hidden", !p.code);
   if (p.code) drawOrb(p.code);
-  $("pair").classList.remove("hidden");
+  $("pair").showModal();
 }
-$("pair-open").onclick = openPair;
-$("pair-close").onclick = () => { cancelAnimationFrame(orbTimer); vanish($("pair").querySelector(".sheet")); setTimeout(() => { $("pair").classList.add("hidden"); location.reload(); }, 500); };
-async function offerPairing() { try { if ((await api("pair")).ok) $("pair-open").classList.remove("hidden"); } catch {} }
+$("pair-open").onclick = () => openPair().catch(e => add(el("div","note",e.message)));
+$("pair-close").onclick = () => $("pair").close();
+$("pair").onclose = () => { cancelAnimationFrame(orbTimer); $("pair-link").textContent = ""; const c = $("orb"); c.getContext("2d").clearRect(0,0,c.width,c.height); };
 
 // A token in the URL fragment never reaches the server; it is moved to local storage and removed.
 const frag = new URLSearchParams(location.hash.slice(1)).get("token");
@@ -521,8 +625,7 @@ function openModels(open) {
 async function choose(m) {
   openModels(false);
   if (m === model) return;
-  const r = await api("model", { model: m });
-  if (r.status === 409) add(el("div", "note", "Wait for the current task to finish before switching models."));
+  try { await api("model", { model: m }); } catch (err) { add(el("div","note",err.message)); }
 }
 mbtn.onclick = () => openModels(pop.dataset.open !== "true");
 $("model-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.value.trim()) { e.preventDefault(); choose(e.target.value.trim()); e.target.value = ""; } });

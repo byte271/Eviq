@@ -151,8 +151,9 @@ workspace is checkpointed, so nothing is lost.
 
 ## Remote
 
-`eviq serve` lets another device drive this workspace. It prints a link that opens the Eviq web
-app (black and white, works on a phone too) with the token in the URL fragment. Browsers do not send the
+`eviq serve` prints a link to the browser workspace. Its task outline follows the conversation;
+**Review** shows pending decisions, checkpoint paths, and edit previews. The printed link has the
+token in the URL fragment. Browsers do not send the
 fragment in requests; the app moves the token to local storage and sends it only in the
 `Authorization` header of its own API calls. The same server has an HTTP API that
 accepts prompts, streams events (server-sent events), and asks that device for approvals and
@@ -178,6 +179,10 @@ curl -H "Authorization: Bearer $TOKEN" localhost:7420/api/state
 curl -N -H "Authorization: Bearer $TOKEN" localhost:7420/api/events
 curl -H "Authorization: Bearer $TOKEN" -d '{"text":"run the tests"}' localhost:7420/api/prompt
 ```
+
+On connection, `GET /api/events` replays the last 1,000 events and then sends `ready` with current
+state. Clients should wait for `ready` before enabling controls. Reconnecting rebuilds this recent
+window, not the entire session history.
 
 Endpoints: `GET /api/state`, `GET /api/events`, `POST /api/prompt`, `POST /api/reply`
 (`{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`), and

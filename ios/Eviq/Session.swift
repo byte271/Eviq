@@ -62,13 +62,10 @@ final class Session {
         while !Task.isCancelled {
             do {
                 let s = try await client.state()
-                workspace = s["workspace"] as? String ?? ""
-                mode = s["mode"] as? String ?? ""
-                remember(s["model"] as? String ?? "")
-                busy = s["busy"] as? Bool ?? false
+                updateState(s)
                 items.removeAll()
                 asks.removeAll()
-                link = .live
+                link = s["stream_ready"] as? Bool == true ? .connecting : .live
                 wait = 500_000_000
                 for try await data in client.events() {
                     if let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -89,13 +86,20 @@ final class Session {
 
     func send(_ text: String) async -> Bool { await submit("prompt", ["text": text]) }
 
+    private func updateState(_ s: [String: Any]) {
+        workspace = s["workspace"] as? String ?? ""
+        mode = s["mode"] as? String ?? ""
+        remember(s["model"] as? String ?? "")
+        busy = s["busy"] as? Bool ?? false
+    }
+
     func setModel(_ m: String) async {
         await submit("model", ["model": m])
     }
 
     /// The model list is a convenience kept on this phone; the computer decides what a name means.
     private func remember(_ m: String) {
-        guard !m.isEmpty else { return }
+        guard !m.isEmpty, model != m else { return }
         model = m
         recentModels = Array(([m] + recentModels.filter { $0 != m }).prefix(6))
         UserDefaults.standard.set(recentModels, forKey: "recentModels")
@@ -128,6 +132,10 @@ final class Session {
     func apply(_ e: [String: Any]) {
         let str = { (k: String) in e[k] as? String ?? "" }
         switch str("type") {
+        case "ready":
+            guard let state = e["state"] as? [String: Any] else { return }
+            updateState(state)
+            link = .live
         case "busy":
             items.append(Item(kind: .user(str("prompt"))))
             busy = true

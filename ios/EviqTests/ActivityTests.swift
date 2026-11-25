@@ -29,4 +29,14 @@ import XCTest
         let items = [Item(kind: .text("Review parser")), Item(kind: .thinking("parser")), Item(kind: .user("Parser test"))]
         XCTAssertEqual(Item.matching(items, query: " PaRsEr ").map(\.id), [items[2].id, items[0].id])
     }
+
+    func testReplayDoesNotEnableControlsUntilTheComputerIsReady() {
+        let s = session()
+        s.apply(["type": "busy", "prompt": "Review the changes"])
+        XCTAssertEqual(s.link, .connecting)
+        s.apply(["type": "ready", "state": ["workspace": "/project/Atlas", "mode": "guarded", "busy": false]])
+        XCTAssertEqual(s.link, .live)
+        XCTAssertFalse(s.busy)
+        XCTAssertEqual(s.folder, "Atlas")
+    }
 }

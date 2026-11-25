@@ -108,6 +108,7 @@ impl Shared {
         v["busy"] = json!(matches!(active, Active::Prompt(_)));
         v["model"] = json!(*self.model.lock().unwrap());
         v["can_pair"] = json!(self.pair.is_some());
+        v["stream_ready"] = json!(true);
         v
     }
 
