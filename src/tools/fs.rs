@@ -160,7 +160,8 @@ impl Tool for Find {
             let hits: Vec<String> = walk(&cx.root, &dir)
                 .into_iter()
                 .filter(|p| {
-                    let local = if base.is_empty() { p.as_str() } else { p.strip_prefix(&base).map_or(p.as_str(), |s| s.trim_start_matches('/')) };
+                    let local =
+                        if base.is_empty() { p.as_str() } else { p.strip_prefix(&base).map_or(p.as_str(), |s| s.trim_start_matches('/')) };
                     glob.is_match(local) || glob.is_match(p)
                 })
                 .collect();
@@ -261,10 +262,8 @@ impl Tool for Grep {
                 let hits = &hits[..hits.len().min(remaining)];
                 remaining -= hits.len();
                 let lines: Vec<&str> = text.lines().collect();
-                let mut shown: Vec<usize> = hits
-                    .iter()
-                    .flat_map(|&h| h.saturating_sub(ctx_lines)..=(h + ctx_lines).min(lines.len() - 1))
-                    .collect();
+                let mut shown: Vec<usize> =
+                    hits.iter().flat_map(|&h| h.saturating_sub(ctx_lines)..=(h + ctx_lines).min(lines.len() - 1)).collect();
                 shown.dedup();
                 let _ = writeln!(out, "{path}");
                 let mut prev: Option<usize> = None;

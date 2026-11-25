@@ -68,9 +68,7 @@ impl Config {
                 None
             }
         });
-        let key = |default: &str| {
-            env("KEEL_API_KEY").or_else(|| env(self.api_key_env.as_deref().unwrap_or(default)))
-        };
+        let key = |default: &str| env("KEEL_API_KEY").or_else(|| env(self.api_key_env.as_deref().unwrap_or(default)));
         let model = env("KEEL_MODEL").or_else(|| self.model.clone());
         let base = env("KEEL_BASE_URL").or_else(|| self.base_url.clone());
         match kind.as_deref() {

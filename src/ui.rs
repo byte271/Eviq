@@ -15,7 +15,8 @@ use crate::model::Usage;
 static COLOR: AtomicBool = AtomicBool::new(false);
 
 pub fn init_color() {
-    let on = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").map_or(true, |t| t != "dumb");
+    let on =
+        std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").map_or(true, |t| t != "dumb");
     COLOR.store(on, Ordering::Relaxed);
 }
 
@@ -190,7 +191,13 @@ pub fn diff(path: &str, before: &str, after: &str, max: usize) -> String {
 }
 
 fn tokens(n: u64) -> String {
-    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{:.1}k", n as f64 / 1e3) } else { n.to_string() }
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
 }
 
 pub fn usage_line(u: &Usage) -> String {
@@ -343,11 +350,14 @@ impl Host for Term {
             paint("1;31", "[n]"),
         ));
         let answer = self.key();
-        self.print(&format!("{}\n", match &answer {
-            Approval::Once => "yes",
-            Approval::Always => "always",
-            Approval::Deny(_) => "no",
-        }));
+        self.print(&format!(
+            "{}\n",
+            match &answer {
+                Approval::Once => "yes",
+                Approval::Always => "always",
+                Approval::Deny(_) => "no",
+            }
+        ));
         answer
     }
 }

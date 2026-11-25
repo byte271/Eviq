@@ -94,9 +94,7 @@ fn context(text: &str, lines: &[Line], around: usize) -> String {
 
 fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
     let anchor = anchor.trim();
-    let (num, want) = anchor
-        .split_once(':')
-        .ok_or_else(|| anyhow!("anchor {anchor:?} must look like LINE:TAG, e.g. \"12:a3f\""))?;
+    let (num, want) = anchor.split_once(':').ok_or_else(|| anyhow!("anchor {anchor:?} must look like LINE:TAG, e.g. \"12:a3f\""))?;
     let n: usize = num.trim().parse().map_err(|_| anyhow!("anchor {anchor:?} has no line number"))?;
     let want = want.split('|').next().unwrap_or("").trim();
     if n == 0 || n > lines.len() {
@@ -105,10 +103,7 @@ fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
     let line = &text[lines[n - 1].start..lines[n - 1].end];
     let have = tag(line);
     if have != want {
-        bail!(
-            "anchor {anchor} is stale: line {n} is now {n}:{have}. Current lines:\n{}",
-            context(text, lines, n)
-        );
+        bail!("anchor {anchor} is stale: line {n} is now {n}:{have}. Current lines:\n{}", context(text, lines, n));
     }
     Ok(n)
 }
@@ -204,10 +199,7 @@ pub fn echo(text: &str, touched: &[(usize, usize)]) -> String {
     if all.is_empty() {
         return "(file is now empty)\n".into();
     }
-    let mut spans: Vec<(usize, usize)> = touched
-        .iter()
-        .map(|&(a, b)| (a.saturating_sub(2).max(1), (b + 2).min(all.len())))
-        .collect();
+    let mut spans: Vec<(usize, usize)> = touched.iter().map(|&(a, b)| (a.saturating_sub(2).max(1), (b + 2).min(all.len()))).collect();
     spans.sort();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (a, b) in spans {
@@ -255,10 +247,7 @@ mod tests {
 
     #[test]
     fn stale_anchor_is_rejected_with_fresh_view() {
-        let err = apply(SRC, &[Op::Replace { range: ["2:000".into(), "2:000".into()], text: "x".into() }])
-            .err()
-            .unwrap()
-            .to_string();
+        let err = apply(SRC, &[Op::Replace { range: ["2:000".into(), "2:000".into()], text: "x".into() }]).err().unwrap().to_string();
         let fresh = if tag("    one();") == "000" { "unreachable" } else { "is stale" };
         assert!(err.contains(fresh), "{err}");
         assert!(err.contains(&a(SRC, 2)), "{err}");
@@ -297,10 +286,8 @@ mod tests {
 
     #[test]
     fn untagged_ops_deserialize() {
-        let ops: Vec<Op> = serde_json::from_str(
-            r#"[{"range":["1:abc","2:def"],"text":""},{"after":"0","text":"x"},{"old":"a","new":"b"}]"#,
-        )
-        .unwrap();
+        let ops: Vec<Op> =
+            serde_json::from_str(r#"[{"range":["1:abc","2:def"],"text":""},{"after":"0","text":"x"},{"old":"a","new":"b"}]"#).unwrap();
         assert!(matches!(ops[0], Op::Replace { .. }));
         assert!(matches!(ops[1], Op::Insert { .. }));
         assert!(matches!(ops[2], Op::Exact { all: false, .. }));

@@ -118,10 +118,7 @@ impl Store {
     pub fn open(root: &Path, data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join("objects");
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let index = fs::read(data_dir.join("index.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let index = fs::read(data_dir.join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Ok(Self { root: root.to_path_buf(), dir, index: Mutex::new(index) })
     }
 
@@ -154,11 +151,7 @@ impl Store {
                 if meta.len() > MAX_FILE {
                     return None;
                 }
-                let mtime_ns = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos() as u64);
+                let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
                 if let Some(s) = index.get(rel)
                     && s.mtime_ns == mtime_ns
                     && s.size == meta.len()
@@ -177,10 +170,7 @@ impl Store {
             })
             .collect();
 
-        let manifest: Manifest = entries
-            .iter()
-            .map(|(p, s)| (p.clone(), Entry { hash: s.hash, size: s.size, kind: s.kind }))
-            .collect();
+        let manifest: Manifest = entries.iter().map(|(p, s)| (p.clone(), Entry { hash: s.hash, size: s.size, kind: s.kind })).collect();
         let id = self.put(&serde_json::to_vec(&manifest)?)?;
 
         let fresh: HashMap<String, Stat> = entries.into_iter().collect();
@@ -270,11 +260,7 @@ pub fn changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
             Some(old) if old != e => Some(Change { path: p.clone(), kind: ChangeKind::Modified }),
             _ => None,
         })
-        .chain(
-            from.keys()
-                .filter(|p| !to.contains_key(*p))
-                .map(|p| Change { path: p.clone(), kind: ChangeKind::Deleted }),
-        )
+        .chain(from.keys().filter(|p| !to.contains_key(*p)).map(|p| Change { path: p.clone(), kind: ChangeKind::Deleted }))
         .collect();
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
@@ -300,11 +286,7 @@ pub fn walk(root: &Path, dir: &Path) -> Vec<String> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_file_name(format!(
-        ".{}.keel-tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
-        std::process::id()
-    ));
+    let tmp = path.with_file_name(format!(".{}.keel-tmp-{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("f"), std::process::id()));
     let mut f = fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
     f.write_all(bytes)?;
     drop(f);
@@ -314,7 +296,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn remove_any(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() { fs::remove_dir_all(path)? } else { fs::remove_file(path)? }
+    if meta.is_dir() {
+        fs::remove_dir_all(path)?
+    } else {
+        fs::remove_file(path)?
+    }
     Ok(())
 }
 

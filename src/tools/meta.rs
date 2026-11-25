@@ -114,9 +114,10 @@ impl Tool for Focus {
 
     fn title(&self, input: &Value) -> String {
         let list = |k: &str| {
-            input.get(k).and_then(Value::as_array).map_or(String::new(), |a| {
-                a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
-            })
+            input
+                .get(k)
+                .and_then(Value::as_array)
+                .map_or(String::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
         };
         match (list("add"), list("drop")) {
             (a, d) if d.is_empty() => format!("focus +{a}"),

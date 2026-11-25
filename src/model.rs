@@ -65,7 +65,8 @@ impl Message {
 
     /// A user message that carries a human prompt rather than only tool results.
     pub fn is_prompt(&self) -> bool {
-        self.role == Role::User && self.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
+        self.role == Role::User
+            && self.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
             && !self.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }))
     }
 

@@ -27,12 +27,7 @@ impl Script {
 
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {
         self.seen.lock().unwrap().push(req.clone());
-        let blocks = self
-            .turns
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| vec![Block::Text { text: "(script finished)".into() }]);
+        let blocks = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| vec![Block::Text { text: "(script finished)".into() }]);
         for b in &blocks {
             match b {
                 Block::Text { text } => {

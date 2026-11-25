@@ -139,11 +139,7 @@ fn clean(raw: &str) -> String {
     static ANSI: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-B]").unwrap());
     let stripped = ANSI.replace_all(raw, "");
-    stripped
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r').rsplit('\r').next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
+    stripped.split('\n').map(|l| l.trim_end_matches('\r').rsplit('\r').next().unwrap_or("")).collect::<Vec<_>>().join("\n")
 }
 
 /// True when every part of `cmd` is a command known to only read. Deliberately conservative:
@@ -165,9 +161,9 @@ fn segment_reads(seg: &str) -> bool {
     let Some(first) = words.first() else { return true };
     let rest = &words[1..];
     match *first {
-        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "grep" | "rg" | "file" | "stat" | "du" | "df"
-        | "which" | "tree" | "sort" | "uniq" | "cut" | "diff" | "date" | "uname" | "true" | "basename"
-        | "dirname" | "realpath" | "nl" | "tr" | "column" | "jq" => true,
+        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "grep" | "rg" | "file" | "stat" | "du" | "df" | "which" | "tree"
+        | "sort" | "uniq" | "cut" | "diff" | "date" | "uname" | "true" | "basename" | "dirname" | "realpath" | "nl" | "tr" | "column"
+        | "jq" => true,
         "find" => !rest.iter().any(|w| w.starts_with("-exec") || w.starts_with("-ok") || *w == "-delete" || w.starts_with("-fprint")),
         "cd" => true,
         "git" => match rest.first().copied() {
@@ -190,7 +186,17 @@ mod tests {
         for ok in ["ls -la", "git status && git diff --stat", "grep -rn foo src | head -20", "cd src && cat a.rs", "find . -name '*.rs'"] {
             assert!(is_read_only(ok), "{ok}");
         }
-        for bad in ["rm -rf x", "echo hi > f", "find . -delete", "git push", "cat $(which x)", "ls & rm x", "sed -i s/a/b/ f", "git branch -D x", "env"] {
+        for bad in [
+            "rm -rf x",
+            "echo hi > f",
+            "find . -delete",
+            "git push",
+            "cat $(which x)",
+            "ls & rm x",
+            "sed -i s/a/b/ f",
+            "git branch -D x",
+            "env",
+        ] {
             assert!(!is_read_only(bad), "{bad}");
         }
     }

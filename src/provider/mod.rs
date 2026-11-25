@@ -107,11 +107,7 @@ pub(crate) async fn send(builder: reqwest::RequestBuilder, cancel: &Cancel) -> R
 }
 
 /// Feeds every SSE event of a streaming response to `f` until it returns `false` or the stream ends.
-pub(crate) async fn events(
-    resp: reqwest::Response,
-    cancel: &Cancel,
-    mut f: impl FnMut(sse::Event) -> Result<bool>,
-) -> Result<()> {
+pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(sse::Event) -> Result<bool>) -> Result<()> {
     let mut stream = resp.bytes_stream();
     let mut parser = sse::Parser::default();
     loop {

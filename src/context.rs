@@ -58,7 +58,10 @@ fn fold(m: &Message, s: &Session) -> Message {
             Block::ToolUse { id, name, input } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: elide(input) }),
             Block::ToolResult { id, content, is_error } => Some(Block::ToolResult {
                 id: id.clone(),
-                content: format!("[folded] {}", s.summaries.get(id).cloned().unwrap_or_else(|| truncate(content.lines().next().unwrap_or(""), 200))),
+                content: format!(
+                    "[folded] {}",
+                    s.summaries.get(id).cloned().unwrap_or_else(|| truncate(content.lines().next().unwrap_or(""), 200))
+                ),
                 is_error: *is_error,
             }),
             other => Some(other.clone()),
@@ -148,7 +151,10 @@ mod tests {
                     Block::ToolUse { id: id.clone(), name: "read".into(), input: json!({"path": "f"}) },
                 ],
             });
-            s.messages.push(Message { role: Role::User, blocks: vec![Block::ToolResult { id: id.clone(), content: "x".repeat(result_size), is_error: false }] });
+            s.messages.push(Message {
+                role: Role::User,
+                blocks: vec![Block::ToolResult { id: id.clone(), content: "x".repeat(result_size), is_error: false }],
+            });
             s.messages.push(Message { role: Role::Assistant, blocks: vec![Block::Text { text: format!("answer {t}") }] });
             s.summaries.insert(id, format!("read f (turn {t})"));
         }

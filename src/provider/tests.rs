@@ -32,7 +32,8 @@ async fn serve(responses: Vec<(u16, String)>) -> (String, tokio::task::JoinHandl
             }
             bodies.push(serde_json::from_slice(&buf[body_start..body_start + len]).unwrap());
             let kind = if status == 200 { "text/event-stream" } else { "application/json" };
-            let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            let resp =
+                format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
             // Dribble the body to exercise chunk boundaries.
             for piece in resp.as_bytes().chunks(7) {
                 sock.write_all(piece).await.unwrap();
@@ -60,7 +61,18 @@ fn request() -> Request {
 
 async fn run(p: Provider) -> (Completion, String) {
     let mut text = String::new();
-    let done = p.complete(&request(), &mut |d| if let Delta::Text(t) = d { text.push_str(&t) }, &Cancel::default()).await.unwrap();
+    let done = p
+        .complete(
+            &request(),
+            &mut |d| {
+                if let Delta::Text(t) = d {
+                    text.push_str(&t)
+                }
+            },
+            &Cancel::default(),
+        )
+        .await
+        .unwrap();
     (done, text)
 }
 

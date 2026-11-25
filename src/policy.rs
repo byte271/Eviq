@@ -75,11 +75,13 @@ impl Policy {
 
 /// Programs that run arbitrary code given as arguments, so approving the program alone means
 /// approving everything.
-const RUNNERS: [&str; 14] = ["bash", "sh", "zsh", "python", "python3", "node", "deno", "bun", "ruby", "perl", "env", "sudo", "xargs", "eval"];
+const RUNNERS: [&str; 14] =
+    ["bash", "sh", "zsh", "python", "python3", "node", "deno", "bun", "ruby", "perl", "env", "sudo", "xargs", "eval"];
 
 /// The program plus its subcommand, e.g. `cargo test` or `npm run`, never arguments.
 pub fn prefix(cmd: &str) -> Option<String> {
-    let words: Vec<&str> = cmd.split_whitespace().take_while(|w| !w.starts_with('-') && !w.contains(['/', '.', '=', '\'', '"'])).take(2).collect();
+    let words: Vec<&str> =
+        cmd.split_whitespace().take_while(|w| !w.starts_with('-') && !w.contains(['/', '.', '=', '\'', '"'])).take(2).collect();
     let needs_sub = words.first().is_some_and(|w| RUNNERS.contains(w));
     (!words.is_empty() && (words.len() == 2 || !needs_sub)).then(|| words.join(" "))
 }

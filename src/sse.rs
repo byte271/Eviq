@@ -64,10 +64,10 @@ mod tests {
         let mut p = Parser::default();
         assert!(p.push(b"event: a\ndata: {\"x\"").is_empty());
         let evs = p.push(b":1}\n\n: keepalive\n\ndata: l1\r\ndata: l2\r\n\r\n");
-        assert_eq!(evs, vec![
-            Event { event: "a".into(), data: "{\"x\":1}".into() },
-            Event { event: String::new(), data: "l1\nl2".into() },
-        ]);
+        assert_eq!(
+            evs,
+            vec![Event { event: "a".into(), data: "{\"x\":1}".into() }, Event { event: String::new(), data: "l1\nl2".into() },]
+        );
     }
 
     #[test]

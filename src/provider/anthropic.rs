@@ -74,7 +74,9 @@ impl Anthropic {
                             on(Delta::Thinking(s.to_string()));
                         }
                         (Some(Partial::Thinking(_, sig)), Some("signature_delta")) => sig.push_str(d["signature"].as_str().unwrap_or("")),
-                        (Some(Partial::Tool(_, _, json)), Some("input_json_delta")) => json.push_str(d["partial_json"].as_str().unwrap_or("")),
+                        (Some(Partial::Tool(_, _, json)), Some("input_json_delta")) => {
+                            json.push_str(d["partial_json"].as_str().unwrap_or(""))
+                        }
                         _ => {}
                     }
                 }
@@ -122,11 +124,8 @@ pub(crate) fn body(model: &str, req: &Request) -> Value {
             last["content"].as_array_mut().unwrap().push(json!({"type": "text", "text": live}));
         }
     }
-    let tools: Vec<Value> = req
-        .tools
-        .iter()
-        .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema}))
-        .collect();
+    let tools: Vec<Value> =
+        req.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect();
     let mut body = json!({
         "model": model,
         "max_tokens": req.max_tokens,

@@ -17,10 +17,11 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
-        let mut builder = self
-            .http
-            .post(format!("{}/chat/completions", self.base.trim_end_matches('/')))
-            .json(&body(&self.model, req, self.reasoning_effort.as_deref()));
+        let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
+            &self.model,
+            req,
+            self.reasoning_effort.as_deref(),
+        ));
         if let Some(key) = &self.key {
             builder = builder.bearer_auth(key);
         }
@@ -117,7 +118,9 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
                 let mut texts = Vec::new();
                 for b in &m.blocks {
                     match b {
-                        Block::ToolResult { id, content, .. } => messages.push(json!({"role": "tool", "tool_call_id": id, "content": content})),
+                        Block::ToolResult { id, content, .. } => {
+                            messages.push(json!({"role": "tool", "tool_call_id": id, "content": content}))
+                        }
                         Block::Text { text } if !text.is_empty() => texts.push(text.as_str()),
                         _ => {}
                     }

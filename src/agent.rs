@@ -129,7 +129,11 @@ impl Agent {
             if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
                 let changes = store::changes(&self.store.as_ref().unwrap().manifest(base)?, &now);
                 if !changes.is_empty() {
-                    let _ = write!(text, "\n\n[Keel] Changed outside Keel since your last step (re-read before editing):\n{}", list_changes(&changes, 60));
+                    let _ = write!(
+                        text,
+                        "\n\n[Keel] Changed outside Keel since your last step (re-read before editing):\n{}",
+                        list_changes(&changes, 60)
+                    );
                     host.event(Event::External { changes });
                 }
             }
@@ -241,7 +245,9 @@ impl Agent {
                     changed = true;
                     self.call(name, input.clone()).await
                 }
-                Err(why) if why.trim().is_empty() => Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."),
+                Err(why) if why.trim().is_empty() => {
+                    Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach.")
+                }
                 Err(why) => Outcome::fail(format!("The user declined this call: {why}")),
             };
             host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
@@ -491,11 +497,14 @@ mod tests {
     #[tokio::test]
     async fn shell_changes_are_checkpointed_and_undoable() {
         let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(dir.path(), vec![
-            vec![tool("1", "read", json!({"path": "a.txt"})), tool("2", "find", json!({"pattern": "*.txt"}))],
-            vec![tool("3", "shell", json!({"command": "echo two >> a.txt && touch b.txt"}))],
-            vec![Block::Text { text: "Done.".into() }],
-        ]);
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "read", json!({"path": "a.txt"})), tool("2", "find", json!({"pattern": "*.txt"}))],
+                vec![tool("3", "shell", json!({"command": "echo two >> a.txt && touch b.txt"}))],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
         let mut host = Recorder::default();
         a.prompt("append two", &mut host).await.unwrap();
         let ws = a.root().to_path_buf();
@@ -539,12 +548,15 @@ mod tests {
     #[tokio::test]
     async fn subagents_run_read_only_and_report() {
         let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(dir.path(), vec![
-            vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
-            vec![tool("s1", "shell", json!({"command": "rm a.txt"}))],
-            vec![Block::Text { text: "a.txt contains one line.".into() }],
-            vec![Block::Text { text: "Finished.".into() }],
-        ]);
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
+                vec![tool("s1", "shell", json!({"command": "rm a.txt"}))],
+                vec![Block::Text { text: "a.txt contains one line.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
         let mut host = Recorder::default();
         a.prompt("investigate", &mut host).await.unwrap();
         assert!(a.root().join("a.txt").exists());
@@ -557,11 +569,14 @@ mod tests {
     #[tokio::test]
     async fn focus_is_shown_fresh_every_request() {
         let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(dir.path(), vec![
-            vec![tool("1", "focus", json!({"add": ["a.txt"]}))],
-            vec![tool("2", "shell", json!({"command": "echo fresh > a.txt"}))],
-            vec![Block::Text { text: "ok".into() }],
-        ]);
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "focus", json!({"add": ["a.txt"]}))],
+                vec![tool("2", "shell", json!({"command": "echo fresh > a.txt"}))],
+                vec![Block::Text { text: "ok".into() }],
+            ],
+        );
         a.prompt("go", &mut Recorder::default()).await.unwrap();
         let seen = script(&a).seen.lock().unwrap();
         assert!(seen[1].live.as_deref().unwrap().contains("|one"));
