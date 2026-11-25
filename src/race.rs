@@ -40,8 +40,11 @@ struct Quiet;
 
 impl Host for Quiet {
     fn event(&mut self, _: Event) {}
-    fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
-        Approval::Once
+    fn approve(&mut self, _: &str, _: &str, input: &Value) -> Approval {
+        match input.get("command").and_then(Value::as_str) {
+            Some(cmd) if crate::policy::installs(cmd) => Approval::Deny("race attempts cannot install software".into()),
+            _ => Approval::Once,
+        }
     }
 }
 

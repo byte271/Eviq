@@ -19,7 +19,7 @@ const HELP: &str = "\
 /diff [N]             changes since checkpoint N (default: start of the last prompt)
 /check [CMD|off]      show, set, or clear the command run after every change
 /race [N] PROMPT      run N attempts in private workspace copies, then adopt the best
-/mode [guarded|ask|auto]  show or set the permission mode
+/mode [plan|ask|guarded|auto|full]  show or set the permission mode
 /model NAME           switch model
 /plan                 show the current plan
 /focus [+path] [-path]  show or edit the focus set
@@ -137,9 +137,11 @@ enum Flow {
 
 fn mode_name(m: Mode) -> &'static str {
     match m {
-        Mode::Guarded => "guarded",
+        Mode::Plan => "plan",
         Mode::Ask => "ask",
+        Mode::Guarded => "guarded",
         Mode::Auto => "auto",
+        Mode::Full => "full",
     }
 }
 
@@ -266,11 +268,17 @@ fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
         "mode" => {
             if let Some(m) = args.first() {
                 agent.policy.mode = match *m {
-                    "guarded" => Mode::Guarded,
+                    "plan" => Mode::Plan,
                     "ask" => Mode::Ask,
+                    "guarded" => Mode::Guarded,
                     "auto" => Mode::Auto,
-                    other => bail!("unknown mode `{other}`"),
+                    "full" => Mode::Full,
+                    other => bail!("unknown mode `{other}`; use plan, ask, guarded, auto or full"),
                 };
+                crate::sandbox::full_access(agent.policy.mode == Mode::Full);
+                if agent.policy.mode == Mode::Full {
+                    println!("{}", paint("1", "full access: no approvals, no sandbox. Every change is still rewindable."));
+                }
             }
             println!("mode: {}", mode_name(agent.policy.mode));
         }

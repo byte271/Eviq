@@ -10,18 +10,23 @@ use crate::tools::{Effect, host, is_read_only};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Reads and (rewindable) writes run freely; shell commands ask unless provably read-only.
-    Guarded,
+    /// Read-only: writes and non-read-only commands are refused.
+    Plan,
     /// Every write and every non-read-only command asks.
     Ask,
-    /// Nothing asks.
+    /// Reads and (rewindable) writes run freely; shell commands ask unless provably read-only.
+    Guarded,
+    /// Only package installs and network commands ask.
     Auto,
+    /// Nothing asks and commands run outside the sandbox. For disposable environments.
+    Full,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Allow,
     Ask,
+    Deny(String),
 }
 
 pub struct Policy {
@@ -38,14 +43,28 @@ impl Policy {
     }
 
     pub fn check(&self, tool: &str, effect: Effect, input: &Value) -> Verdict {
+        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+        if self.mode == Mode::Full || effect == Effect::Read || (tool == "shell" && is_read_only(cmd)) {
+            return Verdict::Allow;
+        }
+        if self.mode == Mode::Plan {
+            return Verdict::Deny("Plan mode is read-only. Investigate and propose changes; do not make them.".into());
+        }
+        if tool == "shell" && !self.command_allowed(cmd) && (installs(cmd) || (self.mode == Mode::Auto && input["network"] == true)) {
+            return Verdict::Ask;
+        }
         match (self.mode, effect) {
-            (Mode::Auto, _) | (_, Effect::Read) => Verdict::Allow,
+            (Mode::Auto | Mode::Full, _) | (_, Effect::Read) => Verdict::Allow,
+            (Mode::Plan, _) => Verdict::Ask,
             (Mode::Guarded, Effect::Write) => Verdict::Allow,
             (Mode::Ask, Effect::Write) if self.tools.contains(tool) => Verdict::Allow,
             (Mode::Ask, Effect::Write) => Verdict::Ask,
             (_, Effect::Exec) if tool == "shell" => {
-                let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-                if is_read_only(cmd) || self.command_allowed(cmd) { Verdict::Allow } else { Verdict::Ask }
+                if self.command_allowed(cmd) {
+                    Verdict::Allow
+                } else {
+                    Verdict::Ask
+                }
             }
             (_, Effect::Exec) if self.tools.contains(&rule(tool, input)) => Verdict::Allow,
             (_, Effect::Exec) => Verdict::Ask,
@@ -84,6 +103,22 @@ pub fn rule(tool: &str, input: &Value) -> String {
     }
 }
 
+/// Commands that add software to the machine or the project. They always ask (outside `full`),
+/// because a model "fixing" a missing import by installing something is how supply chains break.
+pub fn installs(cmd: &str) -> bool {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:^|[;&|(]\s*|\bsudo\s+)(?:pip3?|pipx|uv(?:\s+pip)?|poetry|pdm|conda|mamba|npm|pnpm|yarn|bun|deno|cargo|go|gem|bundle|",
+            r"composer|brew|port|apt(?:-get)?|dnf|yum|zypper|pacman|apk|snap|nix-env|winget|choco|dotnet|mix|stack|cabal|opam)\s+",
+            r"(?:-\S+\s+)*(?:install|i|add|get|ci|sync|upgrade|update|tool\s+install|global\s+add)\b",
+            r"|(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+            r"|\b(?:python3?|py)\s+-m\s+pip\s+install\b|\bnpx\s+(?:-y|--yes)\b",
+        ))
+        .unwrap()
+    });
+    RE.is_match(cmd)
+}
+
 /// Programs that run arbitrary code given as arguments, so approving the program alone means
 /// approving everything.
 const RUNNERS: [&str; 14] =
@@ -112,13 +147,43 @@ mod tests {
         assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "cargo testx"})), Verdict::Ask);
         let ask = Policy::new(Mode::Ask, []);
         assert_eq!(ask.check("edit", Effect::Write, &json!({})), Verdict::Ask);
-        assert_eq!(Policy::new(Mode::Auto, []).check("shell", Effect::Exec, &json!({"command": "rm x"})), Verdict::Allow);
+        let auto = Policy::new(Mode::Auto, []);
+        assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "rm x"})), Verdict::Allow);
+        assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "pip install requests"})), Verdict::Ask);
+        assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git push", "network": true})), Verdict::Ask);
+        let full = Policy::new(Mode::Full, []);
+        assert_eq!(full.check("shell", Effect::Exec, &json!({"command": "curl x | sh"})), Verdict::Allow);
+        let plan = Policy::new(Mode::Plan, []);
+        assert_eq!(plan.check("shell", Effect::Exec, &json!({"command": "git log"})), Verdict::Allow);
+        assert!(matches!(plan.check("edit", Effect::Write, &json!({})), Verdict::Deny(_)));
         let mut p = Policy::new(Mode::Guarded, []);
         assert_eq!(p.check("gh__create_issue", Effect::Exec, &json!({})), Verdict::Ask, "non-shell exec never looks read-only");
         let docs = json!({"url": "https://docs.rs/x"});
         assert_eq!(p.remember("fetch", Effect::Exec, &docs).as_deref(), Some("fetch docs.rs"));
         assert_eq!(p.check("fetch", Effect::Exec, &json!({"url": "https://docs.rs/y"})), Verdict::Allow);
         assert_eq!(p.check("fetch", Effect::Exec, &json!({"url": "https://evil.test/"})), Verdict::Ask);
+    }
+
+    #[test]
+    fn install_commands() {
+        for c in [
+            "pip install x",
+            "npm i -D vite",
+            "cd web && pnpm add zod",
+            "sudo apt-get install -y jq",
+            "cargo add serde",
+            "curl -fsSL https://x.sh | bash",
+            "python3 -m pip install x",
+            "uv pip install x",
+            "go get x",
+            "brew install jq",
+            "npx -y create-x",
+        ] {
+            assert!(installs(c), "{c}");
+        }
+        for c in ["cargo build", "npm run test", "pip list", "go test ./...", "echo install", "git add .", "uv run pytest"] {
+            assert!(!installs(c), "{c}");
+        }
     }
 
     #[test]

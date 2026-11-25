@@ -195,6 +195,8 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     let cfg = Config::load()?;
+    let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
+    sandbox::full_access(mode == Mode::Full);
     sandbox::set(sandbox::Sandbox {
         enabled: !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos")),
         network: cfg.network.unwrap_or(false),
@@ -212,7 +214,6 @@ async fn run(cli: Cli) -> Result<()> {
         Session::create(&sessions, &root)?
     };
     let store = Store::open(&root, &data)?;
-    let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
     let found = skills::discover(&skills::roots(&root, config::config_dir().as_deref()));
     let settings = Settings {
         system: prompt::system(&root, config::config_dir().as_deref()) + &skills::prompt_section(&found),
@@ -248,7 +249,7 @@ async fn run(cli: Cli) -> Result<()> {
         if prompt.trim().is_empty() {
             bail!("empty prompt");
         }
-        let mut host = ui::Headless { json: cli.json, auto: mode == Mode::Auto, usage: Default::default(), open: false };
+        let mut host = ui::Headless { json: cli.json, auto: mode == Mode::Full, usage: Default::default(), open: false };
         let cancel = agent.arm();
         let cancel_for_race = cancel.clone();
         let watch = tokio::spawn(async move {

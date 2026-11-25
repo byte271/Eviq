@@ -187,6 +187,9 @@ impl Agent {
     async fn run(&mut self, host: &mut dyn Host) -> Result<()> {
         let cancel = self.ctx.cancel.clone();
         let mut nudges = 0;
+        // Files changed and nothing has run since that could show whether the change works.
+        let mut unverified = false;
+        let mut gated = false;
         for _ in 0..self.settings.max_steps {
             while let Some(r) = context::rebalance(&self.session, self.settings.context) {
                 self.session.record(r)?;
@@ -226,6 +229,28 @@ impl Agent {
                     ),
                 })?;
                 continue;
+            }
+            if calls.is_empty() && unverified && !gated && done.stop != Stop::MaxTokens {
+                gated = true;
+                host.event(Event::Notice { text: "Files changed with nothing run since; asking the model to verify.".into() });
+                self.session.record(Record::Msg {
+                    m: Message::user_text(
+                        "[Eviq] You changed files but ran nothing since the last change that shows it works. Run the relevant \
+                         build, test, or program now. If that is impossible here, say plainly that the change is unverified.",
+                    ),
+                })?;
+                continue;
+            }
+            for (_, name, input) in &calls {
+                let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+                match self.effect(name, input) {
+                    Effect::Write => unverified = true,
+                    Effect::Exec if name == "diagnostics" || (name == "shell" && !crate::tools::is_read_only(cmd)) => unverified = false,
+                    _ => {}
+                }
+            }
+            if self.settings.check.is_some() {
+                unverified = false;
             }
             if calls.is_empty() {
                 if done.stop == Stop::MaxTokens {
@@ -281,6 +306,7 @@ impl Agent {
             host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
             let allowed = match self.policy.check(name, effect, input) {
                 Verdict::Allow => Ok(()),
+                Verdict::Deny(why) => Err(Outcome::fail(why)),
                 Verdict::Ask => match host.approve(name, &title, input) {
                     Approval::Once => Ok(()),
                     Approval::Always => {
@@ -289,7 +315,10 @@ impl Agent {
                         }
                         Ok(())
                     }
-                    Approval::Deny(why) => Err(why),
+                    Approval::Deny(why) if why.trim().is_empty() => {
+                        Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                    }
+                    Approval::Deny(why) => Err(Outcome::fail(format!("The user declined this call: {why}"))),
                 },
             };
             let outcome = match allowed {
@@ -297,10 +326,7 @@ impl Agent {
                     changed = true;
                     self.call(name, input.clone()).await
                 }
-                Err(why) if why.trim().is_empty() => {
-                    Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach.")
-                }
-                Err(why) => Outcome::fail(format!("The user declined this call: {why}")),
+                Err(o) => o,
             };
             host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
             results.push((id.clone(), title, outcome));
@@ -657,6 +683,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n");
         assert!(!ws.join("b.txt").exists());
         assert!(a.session.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unverified_changes_are_sent_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit = json!({"path": "a.txt", "content": "two\n"});
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "write", edit)],
+                vec![Block::Text { text: "Done, it works.".into() }],
+                vec![tool("2", "shell", json!({"command": "cat a.txt | wc -l > /dev/null"}))],
+                vec![Block::Text { text: "Verified.".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("rewrite", &mut host).await.unwrap();
+        let nudges = a.session.messages.iter().filter(|m| m.text().starts_with("[Eviq] You changed files")).count();
+        assert_eq!(nudges, 1);
+        assert_eq!(a.session.messages.last().unwrap().text(), "Verified.");
     }
 
     #[tokio::test]

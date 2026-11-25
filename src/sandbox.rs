@@ -19,6 +19,13 @@ pub fn set(s: Sandbox) {
     let _ = SANDBOX.set(s);
 }
 
+static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `full` mode runs commands unconfined while it is active.
+pub fn full_access(on: bool) {
+    FULL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn get() -> Sandbox {
     *SANDBOX.get().unwrap_or(&Sandbox { enabled: false, network: true })
 }
@@ -40,7 +47,7 @@ fn writable(root: &Path) -> Vec<PathBuf> {
 pub fn command(root: &Path, cmd: &str, network: bool) -> tokio::process::Command {
     let s = get();
     let net = network || s.network;
-    if s.enabled {
+    if s.enabled && !FULL.load(std::sync::atomic::Ordering::Relaxed) {
         #[cfg(target_os = "linux")]
         if let Ok(exe) = std::env::current_exe() {
             let mut c = tokio::process::Command::new(exe);
