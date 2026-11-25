@@ -21,6 +21,7 @@ use crate::cancel::Cancel;
 use crate::model::ToolSpec;
 use crate::store::Digest;
 
+pub use fs::line_delta;
 pub use jobs::Jobs;
 pub use meta::render_plan;
 pub use shell::is_read_only;

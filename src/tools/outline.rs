@@ -17,6 +17,8 @@ use crate::model::ToolSpec;
 use crate::store::{MAX_FILE, walk};
 
 const MAX_CHARS: usize = 30_000;
+/// Files up to this many lines are returned whole: their outline would save nothing.
+const SHORT: usize = 150;
 
 /// Declaration patterns per language family, applied to single lines.
 fn pattern(ext: &str) -> Option<&'static Regex> {
@@ -107,6 +109,18 @@ impl Tool for Outline {
         Box::pin(async move {
             let a: OutlineArgs = args(input)?;
             let target = cx.path(a.path.as_deref().unwrap_or("."));
+            if target.is_file()
+                && let Ok(text) = std::fs::read_to_string(&target)
+                && text.lines().count() <= SHORT
+            {
+                let rel = cx.rel(&target);
+                let n = text.lines().count();
+                cx.state.lock().unwrap().seen.insert(target.clone(), crate::store::Digest::of(text.as_bytes()));
+                return Ok(Outcome::ok(
+                    format!("{rel} is short ({n} lines), so here is all of it:\n{}", crate::anchor::render(1, text.lines())),
+                    format!("outline {rel} (whole file, {n} lines)"),
+                ));
+            }
             let files: Vec<String> = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target) };
             let root = cx.root.clone();
             let parts: Vec<(String, String)> = files

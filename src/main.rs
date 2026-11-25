@@ -10,6 +10,7 @@ mod model;
 mod policy;
 mod prompt;
 mod provider;
+mod race;
 mod repl;
 mod session;
 mod sse;

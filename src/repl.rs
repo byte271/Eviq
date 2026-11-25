@@ -18,6 +18,7 @@ const HELP: &str = "\
 /rewind [N] [code|chat]  list checkpoints, or restore checkpoint N (both by default)
 /diff [N]             changes since checkpoint N (default: start of the last prompt)
 /check [CMD|off]      show, set, or clear the command run after every change
+/race [N] PROMPT      run N attempts in private workspace copies, then adopt the best
 /mode [guarded|ask|auto]  show or set the permission mode
 /model NAME           switch model
 /plan                 show the current plan
@@ -60,6 +61,13 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
             continue;
         }
         let _ = rl.add_history_entry(&line);
+        if let Some(rest) = line.strip_prefix("/race") {
+            if let Err(e) = race(&mut agent, &mut term, &mut rl, rest).await {
+                println!("{}", paint("31", &format!("{e:#}")));
+            }
+            println!();
+            continue;
+        }
         if let Some(cmd) = line.strip_prefix('/') {
             match command(&mut agent, cmd) {
                 Ok(Flow::Continue) => {}
@@ -131,6 +139,78 @@ fn mode_name(m: Mode) -> &'static str {
         Mode::Guarded => "guarded",
         Mode::Ask => "ask",
         Mode::Auto => "auto",
+    }
+}
+
+async fn race(agent: &mut Agent, term: &mut Term, rl: &mut DefaultEditor, rest: &str) -> Result<()> {
+    let rest = rest.trim();
+    let (n, prompt) = match rest.split_once(char::is_whitespace) {
+        Some((k, p)) if k.parse::<usize>().is_ok() => (k.parse::<usize>()?, p.trim()),
+        _ => (3, rest),
+    };
+    if prompt.is_empty() || !(2..=8).contains(&n) {
+        bail!("usage: /race [2-8] PROMPT");
+    }
+    let cancel = agent.arm();
+    let fire = cancel.clone();
+    let watch = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            fire.fire();
+        }
+    });
+    let how = agent
+        .settings
+        .check
+        .as_deref()
+        .map_or("no check configured; set one with /check to rank by it".into(), |c| format!("ranked by `{c}`"));
+    println!("{}", dim(&format!("Racing {n} attempts in private copies of the workspace ({how})…")));
+    let show = |a: &crate::race::Attempt| println!("{}", dim(&format!("  attempt {} finished: {}", a.n, outcome(a))));
+    let attempts = crate::race::run(agent, n, prompt, &cancel, &show).await;
+    watch.abort();
+    let attempts = attempts?;
+    println!();
+    for (i, a) in attempts.iter().enumerate() {
+        let first = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        println!("{} {}  {}", paint("1;35", &format!("[{}]", i + 1)), outcome(a), dim(&crate::tools::clip(first, 100)));
+    }
+    loop {
+        let answer = rl.readline(&format!("Adopt which attempt? [1-{n}, d1 = diff, Enter = none] "))?;
+        let answer = answer.trim();
+        if answer.is_empty() {
+            println!("{}", dim("Discarded all attempts; the workspace is unchanged."));
+            return Ok(());
+        }
+        let (show_diff, k) = match answer.strip_prefix('d') {
+            Some(k) => (true, k),
+            None => (false, answer),
+        };
+        let Some(a) = k.parse::<usize>().ok().and_then(|k| attempts.get(k.wrapping_sub(1))) else { continue };
+        if show_diff {
+            for c in &a.changes {
+                let old = std::fs::read_to_string(agent.root().join(&c.path)).unwrap_or_default();
+                let new = std::fs::read_to_string(a.ws.join(&c.path)).unwrap_or_default();
+                println!("{}\n{}", paint("1", &c.path), crate::ui::diff(&c.path, &old, &new, 400));
+            }
+            println!("{}", a.report);
+            continue;
+        }
+        let root = agent.root().to_path_buf();
+        agent.adopt(prompt, &a.report, || crate::race::apply(a, &root), term)?;
+        term.settle();
+        println!("{}", paint("32", &format!("Adopted attempt {} ({} files). /undo reverts it.", a.n, a.changes.len())));
+        return Ok(());
+    }
+}
+
+fn outcome(a: &crate::race::Attempt) -> String {
+    let check = match a.check {
+        Some(true) => paint("32", "✓ check"),
+        Some(false) => paint("31", "✗ check"),
+        None => dim("· no check"),
+    };
+    match &a.error {
+        Some(e) => format!("{check} · {}", paint("33", &crate::tools::clip(e, 60))),
+        None => format!("{check} · {} files +{} -{}", a.changes.len(), a.added, a.removed),
     }
 }
 

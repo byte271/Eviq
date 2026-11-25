@@ -433,7 +433,7 @@ impl Tool for Write {
     }
 }
 
-fn line_delta(before: &str, after: &str) -> (usize, usize) {
+pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
     let diff = similar::TextDiff::from_lines(before, after);
     diff.iter_all_changes().fold((0, 0), |(a, d), c| match c.tag() {
         similar::ChangeTag::Insert => (a + 1, d),

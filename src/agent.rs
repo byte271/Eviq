@@ -459,6 +459,20 @@ impl Agent {
     }
 
     /// Undoes the last prompt: code and conversation.
+    /// Records `prompt` as answered by work done elsewhere (a race attempt): checkpoints, lets
+    /// `apply` change the workspace, then checkpoints again so the step can be undone like any other.
+    pub fn adopt(&mut self, prompt: &str, report: &str, apply: impl FnOnce() -> Result<()>, host: &mut dyn Host) -> Result<()> {
+        if let Some((snap, _)) = self.snapshot()? {
+            self.session.checkpoint(snap, label(prompt), true)?;
+            self.session.record(Record::Baseline { snap })?;
+        }
+        self.session.record(Record::Msg { m: Message::user_text(prompt) })?;
+        apply()?;
+        self.session
+            .record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![Block::Text { text: report.to_string() }] } })?;
+        self.checkpoint_step(host)
+    }
+
     pub fn undo(&mut self) -> Result<Option<String>> {
         let n = self
             .session
