@@ -56,6 +56,9 @@ struct Cli {
     /// Command to run after every step that changes files, e.g. "cargo check -q"; failures go back to the model.
     #[arg(long, value_name = "CMD")]
     check: Option<String>,
+    /// With --print, run N attempts in private workspace copies and adopt the best one that passes --check.
+    #[arg(long, value_name = "N", requires = "print", value_parser = clap::value_parser!(u8).range(2..=8))]
+    race: Option<u8>,
     /// Workspace directory (default: current directory).
     #[arg(short = 'C', long, value_name = "DIR")]
     dir: Option<PathBuf>,
@@ -159,12 +162,16 @@ async fn run(cli: Cli) -> Result<()> {
         }
         let mut host = ui::Headless { json: cli.json, auto: mode == Mode::Auto, usage: Default::default(), open: false };
         let cancel = agent.arm();
+        let cancel_for_race = cancel.clone();
         let watch = tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 cancel.fire();
             }
         });
-        let result = agent.prompt(&prompt, &mut host).await;
+        let result = match cli.race {
+            Some(n) => race(&mut agent, n.into(), &prompt, &cancel_for_race, &mut host).await,
+            None => agent.prompt(&prompt, &mut host).await,
+        };
         watch.abort();
         if host.open {
             println!();
@@ -172,4 +179,27 @@ async fn run(cli: Cli) -> Result<()> {
         return result;
     }
     repl::run(agent, cli.prompt).await
+}
+
+/// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).
+async fn race(agent: &mut Agent, n: usize, prompt: &str, cancel: &cancel::Cancel, host: &mut ui::Headless) -> Result<()> {
+    let show = |a: &race::Attempt| {
+        let check = a.check.map_or("no check", |ok| if ok { "check passed" } else { "check failed" });
+        eprintln!(
+            "attempt {}: {check}, {} files +{} -{}{}",
+            a.n,
+            a.changes.len(),
+            a.added,
+            a.removed,
+            a.error.as_deref().map(|e| format!(", {e}")).unwrap_or_default()
+        );
+    };
+    let attempts = race::run(agent, n, prompt, cancel, &show).await?;
+    let best = attempts.first().filter(|a| a.error.is_none() && a.check != Some(false) && !a.changes.is_empty());
+    let Some(a) = best else { bail!("no attempt succeeded; the workspace is unchanged") };
+    let root = agent.root().to_path_buf();
+    agent.adopt(prompt, &a.report, || race::apply(a, &root), host)?;
+    eprintln!("adopted attempt {}", a.n);
+    println!("{}", a.report);
+    Ok(())
 }
