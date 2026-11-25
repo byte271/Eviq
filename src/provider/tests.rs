@@ -185,3 +185,15 @@ fn text_calls_with_nested_arguments_are_recovered() {
     assert_eq!(calls[0].1["edits"][0]["with"], "x");
     assert!(!rest.contains("edits"), "{rest}");
 }
+
+#[test]
+fn images_serialize_for_both_wire_formats() {
+    let mut req = request();
+    req.messages[0].blocks.push(Block::Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let a = anthropic::body("m", &req);
+    assert_eq!(a["messages"][0]["content"][1]["source"]["data"], "AAAA");
+    let o = openai::body("m", &req, None);
+    let parts = &o["messages"][1]["content"];
+    assert_eq!(parts[0]["text"], "hi");
+    assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+}
