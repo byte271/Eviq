@@ -445,6 +445,13 @@ mod tests {
             assert_eq!(ok.status(), 200);
             assert_eq!(next_event(&mut events, "result").await["outcome"]["error"], false);
             next_event(&mut events, "done").await;
+            let model = |body: Value| http.post(api("model")).bearer_auth("t".repeat(64)).json(&body).send();
+            assert_eq!(model(json!({"model": " "})).await.unwrap().status(), 400);
+            assert_eq!(model(json!({"model": "other-model"})).await.unwrap().status(), 202);
+            let label = next_event(&mut events, "model").await["model"].as_str().unwrap().to_string();
+            let state: Value = http.get(api("state")).bearer_auth("t".repeat(64)).send().await.unwrap().json().await.unwrap();
+            assert_eq!(state["model"], label.as_str());
+            assert_eq!(state["busy"], false);
         };
         let client = tokio::spawn(client);
         tokio::select! {
