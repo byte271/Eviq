@@ -165,6 +165,13 @@ off) using `systemd-inhibit` on Linux or `caffeinate` on macOS, and says so if t
 `--allow-sleep` turns that off.
 There is no account and no relay.
 
+With `--lan`, the web app also has a **Pair iPhone** button. It shows the same pairing data as a
+code of eight rings of dots, with Reed-Solomon error correction that repairs up to 16 damaged
+bytes. The iOS app in `ios/` (SwiftUI, iOS 17+) reads it with the camera, or takes the pasted
+link. It stores the pairing in the Keychain, pins the certificate, and streams the conversation
+with approval and question cards. It has been run in the iOS Simulator; scanning with a real
+iPhone camera has not been tested yet. The layout is specified in `src/paircode.rs`.
+
 ```sh
 eviq serve
 curl -H "Authorization: Bearer $TOKEN" localhost:7420/api/state
@@ -174,7 +181,8 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"text":"run the tests"}' localhost:7
 
 Endpoints: `GET /api/state`, `GET /api/events`, `POST /api/prompt`, `POST /api/reply`
 (`{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`), and
-`POST /api/interrupt`, plus `GET /api/pair` with `--lan`.
+`POST /api/interrupt`, plus `GET /api/pair` with `--lan` (`{"link": ..., "code": hex}`; `code` is
+absent when the LAN address is not IPv4).
 
 ## Memory
 

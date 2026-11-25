@@ -58,8 +58,10 @@ These are real gaps. They are listed so you can decide what to trust.
   real apps and cannot be undone by `/undo`; screenshots show the model whatever is on screen. Use
   `guarded` mode and keep unrelated windows closed. Linux support is X11 only; the macOS backend
   has not been tested on a Mac yet.
-- **The pairing link is the key.** Anyone who sees it (or the token) can drive this workspace
-  within your approval settings until you run `eviq serve --rotate`. Treat it like a password.
+- **The pairing link and the ring code are the key.** Anyone who sees either (or the token) can
+  drive this workspace within your approval settings until you run `eviq serve --rotate`. Treat
+  them like a password, and close the Pair iPhone sheet once the phone is paired. The iOS app
+  reads camera frames on the device and discards them.
 - **A browser on another machine cannot pin the certificate**; it shows a certificate warning
   for `--lan`. The pinning guarantee applies to clients that check the fingerprint.
 - **MCP servers run with your full privileges.** Only configure servers you trust.
