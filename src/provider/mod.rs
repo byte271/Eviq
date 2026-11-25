@@ -94,6 +94,15 @@ impl Provider {
         }
     }
 
+    /// The model id as the endpoint knows it, without the protocol prefix of `label`.
+    pub fn model_id(&self) -> String {
+        match self {
+            Provider::Anthropic(p) => p.model.clone(),
+            Provider::OpenAi(p) => p.model.clone(),
+            Provider::Script(_) => "script".into(),
+        }
+    }
+
     pub fn set_model(&mut self, model: &str) {
         match self {
             Provider::Anthropic(p) => p.model = model.into(),

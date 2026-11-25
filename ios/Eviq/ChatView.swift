@@ -5,6 +5,7 @@ struct ChatView: View {
     let unpair: () -> Void
     @State private var draft = ""
     @State private var settings = false
+    @State private var sheetHeight: CGFloat = 460
     @FocusState private var typing: Bool
 
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -41,8 +42,8 @@ struct ChatView: View {
         .task { await session.run() }
         .onChange(of: session.lostPairing) { _, lost in if lost { unpair() } }
         .sheet(isPresented: $settings) {
-            SettingsSheet(session: session, unpair: unpair)
-                .presentationDetents([.medium, .large])
+            SettingsSheet(session: session, unpair: unpair, height: $sheetHeight)
+                .presentationDetents([.height(sheetHeight), .large])
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(32)
                 .glassSheet()
@@ -53,7 +54,7 @@ struct ChatView: View {
         HStack(spacing: 10) {
             Pip(size: 22)
             Text("Eviq").fontWeight(.semibold)
-            Text(session.workspace).font(.footnote).foregroundStyle(Look.dim).lineLimit(1).truncationMode(.head)
+            Text(URL(fileURLWithPath: session.workspace).lastPathComponent).font(.footnote).foregroundStyle(Look.dim).lineLimit(1)
             Spacer(minLength: 8)
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 HStack(spacing: 6) {
@@ -61,6 +62,7 @@ struct ChatView: View {
                     Text(status(ctx.date)).font(.caption).foregroundStyle(Look.dim).monospacedDigit()
                         .contentTransition(.numericText())
                 }
+                .frame(minWidth: 96, alignment: .trailing)
             }
             Button { settings = true } label: {
                 Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(Look.dim)
@@ -83,8 +85,8 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Ask Eviq anything", text: $draft, axis: .vertical)
-                .lineLimit(1...6).focused($typing).padding(.horizontal, 6).padding(.top, 4)
+            TextField("", text: $draft, prompt: Text("Ask Eviq anything").foregroundStyle(Look.dim), axis: .vertical)
+                .lineLimit(1...6).focused($typing).padding(.horizontal, 10).padding(.top, 4)
             HStack(spacing: 6) {
                 Button { settings = true } label: {
                     HStack(spacing: 4) {
@@ -131,6 +133,8 @@ struct ChatView: View {
 private struct SettingsSheet: View {
     let session: Session
     let unpair: () -> Void
+    /// The sheet rests at the height of its content and can still expand to full height.
+    @Binding var height: CGFloat
     @Environment(\.dismiss) private var dismiss
     @State private var other = ""
     @State private var shown = false
@@ -138,7 +142,14 @@ private struct SettingsSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Model").font(.footnote.weight(.medium)).foregroundStyle(Look.dim).padding(.leading, 6)
+                HStack {
+                    Text("Settings").font(.headline)
+                    Spacer()
+                    Button("Done") { dismiss() }.fontWeight(.semibold).foregroundStyle(.white)
+                }
+                .padding(.horizontal, 6).padding(.bottom, 10)
+
+                label("Model")
                 VStack(spacing: 0) {
                     ForEach(Array(session.recentModels.enumerated()), id: \.element) { i, m in
                         Button { choose(m) } label: {
@@ -152,24 +163,29 @@ private struct SettingsSheet: View {
                         .buttonStyle(RowPress())
                         .opacity(shown ? 1 : 0).offset(y: shown ? 0 : 10)
                         .animation(Look.spring.delay(Double(i) * 0.035), value: shown)
+                        Divider().overlay(Look.line).padding(.leading, 16)
                     }
-                    TextField("Other model id", text: $other)
+                    TextField("", text: $other, prompt: Text("Other model id").foregroundStyle(Look.dim))
                         .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done)
                         .onSubmit { choose(other) }
                         .padding(.horizontal, 16).frame(height: 48)
                 }
-                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(Self.fill, in: Self.group)
 
-                if !session.mode.isEmpty {
+                label("This computer").padding(.top, 14)
+                VStack(alignment: .leading, spacing: 0) {
                     HStack {
                         Text("Permission mode")
                         Spacer()
-                        Text(session.mode).foregroundStyle(Look.dim)
+                        Text(session.mode.isEmpty ? "—" : session.mode).foregroundStyle(Look.dim)
                     }
                     .padding(.horizontal, 16).frame(height: 48)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    .padding(.top, 12)
+                    Divider().overlay(Look.line).padding(.leading, 16)
+                    Text(session.workspace).font(.footnote).foregroundStyle(Look.dim).lineLimit(2).truncationMode(.head)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 16).padding(.vertical, 13)
                 }
+                .background(Self.fill, in: Self.group)
 
                 Button {
                     dismiss()
@@ -178,13 +194,24 @@ private struct SettingsSheet: View {
                     Text("Unpair this iPhone").frame(maxWidth: .infinity).frame(height: 48)
                 }
                 .buttonStyle(RowPress())
-                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .padding(.top, 12)
+                .background(Self.fill, in: Self.group)
+                .padding(.top, 24)
+                Text("To connect again, scan the code on your computer.")
+                    .font(.footnote).foregroundStyle(Look.faint).frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 20).padding(.top, 28).padding(.bottom, 20)
+            .padding(.horizontal, 20).padding(.top, 24).padding(.bottom, 24)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
+        .scrollBounceBehavior(.basedOnSize)
         .onAppear { shown = true }
         .sensoryFeedback(.selection, trigger: session.model)
+    }
+
+    private static let fill = Color.white.opacity(0.07)
+    private static let group = RoundedRectangle(cornerRadius: 20, style: .continuous)
+
+    private func label(_ text: String) -> some View {
+        Text(text).font(.footnote.weight(.medium)).foregroundStyle(Look.dim).padding(.leading, 6)
     }
 
     private func choose(_ name: String) {
@@ -250,9 +277,7 @@ private struct Row: View {
         case .approval(let id, let tool, let title, let input):
             Card(kind: "Approve \(tool)") {
                 Text(title).fontWeight(.semibold)
-                if input.count > 2 {
-                    Text(input).font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.dim).lineLimit(8)
-                }
+                if input.count > 2 { Details(text: input) }
                 HStack(spacing: 8) {
                     Button("Allow once") { Task { await session.approve(id, "once") } }.buttonStyle(Solid(compact: true))
                     Button("Always") { Task { await session.approve(id, "always") } }.buttonStyle(Outline())
@@ -266,6 +291,31 @@ private struct Row: View {
 
     private func markdown(_ s: String) -> AttributedString {
         (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    }
+}
+
+/// Raw tool input, folded away until asked for.
+private struct Details: View {
+    let text: String
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(Look.spring) { open.toggle() }
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Details")
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
+                }
+                .font(.footnote).foregroundStyle(Look.dim)
+            }
+            if open {
+                Text(text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Look.dim).lineLimit(12)
+                    .textSelection(.enabled)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
     }
 }
 

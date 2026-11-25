@@ -215,7 +215,7 @@ pub async fn run(
         next: AtomicU64::new(1),
         busy: AtomicBool::new(false),
         cancel: Mutex::default(),
-        model: Mutex::new(agent.provider.label()),
+        model: Mutex::new(agent.provider.model_id()),
         prompts,
     });
     let s = shared.clone();
@@ -246,7 +246,7 @@ pub async fn run(
                     Some(p) => p.set_model(&m),
                     None => shared.emit(json!({"type": "notice", "text": "The model is busy; try again."})),
                 }
-                let label = agent.provider.label();
+                let label = agent.provider.model_id();
                 *shared.model.lock().unwrap() = label.clone();
                 shared.busy.store(false, Ordering::SeqCst);
                 shared.emit(json!({"type": "model", "model": label}));

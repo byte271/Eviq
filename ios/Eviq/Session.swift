@@ -34,6 +34,8 @@ final class Session {
     private(set) var workspace = ""
     private(set) var mode = ""
     private(set) var model = ""
+    /// `ask` calls show as question cards, so their tool rows are left out.
+    private var asks: Set<String> = []
     private(set) var recentModels = UserDefaults.standard.stringArray(forKey: "models") ?? []
     private(set) var link: Link = .connecting
     private(set) var lostPairing = false
@@ -110,6 +112,10 @@ final class Session {
         case "thinking":
             if case .thinking(let t)? = items.last?.kind { items[items.count - 1].kind = .thinking(t + str("text")) }
             else { items.append(Item(kind: .thinking(str("text")))) }
+        case "call" where str("tool") == "ask":
+            asks.insert(str("id"))
+        case "result" where asks.remove(str("id")) != nil:
+            break
         case "call":
             items.append(Item(kind: .tool(callID: str("id"), title: str("title"), summary: nil, failed: false, running: true)))
         case "result":
@@ -154,7 +160,6 @@ final class Session {
             items.append(Item(kind: .note("Stopped.")))
         case "model":
             remember(str("model"))
-            items.append(Item(kind: .mark("Model · \(str("model"))")))
         case "done":
             busy = false
         case "error":
