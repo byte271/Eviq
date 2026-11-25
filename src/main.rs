@@ -166,8 +166,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             SkillAction::List => {
-                for s in skills::discover(&skills::roots(&root, config::config_dir().as_deref())) {
-                    println!("{}  {}  {}", s.name, s.description, ui::dim(&s.dir.display().to_string()));
+                for s in skills::with_guides(skills::discover(&skills::roots(&root, config::config_dir().as_deref()))) {
+                    let from = if s.builtin.is_some() { "built-in".to_string() } else { s.dir.display().to_string() };
+                    println!("{}  {}  {}", s.name, s.description, ui::dim(&from));
                 }
             }
             SkillAction::Remove { name } => skills::remove(name, &dest)?,
@@ -261,7 +262,7 @@ async fn run(cli: Cli) -> Result<()> {
         enabled: !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos")),
         network: cfg.network.unwrap_or(false),
     });
-    let found = skills::discover(&skills::roots(&root, config::config_dir().as_deref()));
+    let found = skills::with_guides(skills::discover(&skills::roots(&root, config::config_dir().as_deref())));
     let custom = cfg.custom_prompt()?;
     let system = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), cfg.system_prompt_replace.unwrap_or(false))
         + &skills::prompt_section(&found);

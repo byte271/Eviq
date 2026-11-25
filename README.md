@@ -150,6 +150,10 @@ eviq skill list
 eviq skill remove release
 ```
 
+Six task guides ship inside the binary: `debugging`, `testing`, `refactoring`, `code-review`,
+`writing-docs` and `security-review` (source in [guides/](guides)). An installed or project skill
+with the same name replaces the built-in one.
+
 Installed skills live in `~/.config/eviq/skills`; projects can ship their own in `.eviq/skills`
 (`.agents/skills` and `.claude/skills` are read too).
 

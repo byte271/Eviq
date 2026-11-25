@@ -17,6 +17,31 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub dir: PathBuf,
+    /// The SKILL.md text of a guide compiled into Eviq; such skills have no directory.
+    pub builtin: Option<&'static str>,
+}
+
+/// Task guides shipped inside the binary. Installed or project skills with the same name win.
+const GUIDES: [&str; 6] = [
+    include_str!("../guides/debugging.md"),
+    include_str!("../guides/testing.md"),
+    include_str!("../guides/refactoring.md"),
+    include_str!("../guides/code-review.md"),
+    include_str!("../guides/writing-docs.md"),
+    include_str!("../guides/security-review.md"),
+];
+
+/// Adds the built-in guides that `found` does not already shadow.
+pub fn with_guides(mut found: Vec<Skill>) -> Vec<Skill> {
+    for text in GUIDES {
+        if let Some(mut s) = parse(text, "")
+            && !found.iter().any(|f| f.name == s.name)
+        {
+            s.builtin = Some(text);
+            found.push(s);
+        }
+    }
+    found
 }
 
 /// Project skills first (they shadow user skills of the same name).
@@ -45,7 +70,13 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Skill> {
 
 fn load(dir: &Path) -> Option<Skill> {
     let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
-    let (front, _) = split(&text);
+    let mut s = parse(&text, &dir.file_name()?.to_string_lossy())?;
+    s.dir = dir.to_path_buf();
+    Some(s)
+}
+
+fn parse(text: &str, fallback: &str) -> Option<Skill> {
+    let (front, _) = split(text);
     let lines: Vec<&str> = front.lines().collect();
     let field = |k: &str| {
         let i = lines.iter().position(|l| l.strip_prefix(k).is_some_and(|r| r.starts_with(':')))?;
@@ -57,8 +88,8 @@ fn load(dir: &Path) -> Option<Skill> {
         }
         Some(v.trim_matches(['"', '\'']).to_string())
     };
-    let name = field("name").filter(|n| !n.is_empty()).or_else(|| Some(dir.file_name()?.to_string_lossy().into_owned()))?;
-    Some(Skill { name, description: field("description").unwrap_or_default(), dir: dir.to_path_buf() })
+    let name = field("name").filter(|n| !n.is_empty()).unwrap_or_else(|| fallback.to_string());
+    (!name.is_empty()).then(|| Skill { name, description: field("description").unwrap_or_default(), dir: PathBuf::new(), builtin: None })
 }
 
 /// Splits `---\nfront matter\n---\nbody`; text without front matter is all body.
@@ -169,6 +200,9 @@ impl Tool for SkillTool {
                 let names: Vec<&str> = self.0.iter().map(|s| s.name.as_str()).collect();
                 bail!("unknown skill {:?}; available: {}", a.name, names.join(", "));
             };
+            if let Some(text) = s.builtin {
+                return Ok(Outcome::ok(split(text).1.trim(), format!("skill {} (built-in)", s.name)));
+            }
             let text = std::fs::read_to_string(s.dir.join("SKILL.md"))?;
             let mut files: Vec<String> = ignore::WalkBuilder::new(&s.dir)
                 .max_depth(Some(3))
@@ -187,6 +221,17 @@ impl Tool for SkillTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guides_load_and_yield_to_installed_skills() {
+        let all = with_guides(Vec::new());
+        assert_eq!(all.len(), GUIDES.len());
+        assert!(all.iter().all(|s| !s.description.is_empty() && s.builtin.is_some()));
+        let mine = Skill { name: "debugging".into(), description: "mine".into(), dir: PathBuf::from("/x"), builtin: None };
+        let merged = with_guides(vec![mine]);
+        assert_eq!(merged.iter().filter(|s| s.name == "debugging").count(), 1);
+        assert_eq!(merged[0].description, "mine");
+    }
 
     #[test]
     fn discovers_installs_and_removes() {
