@@ -161,7 +161,12 @@ impl Provider {
 /// Sends a request and turns HTTP failures into errors, marking the retryable ones.
 pub(crate) async fn send(builder: reqwest::RequestBuilder, cancel: &Cancel) -> Result<reqwest::Response> {
     let resp = tokio::select! {
-        r = builder.send() => r.map_err(|e| anyhow!(Transient(format!("network error: {e}"))))?,
+        r = builder.send() => r.map_err(|e| if e.is_connect() {
+            // The endpoint does not exist at all; retrying will never reach it.
+            anyhow!("cannot connect to the model endpoint: {e}")
+        } else {
+            anyhow!(Transient(format!("network error: {e}")))
+        })?,
         _ = cancel.fired() => return Err(anyhow!("cancelled")),
     };
     let status = resp.status();

@@ -19,11 +19,12 @@ One Rust binary serves the terminal and browser. Apache-2.0; no telemetry.
   before each subagent starts unless `subagents = "auto"`. Add roles in `.eviq/agents/*.md`.
 - **Teams** run roles in order in one private copy: `fix` is explore → implement → test → review,
   and `docs` is implement → review. A review ending in `VERDICT: changes needed` sends the work back
-  (2 and 3 times at most); the result is merged once. A file in `.eviq/agents/` with
+  (2 and 3 times at most). An incomplete team or a review without final approval does not merge. A file in `.eviq/agents/` with
   `steps: implement, review` and `rounds: 1` defines a team.
-- **`/race N`.** N attempts at the same prompt run concurrently, each in a private copy of the workspace, ranked by your `check` command. Inspect any attempt's diff, adopt one, and it lands as a single step that `/undo` reverts. The real workspace is untouched until you choose.
+- **`/race N`.** N attempts run concurrently in private copies. Inspect any diff, then adopt a completed attempt as one rewindable step. A configured check must pass. Adoption uses the captured files, not the live copy, and stops if a changed path conflicts with your workspace.
 - **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed.
-- **Auto-verify.** A `check` command (`cargo check -q`, `tsc --noEmit`, `pytest -q`) runs after every step that changed files; failures go straight back to the model in the same turn.
+- **Auto-verify.** Outside plan mode, a configured `check` runs after checkpointed changes, or at completion if no check has run. Failures go back to the model for repair. Unresolved failures produce a nonzero exit in print mode.
+- **Fix proof.** When a passing check is first reached, the task's non-test changes are reverted in a private copy and the check is re-run: a check that still passes cannot show the change works, so the model is asked for a covering test. If it never gains one, completion is reported as unproven instead of verified.
 - **Tolerant tool calls.** `<tool_call>` tags, fenced JSON and bare JSON naming a known tool are recovered as real calls; misnamed tools (`read_file`, `Bash`), aliased arguments (`file_path`, `cmd`), stringified arguments and string-typed numbers are repaired against each tool's schema.
 - **One native binary.** Raw HTTPS + SSE; no vendor SDKs, no Node, no daemon.
 

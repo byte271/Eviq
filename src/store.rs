@@ -131,6 +131,11 @@ impl Store {
         &self.root
     }
 
+    /// The same object store, applied to another directory (a private copy of the workspace).
+    pub fn fork(&self, root: &Path) -> Self {
+        Self { root: root.to_path_buf(), dir: self.dir.clone(), index: Mutex::default() }
+    }
+
     /// Captures the current workspace. Returns the manifest's own digest and the manifest.
     pub fn snapshot(&self) -> Result<(Digest, Manifest)> {
         // Files modified within this window of the scan could change again without a visible
@@ -267,7 +272,7 @@ impl Store {
         Ok(delta)
     }
 
-    fn restore_from(&self, current: &Manifest, target: &Manifest) -> Result<Restored> {
+    pub fn restore_from(&self, current: &Manifest, target: &Manifest) -> Result<Restored> {
         for (rel, entry) in target.iter().filter(|(p, e)| current.get(*p) != Some(*e)) {
             let path = self.resolve(rel)?;
             self.get(entry.hash)?;

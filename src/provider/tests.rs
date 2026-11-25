@@ -228,3 +228,18 @@ async fn wrong_protocol_switches_once_and_sticks() {
     let bodies = server.await.unwrap();
     assert!(bodies[0].get("system").is_some() && bodies[1].get("system").is_none());
 }
+
+#[tokio::test]
+async fn refused_endpoint_fails_fast() {
+    let p = Provider::OpenAi(OpenAi {
+        http: http(),
+        base: "http://127.0.0.1:9/v1".into(),
+        key: None,
+        model: "m".into(),
+        reasoning_effort: None,
+    });
+    let start = std::time::Instant::now();
+    let err = p.complete(&request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
+    assert!(err.to_string().contains("cannot connect to the model endpoint"), "{err}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "refused endpoint must not be retried: {:?}", start.elapsed());
+}

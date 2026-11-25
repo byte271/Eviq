@@ -15,7 +15,7 @@ use crate::cancel::Cancel;
 use crate::context::{self, project};
 use crate::model::{Block, Delta, Message, Request, Role, Stop, ToolSpec, Usage};
 use crate::policy::{Mode, Policy, Verdict};
-use crate::proof::Evidence;
+use crate::proof::{self, Evidence};
 use crate::redact;
 use crate::roles::{self, Role as AgentRole};
 use crate::session::{Record, Session};
@@ -268,6 +268,7 @@ impl Agent {
             Evidence::Clear
         };
         let mut prompted = false;
+        let mut proof_requested = false;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for _ in 0..self.settings.max_steps {
@@ -359,6 +360,39 @@ impl Agent {
                 if evidence == Evidence::CheckFailed {
                     bail!("Incomplete: the configured project check has not passed.");
                 }
+                if self.depth == 0
+                    && self.session.dir.is_some()
+                    && evidence == Evidence::Clear
+                    && let Some(cmd) = self.settings.check.clone()
+                {
+                    match self.prove(&cmd).await? {
+                        proof::Proof::Shown => {
+                            host.event(Event::Notice {
+                                text: "Fix proved: the project check fails with the new code reverted and passes with it.".into(),
+                            });
+                        }
+                        proof::Proof::Skipped(why) => host.event(Event::Notice { text: format!("Fix proof skipped: {why}.") }),
+                        proof::Proof::NotShown(paths) => {
+                            if !proof_requested {
+                                proof_requested = true;
+                                host.event(Event::Notice {
+                                    text: "The check passes even with the changes undone; asking for a check that covers them.".into(),
+                                });
+                                self.session.record(Record::Msg {
+                                    m: Message::user_text(format!(
+                                        "[Eviq] The project check passes even with your changes to {} reverted, \
+                                         so it cannot prove they work. Extend the check to cover that code and verify again.",
+                                        paths.join(", ")
+                                    )),
+                                })?;
+                                continue;
+                            }
+                            host.event(Event::Notice {
+                                text: format!("Unproven: the project check passes even with the changes to {} reverted.", paths.join(", ")),
+                            });
+                        }
+                    }
+                }
                 return Ok(());
             }
             let looping: Vec<String> = calls
@@ -381,6 +415,7 @@ impl Agent {
             let changed = self.execute(calls, note, &mut evidence, host).await?;
             if evidence != before {
                 prompted = false;
+                proof_requested = false;
             }
             if changed {
                 repeats.clear();
