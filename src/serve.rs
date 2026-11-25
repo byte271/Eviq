@@ -14,6 +14,7 @@
 //! - `POST /api/prompt`     `{"text": "..."}`; 409 while another prompt runs
 //! - `POST /api/reply`      `{"id": N, "answer": "once"|"always"|"deny"}` or `{"id": N, "answers": [...]}`
 //! - `POST /api/interrupt`  stop the running prompt
+//! - `POST /api/model`      `{"model": "..."}` switches the model between prompts (409 while busy)
 //! - `GET  /api/pair`       `{"link": "eviq://pair?...", "code": hex}` with `--lan`; `code` is the
 //!   scannable pairing code (see `paircode`), absent when the address is not IPv4
 
@@ -52,7 +53,8 @@ struct Shared {
     next: AtomicU64,
     busy: AtomicBool,
     cancel: Mutex<Option<Cancel>>,
-    prompts: mpsc::Sender<String>,
+    model: Mutex<String>,
+    prompts: mpsc::Sender<Job>,
 }
 
 impl Shared {
@@ -184,6 +186,11 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
     Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
+enum Job {
+    Prompt(String),
+    Model(String),
+}
+
 /// Serves until the process is stopped. Prompts run here, on the caller's task; connections are
 /// handled on spawned tasks. `lan` is a TLS listener plus the pairing link that pins it.
 pub async fn run(
@@ -208,6 +215,7 @@ pub async fn run(
         next: AtomicU64::new(1),
         busy: AtomicBool::new(false),
         cancel: Mutex::default(),
+        model: Mutex::new(agent.provider.label()),
         prompts,
     });
     let s = shared.clone();
@@ -230,7 +238,21 @@ pub async fn run(
         });
     }
     let mut host = Remote(shared.clone());
-    while let Some(text) = queue.recv().await {
+    while let Some(job) = queue.recv().await {
+        let text = match job {
+            Job::Prompt(text) => text,
+            Job::Model(m) => {
+                match std::sync::Arc::get_mut(&mut agent.provider) {
+                    Some(p) => p.set_model(&m),
+                    None => shared.emit(json!({"type": "notice", "text": "The model is busy; try again."})),
+                }
+                let label = agent.provider.label();
+                *shared.model.lock().unwrap() = label.clone();
+                shared.busy.store(false, Ordering::SeqCst);
+                shared.emit(json!({"type": "model", "model": label}));
+                continue;
+            }
+        };
         *shared.cancel.lock().unwrap() = Some(agent.arm());
         shared.emit(json!({"type": "busy", "prompt": text}));
         let result = agent.prompt(&text, &mut host).await;
@@ -282,6 +304,7 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
         (Method::GET, "/api/state") => {
             let mut v = s.info.clone();
             v["busy"] = json!(s.busy.load(Ordering::SeqCst));
+            v["model"] = json!(*s.model.lock().unwrap());
             reply(StatusCode::OK, v)
         }
         (Method::GET, "/api/events") => events(&s),
@@ -293,7 +316,15 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
             None => reply(StatusCode::BAD_REQUEST, json!({"error": "`text` is required"})),
             Some(_) if s.busy.swap(true, Ordering::SeqCst) => reply(StatusCode::CONFLICT, json!({"error": "a prompt is already running"})),
             Some(t) => {
-                let _ = s.prompts.send(t.to_string()).await;
+                let _ = s.prompts.send(Job::Prompt(t.to_string())).await;
+                reply(StatusCode::ACCEPTED, json!({"ok": true}))
+            }
+        },
+        (Method::POST, "/api/model") => match input["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && m.len() <= 200) {
+            None => reply(StatusCode::BAD_REQUEST, json!({"error": "`model` is required"})),
+            Some(_) if s.busy.swap(true, Ordering::SeqCst) => reply(StatusCode::CONFLICT, json!({"error": "wait for the current prompt to finish"})),
+            Some(m) => {
+                let _ = s.prompts.send(Job::Model(m.to_string())).await;
                 reply(StatusCode::ACCEPTED, json!({"ok": true}))
             }
         },
