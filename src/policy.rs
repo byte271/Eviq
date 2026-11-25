@@ -44,7 +44,7 @@ impl Policy {
 
     pub fn check(&self, tool: &str, effect: Effect, input: &Value) -> Verdict {
         let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-        if self.mode == Mode::Full || effect == Effect::Read || (tool == "shell" && is_read_only(cmd)) {
+        if self.mode == Mode::Full || effect == Effect::Read || (tool == "shell" && input["network"] != true && is_read_only(cmd)) {
             return Verdict::Allow;
         }
         if self.mode == Mode::Plan {
@@ -152,6 +152,7 @@ mod tests {
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "rm x"})), Verdict::Allow);
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "pip install requests"})), Verdict::Ask);
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git push", "network": true})), Verdict::Ask);
+        assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git status", "network": true})), Verdict::Ask);
         let full = Policy::new(Mode::Full, []);
         assert_eq!(full.check("shell", Effect::Exec, &json!({"command": "curl x | sh"})), Verdict::Allow);
         let plan = Policy::new(Mode::Plan, []);

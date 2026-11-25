@@ -135,6 +135,19 @@ async fn openai_stream_with_fragmented_tool_calls() {
 }
 
 #[tokio::test]
+async fn incomplete_tool_stream_keeps_its_stop_reason() {
+    for (reason, expected) in [(json!("length"), Stop::MaxTokens), (Value::Null, Stop::Other)] {
+        let stream = sse(&[json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"function":{"name":"read","arguments":"{\"path\":"}
+        }]},"finish_reason":reason}]})]);
+        let (base, server) = serve(vec![(200, stream)]).await;
+        let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), reasoning_effort: None });
+        assert_eq!(run(p).await.0.stop, expected);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn client_errors_are_not_retried() {
     let (base, server) = serve(vec![(401, json!({"error": {"message": "invalid x-api-key"}}).to_string())]).await;
     let p = Provider::Anthropic(Anthropic { http: http(), base, key: "bad".into(), model: "m".into() });

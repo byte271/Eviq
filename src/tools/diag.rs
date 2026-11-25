@@ -54,7 +54,7 @@ impl Tool for Diagnostics {
     fn run<'a>(&'a self, _: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let Some(cmd) = checker(cx) else { bail!("no Cargo.toml, tsconfig.json, go.mod or Python project at the workspace root") };
-            let run = super::shell::command(cx, cmd, true).output();
+            let run = super::shell::command(cx, cmd, false).output();
             let out = match tokio::time::timeout(std::time::Duration::from_secs(600), run).await {
                 Ok(r) => r?,
                 Err(_) => bail!("`{cmd}` timed out after 600s"),
@@ -70,7 +70,10 @@ impl Tool for Diagnostics {
             if body.is_empty() && !out.status.success() {
                 body = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             }
-            Ok(Outcome::ok(format!("`{cmd}` {status}, {n} located diagnostics\n{body}"), format!("diagnostics: {status}, {n} found")))
+            Ok(Outcome {
+                error: !out.status.success(),
+                ..Outcome::ok(format!("`{cmd}` {status}, {n} located diagnostics\n{body}"), format!("diagnostics: {status}, {n} found"))
+            })
         })
     }
 }

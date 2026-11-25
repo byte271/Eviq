@@ -1,0 +1,373 @@
+//! Subagents: each role starts with a fresh context. Read-only roles work in place; writing
+//! roles and teams work in a private copy that merges back only when the team finishes.
+
+use std::fmt::Write;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::agent::{Agent, Approval, Event, Host, Settings};
+use crate::cancel::Cancel;
+use crate::model::{Message, ToolSpec};
+use crate::policy::{Mode, Policy};
+use crate::roles::Role as AgentRole;
+use crate::session::Session;
+use crate::store::Store;
+use crate::tools::{Ctx, Outcome, clip, spec};
+
+const TASK_LIMIT: usize = 24_000;
+
+impl Agent {
+    pub(crate) fn task_spec(&self) -> Option<ToolSpec> {
+        if self.depth != 0 || self.roles.is_empty() {
+            return None;
+        }
+        let mut about = String::from(
+            "Delegate a self-contained job to a subagent with a fresh context. It returns only its final report, \
+             keeping your context small. Read-only subagents in one response run in parallel. Give complete \
+             instructions; the subagent cannot see this conversation. Roles:",
+        );
+        for r in &self.roles {
+            let _ = write!(about, "\n- {}: {}", r.name, r.description);
+        }
+        let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
+        Some(spec(
+            "task",
+            &about,
+            json!({
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string", "enum": names, "description": "Role (default explore)"},
+                    "description": {"type": "string", "description": "3-6 word label"},
+                    "prompt": {"type": "string", "description": "Full instructions for the subagent"}
+                },
+                "required": ["description", "prompt"]
+            }),
+        ))
+    }
+
+    pub(crate) fn role(&self, input: &Value) -> Option<&AgentRole> {
+        let want = input.get("agent").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("explore");
+        self.roles.iter().find(|r| r.name == want)
+    }
+
+    /// Asks before a subagent starts unless the user turned that off. `Some` is the refusal.
+    pub(crate) fn ask_spawn(&mut self, title: &str, input: &Value, host: &mut dyn Host) -> Option<Outcome> {
+        if !self.settings.ask_subagents || self.policy.mode == Mode::Full {
+            return None;
+        }
+        match host.approve("task", title, input) {
+            Approval::Once => None,
+            Approval::Always => {
+                self.settings.ask_subagents = false;
+                host.event(Event::Notice { text: "Subagents start without asking for the rest of this session.".into() });
+                None
+            }
+            Approval::Deny(why) if why.trim().is_empty() => {
+                Some(Outcome::fail("The user declined this subagent. Do the work yourself or ask how to proceed."))
+            }
+            Approval::Deny(why) => Some(Outcome::fail(format!("The user declined this subagent: {why}"))),
+        }
+    }
+
+    pub(crate) async fn task(&self, input: Value) -> Outcome {
+        let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+        let what = input.get("description").and_then(Value::as_str).unwrap_or("task").to_string();
+        let Some(role) = self.role(&input) else {
+            let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
+            return Outcome::fail(format!("Unknown agent role; available: {}", names.join(", ")));
+        };
+        if role.writes {
+            let steps: Option<Vec<&AgentRole>> = if role.steps.is_empty() {
+                Some(vec![role])
+            } else {
+                role.steps.iter().map(|s| self.roles.iter().find(|r| &r.name == s && r.steps.is_empty())).collect()
+            };
+            let Some(steps) = steps else {
+                return Outcome::fail(format!("Team `{}` names a role that does not exist: {}", role.name, role.steps.join(", ")));
+            };
+            return self
+                .crew(&steps, role.rounds, prompt, &what)
+                .await
+                .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
+        }
+        match self.member(role, self.root(), None, prompt).await {
+            Ok(report) => {
+                let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
+                Outcome::ok(clip(&report, TASK_LIMIT), format!("{what}: {first}"))
+            }
+            Err(e) => Outcome::fail(format!("The subagent failed: {e:#}")),
+        }
+    }
+
+    /// Runs one subagent in `root` and returns how it ended and its final message. `data` is the
+    /// snapshot store for roles that write; read-only roles get none.
+    async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, brief: String) -> Result<String> {
+        let mut system = subagent_system(&self.settings.system, role);
+        if root != self.root() {
+            system = system.replace(&self.root().display().to_string(), &root.display().to_string());
+        }
+        let mut tools = self.tools.for_worker(role.writes);
+        if let Some(names) = &role.tools {
+            tools.retain(names);
+        }
+        let mut sub = Agent {
+            provider: self.provider.clone(),
+            session: Session::ephemeral(),
+            policy: Policy::new(Mode::Auto, []),
+            settings: Settings {
+                system,
+                max_steps: self.settings.max_steps.min(if role.writes { 80 } else { 60 }),
+                ..self.settings.clone()
+            },
+            store: data.map(|d| Store::open(root, d)).transpose()?,
+            tools,
+            roles: Vec::new(),
+            memory: None,
+            ctx: Ctx {
+                root: root.to_path_buf(),
+                state: Arc::default(),
+                cancel: Cancel::default(),
+                jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
+            },
+            depth: self.depth + 1,
+        };
+        let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
+        let relay = tokio::spawn(async move {
+            parent.fired().await;
+            child.fire();
+        });
+        let result = if sub.store.is_some() {
+            sub.prompt(&brief, &mut Confined).await
+        } else {
+            sub.session.messages.push(Message::user_text(brief));
+            sub.run(&mut Silent).await
+        };
+        relay.abort();
+        result?;
+        let report = sub.session.messages.last().map(Message::text).unwrap_or_default();
+        if report.trim().is_empty() {
+            bail!("{} finished without a report", role.name);
+        }
+        Ok(report)
+    }
+
+    /// Runs `steps` in order in one private copy of the workspace, then merges the changed files
+    /// back. When the last step reports `VERDICT: changes needed`, the work goes back to the first
+    /// writing step, at most `rounds` times. A file the parent changed meanwhile is left alone and
+    /// reported as a conflict.
+    async fn crew(&self, steps: &[&AgentRole], rounds: usize, prompt: String, what: &str) -> Result<Outcome> {
+        let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
+        let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
+        let (ws, data) = (dir.path().join("ws"), dir.path().join("data"));
+        std::fs::create_dir(&ws)?;
+        crate::race::copy_tree(self.root(), &ws).await?;
+        let source = Store::open(&ws, &data)?;
+        let (_, before) = source.snapshot()?;
+        let rework = steps.iter().position(|r| r.writes).unwrap_or(0);
+        let (mut log, mut last) = (String::new(), String::new());
+        for round in 0..=rounds {
+            for role in &steps[if round == 0 { 0 } else { rework }..] {
+                let brief = if log.is_empty() {
+                    prompt.clone()
+                } else {
+                    format!("{prompt}\n\n# The team's work so far (its changes are in this workspace)\n{log}")
+                };
+                last = self.member(role, &ws, role.writes.then_some(data.as_path()), brief).await?;
+                let _ = write!(log, "## {} (round {})\n{}\n\n", role.name, round + 1, clip(last.trim(), 6_000));
+            }
+            let verdict = last.trim().lines().next_back().unwrap_or("").trim();
+            if steps.len() == 1 || verdict == "VERDICT: approve" {
+                break;
+            }
+            if verdict != "VERDICT: changes needed" {
+                if steps.last().is_some_and(|r| r.name == "review") {
+                    bail!("No files merged: missing final review verdict.\n{}", clip(&last, 6_000));
+                }
+                break;
+            }
+            if round == rounds {
+                bail!("No files merged: review still requests changes.\n{}", clip(&last, 6_000));
+            }
+        }
+        if self.ctx.cancel.is_fired() {
+            bail!("interrupted before merge");
+        }
+        let (_, after) = source.snapshot()?;
+        let merge = store.merge(&source, &before, &after)?;
+        let mut out = String::new();
+        if merge.is_empty() {
+            out.push_str("The subagent changed no files.\n");
+        } else {
+            let _ = writeln!(out, "Merged into the workspace ({} files):", merge.len());
+            for c in &merge {
+                let _ = writeln!(out, "  {:?} {}", c.kind, c.path);
+            }
+        }
+        if steps.len() == 1 {
+            let _ = write!(out, "\nReport:\n{}", last.trim());
+        } else {
+            let _ = write!(out, "\nTeam log:\n{}", log.trim());
+        }
+        Ok(Outcome::ok(clip(&out, TASK_LIMIT), format!("{what}: {} merged", merge.len())))
+    }
+}
+
+struct Silent;
+
+impl Host for Silent {
+    fn event(&mut self, _: Event) {}
+    fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
+        Approval::Deny("subagents are read-only".into())
+    }
+}
+
+/// Approves everything inside a subagent's private copy except installs and network access,
+/// which only the user can grant.
+pub(crate) struct Confined;
+
+impl Host for Confined {
+    fn event(&mut self, _: Event) {}
+    fn approve(&mut self, tool: &str, _: &str, input: &Value) -> Approval {
+        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+        if tool == "fetch" || tool == "computer" || input["network"] == true || crate::policy::installs(cmd) {
+            return Approval::Deny(
+                "subagents cannot install software, use the network or control the computer; report what is needed instead".into(),
+            );
+        }
+        Approval::Once
+    }
+}
+
+fn subagent_system(parent: &str, role: &AgentRole) -> String {
+    format!("{parent}\n\n# Subagent: {}\n{}\nYour final message is all the caller will see.", role.name, role.prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{Recorder, agent, script, tool};
+    use crate::model::Block;
+
+    #[tokio::test]
+    async fn subagents_run_read_only_and_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
+                vec![tool("s1", "shell", json!({"command": "rm a.txt"}))],
+                vec![Block::Text { text: "a.txt contains one line.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("investigate", &mut host).await.unwrap();
+        assert!(a.root().join("a.txt").exists());
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
+        let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
+        assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn writing_subagents_work_in_a_copy_and_merge_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "description": "add b", "prompt": "create b.txt"}))],
+                vec![tool("s1", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![tool("s2", "shell", json!({"command": "cat b.txt"}))],
+                vec![Block::Text { text: "Created b.txt; cat shows two.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.settings.ask_subagents = true;
+        let mut host = Recorder::default();
+        a.prompt("add b", &mut host).await.unwrap();
+        assert_eq!(host.asked, 1, "guarded mode asks once for a subagent that runs commands");
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[1].system.contains("# Subagent: implement") && !seen[1].system.contains(&a.root().display().to_string()));
+        let Block::ToolResult { content, .. } = &seen.last().unwrap().messages.last().unwrap().blocks[0] else { panic!() };
+        assert!(content.contains("Merged into the workspace (1 files)") && content.contains("b.txt"), "{content}");
+        drop(seen);
+        a.undo().unwrap();
+        assert!(!a.root().join("b.txt").exists(), "a merged subagent change rewinds like any other step");
+    }
+
+    #[tokio::test]
+    async fn rejected_or_missing_verdict_never_lands_a_private_edit() {
+        for verdict in ["VERDICT: changes needed", "It looks close."] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = agent(
+                dir.path(),
+                vec![
+                    vec![tool("w", "write", json!({"path":"draft.md","content":"partial"}))],
+                    vec![tool("v", "shell", json!({"command":"test -s draft.md"}))],
+                    vec![Block::Text { text: "Wrote draft.".into() }],
+                    vec![Block::Text { text: verdict.into() }],
+                ],
+            );
+            let steps = ["implement", "review"].map(|name| a.roles.iter().find(|r| r.name == name).unwrap());
+            assert!(a.crew(&steps, 0, "Write draft".into(), "doc").await.unwrap_err().to_string().contains("No files merged"));
+            assert!(!a.root().join("draft.md").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn teams_rework_until_review_approves_then_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = |t: &str| vec![Block::Text { text: t.into() }];
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "fix", "description": "add b", "prompt": "create b.txt"}))],
+                text("a.txt has one line."),
+                vec![tool("i1", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![tool("i2", "shell", json!({"command": "cat b.txt"}))],
+                text("Created b.txt."),
+                text("cat b.txt shows two."),
+                vec![tool("t1", "shell", json!({"command": "test -f b.txt"}))],
+                text("test -f b.txt passes."),
+                text("b.txt needs a header.\nVERDICT: changes needed"),
+                text("The header is optional; no change."),
+                text("Still passes."),
+                text("VERDICT: approve"),
+                text("Finished."),
+            ],
+        );
+        a.prompt("add b", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[9].system.contains("# Subagent: implement"));
+        assert!(seen[9].messages[0].text().contains("VERDICT: changes needed"), "rework sees the review");
+        let Block::ToolResult { content, .. } = &seen[12].messages.last().unwrap().blocks[0] else { panic!() };
+        assert!(
+            content.contains("Merged into the workspace (1 files)") && content.contains("## review (round 2)\nVERDICT: approve"),
+            "{content}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_subagents_ask_unless_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = || {
+            vec![
+                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect"}))],
+                vec![Block::Text { text: "Nothing there.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ]
+        };
+        for (ask, expect) in [(true, 1), (false, 0)] {
+            let mut a = agent(dir.path().join(ask.to_string()).as_path(), turns());
+            a.settings.ask_subagents = ask;
+            let mut host = Recorder::default();
+            a.prompt("look", &mut host).await.unwrap();
+            assert_eq!(host.asked, expect);
+        }
+    }
+}

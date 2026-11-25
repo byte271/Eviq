@@ -1,52 +1,50 @@
 //! `/race N <prompt>`: N independent attempts at one prompt, each in a private copy of the
 //! workspace, run concurrently and ranked by the project check. The user adopts one; its changes
-//! land in the real workspace as a single rewindable step. No other agent can do this safely,
-//! because none can checkpoint and diff a whole tree.
+//! land in the real workspace as a single rewindable step.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
 
-use crate::agent::{Agent, Approval, Event, Host};
+use crate::agent::Agent;
 use crate::cancel::Cancel;
+use crate::crew::Confined;
 use crate::policy::{Mode, Policy};
 use crate::session::Session;
-use crate::store::{self, Change, ChangeKind, Store};
+use crate::store::{self, Change, Manifest, Store};
 
 pub struct Attempt {
     pub n: usize,
-    pub ws: PathBuf,
+    source: Store,
+    before: Manifest,
+    after: Manifest,
     pub changes: Vec<Change>,
     pub added: usize,
     pub removed: usize,
-    /// `None` when no check command is configured.
-    pub check: Option<bool>,
+    pub checked: bool,
     pub report: String,
     pub error: Option<String>,
     _dir: tempfile::TempDir,
 }
 
 impl Attempt {
-    /// Sort key: passing check first, then no error, then any change at all, then the smallest diff.
-    fn rank(&self) -> (bool, bool, bool, usize) {
-        (self.check == Some(false), self.error.is_some(), self.changes.is_empty(), self.added + self.removed)
+    /// Completed attempts first, then real changes, then the smallest diff.
+    fn rank(&self) -> (bool, bool, usize) {
+        (self.error.is_some(), self.changes.is_empty(), self.added + self.removed)
     }
-}
 
-struct Quiet;
+    pub fn versions(&self, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        let read = |m: &Manifest| m.get(path).map(|e| self.source.get(e.hash)).transpose().map(Option::unwrap_or_default);
+        Ok((read(&self.before)?, read(&self.after)?))
+    }
 
-impl Host for Quiet {
-    fn event(&mut self, _: Event) {}
-    fn approve(&mut self, tool: &str, _: &str, input: &Value) -> Approval {
-        match input.get("command").and_then(Value::as_str) {
-            _ if tool == "computer" => Approval::Deny("race attempts cannot control the computer".into()),
-            Some(cmd) if crate::policy::installs(cmd) => Approval::Deny("race attempts cannot install software".into()),
-            _ => Approval::Once,
+    pub fn apply(&self, dest: &Store) -> Result<()> {
+        if let Some(e) = &self.error {
+            bail!("Cannot adopt an incomplete attempt: {e}");
         }
+        dest.merge(&self.source, &self.before, &self.after)?;
+        Ok(())
     }
 }
 
@@ -75,6 +73,9 @@ pub async fn run(
     cancel: &Cancel,
     done: &(dyn Fn(&Attempt) + Sync),
 ) -> Result<Vec<Attempt>> {
+    if main.policy.mode == Mode::Plan {
+        bail!("Race attempts cannot run in read-only plan mode.");
+    }
     let attempts = (1..=n).map(|k| async move {
         let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
         let a = attempt(main, k, &task, max, cancel).await;
@@ -102,7 +103,7 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
     }
     settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
     let mut agent = Agent::new(main.provider.clone(), store, Session::ephemeral(), Policy::new(Mode::Auto, []), settings);
-    agent.tools = main.tools.clone();
+    agent.tools = main.tools.for_worker(true);
     agent.roles = main.roles.clone();
     let mine = agent.arm();
     let (parent, child) = (cancel.clone(), mine.clone());
@@ -110,24 +111,33 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
         parent.fired().await;
         child.fire();
     });
-    let result = agent.prompt(prompt, &mut Quiet).await;
+    let result = agent.prompt(prompt, &mut Confined).await;
     relay.abort();
     let report = agent.session.messages.last().map(|m| m.text()).unwrap_or_default().trim().to_string();
-    let (_, after) = agent.store.as_ref().unwrap().snapshot()?;
-    let changes = store::changes(&before, &after);
-    let (mut added, mut removed) = (0, 0);
-    for c in &changes {
-        let old = fs::read_to_string(main.root().join(&c.path)).unwrap_or_default();
-        let new = fs::read_to_string(ws.join(&c.path)).unwrap_or_default();
-        let (a, r) = crate::tools::line_delta(&old, &new);
-        added += a;
-        removed += r;
-    }
-    let check = match &main.settings.check {
-        Some(cmd) if result.is_ok() => Some(passes(cmd, &ws).await),
-        _ => None,
+    let source = agent.store.take().unwrap();
+    let (_, after) = source.snapshot()?;
+    let mut a = Attempt {
+        n,
+        changes: store::changes(&before, &after),
+        source,
+        before,
+        after,
+        added: 0,
+        removed: 0,
+        checked: result.is_ok() && main.settings.check.is_some(),
+        report,
+        error: result.err().map(|e| format!("{e:#}")),
+        _dir: dir,
     };
-    Ok(Attempt { n, ws, changes, added, removed, check, report, error: result.err().map(|e| format!("{e:#}")), _dir: dir })
+    for c in &a.changes {
+        let (old, new) = a.versions(&c.path)?;
+        if let (Ok(old), Ok(new)) = (std::str::from_utf8(&old), std::str::from_utf8(&new)) {
+            let (add, remove) = crate::tools::line_delta(old, new);
+            a.added += add;
+            a.removed += remove;
+        }
+    }
+    Ok(a)
 }
 
 pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -141,52 +151,6 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     let status = cp.arg(format!("{}/.", from.display())).arg(to).status().await.context("running cp")?;
     if !status.success() {
         bail!("could not copy the workspace for racing");
-    }
-    Ok(())
-}
-
-async fn passes(cmd: &str, dir: &Path) -> bool {
-    let mut c = tokio::process::Command::new("bash");
-    c.arg("-c").arg(cmd).current_dir(dir).env("EVIQ", "1").kill_on_drop(true);
-    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    matches!(tokio::time::timeout(Duration::from_secs(600), c.status()).await, Ok(Ok(s)) if s.success())
-}
-
-/// Copies an attempt's changes into `root`.
-pub fn apply(a: &Attempt, root: &Path) -> Result<()> {
-    apply_changes(&a.ws, &a.changes, root)
-}
-
-/// Copies `changes` (paths relative to `ws`) into `root`.
-pub fn apply_changes(ws: &Path, changes: &[Change], root: &Path) -> Result<()> {
-    for c in changes {
-        if c.path.is_empty() || !Path::new(&c.path).components().all(|p| matches!(p, Component::Normal(n) if n != ".git")) {
-            bail!("refusing unsafe path {:?}", c.path);
-        }
-        let (src, dst) = (ws.join(&c.path), root.join(&c.path));
-        store::reject_link_parents(root, &dst)?;
-        if c.kind == ChangeKind::Deleted {
-            match fs::remove_file(&dst) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => continue,
-            }
-        }
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
-            fs::remove_file(&dst)?;
-        }
-        store::reject_link_parents(ws, &src)?;
-        let meta = fs::symlink_metadata(&src)?;
-        if meta.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
-        } else {
-            if !meta.is_file() || meta.len() > store::MAX_FILE {
-                bail!("cannot merge {}: not a snapshot-sized regular file", c.path);
-            }
-            store::atomic_write(&dst, &fs::read(src)?, Some(meta.permissions().mode())).with_context(|| format!("copying {}", c.path))?;
-        }
     }
     Ok(())
 }
@@ -213,35 +177,51 @@ mod tests {
         fs::write(ws.join("sub/added.txt"), "hi\n").unwrap();
         assert_eq!(fs::read_to_string(root.path().join("edit.txt")).unwrap(), "old\n", "the copy is private");
         let (_, after) = store.snapshot().unwrap();
-        let a = Attempt {
+        let mut a = Attempt {
             n: 1,
             changes: store::changes(&before, &after),
-            ws,
+            source: store,
+            before,
+            after,
             added: 0,
             removed: 0,
-            check: None,
+            checked: false,
             report: String::new(),
             error: None,
             _dir: dir,
         };
-        apply(&a, root.path()).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let dest = Store::open(root.path(), data.path()).unwrap();
+        a.error = Some("Incomplete".into());
+        assert!(a.apply(&dest).is_err());
+        a.error = None;
+        fs::write(root.path().join("edit.txt"), "mine\n").unwrap();
+        assert!(a.apply(&dest).unwrap_err().to_string().contains("edit.txt"));
+        assert!(root.path().join("gone.txt").exists());
+        fs::write(root.path().join("edit.txt"), "old\n").unwrap();
+        fs::write(ws.join("edit.txt"), "not reviewed\n").unwrap();
+        a.apply(&dest).unwrap();
         assert_eq!(fs::read_to_string(root.path().join("edit.txt")).unwrap(), "new\n");
         assert_eq!(fs::read_to_string(root.path().join("sub/added.txt")).unwrap(), "hi\n");
         assert!(!root.path().join("gone.txt").exists());
         assert_eq!(fs::read_to_string(root.path().join("keep.txt")).unwrap(), "same\n");
-        assert!(passes("test -f sub/added.txt", &a.ws).await && !passes("false", &a.ws).await);
     }
 
     #[tokio::test]
     async fn max_attempts_get_the_brief_and_a_team() {
         let dir = tempfile::tempdir().unwrap();
-        let main = crate::agent::tests::agent(dir.path(), vec![vec![crate::model::Block::Text { text: "done".into() }]]);
+        let mut main = crate::agent::tests::agent(dir.path(), vec![vec![crate::model::Block::Text { text: "done".into() }]]);
+        main.tools.add(crate::tools::computer::Computer::new());
+        main.settings.check = Some("echo checked >> check.log".into());
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
         assert_eq!(got[0].report, "done");
+        assert!(got[0].checked);
+        assert_eq!(got[0].versions("check.log").unwrap().1, b"checked\n");
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
         let first = seen[0].messages[0].text();
         assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.ends_with("fix the bug"), "{first}");
         assert!(seen[0].tools.iter().any(|t| t.name == "task"));
+        assert!(!seen[0].tools.iter().any(|t| matches!(t.name.as_str(), "computer" | "fetch")));
         assert!(!brief(2, 3, "x").contains("most direct sound approach."));
     }
 }

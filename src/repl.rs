@@ -223,8 +223,7 @@ async fn race(agent: &mut Agent, term: &mut Term, rl: &mut Line, rest: &str, max
         let Some(a) = k.parse::<usize>().ok().and_then(|k| attempts.get(k.wrapping_sub(1))) else { continue };
         if show_diff {
             for c in &a.changes {
-                let old = std::fs::read(agent.root().join(&c.path)).unwrap_or_default();
-                let new = std::fs::read(a.ws.join(&c.path)).unwrap_or_default();
+                let (old, new) = a.versions(&c.path)?;
                 if is_binary(&old) || is_binary(&new) {
                     println!("{} {}", paint("1", &c.path), dim(&format!("binary · {} → {} bytes", old.len(), new.len())));
                     continue;
@@ -235,8 +234,7 @@ async fn race(agent: &mut Agent, term: &mut Term, rl: &mut Line, rest: &str, max
             println!("{}", a.report);
             continue;
         }
-        let root = agent.root().to_path_buf();
-        agent.adopt(prompt, &a.report, || crate::race::apply(a, &root), term)?;
+        agent.adopt(prompt, a, term)?;
         term.settle();
         println!("{}", paint("32", &format!("Adopted attempt {} ({} files). /undo reverts it.", a.n, a.changes.len())));
         return Ok(());
@@ -244,11 +242,7 @@ async fn race(agent: &mut Agent, term: &mut Term, rl: &mut Line, rest: &str, max
 }
 
 fn outcome(a: &crate::race::Attempt) -> String {
-    let check = match a.check {
-        Some(true) => paint("32", "✓ check"),
-        Some(false) => paint("31", "✗ check"),
-        None => dim("· no check"),
-    };
+    let check = if a.checked { paint("32", "✓ check") } else { dim("· not verified") };
     match &a.error {
         Some(e) => format!("{check} · {}", paint("33", &crate::tools::clip(e, 60))),
         None => format!("{check} · {} files +{} -{}", a.changes.len(), a.added, a.removed),

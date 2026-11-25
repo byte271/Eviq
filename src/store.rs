@@ -244,6 +244,30 @@ impl Store {
     /// Makes the workspace match `target` exactly. Ignored and oversized files are untouched.
     pub fn restore(&self, target: &Manifest) -> Result<Restored> {
         let (_, current) = self.snapshot()?;
+        self.restore_from(&current, target)
+    }
+
+    /// Applies only the reviewed delta, from immutable objects rather than live working files.
+    pub fn merge(&self, source: &Store, base: &Manifest, after: &Manifest) -> Result<Vec<Change>> {
+        let (_, current) = self.snapshot()?;
+        let mut target = current.clone();
+        let delta = changes(base, after);
+        for c in &delta {
+            if current.get(&c.path) != base.get(&c.path) {
+                bail!("No files merged: {} changed in the workspace", c.path);
+            }
+            if let Some(e) = after.get(&c.path) {
+                self.put(&source.get(e.hash)?)?;
+                target.insert(c.path.clone(), *e);
+            } else {
+                target.remove(&c.path);
+            }
+        }
+        self.restore_from(&current, &target)?;
+        Ok(delta)
+    }
+
+    fn restore_from(&self, current: &Manifest, target: &Manifest) -> Result<Restored> {
         for (rel, entry) in target.iter().filter(|(p, e)| current.get(*p) != Some(*e)) {
             let path = self.resolve(rel)?;
             self.get(entry.hash)?;
@@ -266,7 +290,11 @@ impl Store {
                 if !meta.is_dir() {
                     bail!("restore would overwrite an untracked file: {rel}");
                 }
-                check_directory(&self.root, &path, &current)?;
+                let prefix = format!("{rel}/");
+                if target.range(prefix.clone()..).next().is_some_and(|(p, _)| p.starts_with(&prefix)) {
+                    bail!("refusing to replace directory with retained files: {rel}");
+                }
+                check_directory(&self.root, &path, current)?;
             }
         }
         let mut done = Restored::default();

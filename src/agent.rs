@@ -3,11 +3,10 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::future::Future;
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -16,11 +15,12 @@ use crate::cancel::Cancel;
 use crate::context::{self, project};
 use crate::model::{Block, Delta, Message, Request, Role, Stop, ToolSpec, Usage};
 use crate::policy::{Mode, Policy, Verdict};
+use crate::proof::Evidence;
 use crate::redact;
 use crate::roles::{self, Role as AgentRole};
 use crate::session::{Record, Session};
 use crate::store::{self, Change, ChangeKind, Digest, Store};
-use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, clip, render_plan, spec};
+use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, render_plan, spec};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -88,11 +88,10 @@ pub struct Agent {
     pub roles: Vec<AgentRole>,
     /// Where `remember` keeps habits and preferences; `None` disables the tool.
     pub memory: Option<crate::memory::Memory>,
-    ctx: Ctx,
-    depth: u8,
+    pub(crate) ctx: Ctx,
+    pub(crate) depth: u8,
 }
 
-const TASK_LIMIT: usize = 24_000;
 const LOOP_AT: usize = 3;
 const PIN_TASK_AFTER: usize = 8;
 
@@ -173,30 +172,7 @@ impl Agent {
                 }),
             ));
         }
-        if self.depth == 0 && !self.roles.is_empty() {
-            let mut about = String::from(
-                "Delegate a self-contained job to a subagent with a fresh context. It returns only its final report, \
-                 keeping your context small. Read-only subagents in one response run in parallel. Give complete \
-                 instructions; the subagent cannot see this conversation. Roles:",
-            );
-            for r in &self.roles {
-                let _ = write!(about, "\n- {}: {}", r.name, r.description);
-            }
-            let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
-            specs.push(spec(
-                "task",
-                &about,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "agent": {"type": "string", "enum": names, "description": "Role (default explore)"},
-                        "description": {"type": "string", "description": "3-6 word label"},
-                        "prompt": {"type": "string", "description": "Full instructions for the subagent"}
-                    },
-                    "required": ["description", "prompt"]
-                }),
-            ));
-        }
+        specs.extend(self.task_spec());
         specs
     }
 
@@ -205,30 +181,6 @@ impl Agent {
             Some(t) => t.effect(input),
             None if name == "task" && self.role(input).is_some_and(|r| r.writes) => Effect::Exec,
             None => Effect::Read,
-        }
-    }
-
-    fn role(&self, input: &Value) -> Option<&AgentRole> {
-        let want = input.get("agent").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("explore");
-        self.roles.iter().find(|r| r.name == want)
-    }
-
-    /// Asks before a subagent starts unless the user turned that off. `Some` is the refusal.
-    fn ask_spawn(&mut self, title: &str, input: &Value, host: &mut dyn Host) -> Option<Outcome> {
-        if !self.settings.ask_subagents || self.policy.mode == Mode::Full {
-            return None;
-        }
-        match host.approve("task", title, input) {
-            Approval::Once => None,
-            Approval::Always => {
-                self.settings.ask_subagents = false;
-                host.event(Event::Notice { text: "Subagents start without asking for the rest of this session.".into() });
-                None
-            }
-            Approval::Deny(why) if why.trim().is_empty() => {
-                Some(Outcome::fail("The user declined this subagent. Do the work yourself or ask how to proceed."))
-            }
-            Approval::Deny(why) => Some(Outcome::fail(format!("The user declined this subagent: {why}"))),
         }
     }
 
@@ -307,12 +259,15 @@ impl Agent {
         out
     }
 
-    async fn run(&mut self, host: &mut dyn Host) -> Result<()> {
+    pub(crate) async fn run(&mut self, host: &mut dyn Host) -> Result<()> {
         let cancel = self.ctx.cancel.clone();
         let mut nudges = 0;
-        // Files changed and nothing has run since that could show whether the change works.
-        let mut unverified = false;
-        let mut gated = false;
+        let mut evidence = if self.settings.check.is_some() && self.store.is_some() && self.policy.mode != Mode::Plan {
+            Evidence::NeedsCheck
+        } else {
+            Evidence::Clear
+        };
+        let mut prompted = false;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for _ in 0..self.settings.max_steps {
@@ -337,10 +292,12 @@ impl Agent {
             let done = self.provider.complete(&req, &mut on, &cancel).await?;
             self.session.record(Record::Usage { u: done.usage })?;
             host.event(Event::Usage { usage: done.usage });
-            let mut message = done.message;
-            if message.blocks.is_empty() {
-                message.blocks.push(Block::Text { text: "(no response)".into() });
+            match done.stop {
+                Stop::MaxTokens => bail!("Incomplete: the response hit the output token limit."),
+                Stop::Other => bail!("Incomplete: the provider did not signal a completed response."),
+                _ => {}
             }
+            let mut message = done.message;
             for b in &mut message.blocks {
                 if let Block::ToolUse { name, input, .. } = b
                     && name != "task"
@@ -354,7 +311,11 @@ impl Agent {
             }
             let calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
-            let stalled = calls.is_empty() && done.stop != Stop::MaxTokens && announces_action(&message.text());
+            let text = message.text();
+            if calls.is_empty() && text.trim().is_empty() {
+                bail!("Incomplete: the provider returned no answer or tool call.");
+            }
+            let stalled = calls.is_empty() && announces_action(&text);
             self.session.record(Record::Msg { m: message })?;
             if stalled && nudges < 2 {
                 nudges += 1;
@@ -366,31 +327,37 @@ impl Agent {
                 })?;
                 continue;
             }
-            if calls.is_empty() && unverified && !gated && done.stop != Stop::MaxTokens {
-                gated = true;
-                host.event(Event::Notice { text: "Files changed with nothing run since; asking the model to verify.".into() });
-                self.session.record(Record::Msg {
-                    m: Message::user_text(
-                        "[Eviq] You changed files but ran nothing since the last change that shows it works. Run the relevant \
-                         build, test, or program now. If that is impossible here, say plainly that the change is unverified.",
-                    ),
-                })?;
-                continue;
-            }
-            for (_, name, input) in &calls {
-                let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-                match self.effect(name, input) {
-                    Effect::Write => unverified = true,
-                    Effect::Exec if name == "diagnostics" || (name == "shell" && !crate::tools::is_read_only(cmd)) => unverified = false,
-                    _ => {}
-                }
-            }
-            if self.settings.check.is_some() {
-                unverified = false;
-            }
             if calls.is_empty() {
-                if done.stop == Stop::MaxTokens {
-                    host.event(Event::Notice { text: "The response hit the output token limit.".into() });
+                if evidence == Evidence::NeedsCheck
+                    && let Some(cmd) = &self.settings.check
+                {
+                    let note = self.check(cmd, &mut evidence, host).await;
+                    self.checkpoint_step(host)?;
+                    if cancel.is_fired() {
+                        bail!("interrupted");
+                    }
+                    if evidence == Evidence::CheckFailed {
+                        prompted = true;
+                        self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                        continue;
+                    }
+                }
+                if !prompted && evidence != Evidence::Clear {
+                    prompted = true;
+                    let note = match evidence {
+                        Evidence::CheckFailed => {
+                            "The project check still fails. Use its output to fix the cause and verify again. If blocked, explain why."
+                        }
+                        _ => {
+                            "You changed files but have no successful check since the change. Run the relevant build or test, or explain why it is unverified."
+                        }
+                    };
+                    host.event(Event::Notice { text: note.into() });
+                    self.session.record(Record::Msg { m: Message::user_text(format!("[Eviq] {note}")) })?;
+                    continue;
+                }
+                if evidence == Evidence::CheckFailed {
+                    bail!("Incomplete: the configured project check has not passed.");
                 }
                 return Ok(());
             }
@@ -410,7 +377,11 @@ impl Agent {
                     looping.join("`, `")
                 )
             });
-            let changed = self.execute(calls, note, host).await?;
+            let before = evidence;
+            let changed = self.execute(calls, note, &mut evidence, host).await?;
+            if evidence != before {
+                prompted = false;
+            }
             if changed {
                 repeats.clear();
             }
@@ -421,14 +392,19 @@ impl Agent {
                 bail!("interrupted");
             }
         }
-        host.event(Event::Notice { text: format!("Stopped after {} steps; send a message to continue.", self.settings.max_steps) });
-        Ok(())
+        bail!("Incomplete after {} steps; send a message to continue.", self.settings.max_steps);
     }
 
     /// Runs tool calls in order, parallelizing consecutive read-only calls. Returns whether any
     /// call could have changed the workspace.
     /// `repeat_note` is appended when nothing changed, to break a loop of identical calls.
-    async fn execute(&mut self, calls: Vec<(String, String, Value)>, repeat_note: Option<String>, host: &mut dyn Host) -> Result<bool> {
+    async fn execute(
+        &mut self,
+        calls: Vec<(String, String, Value)>,
+        repeat_note: Option<String>,
+        evidence: &mut Evidence,
+        host: &mut dyn Host,
+    ) -> Result<bool> {
         let cancel = self.ctx.cancel.clone();
         let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(calls.len());
         let mut changed = false;
@@ -498,7 +474,21 @@ impl Agent {
             let outcome = match allowed {
                 Ok(()) => {
                     changed = true;
-                    self.call(name, input.clone()).await
+                    let o = self.call(name, input.clone()).await;
+                    let cmd = input["command"].as_str().unwrap_or("");
+                    let foreground = name == "shell" && input["background"] != true;
+                    if let Some(check) = &self.settings.check {
+                        if foreground && cmd == check {
+                            *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
+                        }
+                    } else if !o.error {
+                        if effect == Effect::Write {
+                            *evidence = Evidence::NeedsCheck;
+                        } else if name == "diagnostics" || (foreground && !crate::tools::is_read_only(cmd)) {
+                            *evidence = Evidence::Clear;
+                        }
+                    }
+                    o
                 }
                 Err(o) => o,
             };
@@ -519,18 +509,20 @@ impl Agent {
             host.event(Event::Notice { text: "The model is repeating identical calls; asking it to change course.".into() });
             blocks.push(Block::Text { text: note });
         }
-        if changed
+        if (changed || self.ctx.jobs.any_running())
             && !cancel.is_fired()
-            && let Some(note) = self.verify(host).await
+            && let Some(cmd) = &self.settings.check
+            && let Some((snap, _)) = self.snapshot()?
+            && Some(snap) != self.session.baseline
         {
-            blocks.push(Block::Text { text: note });
+            blocks.push(Block::Text { text: self.check(cmd, evidence, host).await });
         }
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
         self.sync_state()?;
         Ok(changed)
     }
 
-    fn call<'a>(&'a self, name: &'a str, input: Value) -> Pin<Box<dyn Future<Output = Outcome> + Send + 'a>> {
+    pub(crate) fn call<'a>(&'a self, name: &'a str, input: Value) -> Pin<Box<dyn Future<Output = Outcome> + Send + 'a>> {
         Box::pin(async move {
             if name == "task" && self.depth == 0 {
                 return self.task(input).await;
@@ -551,175 +543,6 @@ impl Agent {
             }
             o
         })
-    }
-
-    async fn task(&self, input: Value) -> Outcome {
-        let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
-        let what = input.get("description").and_then(Value::as_str).unwrap_or("task").to_string();
-        let Some(role) = self.role(&input) else {
-            let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
-            return Outcome::fail(format!("Unknown agent role; available: {}", names.join(", ")));
-        };
-        if role.writes {
-            let steps: Option<Vec<&AgentRole>> = if role.steps.is_empty() {
-                Some(vec![role])
-            } else {
-                role.steps.iter().map(|s| self.roles.iter().find(|r| &r.name == s && r.steps.is_empty())).collect()
-            };
-            let Some(steps) = steps else {
-                return Outcome::fail(format!("Team `{}` names a role that does not exist: {}", role.name, role.steps.join(", ")));
-            };
-            return self
-                .crew(&steps, role.rounds, prompt, &what)
-                .await
-                .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
-        }
-        let (result, report) = match self.member(role, self.root(), None, prompt).await {
-            Ok(r) => r,
-            Err(e) => return Outcome::fail(format!("The subagent failed: {e:#}")),
-        };
-        match result {
-            Ok(()) if !report.trim().is_empty() => {
-                let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
-                Outcome::ok(clip(&report, TASK_LIMIT), format!("{what}: {first}"))
-            }
-            Ok(()) => Outcome::fail("The subagent finished without a report."),
-            Err(e) => Outcome::fail(format!("The subagent failed: {e:#}")),
-        }
-    }
-
-    /// Runs one subagent in `root` and returns how it ended and its final message. `data` is the
-    /// snapshot store for roles that write; read-only roles get none.
-    async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, brief: String) -> Result<(Result<()>, String)> {
-        let mut system = subagent_system(&self.settings.system, role);
-        if root != self.root() {
-            system = system.replace(&self.root().display().to_string(), &root.display().to_string());
-        }
-        let mut tools = if role.writes { self.tools.clone() } else { self.tools.read_only() };
-        if let Some(names) = &role.tools {
-            tools.retain(names);
-        }
-        let mut sub = Agent {
-            provider: self.provider.clone(),
-            session: Session::ephemeral(),
-            policy: Policy::new(Mode::Auto, self.policy.commands.clone()),
-            settings: Settings {
-                system,
-                max_steps: self.settings.max_steps.min(if role.writes { 80 } else { 60 }),
-                ..self.settings.clone()
-            },
-            store: data.map(|d| Store::open(root, d)).transpose()?,
-            tools,
-            roles: Vec::new(),
-            memory: None,
-            ctx: Ctx {
-                root: root.to_path_buf(),
-                state: Arc::default(),
-                cancel: Cancel::default(),
-                jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
-            },
-            depth: self.depth + 1,
-        };
-        let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
-        let relay = tokio::spawn(async move {
-            parent.fired().await;
-            child.fire();
-        });
-        let result = if sub.store.is_some() {
-            sub.prompt(&brief, &mut Confined).await
-        } else {
-            sub.session.messages.push(Message::user_text(brief));
-            sub.run(&mut Silent).await
-        };
-        relay.abort();
-        let report = sub.session.messages.iter().rev().find(|m| m.role == Role::Assistant).map(Message::text).unwrap_or_default();
-        Ok((result, report))
-    }
-
-    /// Runs `steps` in order in one private copy of the workspace, then merges the changed files
-    /// back. When the last step reports `VERDICT: changes needed`, the work goes back to the first
-    /// writing step, at most `rounds` times. A file the parent changed meanwhile is left alone and
-    /// reported as a conflict.
-    async fn crew(&self, steps: &[&AgentRole], rounds: usize, prompt: String, what: &str) -> Result<Outcome> {
-        let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
-        let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
-        let (ws, data) = (dir.path().join("ws"), dir.path().join("data"));
-        std::fs::create_dir(&ws)?;
-        crate::race::copy_tree(self.root(), &ws).await?;
-        let (_, before) = Store::open(&ws, &data)?.snapshot()?;
-        let rework = steps.iter().position(|r| r.writes).unwrap_or(0);
-        let (mut log, mut last, mut result, mut unresolved) = (String::new(), String::new(), Ok(()), false);
-        'work: for round in 0..=rounds {
-            for role in &steps[if round == 0 { 0 } else { rework }..] {
-                let brief = if log.is_empty() {
-                    prompt.clone()
-                } else {
-                    format!("{prompt}\n\n# The team's work so far (its changes are in this workspace)\n{log}")
-                };
-                let (r, report) = self.member(role, &ws, role.writes.then_some(data.as_path()), brief).await?;
-                let _ = write!(log, "## {} (round {})\n{}\n\n", role.name, round + 1, clip(report.trim(), 6_000));
-                last = report;
-                if let Err(e) = r {
-                    result = Err(e);
-                    break 'work;
-                }
-            }
-            unresolved = steps.len() > 1 && last.contains("VERDICT: changes needed");
-            if !unresolved {
-                break;
-            }
-        }
-        let (_, after) = Store::open(&ws, &data)?.snapshot()?;
-        let (_, now) = store.snapshot()?;
-        let (merge, conflicts): (Vec<Change>, Vec<Change>) = store::changes(&before, &after)
-            .into_iter()
-            .partition(|c| now.get(&c.path).map(|e| e.hash) == before.get(&c.path).map(|e| e.hash));
-        crate::race::apply_changes(&ws, &merge, self.root())?;
-        let mut out = String::new();
-        if merge.is_empty() {
-            out.push_str("The subagent changed no files.\n");
-        } else {
-            let _ = writeln!(out, "Merged into the workspace ({} files):", merge.len());
-            for c in &merge {
-                let _ = writeln!(out, "  {:?} {}", c.kind, c.path);
-            }
-        }
-        if !conflicts.is_empty() {
-            let _ = writeln!(out, "Not merged, because the workspace changed these files while the subagent ran:");
-            for c in &conflicts {
-                let _ = writeln!(out, "  {}", c.path);
-            }
-        }
-        if unresolved {
-            let _ = writeln!(out, "The review still asks for changes after {rounds} rework rounds.");
-        }
-        if let Err(e) = &result {
-            let _ = writeln!(out, "The subagent stopped early: {e:#}");
-        }
-        if steps.len() == 1 {
-            let _ = write!(out, "\nReport:\n{}", last.trim());
-        } else {
-            let _ = write!(out, "\nTeam log:\n{}", log.trim());
-        }
-        let summary = format!(
-            "{what}: {} merged{}",
-            merge.len(),
-            if conflicts.is_empty() { String::new() } else { format!(", {} conflicts", conflicts.len()) }
-        );
-        Ok(Outcome { error: result.is_err() && merge.is_empty(), ..Outcome::ok(clip(&out, TASK_LIMIT), summary) })
-    }
-
-    /// Runs the configured check when the workspace changed; returns a note for the model on failure.
-    async fn verify(&self, host: &mut dyn Host) -> Option<String> {
-        let cmd = self.settings.check.as_deref()?;
-        let store = self.store.as_ref()?;
-        let (snap, _) = store.snapshot().ok()?;
-        if self.session.baseline == Some(snap) {
-            return None;
-        }
-        let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
-        host.event(Event::Notice { text: format!("check: {}", o.summary) });
-        o.error.then(|| format!("[Eviq] The project check `{cmd}` fails after these changes:\n{}", clip(&o.content, 12_000)))
     }
 
     fn sync_state(&mut self) -> Result<()> {
@@ -828,16 +651,16 @@ impl Agent {
 
     /// Undoes the last prompt: code and conversation.
     /// Records `prompt` as answered by work done elsewhere (a race attempt): checkpoints, lets
-    /// `apply` change the workspace, then checkpoints again so the step can be undone like any other.
-    pub fn adopt(&mut self, prompt: &str, report: &str, apply: impl FnOnce() -> Result<()>, host: &mut dyn Host) -> Result<()> {
-        if let Some((snap, _)) = self.snapshot()? {
-            self.session.checkpoint(snap, label(prompt), true)?;
-            self.session.record(Record::Baseline { snap })?;
-        }
+    /// the selected attempt change the workspace, then checkpoints again so the step can be undone.
+    pub fn adopt(&mut self, prompt: &str, attempt: &crate::race::Attempt, host: &mut dyn Host) -> Result<()> {
+        let store = self.store.as_ref().context("no workspace store")?;
+        let (snap, _) = store.snapshot()?;
+        self.session.checkpoint(snap, label(prompt), true)?;
+        self.session.record(Record::Baseline { snap })?;
+        attempt.apply(store)?;
         self.session.record(Record::Msg { m: Message::user_text(prompt) })?;
-        apply()?;
         self.session
-            .record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![Block::Text { text: report.to_string() }] } })?;
+            .record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![Block::Text { text: attempt.report.clone() }] } })?;
         self.checkpoint_step(host)
     }
 
@@ -856,15 +679,6 @@ impl Agent {
     pub fn reset_focus(&mut self, paths: BTreeSet<String>) -> Result<()> {
         self.ctx.state.lock().unwrap().focus = paths;
         self.sync_state()
-    }
-}
-
-struct Silent;
-
-impl Host for Silent {
-    fn event(&mut self, _: Event) {}
-    fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
-        Approval::Deny("subagents are read-only".into())
     }
 }
 
@@ -903,27 +717,6 @@ fn ask_user(input: &Value, host: &mut dyn Host) -> Outcome {
         let _ = writeln!(out, "Q: {}\nA: {a}", q.question);
     }
     Outcome::ok(out.trim_end(), format!("asked {} question{}", qs.len(), if qs.len() == 1 { "" } else { "s" }))
-}
-
-/// Approves everything inside a subagent's private copy except installs and network access,
-/// which only the user can grant.
-struct Confined;
-
-impl Host for Confined {
-    fn event(&mut self, _: Event) {}
-    fn approve(&mut self, tool: &str, _: &str, input: &Value) -> Approval {
-        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-        if tool == "fetch" || tool == "computer" || input["network"] == true || crate::policy::installs(cmd) {
-            return Approval::Deny(
-                "subagents cannot install software, use the network or control the computer; report what is needed instead".into(),
-            );
-        }
-        Approval::Once
-    }
-}
-
-fn subagent_system(parent: &str, role: &AgentRole) -> String {
-    format!("{parent}\n\n# Subagent: {}\n{}\nYour final message is all the caller will see.", role.name, role.prompt)
 }
 
 /// Whether a reply without tool calls ends by announcing an action it did not take ("Let's read
@@ -994,10 +787,10 @@ pub(crate) mod tests {
     use crate::provider::{Provider, Script};
 
     #[derive(Default)]
-    struct Recorder {
-        events: Vec<Event>,
-        asked: usize,
-        answers: Option<Vec<String>>,
+    pub(crate) struct Recorder {
+        pub(crate) events: Vec<Event>,
+        pub(crate) asked: usize,
+        pub(crate) answers: Option<Vec<String>>,
     }
 
     impl Host for Recorder {
@@ -1099,13 +892,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unverified_changes_are_sent_back_once() {
         let dir = tempfile::tempdir().unwrap();
-        let edit = json!({"path": "a.txt", "content": "two\n"});
+        let edit = json!({"path": "new.txt", "content": "two\n"});
         let mut a = agent(
             dir.path(),
             vec![
                 vec![tool("1", "write", edit)],
                 vec![Block::Text { text: "Done, it works.".into() }],
-                vec![tool("2", "shell", json!({"command": "cat a.txt | wc -l > /dev/null"}))],
+                vec![tool("2", "shell", json!({"command": "test -s new.txt"}))],
                 vec![Block::Text { text: "Verified.".into() }],
             ],
         );
@@ -1132,88 +925,6 @@ pub(crate) mod tests {
         let resumed = Session::open(&path).unwrap();
         assert_eq!(resumed.messages, a.session.messages);
         assert_eq!(resumed.baseline, a.session.baseline);
-    }
-
-    #[tokio::test]
-    async fn subagents_run_read_only_and_report() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(
-            dir.path(),
-            vec![
-                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
-                vec![tool("s1", "shell", json!({"command": "rm a.txt"}))],
-                vec![Block::Text { text: "a.txt contains one line.".into() }],
-                vec![Block::Text { text: "Finished.".into() }],
-            ],
-        );
-        let mut host = Recorder::default();
-        a.prompt("investigate", &mut host).await.unwrap();
-        assert!(a.root().join("a.txt").exists());
-        let seen = script(&a).seen.lock().unwrap();
-        assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
-        let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
-        assert_eq!(content, "a.txt contains one line.");
-    }
-
-    #[tokio::test]
-    async fn writing_subagents_work_in_a_copy_and_merge_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(
-            dir.path(),
-            vec![
-                vec![tool("1", "task", json!({"agent": "implement", "description": "add b", "prompt": "create b.txt"}))],
-                vec![tool("s1", "write", json!({"path": "b.txt", "content": "two\n"}))],
-                vec![tool("s2", "shell", json!({"command": "cat b.txt"}))],
-                vec![Block::Text { text: "Created b.txt; cat shows two.".into() }],
-                vec![Block::Text { text: "Finished.".into() }],
-            ],
-        );
-        a.settings.ask_subagents = true;
-        let mut host = Recorder::default();
-        a.prompt("add b", &mut host).await.unwrap();
-        assert_eq!(host.asked, 1, "guarded mode asks once for a subagent that runs commands");
-        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
-        let seen = script(&a).seen.lock().unwrap();
-        assert!(seen[1].system.contains("# Subagent: implement") && !seen[1].system.contains(&a.root().display().to_string()));
-        let Block::ToolResult { content, .. } = &seen.last().unwrap().messages.last().unwrap().blocks[0] else { panic!() };
-        assert!(content.contains("Merged into the workspace (1 files)") && content.contains("b.txt"), "{content}");
-        drop(seen);
-        a.undo().unwrap();
-        assert!(!a.root().join("b.txt").exists(), "a merged subagent change rewinds like any other step");
-    }
-
-    #[tokio::test]
-    async fn teams_rework_until_review_approves_then_merge() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = |t: &str| vec![Block::Text { text: t.into() }];
-        let mut a = agent(
-            dir.path(),
-            vec![
-                vec![tool("1", "task", json!({"agent": "fix", "description": "add b", "prompt": "create b.txt"}))],
-                text("a.txt has one line."),
-                vec![tool("i1", "write", json!({"path": "b.txt", "content": "two\n"}))],
-                vec![tool("i2", "shell", json!({"command": "cat b.txt"}))],
-                text("Created b.txt."),
-                text("cat b.txt shows two."),
-                vec![tool("t1", "shell", json!({"command": "test -f b.txt"}))],
-                text("test -f b.txt passes."),
-                text("b.txt needs a header.\nVERDICT: changes needed"),
-                text("The header is optional; no change."),
-                text("Still passes."),
-                text("VERDICT: approve"),
-                text("Finished."),
-            ],
-        );
-        a.prompt("add b", &mut Recorder::default()).await.unwrap();
-        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
-        let seen = script(&a).seen.lock().unwrap();
-        assert!(seen[9].system.contains("# Subagent: implement"));
-        assert!(seen[9].messages[0].text().contains("VERDICT: changes needed"), "rework sees the review");
-        let Block::ToolResult { content, .. } = &seen[12].messages.last().unwrap().blocks[0] else { panic!() };
-        assert!(
-            content.contains("Merged into the workspace (1 files)") && content.contains("## review (round 2)\nVERDICT: approve"),
-            "{content}"
-        );
     }
 
     #[tokio::test]
@@ -1252,25 +963,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_subagents_ask_unless_auto() {
-        let dir = tempfile::tempdir().unwrap();
-        let turns = || {
-            vec![
-                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect"}))],
-                vec![Block::Text { text: "Nothing there.".into() }],
-                vec![Block::Text { text: "Done.".into() }],
-            ]
-        };
-        for (ask, expect) in [(true, 1), (false, 0)] {
-            let mut a = agent(dir.path().join(ask.to_string()).as_path(), turns());
-            a.settings.ask_subagents = ask;
-            let mut host = Recorder::default();
-            a.prompt("look", &mut host).await.unwrap();
-            assert_eq!(host.asked, expect);
-        }
-    }
-
-    #[tokio::test]
     async fn failing_checks_are_reported_to_the_model() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
@@ -1282,11 +974,53 @@ pub(crate) mod tests {
             ],
         );
         a.settings.check = Some("! grep -q bad b.txt || { echo 'b.txt is bad'; exit 1; }".into());
-        a.prompt("go", &mut Recorder::default()).await.unwrap();
+        let error = a.prompt("go", &mut Recorder::default()).await.unwrap_err();
+        assert!(error.to_string().contains("project check"));
         let seen = script(&a).seen.lock().unwrap();
         let after_write = seen[1].messages.last().unwrap().text();
-        assert!(after_write.contains("fails after these changes") && after_write.contains("b.txt is bad"), "{after_write}");
+        assert!(after_write.contains("failed:") && after_write.contains("b.txt is bad"), "{after_write}");
         assert!(!seen[2].messages.last().unwrap().text().contains("fails"), "reads do not re-run the check");
+        assert_eq!(seen.len(), 4, "one recovery turn, not indefinite retries");
+    }
+
+    #[tokio::test]
+    async fn no_op_cannot_claim_a_broken_project_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "Already fixed.".into() }]]);
+        a.settings.check = Some("echo 'still broken'; exit 1".into());
+        assert!(a.prompt("Repair it", &mut Recorder::default()).await.unwrap_err().to_string().contains("project check"));
+        let requests = script(&a).seen.lock().unwrap();
+        assert!(requests[1].messages.last().unwrap().text().contains("still broken"));
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn premature_completion_returns_to_the_failed_check_then_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "write", json!({"path":"total.py", "content":"def total(a,b): return a-b\n"}))],
+                vec![tool("2", "shell", json!({"command":"true"}))],
+                vec![Block::Text { text: "All tests pass.".into() }],
+                vec![tool("3", "write", json!({"path":"total.py", "content":"def total(a,b): return a+b\n"}))],
+                vec![Block::Text { text: "Fixed.".into() }],
+            ],
+        );
+        a.settings.check = Some("python3 -B -c 'from total import total; assert total(3, 2) == 5'".into());
+        let mut host = Recorder::default();
+        a.prompt("Fix total", &mut host).await.unwrap();
+        assert!(std::fs::read_to_string(a.root().join("total.py")).unwrap().contains("a+b"));
+        assert_eq!(host.events.iter().filter(|e| matches!(e, Event::Notice { text } if text.starts_with("check:"))).count(), 2);
+        assert!(script(&a).seen.lock().unwrap()[3].messages.last().unwrap().text().contains("project check"));
+    }
+
+    #[tokio::test]
+    async fn exhausted_step_budget_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![tool("1", "read", json!({"path":"a.txt"}))]]);
+        a.settings.max_steps = 1;
+        assert!(a.prompt("inspect", &mut Recorder::default()).await.unwrap_err().to_string().contains("1 step"));
     }
 
     #[test]

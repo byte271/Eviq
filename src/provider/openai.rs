@@ -106,7 +106,7 @@ impl OpenAi {
             let id = if id.is_empty() { format!("call_{i}") } else { id };
             blocks.push(Block::ToolUse { id, name, input: tool_input(&args) });
         }
-        if blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+        if stop == Stop::EndTurn && blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
             stop = Stop::ToolUse;
         }
         Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })

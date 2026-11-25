@@ -5,6 +5,7 @@ mod anchor;
 mod cancel;
 mod config;
 mod context;
+mod crew;
 mod import;
 mod mcp;
 mod memory;
@@ -13,6 +14,7 @@ mod paircode;
 mod pip;
 mod policy;
 mod prompt;
+mod proof;
 mod provider;
 mod race;
 mod redact;
@@ -457,7 +459,7 @@ async fn run(cli: Cli) -> Result<()> {
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).
 async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &cancel::Cancel, host: &mut ui::Headless) -> Result<()> {
     let show = |a: &race::Attempt| {
-        let check = a.check.map_or("no check", |ok| if ok { "check passed" } else { "check failed" });
+        let check = if a.checked { "check passed" } else { "not verified" };
         eprintln!(
             "attempt {}: {check}, {} files +{} -{}{}",
             a.n,
@@ -468,10 +470,9 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &can
         );
     };
     let attempts = race::run(agent, n, prompt, max, cancel, &show).await?;
-    let best = attempts.first().filter(|a| a.error.is_none() && a.check != Some(false) && !a.changes.is_empty());
+    let best = attempts.first().filter(|a| a.error.is_none() && !a.changes.is_empty());
     let Some(a) = best else { bail!("no attempt succeeded; the workspace is unchanged") };
-    let root = agent.root().to_path_buf();
-    agent.adopt(prompt, &a.report, || race::apply(a, &root), host)?;
+    agent.adopt(prompt, a, host)?;
     eprintln!("adopted attempt {}", a.n);
     println!("{}", a.report);
     Ok(())

@@ -205,10 +205,14 @@ impl Toolbox {
         }
     }
 
-    /// Tools without side effects on the workspace, for exploration subagents.
-    pub fn read_only(&self) -> Self {
+    /// Workers use workspace tools only, never host control, fetch, or external MCP tools.
+    pub fn for_worker(&self, writes: bool) -> Self {
         let mut tb = self.clone();
-        tb.tools.retain(|t| t.effect(&Value::Null) == Effect::Read && !["plan", "jobs"].contains(&t.spec().name.as_str()));
+        tb.tools.retain(|t| match t.spec().name.as_str() {
+            "read" | "find" | "grep" | "outline" | "focus" => true,
+            "write" | "edit" | "shell" | "diagnostics" | "jobs" | "plan" => writes,
+            _ => false,
+        });
         tb
     }
 
