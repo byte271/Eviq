@@ -45,6 +45,28 @@ pub struct Applied {
     pub text: String,
     /// 1-based inclusive line spans of the new text that were touched, for echoing back.
     pub touched: Vec<(usize, usize)>,
+    /// Likely mistakes in otherwise valid edits, reported to the model.
+    pub warnings: Vec<String>,
+}
+
+/// A range replacement that adds lines resembling the lines right after the range usually meant to
+/// cover those lines too; left alone, the old versions survive as duplicates.
+fn overrun(text: &str, lines: &[Line], a: usize, b: usize, with: &str) -> Option<String> {
+    let new: Vec<&str> = with.lines().collect();
+    let extra = new.len().checked_sub(b - a + 1).filter(|&e| e > 0 && b + e <= lines.len())?;
+    let similar = (0..extra).all(|k| {
+        let (mine, theirs) = (new[b - a + 1 + k].trim(), text[lines[b + k].start..lines[b + k].end].trim());
+        !theirs.is_empty() && similar::TextDiff::from_chars(mine, theirs).ratio() >= 0.6
+    });
+    similar.then(|| {
+        format!(
+            "Warning: your replacement of lines {a}-{b} ends with {extra} line(s) resembling lines {}-{} that follow it, \
+             which are still in the file. If you meant to replace them, edit again with a range ending at line {}.",
+            b + 1,
+            b + extra,
+            b + extra
+        )
+    })
 }
 
 struct Line {
@@ -113,6 +135,7 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
     let lines = index(text);
     let eol = eol(text);
     let mut splices = Vec::with_capacity(ops.len());
+    let mut warnings = Vec::new();
     for op in ops {
         match op {
             Op::Replace { range: [from, to], text: with } => {
@@ -120,6 +143,7 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 if b < a {
                     bail!("range {from}..{to} is reversed");
                 }
+                warnings.extend(overrun(text, &lines, a, b, with));
                 let last = &lines[b - 1];
                 let ends_with_eol = last.next > last.end;
                 let mut with = normalize(with, eol);
@@ -190,7 +214,7 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
         cursor = s.end;
     }
     out.push_str(&text[cursor..]);
-    Ok(Applied { text: out, touched })
+    Ok(Applied { text: out, touched, warnings })
 }
 
 /// Anchored view of the touched regions of `text` with a little context, merged when close.
@@ -223,6 +247,22 @@ pub fn echo(text: &str, touched: &[(usize, usize)]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn warns_when_a_replacement_overruns_its_range() {
+        let text = "def add(a, b):\n    return a - b\n\nx = 1\n";
+        let a1 = format!("1:{}", tag("def add(a, b):"));
+        let op = |range: [String; 2], text: &str| Op::Replace { range, text: text.into() };
+        let short = apply(text, &[op([a1.clone(), a1.clone()], "def add(a, b):\n    return a + b")]).unwrap();
+        assert_eq!(short.warnings.len(), 1, "{:?}", short.warnings);
+        assert!(short.warnings[0].contains("range ending at line 2"));
+        let a2 = format!("2:{}", tag("    return a - b"));
+        let full = apply(text, &[op([a1.clone(), a2], "def add(a, b):\n    return a + b")]).unwrap();
+        assert!(full.warnings.is_empty());
+        let grow = apply(text, &[op([a1.clone(), a1], "def add(a, b):\n    \"\"\"Sum.\"\"\"")]).unwrap();
+        assert!(grow.warnings.is_empty(), "genuinely new lines are fine");
+    }
+
     use super::*;
 
     fn a(text: &str, n: usize) -> String {

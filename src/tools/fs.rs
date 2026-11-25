@@ -359,8 +359,9 @@ impl Tool for Edit {
             cx.state.lock().unwrap().seen.insert(path, Digest::of(applied.text.as_bytes()));
             let (add, del) = line_delta(&before, &applied.text);
             let echo = anchor::echo(&applied.text, &applied.touched);
+            let warn: String = applied.warnings.iter().map(|w| format!("\n{w}")).collect();
             Ok(Outcome {
-                content: format!("Edited {rel} (+{add} -{del}). Current lines around each change:\n{echo}"),
+                content: format!("Edited {rel} (+{add} -{del}). Current lines around each change:\n{echo}{warn}"),
                 summary: format!("edit {rel} (+{add} -{del})"),
                 error: false,
                 diff: Some(Diff { path: rel, before, after: applied.text }),
