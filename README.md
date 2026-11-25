@@ -173,7 +173,7 @@ matches), `edit` (anchored ranges, inserts, or unique exact replacements; atomic
 ANSI-cleaned and clipped output, `background: true` for long-running processes), `jobs` (poll, wait,
 kill background processes), `outline` (declarations of a file or a whole tree across 20+ languages,
 as anchors usable by `edit`), `fetch` (HTTP GET, HTML to readable text; approval is remembered per
-host), `plan`, `focus`, `task` (subagent roles), and any tools from configured MCP servers.
+host), `plan`, `focus`, `ask` (questions with free-text, single-choice or multiple-choice answers; non-interactive runs tell the model to assume and say so), `task` (subagent roles), and any tools from configured MCP servers.
 
 ## Development
 

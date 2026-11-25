@@ -466,6 +466,47 @@ impl Host for Term {
         ));
         answer
     }
+
+    fn ask(&mut self, questions: &[crate::agent::Question]) -> Option<Vec<String>> {
+        self.settle();
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        let mut answers = Vec::with_capacity(questions.len());
+        for q in questions {
+            let mut text = format!("{} {}\n", paint("33", "?"), paint("1", &q.question));
+            for (i, o) in q.options.iter().enumerate() {
+                text.push_str(&format!("  {} {o}\n", paint("1;36", &format!("{}.", i + 1))));
+            }
+            let how = match (q.options.is_empty(), q.multiple) {
+                (true, _) => "type an answer",
+                (false, false) => "pick a number, or type an answer",
+                (false, true) => "pick numbers like 1,3, or type an answer",
+            };
+            text.push_str(&dim(&format!("  {how}; enter skips\n")));
+            self.print(&text);
+            self.print(&paint("1", "  › "));
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            answers.push(choose(line.trim(), &q.options, q.multiple));
+        }
+        Some(answers)
+    }
+}
+
+/// Maps `1` or `1,3` to the numbered options; anything else is the user's own words.
+fn choose(line: &str, options: &[String], multiple: bool) -> String {
+    let picks: Option<Vec<&String>> = line
+        .split([',', ' '])
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<usize>().ok().and_then(|n| options.get(n.wrapping_sub(1))))
+        .collect();
+    match picks {
+        Some(p) if !p.is_empty() && (multiple || p.len() == 1) => p.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+        _ => line.to_string(),
+    }
 }
 
 /// Non-interactive host: streams the answer to stdout and activity to stderr, or NDJSON events.
@@ -521,6 +562,17 @@ impl Host for Headless {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_map_numbers_to_options() {
+        let opts = ["Postgres".to_string(), "SQLite".to_string(), "None".to_string()];
+        assert_eq!(choose("2", &opts, false), "SQLite");
+        assert_eq!(choose("1, 3", &opts, true), "Postgres, None");
+        assert_eq!(choose("1,3", &opts, false), "1,3", "a poll takes one choice; anything else is the user's words");
+        assert_eq!(choose("9", &opts, false), "9");
+        assert_eq!(choose("MySQL please", &opts, false), "MySQL please");
+        assert_eq!(choose("", &opts, false), "");
+    }
 
     fn render(chunks: &[&str]) -> String {
         COLOR.store(true, Ordering::Relaxed);

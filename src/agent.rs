@@ -45,6 +45,22 @@ pub enum Approval {
 pub trait Host: Send {
     fn event(&mut self, e: Event);
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval;
+    /// Puts questions to the user; one answer per question (empty when skipped), or `None`
+    /// when nobody can answer.
+    fn ask(&mut self, _questions: &[Question]) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// One question of an `ask` call: free text, or a choice among `options`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct Question {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Several options may be chosen (checkboxes rather than a poll).
+    #[serde(default)]
+    pub multiple: bool,
 }
 
 #[derive(Clone)]
@@ -98,6 +114,32 @@ impl Agent {
 
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
+        if self.depth == 0 {
+            specs.push(spec(
+                "ask",
+                "Ask the user one or more questions and wait for the answers: free text, a single choice (a poll), or \
+                 several choices. Use it only when the answer changes what you do and you cannot find it yourself; \
+                 batch related questions into one call. Offer concrete options when there are a few likely answers.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "questions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "question": {"type": "string"},
+                                    "options": {"type": "array", "items": {"type": "string"}, "description": "Omit for a free-text answer"},
+                                    "multiple": {"type": "boolean", "description": "Allow choosing several options"}
+                                },
+                                "required": ["question"]
+                            }
+                        }
+                    },
+                    "required": ["questions"]
+                }),
+            ));
+        }
         if self.depth == 0 && !self.roles.is_empty() {
             let mut about = String::from(
                 "Delegate a self-contained job to a subagent with a fresh context. It returns only its final report, \
@@ -371,7 +413,11 @@ impl Agent {
                 for (id, name, input) in batch {
                     let title = self.title(name, input);
                     host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
-                    refused.push(if name == "task" { self.ask_spawn(&title, input, host) } else { None });
+                    refused.push(match name.as_str() {
+                        "task" => self.ask_spawn(&title, input, host),
+                        "ask" if self.depth == 0 => Some(ask_user(input, host)),
+                        _ => None,
+                    });
                 }
                 let this = &*self;
                 let outs = join_all(batch.iter().zip(refused).map(|((_, name, input), no)| async move {
@@ -769,6 +815,28 @@ impl Host for Silent {
     }
 }
 
+fn ask_user(input: &Value, host: &mut dyn Host) -> Outcome {
+    let qs: Vec<Question> = match input.get("questions").cloned().map(serde_json::from_value) {
+        Some(Ok(q)) => q,
+        _ => match serde_json::from_value::<Question>(input.clone()) {
+            Ok(q) => vec![q],
+            Err(_) => return Outcome::fail("`ask` needs `questions`: a list of {question, options?, multiple?}."),
+        },
+    };
+    if qs.is_empty() {
+        return Outcome::fail("`ask` needs at least one question.");
+    }
+    let Some(answers) = host.ask(&qs) else {
+        return Outcome::fail("Nobody can answer questions in this session. Make a reasonable assumption, state it, and continue.");
+    };
+    let mut out = String::new();
+    for (q, a) in qs.iter().zip(answers.iter().map(String::as_str).chain(std::iter::repeat(""))) {
+        let a = if a.trim().is_empty() { "(no answer)" } else { a.trim() };
+        let _ = writeln!(out, "Q: {}\nA: {a}", q.question);
+    }
+    Outcome::ok(out.trim_end(), format!("asked {} question{}", qs.len(), if qs.len() == 1 { "" } else { "s" }))
+}
+
 /// Approves everything inside a subagent's private copy except installs and network access,
 /// which only the user can grant.
 struct Confined;
@@ -859,6 +927,7 @@ mod tests {
     struct Recorder {
         events: Vec<Event>,
         asked: usize,
+        answers: Option<Vec<String>>,
     }
 
     impl Host for Recorder {
@@ -868,6 +937,9 @@ mod tests {
         fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
             self.asked += 1;
             Approval::Once
+        }
+        fn ask(&mut self, _: &[Question]) -> Option<Vec<String>> {
+            self.answers.clone()
         }
     }
 
@@ -1072,6 +1144,24 @@ mod tests {
             content.contains("Merged into the workspace (1 files)") && content.contains("## review (round 2)\nVERDICT: approve"),
             "{content}"
         );
+    }
+
+    #[tokio::test]
+    async fn questions_reach_the_user_and_answers_reach_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let ask = json!({"questions": [{"question": "Which database?", "options": ["Postgres", "SQLite"]}, {"question": "Name?"}]});
+        let turns = || vec![vec![tool("1", "ask", ask.clone())], vec![Block::Text { text: "Done.".into() }]];
+        let mut a = agent(&dir.path().join("1"), turns());
+        a.prompt("set up", &mut Recorder { answers: Some(vec!["SQLite".into(), String::new()]), ..Recorder::default() }).await.unwrap();
+        let result = |a: &Agent| {
+            let seen = script(a).seen.lock().unwrap();
+            let Block::ToolResult { content, .. } = &seen[1].messages.last().unwrap().blocks[0] else { panic!() };
+            content.clone()
+        };
+        assert_eq!(result(&a), "Q: Which database?\nA: SQLite\nQ: Name?\nA: (no answer)");
+        let mut b = agent(&dir.path().join("2"), turns());
+        b.prompt("set up", &mut Recorder::default()).await.unwrap();
+        assert!(result(&b).starts_with("Nobody can answer"));
     }
 
     #[tokio::test]
