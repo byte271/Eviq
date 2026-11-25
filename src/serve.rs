@@ -322,7 +322,9 @@ async fn handle(s: Arc<Shared>, req: Request<Incoming>) -> Result<Response<Body>
         },
         (Method::POST, "/api/model") => match input["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && m.len() <= 200) {
             None => reply(StatusCode::BAD_REQUEST, json!({"error": "`model` is required"})),
-            Some(_) if s.busy.swap(true, Ordering::SeqCst) => reply(StatusCode::CONFLICT, json!({"error": "wait for the current prompt to finish"})),
+            Some(_) if s.busy.swap(true, Ordering::SeqCst) => {
+                reply(StatusCode::CONFLICT, json!({"error": "wait for the current prompt to finish"}))
+            }
             Some(m) => {
                 let _ = s.prompts.send(Job::Model(m.to_string())).await;
                 reply(StatusCode::ACCEPTED, json!({"ok": true}))
