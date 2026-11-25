@@ -181,6 +181,10 @@ impl Toolbox {
         tb
     }
 
+    pub fn retain(&mut self, names: &[String]) {
+        self.tools.retain(|t| names.iter().any(|n| *n == t.spec().name));
+    }
+
     pub fn add(&mut self, tool: impl Tool + 'static) {
         self.tools.push(Arc::new(tool));
     }

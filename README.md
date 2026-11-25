@@ -13,7 +13,10 @@ One native Rust binary. Open source (Apache-2.0). **No telemetry, ever.**
 - **Fresh views.** Files in the *focus set* are re-read from disk for every request and appended after the cached history. Changes you make in your editor between prompts are detected from the snapshot and reported to the model.
 - **Deterministic context compiler.** History is a projection of an append-only log: old tool output folds to one-line summaries, then old turns condense into a ledger. Your prompts are never summarized. Boundaries move in halving epochs, so the request prefix stays byte-identical and the provider cache keeps hitting. Zero extra model calls.
 - **Effects-based policy.** Every tool declares `read`, `write` or `exec`. In the default `guarded` mode, reads and (rewindable) edits run freely; shell commands ask unless they are provably read-only (`git status`, `ls`, `rg` … with no redirection or substitution). "Always" approvals remember a command *prefix* (`cargo test`), never an interpreter (`python3 …`). Five modes: `plan` (read-only), `ask`, `guarded`, `auto`, `full` (no approvals, no sandbox). Package installs (`pip install`, `npm i`, `curl … \| sh`, …) ask in every mode but `full`.
-- **Read-only `task` subagents** run in parallel with a fresh context and return only their report.
+- **Subagent roles**: `explore` and `review` are read-only and run in parallel; `implement` and `test`
+  work in a private copy of the workspace, and their changes are merged back as one rewindable step
+  (files the workspace changed meanwhile are reported as conflicts, not overwritten). Eviq asks
+  before each subagent starts unless `subagents = "auto"`. Add roles in `.eviq/agents/*.md`.
 - **`/race N`.** N attempts at the same prompt run concurrently, each in a private copy of the workspace, ranked by your `check` command. Inspect any attempt's diff, adopt one, and it lands as a single step that `/undo` reverts. The real workspace is untouched until you choose.
 - **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed.
 - **Auto-verify.** A `check` command (`cargo check -q`, `tsc --noEmit`, `pytest -q`) runs after every step that changed files; failures go straight back to the model in the same turn.
@@ -87,6 +90,7 @@ thinking = 8000                 # extended-thinking budget (Anthropic), 0 = off
 reasoning_effort = "medium"     # OpenAI reasoning models
 context = 120000                # history token budget before folding
 check = "cargo check -q"        # run after every step that changes files
+subagents = "ask"               # ask | auto
 system_prompt = "@my-rules.md"  # extra instructions, inline or @file in this directory
 system_prompt_replace = false   # true = use them instead of Eviq's own prompt
 
@@ -165,7 +169,7 @@ matches), `edit` (anchored ranges, inserts, or unique exact replacements; atomic
 ANSI-cleaned and clipped output, `background: true` for long-running processes), `jobs` (poll, wait,
 kill background processes), `outline` (declarations of a file or a whole tree across 20+ languages,
 as anchors usable by `edit`), `fetch` (HTTP GET, HTML to readable text; approval is remembered per
-host), `plan`, `focus`, `task` (read-only subagents), and any tools from configured MCP servers.
+host), `plan`, `focus`, `task` (subagent roles), and any tools from configured MCP servers.
 
 ## Development
 

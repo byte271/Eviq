@@ -92,8 +92,12 @@ nothing. Approvals can be remembered per command prefix for the session.
 
 Stream → collect tool calls → check policy → run read-only calls concurrently and writes in
 order → snapshot → loop. Ctrl-C cancels the in-flight request or process group at once.
-`task` spawns a subagent with a fresh context in the same workspace; its edits land in the same
-time machine.
+`task` spawns a subagent with a fresh context and a role (`explore`, `review`, `implement`, `test`,
+or a custom `.eviq/agents/*.md` with its own prompt and `tools` list). Read-only roles share the
+workspace and run concurrently. Roles that write or run commands get a private copy (reflinked
+where the filesystem allows), run under `auto` policy without network or installs, and on return
+their changed files are copied back unless the parent's copy changed since the subagent started;
+those are reported as conflicts. The merge is one parent step, so `/undo` removes it.
 
 ### 6. Providers
 

@@ -77,23 +77,25 @@ fn load(dir: &Path) -> Option<Skill> {
 
 fn parse(text: &str, fallback: &str) -> Option<Skill> {
     let (front, _) = split(text);
-    let lines: Vec<&str> = front.lines().collect();
-    let field = |k: &str| {
-        let i = lines.iter().position(|l| l.strip_prefix(k).is_some_and(|r| r.starts_with(':')))?;
-        let v = lines[i][k.len() + 1..].trim();
-        if v.starts_with(['>', '|']) {
-            let block: Vec<&str> =
-                lines[i + 1..].iter().take_while(|l| l.starts_with([' ', '\t']) || l.is_empty()).map(|l| l.trim()).collect();
-            return Some(block.join(" ").trim().to_string());
-        }
-        Some(v.trim_matches(['"', '\'']).to_string())
-    };
+    let field = |k: &str| field(front, k);
     let name = field("name").filter(|n| !n.is_empty()).unwrap_or_else(|| fallback.to_string());
     (!name.is_empty()).then(|| Skill { name, description: field("description").unwrap_or_default(), dir: PathBuf::new(), builtin: None })
 }
 
+/// A scalar or folded (`>`, `|`) value from YAML-style front matter.
+pub fn field(front: &str, k: &str) -> Option<String> {
+    let lines: Vec<&str> = front.lines().collect();
+    let i = lines.iter().position(|l| l.strip_prefix(k).is_some_and(|r| r.starts_with(':')))?;
+    let v = lines[i][k.len() + 1..].trim();
+    if v.starts_with(['>', '|']) {
+        let block: Vec<&str> = lines[i + 1..].iter().take_while(|l| l.starts_with([' ', '\t']) || l.is_empty()).map(|l| l.trim()).collect();
+        return Some(block.join(" ").trim().to_string());
+    }
+    Some(v.trim_matches(['"', '\'']).to_string())
+}
+
 /// Splits `---\nfront matter\n---\nbody`; text without front matter is all body.
-fn split(text: &str) -> (&str, &str) {
+pub fn split(text: &str) -> (&str, &str) {
     let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else { return ("", text) };
     match rest.find("\n---") {
         Some(i) => (&rest[..i], rest[i + 4..].trim_start_matches(['-', '\r', '\n'])),

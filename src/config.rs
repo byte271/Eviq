@@ -41,6 +41,8 @@ pub struct Config {
     pub sandbox: Option<bool>,
     /// Let sandboxed commands use the network without asking per call (default false).
     pub network: Option<bool>,
+    /// `ask` (default) asks before each subagent starts; `auto` starts them without asking.
+    pub subagents: Option<String>,
     /// MCP servers by name, started over stdio.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,

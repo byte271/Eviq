@@ -15,6 +15,7 @@ mod provider;
 mod race;
 mod redact;
 mod repl;
+mod roles;
 mod sandbox;
 mod session;
 mod setup;
@@ -290,8 +291,10 @@ async fn run(cli: Cli) -> Result<()> {
         context: cfg.context.unwrap_or(120_000),
         max_steps: cfg.max_steps.unwrap_or(200),
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
+        ask_subagents: cfg.subagents.as_deref() != Some("auto"),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+    agent.roles = roles::discover(&roles::roots(&root, config::config_dir().as_deref()));
     if !found.is_empty() {
         agent.tools.add(skills::SkillTool(found));
     }

@@ -99,7 +99,7 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, cancel: &Cancel) -> Resul
     Ok(Attempt { n, ws, changes, added, removed, check, report, error: result.err().map(|e| format!("{e:#}")), _dir: dir })
 }
 
-async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     let mut cp = tokio::process::Command::new("cp");
     cp.arg("-a");
     if cfg!(target_os = "linux") {
@@ -123,11 +123,16 @@ async fn passes(cmd: &str, dir: &Path) -> bool {
 
 /// Copies an attempt's changes into `root`.
 pub fn apply(a: &Attempt, root: &Path) -> Result<()> {
-    for c in &a.changes {
+    apply_changes(&a.ws, &a.changes, root)
+}
+
+/// Copies `changes` (paths relative to `ws`) into `root`.
+pub fn apply_changes(ws: &Path, changes: &[Change], root: &Path) -> Result<()> {
+    for c in changes {
         if !Path::new(&c.path).components().all(|p| matches!(p, Component::Normal(_))) {
             bail!("refusing unsafe path {:?}", c.path);
         }
-        let (src, dst) = (a.ws.join(&c.path), root.join(&c.path));
+        let (src, dst) = (ws.join(&c.path), root.join(&c.path));
         if c.kind == ChangeKind::Deleted {
             match fs::remove_file(&dst) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

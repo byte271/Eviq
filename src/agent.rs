@@ -16,6 +16,7 @@ use crate::context::{self, project};
 use crate::model::{Block, Delta, Message, Request, Role, Stop, ToolSpec, Usage};
 use crate::policy::{Mode, Policy, Verdict};
 use crate::redact;
+use crate::roles::{self, Role as AgentRole};
 use crate::session::{Record, Session};
 use crate::store::{self, Change, ChangeKind, Digest, Store};
 use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, clip, render_plan, spec};
@@ -54,6 +55,8 @@ pub struct Settings {
     pub max_steps: usize,
     /// Command run after every step that changed files, e.g. `cargo check -q`; failures are shown to the model.
     pub check: Option<String>,
+    /// Ask before every subagent starts (config `subagents = "ask"`, the default).
+    pub ask_subagents: bool,
 }
 
 pub struct Agent {
@@ -64,6 +67,8 @@ pub struct Agent {
     /// `None` for subagents, which cannot change the workspace.
     pub store: Option<Store>,
     pub tools: Toolbox,
+    /// Roles the `task` tool can delegate to.
+    pub roles: Vec<AgentRole>,
     ctx: Ctx,
     depth: u8,
 }
@@ -77,7 +82,7 @@ impl Agent {
         let state = State { plan: session.plan.clone(), focus: session.focus.clone(), ..State::default() };
         let ctx =
             Ctx { root: store.root().to_path_buf(), state: Arc::new(Mutex::new(state)), cancel: Cancel::default(), jobs: Arc::default() };
-        Self { provider, session, policy, settings, store: Some(store), tools: Toolbox::standard(), ctx, depth: 0 }
+        Self { provider, session, policy, settings, store: Some(store), tools: Toolbox::standard(), roles: roles::builtin(), ctx, depth: 0 }
     }
 
     /// A fresh cancellation token for the next prompt; fire it to interrupt.
@@ -92,17 +97,23 @@ impl Agent {
 
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
-        if self.depth == 0 {
+        if self.depth == 0 && !self.roles.is_empty() {
+            let mut about = String::from(
+                "Delegate a self-contained job to a subagent with a fresh context. It returns only its final report, \
+                 keeping your context small. Read-only subagents in one response run in parallel. Give complete \
+                 instructions; the subagent cannot see this conversation. Roles:",
+            );
+            for r in &self.roles {
+                let _ = write!(about, "\n- {}: {}", r.name, r.description);
+            }
+            let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
             specs.push(spec(
                 "task",
-                "Delegate a self-contained, read-only investigation to a subagent with a fresh context \
-                 (e.g. 'find every caller of X and explain how Y is configured'). It can read, find and \
-                 grep but not change anything, and returns only its final report, keeping your context \
-                 small. Several task calls in one response run in parallel. Give complete instructions; \
-                 the subagent cannot see this conversation.",
+                &about,
                 json!({
                     "type": "object",
                     "properties": {
+                        "agent": {"type": "string", "enum": names, "description": "Role (default explore)"},
                         "description": {"type": "string", "description": "3-6 word label"},
                         "prompt": {"type": "string", "description": "Full instructions for the subagent"}
                     },
@@ -114,13 +125,45 @@ impl Agent {
     }
 
     fn effect(&self, name: &str, input: &Value) -> Effect {
-        self.tools.get(name).map_or(Effect::Read, |t| t.effect(input))
+        match self.tools.get(name) {
+            Some(t) => t.effect(input),
+            None if name == "task" && self.role(input).is_some_and(|r| r.writes) => Effect::Exec,
+            None => Effect::Read,
+        }
+    }
+
+    fn role(&self, input: &Value) -> Option<&AgentRole> {
+        let want = input.get("agent").and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("explore");
+        self.roles.iter().find(|r| r.name == want)
+    }
+
+    /// Asks before a subagent starts unless the user turned that off. `Some` is the refusal.
+    fn ask_spawn(&mut self, title: &str, input: &Value, host: &mut dyn Host) -> Option<Outcome> {
+        if !self.settings.ask_subagents || self.policy.mode == Mode::Full {
+            return None;
+        }
+        match host.approve("task", title, input) {
+            Approval::Once => None,
+            Approval::Always => {
+                self.settings.ask_subagents = false;
+                host.event(Event::Notice { text: "Subagents start without asking for the rest of this session.".into() });
+                None
+            }
+            Approval::Deny(why) if why.trim().is_empty() => {
+                Some(Outcome::fail("The user declined this subagent. Do the work yourself or ask how to proceed."))
+            }
+            Approval::Deny(why) => Some(Outcome::fail(format!("The user declined this subagent: {why}"))),
+        }
     }
 
     fn title(&self, name: &str, input: &Value) -> String {
         match self.tools.get(name) {
             Some(t) => t.title(input),
-            None if name == "task" => format!("task {}", input.get("description").and_then(Value::as_str).unwrap_or("")),
+            None if name == "task" => format!(
+                "task {}: {}",
+                input.get("agent").and_then(Value::as_str).unwrap_or("explore"),
+                input.get("description").and_then(Value::as_str).unwrap_or("")
+            ),
             None => name.to_string(),
         }
     }
@@ -323,11 +366,20 @@ impl Agent {
             if self.effect(name, input) == Effect::Read {
                 let end = (i..calls.len()).find(|&j| self.effect(&calls[j].1, &calls[j].2) != Effect::Read).unwrap_or(calls.len());
                 let batch = &calls[i..end];
+                let mut refused = Vec::with_capacity(batch.len());
                 for (id, name, input) in batch {
-                    host.event(Event::Call { id: id.clone(), tool: name.clone(), title: self.title(name, input) });
+                    let title = self.title(name, input);
+                    host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
+                    refused.push(if name == "task" { self.ask_spawn(&title, input, host) } else { None });
                 }
                 let this = &*self;
-                let outs = join_all(batch.iter().map(|(_, name, input)| this.call(name, input.clone()))).await;
+                let outs = join_all(batch.iter().zip(refused).map(|((_, name, input), no)| async move {
+                    match no {
+                        Some(o) => o,
+                        None => this.call(name, input.clone()).await,
+                    }
+                }))
+                .await;
                 for ((id, name, input), outcome) in batch.iter().zip(outs) {
                     let title = self.title(name, input);
                     host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
@@ -340,11 +392,15 @@ impl Agent {
             let title = self.title(name, input);
             host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
             let allowed = match self.policy.check(name, effect, input) {
+                Verdict::Allow if name == "task" => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
                 Verdict::Allow => Ok(()),
                 Verdict::Deny(why) => Err(Outcome::fail(why)),
                 Verdict::Ask => match host.approve(name, &title, input) {
                     Approval::Once => Ok(()),
                     Approval::Always => {
+                        if name == "task" {
+                            self.settings.ask_subagents = false;
+                        }
                         if let Some(rule) = self.policy.remember(name, effect, input) {
                             host.event(Event::Notice { text: format!("Allowed for this session: {rule}") });
                         }
@@ -414,24 +470,31 @@ impl Agent {
     async fn task(&self, input: Value) -> Outcome {
         let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
         let what = input.get("description").and_then(Value::as_str).unwrap_or("task").to_string();
+        let Some(role) = self.role(&input) else {
+            let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
+            return Outcome::fail(format!("Unknown agent role; available: {}", names.join(", ")));
+        };
+        if role.writes {
+            return self.isolated(role, prompt, &what).await.unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
+        }
+        let mut tools = self.tools.read_only();
+        if let Some(names) = &role.tools {
+            tools.retain(names);
+        }
         let state = State::default();
         let mut sub = Agent {
             provider: self.provider.clone(),
             session: Session::ephemeral(),
             policy: Policy::new(Mode::Auto, []),
             settings: Settings {
-                system: format!(
-                    "{}\n\n# Subagent\nYou are a read-only subagent. Investigate, then reply with a complete, \
-                     self-contained report: findings, exact `path:line` references, and uncertainties. \
-                     Your final message is all the caller will see.",
-                    self.settings.system
-                ),
+                system: subagent_system(&self.settings.system, role),
                 thinking: self.settings.thinking,
                 max_steps: self.settings.max_steps.min(60),
                 ..self.settings.clone()
             },
             store: None,
-            tools: self.tools.read_only(),
+            tools,
+            roles: Vec::new(),
             ctx: Ctx {
                 root: self.ctx.root.clone(),
                 state: Arc::new(Mutex::new(state)),
@@ -452,6 +515,75 @@ impl Agent {
             Ok(()) => Outcome::fail("The subagent finished without a report."),
             Err(e) => Outcome::fail(format!("The subagent failed: {e:#}")),
         }
+    }
+
+    /// Runs a role that changes files in a private copy of the workspace, then merges its changes
+    /// back. A file the parent changed meanwhile is left alone and reported as a conflict.
+    async fn isolated(&self, role: &AgentRole, prompt: String, what: &str) -> Result<Outcome> {
+        let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
+        let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws)?;
+        crate::race::copy_tree(self.root(), &ws).await?;
+        let copy = Store::open(&ws, &dir.path().join("data"))?;
+        let (_, before) = copy.snapshot()?;
+        let root = self.root().display().to_string();
+        let settings = Settings {
+            system: subagent_system(&self.settings.system, role).replace(&root, &ws.display().to_string()),
+            max_steps: self.settings.max_steps.min(80),
+            check: self.settings.check.clone(),
+            ..self.settings.clone()
+        };
+        let mut sub =
+            Agent::new(self.provider.clone(), copy, Session::ephemeral(), Policy::new(Mode::Auto, self.policy.commands.clone()), settings);
+        sub.tools = self.tools.clone();
+        if let Some(names) = &role.tools {
+            sub.tools.retain(names);
+        }
+        sub.roles = Vec::new();
+        sub.depth = self.depth + 1;
+        let mine = sub.arm();
+        let (parent, child) = (self.ctx.cancel.clone(), mine.clone());
+        let relay = tokio::spawn(async move {
+            parent.fired().await;
+            child.fire();
+        });
+        let result = sub.prompt(&prompt, &mut Confined).await;
+        relay.abort();
+        let report = sub.session.messages.iter().rev().find(|m| m.role == Role::Assistant).map(Message::text).unwrap_or_default();
+        let (_, after) = sub.store.as_ref().unwrap().snapshot()?;
+        let (_, now) = store.snapshot()?;
+        let (merge, conflicts): (Vec<Change>, Vec<Change>) = store::changes(&before, &after)
+            .into_iter()
+            .partition(|c| now.get(&c.path).map(|e| e.hash) == before.get(&c.path).map(|e| e.hash));
+        if result.is_ok() || !merge.is_empty() {
+            crate::race::apply_changes(&ws, &merge, self.root())?;
+        }
+        let mut out = String::new();
+        if merge.is_empty() {
+            out.push_str("The subagent changed no files.\n");
+        } else {
+            let _ = writeln!(out, "Merged into the workspace ({} files):", merge.len());
+            for c in &merge {
+                let _ = writeln!(out, "  {:?} {}", c.kind, c.path);
+            }
+        }
+        if !conflicts.is_empty() {
+            let _ = writeln!(out, "Not merged, because the workspace changed these files while the subagent ran:");
+            for c in &conflicts {
+                let _ = writeln!(out, "  {}", c.path);
+            }
+        }
+        if let Err(e) = &result {
+            let _ = writeln!(out, "The subagent stopped early: {e:#}");
+        }
+        let _ = write!(out, "\nReport:\n{}", report.trim());
+        let summary = format!(
+            "{what}: {} merged{}",
+            merge.len(),
+            if conflicts.is_empty() { String::new() } else { format!(", {} conflicts", conflicts.len()) }
+        );
+        Ok(Outcome { error: result.is_err() && merge.is_empty(), ..Outcome::ok(clip(&out, TASK_LIMIT), summary) })
     }
 
     /// Runs the configured check when the workspace changed; returns a note for the model on failure.
@@ -600,6 +732,25 @@ impl Host for Silent {
     }
 }
 
+/// Approves everything inside a subagent's private copy except installs and network access,
+/// which only the user can grant.
+struct Confined;
+
+impl Host for Confined {
+    fn event(&mut self, _: Event) {}
+    fn approve(&mut self, tool: &str, _: &str, input: &Value) -> Approval {
+        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+        if tool == "fetch" || input["network"] == true || crate::policy::installs(cmd) {
+            return Approval::Deny("subagents cannot install software or use the network; report what is needed instead".into());
+        }
+        Approval::Once
+    }
+}
+
+fn subagent_system(parent: &str, role: &AgentRole) -> String {
+    format!("{parent}\n\n# Subagent: {}\n{}\nYour final message is all the caller will see.", role.name, role.prompt)
+}
+
 /// Whether a reply without tool calls ends by announcing an action it did not take ("Let's read
 /// the file.", "Next, I'll run the tests:"), which weaker models do instead of calling the tool.
 fn announces_action(text: &str) -> bool {
@@ -693,7 +844,15 @@ mod tests {
         std::fs::write(ws.join("a.txt"), "one\n").unwrap();
         let store = Store::open(&ws, &dir.join("data")).unwrap();
         let session = Session::create(&dir.join("data/sessions"), &ws).unwrap();
-        let settings = Settings { system: "sys".into(), max_tokens: 1000, thinking: None, context: 100_000, max_steps: 20, check: None };
+        let settings = Settings {
+            system: "sys".into(),
+            max_tokens: 1000,
+            thinking: None,
+            context: 100_000,
+            max_steps: 20,
+            check: None,
+            ask_subagents: false,
+        };
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
     }
 
@@ -815,6 +974,52 @@ mod tests {
         assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn writing_subagents_work_in_a_copy_and_merge_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "description": "add b", "prompt": "create b.txt"}))],
+                vec![tool("s1", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![tool("s2", "shell", json!({"command": "cat b.txt"}))],
+                vec![Block::Text { text: "Created b.txt; cat shows two.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.settings.ask_subagents = true;
+        let mut host = Recorder::default();
+        a.prompt("add b", &mut host).await.unwrap();
+        assert_eq!(host.asked, 1, "guarded mode asks once for a subagent that runs commands");
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[1].system.contains("# Subagent: implement") && !seen[1].system.contains(&a.root().display().to_string()));
+        let Block::ToolResult { content, .. } = &seen.last().unwrap().messages.last().unwrap().blocks[0] else { panic!() };
+        assert!(content.contains("Merged into the workspace (1 files)") && content.contains("b.txt"), "{content}");
+        drop(seen);
+        a.undo().unwrap();
+        assert!(!a.root().join("b.txt").exists(), "a merged subagent change rewinds like any other step");
+    }
+
+    #[tokio::test]
+    async fn read_only_subagents_ask_unless_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = || {
+            vec![
+                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect"}))],
+                vec![Block::Text { text: "Nothing there.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ]
+        };
+        for (ask, expect) in [(true, 1), (false, 0)] {
+            let mut a = agent(dir.path().join(ask.to_string()).as_path(), turns());
+            a.settings.ask_subagents = ask;
+            let mut host = Recorder::default();
+            a.prompt("look", &mut host).await.unwrap();
+            assert_eq!(host.asked, expect);
+        }
     }
 
     #[tokio::test]
