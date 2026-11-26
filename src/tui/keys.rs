@@ -18,6 +18,7 @@ pub enum Action {
     Think,
     Mode,
     Copy,
+    Pause,
     ScrollUp,
     ScrollDown,
     Top,
@@ -26,7 +27,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 15] = [
+    pub const ALL: [Action; 16] = [
         Action::Submit,
         Action::Newline,
         Action::SendNow,
@@ -37,6 +38,7 @@ impl Action {
         Action::Think,
         Action::Mode,
         Action::Copy,
+        Action::Pause,
         Action::ScrollUp,
         Action::ScrollDown,
         Action::Top,
@@ -56,6 +58,7 @@ impl Action {
             Action::Think => "think",
             Action::Mode => "mode",
             Action::Copy => "copy",
+            Action::Pause => "pause",
             Action::ScrollUp => "scroll_up",
             Action::ScrollDown => "scroll_down",
             Action::Top => "top",
@@ -76,6 +79,7 @@ impl Action {
             Action::Think => "cycle the thinking level",
             Action::Mode => "cycle the permission mode",
             Action::Copy => "copy the last reply",
+            Action::Pause => "pause Eviq and freeze its commands, or resume",
             Action::ScrollUp => "scroll up",
             Action::ScrollDown => "scroll down",
             Action::Top => "jump to the top",
@@ -96,6 +100,7 @@ impl Action {
             Action::Think => &["ctrl+t"],
             Action::Mode => &["shift+tab"],
             Action::Copy => &["ctrl+y"],
+            Action::Pause => &["ctrl+r"],
             Action::ScrollUp => &["pageup"],
             Action::ScrollDown => &["pagedown"],
             Action::Top => &["ctrl+home"],

@@ -13,6 +13,8 @@
 - **`fetch`** returns clean Markdown: structure, code blocks and tables kept, page clutter dropped.
 - **Crash safety.** Durable logs and writes, a resume offer after a crash or power cut, no orphaned
   commands, and the unsent message survives.
+- **Performance guard.** When the machine runs out of memory or is badly overloaded, Eviq asks
+  whether to pause; pausing freezes its commands until you resume.
 
 ## 0.2.0
 

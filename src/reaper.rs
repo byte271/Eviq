@@ -9,6 +9,22 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 
 static PIPE: Mutex<Option<ChildStdin>> = Mutex::new(None);
+/// The same groups, kept here too, for pausing and resuming them.
+static GROUPS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+pub fn groups() -> BTreeSet<u32> {
+    GROUPS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Sends `sig` to every command group Eviq is running.
+pub fn signal(sig: i32) {
+    for g in groups().into_iter().filter(|g| *g > 1) {
+        // SAFETY: signals a process group Eviq created for one of its commands.
+        unsafe {
+            libc::kill(-(g as i32), sig);
+        }
+    }
+}
 
 /// Starts the reaper for this process; without one, commands are still stopped on a clean exit.
 pub fn start() {
@@ -29,13 +45,22 @@ fn send(line: &str) {
 /// A command started in its own process group `pgid`.
 pub fn track(pgid: Option<u32>) {
     if let Some(p) = pgid {
+        GROUPS.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
         send(&format!("+{p}"));
+        // A command started while Eviq is paused waits with the rest.
+        if crate::pressure::paused() && p > 1 {
+            // SAFETY: signals the process group just created for this command.
+            unsafe {
+                libc::kill(-(p as i32), libc::SIGSTOP);
+            }
+        }
     }
 }
 
 /// The command in group `pgid` has ended.
 pub fn untrack(pgid: Option<u32>) {
     if let Some(p) = pgid {
+        GROUPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
         send(&format!("-{p}"));
     }
 }

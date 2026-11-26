@@ -16,6 +16,7 @@ mod mcp;
 mod memory;
 mod message;
 mod policy;
+mod pressure;
 mod prompt;
 mod proof;
 mod provider;

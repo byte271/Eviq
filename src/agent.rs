@@ -451,6 +451,7 @@ impl Agent {
         let mut overflows = 0;
         let mut claims_checked = false;
         for step in 0..self.settings.max_steps {
+            crate::pressure::hold(&cancel).await;
             for text in self.context_update()? {
                 self.session.record(Record::Append { text })?;
             }
@@ -811,6 +812,7 @@ impl Agent {
         let mut changed = false;
         let mut i = 0;
         while i < calls.len() {
+            crate::pressure::hold(&cancel).await;
             if cancel.is_fired() {
                 for (id, name, input) in &calls[i..] {
                     results.push((id.clone(), self.title(name, input), Outcome::fail("Not run: the user interrupted.")));

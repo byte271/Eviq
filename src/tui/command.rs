@@ -38,6 +38,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("export", "[FILE]  write the conversation as Markdown"),
     ("computer", "[on|off]  let Eviq see and control the desktop"),
     ("keys", "keybindings, and how to change them"),
+    ("pause", "pause Eviq and freeze its commands (ctrl+r resumes)"),
+    ("resume", "continue after a pause"),
     ("new", "start a fresh conversation"),
     ("exit", "quit"),
 ];

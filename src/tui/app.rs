@@ -51,10 +51,37 @@ struct Busy {
 }
 
 enum Card {
-    Approve { tool: String, title: String, detail: String, hint: String, reply: SyncSender<Approval>, feedback: bool },
-    Questions { list: Vec<Question>, at: usize, sel: usize, marks: Vec<bool>, answers: Vec<String>, reply: SyncSender<Option<Vec<String>>> },
-    Confirm { title: String, body: String, reply: SyncSender<bool> },
-    Pick { title: String, options: Vec<String>, sel: usize, reply: SyncSender<Option<usize>> },
+    Approve {
+        tool: String,
+        title: String,
+        detail: String,
+        hint: String,
+        reply: SyncSender<Approval>,
+        feedback: bool,
+    },
+    Questions {
+        list: Vec<Question>,
+        at: usize,
+        sel: usize,
+        marks: Vec<bool>,
+        answers: Vec<String>,
+        reply: SyncSender<Option<Vec<String>>>,
+    },
+    Confirm {
+        title: String,
+        body: String,
+        reply: SyncSender<bool>,
+    },
+    Pick {
+        title: String,
+        options: Vec<String>,
+        sel: usize,
+        reply: SyncSender<Option<usize>>,
+    },
+    /// The device is struggling; asks whether to pause. Answered on screen.
+    Strain {
+        reason: String,
+    },
 }
 
 enum Answer {
@@ -136,6 +163,12 @@ pub struct App {
     draft: Option<PathBuf>,
     draft_saved: String,
     draft_changed: Option<Instant>,
+    /// Device pressure: when it was last read, how many readings in a row were strained, and
+    /// until when (or whether at all) to ask again.
+    strain_at: Instant,
+    strained: u8,
+    strain_quiet: Option<Instant>,
+    strain_off: bool,
 }
 
 type Screen = Terminal<CrosstermBackend<std::io::Stdout>>;
@@ -314,6 +347,10 @@ impl App {
             draft: init.draft,
             draft_saved: String::new(),
             draft_changed: None,
+            strain_at: Instant::now(),
+            strained: 0,
+            strain_quiet: None,
+            strain_off: false,
         };
         if let Some(text) = app.draft.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| !t.trim().is_empty()) {
             app.input.set(&text);
@@ -321,6 +358,39 @@ impl App {
             app.toast("Restored the message you had not sent");
         }
         app
+    }
+
+    /// Reads device pressure every two seconds while Eviq works, and asks to pause after six
+    /// seconds of strain. Returns whether a card appeared.
+    fn watch_strain(&mut self) -> bool {
+        if self.busy.is_none() || crate::pressure::paused() || self.strain_off || self.strain_at.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        self.strain_at = Instant::now();
+        let Some(mut reason) = crate::pressure::judge(&crate::pressure::read()) else {
+            self.strained = 0;
+            return false;
+        };
+        self.strained = self.strained.saturating_add(1);
+        let quiet = self.strain_quiet.is_some_and(|t| Instant::now() < t);
+        if self.strained < 3 || quiet || self.cards.iter().any(|c| matches!(c, Card::Strain { .. })) {
+            return false;
+        }
+        if let Some((cmd, mib)) = crate::pressure::heaviest().filter(|(_, mib)| *mib >= 256) {
+            reason.push_str(&format!("; `{cmd}`, started by Eviq, uses {:.1} GB", mib as f32 / 1024.0));
+        }
+        self.cards.push_back(Card::Strain { reason });
+        true
+    }
+
+    fn toggle_pause(&mut self) {
+        if crate::pressure::paused() {
+            crate::pressure::resume();
+            self.toast("Resumed");
+        } else {
+            crate::pressure::pause();
+            self.toast(format!("Paused · {} resumes", self.keys.label(Action::Pause)));
+        }
     }
 
     /// Keeps the unsent message on disk, at most every second and a half while it changes.
@@ -389,6 +459,9 @@ impl App {
                 dirty = false;
             }
             self.save_draft(false);
+            if self.watch_strain() {
+                dirty = true;
+            }
             if event::poll(Duration::from_millis(if moving { 33 } else { 200 }))? {
                 loop {
                     let ev = event::read()?;
@@ -789,6 +862,9 @@ impl App {
                 }
                 None => self.toast("No reply to copy yet"),
             },
+            "/pause" if !crate::pressure::paused() => self.toggle_pause(),
+            "/resume" if crate::pressure::paused() => self.toggle_pause(),
+            "/pause" | "/resume" => {}
             "/exit" | "/quit" | "/q" => self.quit = true,
             _ => return false,
         }
@@ -799,6 +875,10 @@ impl App {
         let t = text.trim().to_string();
         if t.is_empty() || self.local(&t) {
             return;
+        }
+        if crate::pressure::paused() {
+            crate::pressure::resume();
+            self.toast("Resumed");
         }
         self.scroll = 0;
         if !t.starts_with('!') {
@@ -1024,6 +1104,10 @@ impl App {
             self.local("/copy");
             return;
         }
+        if km.is(Action::Pause, &k) {
+            self.toggle_pause();
+            return;
+        }
         if km.is(Action::ScrollUp, &k) {
             self.scroll += 10;
             return;
@@ -1174,6 +1258,23 @@ impl App {
                 _ if ctrl_c => CardAct::Answer(Answer::Confirm(false)),
                 _ => CardAct::Keep,
             },
+            Some(Card::Strain { .. }) => match k.code {
+                KeyCode::Char('p') | KeyCode::Enter => {
+                    crate::pressure::pause();
+                    self.toast(format!("Paused · {} resumes", self.keys.label(Action::Pause)));
+                    CardAct::Answer(Answer::Confirm(true))
+                }
+                KeyCode::Char('i') => {
+                    self.strain_off = true;
+                    CardAct::Answer(Answer::Confirm(false))
+                }
+                KeyCode::Char('c') | KeyCode::Esc => {
+                    self.strain_quiet = Some(Instant::now() + Duration::from_secs(600));
+                    self.strained = 0;
+                    CardAct::Answer(Answer::Confirm(false))
+                }
+                _ => CardAct::Keep,
+            },
             Some(Card::Pick { options, sel, .. }) => {
                 let n = options.len().max(1);
                 match k.code {
@@ -1291,6 +1392,7 @@ impl App {
                 Card::Questions { list, at, .. } => (format!(" Eviq asks ({}/{}) ", at + 1, list.len()), p.accent),
                 Card::Confirm { title, .. } => (format!(" {title} "), p.warn),
                 Card::Pick { .. } => (" Choose ".to_string(), p.accent),
+                Card::Strain { .. } => (" Your device is running into performance problems ".to_string(), p.warn),
             };
             let border = Border::default()
                 .borders(Borders::ALL)
@@ -1356,12 +1458,22 @@ impl App {
         if total > 3 {
             out.push(Line::from(Span::styled(format!("  … and {} more", total - 3), p.faint())));
         }
+        if crate::pressure::paused() && self.busy.is_none() {
+            let hint = format!("  ⏸ Eviq is paused · {} or a new message resumes", self.keys.label(Action::Pause));
+            out.push(Line::from(Span::styled(hint, p.fg(p.warn))));
+        }
         out
     }
 
     fn busy_line(&self, w: usize) -> Line<'static> {
         let p = self.p;
         let Some(b) = &self.busy else { return Line::default() };
+        if crate::pressure::paused() {
+            return Line::from(vec![
+                Span::styled("  ⏸ Paused", p.bold(p.warn)),
+                Span::styled(format!(" · commands frozen · {} resumes", self.keys.label(Action::Pause)), p.faint()),
+            ]);
+        }
         let ms = self.ms();
         let e = self.effort();
         let mut spans = vec![Span::raw("  "), motion::spinner(e, ms, p), Span::raw(" ")];
@@ -1446,6 +1558,27 @@ impl App {
                     out.extend(wrap(&[Span::raw(l.to_string())], cols, &[], &[]));
                 }
                 out.push(Line::from(vec![key("y"), Span::raw(" yes   "), key("n"), Span::raw(" no")]));
+            }
+            Card::Strain { reason } => {
+                let mut first = reason.clone();
+                if let Some(c) = first.get_mut(0..1) {
+                    c.make_ascii_uppercase();
+                }
+                out.extend(wrap(&[Span::styled(format!("{first}."), Style::new().add_modifier(Modifier::BOLD))], cols, &[], &[]));
+                out.extend(wrap(
+                    &[Span::styled("Pause Eviq for now? Its commands freeze and nothing is lost; resume whenever you like.", p.muted())],
+                    cols,
+                    &[],
+                    &[],
+                ));
+                out.push(Line::from(vec![
+                    key("p"),
+                    Span::raw(" pause   "),
+                    key("c"),
+                    Span::raw(" continue   "),
+                    key("i"),
+                    Span::raw(" don't ask again this session"),
+                ]));
             }
             Card::Pick { title, options, sel, .. } => {
                 out.extend(wrap(&[Span::styled(title.clone(), Style::new().add_modifier(Modifier::BOLD))], cols, &[], &[]));
