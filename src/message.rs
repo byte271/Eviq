@@ -37,6 +37,14 @@ pub enum Block {
         media_type: String,
         data: String,
     },
+    /// An OpenAI reasoning item, kept opaque and sent back so the model keeps its reasoning
+    /// across tool calls.
+    Reasoning {
+        id: String,
+        encrypted: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        summary: Vec<String>,
+    },
 }
 
 /// Budget charged for one image: providers bill roughly 1.5k tokens for a typical screenshot.
@@ -84,6 +92,7 @@ impl Message {
             .map(|b| match b {
                 Block::Text { text } => text.len(),
                 Block::Thinking { text, .. } => text.len(),
+                Block::Reasoning { summary, .. } => summary.iter().map(String::len).sum(),
                 Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
                 Block::ToolResult { content, .. } => content.len(),
                 Block::Image { .. } => IMAGE_CHARS,
@@ -135,7 +144,12 @@ pub struct Request {
 pub enum Delta {
     Text(String),
     Thinking(String),
-    ToolStart { id: String, name: String },
+    ToolStart {
+        id: String,
+        name: String,
+    },
+    /// Something the user should know about the request itself, e.g. a retried stream.
+    Notice(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +158,8 @@ pub enum Stop {
     EndTurn,
     ToolUse,
     MaxTokens,
+    /// The model declined to continue; the text says why when the provider gives a reason.
+    Refusal,
     Other,
 }
 

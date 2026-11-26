@@ -16,7 +16,7 @@ use crate::sse;
 
 pub use anthropic::Anthropic;
 pub use openai::OpenAi;
-pub use responses::ChatGpt;
+pub use responses::{Auth, Responses};
 pub use script::Script;
 
 /// What a local server says about the selected model. Probe results are facts about the server,
@@ -31,7 +31,7 @@ pub struct Capability {
 pub enum Provider {
     Anthropic(Anthropic),
     OpenAi(OpenAi),
-    ChatGpt(ChatGpt),
+    Responses(Responses),
     Script(Script),
 }
 
@@ -63,7 +63,8 @@ impl Provider {
         match self {
             Provider::Anthropic(p) => &p.base,
             Provider::OpenAi(p) => &p.base,
-            Provider::ChatGpt(_) | Provider::Script(_) => "",
+            Provider::Responses(p) => &p.base,
+            Provider::Script(_) => "",
         }
     }
 
@@ -79,15 +80,16 @@ impl Provider {
                 base: format!("{}/v1", p.base.trim_end_matches('/')),
                 key: Some(p.key.clone()).filter(|k| !k.is_empty()),
                 model: p.model.clone(),
-                reasoning_effort: None,
+                effort: None,
             }),
             Provider::OpenAi(p) => Provider::Anthropic(Anthropic {
                 http: p.http.clone(),
                 base: p.base.trim_end_matches('/').trim_end_matches("/v1").to_string(),
                 key: p.key.clone().unwrap_or_default(),
                 model: p.model.clone(),
+                effort: p.effort.clone(),
             }),
-            Provider::ChatGpt(_) | Provider::Script(_) => return None,
+            Provider::Responses(_) | Provider::Script(_) => return None,
         })
     }
 
@@ -102,7 +104,8 @@ impl Provider {
         match self {
             Provider::Anthropic(p) => format!("anthropic/{}", p.model),
             Provider::OpenAi(p) => format!("openai/{}", p.model),
-            Provider::ChatGpt(p) => format!("chatgpt/{}", p.model),
+            Provider::Responses(p) if matches!(p.auth, Auth::ChatGpt) => format!("chatgpt/{}", p.model),
+            Provider::Responses(p) => format!("openai/{}", p.model),
             Provider::Script(_) => "script".into(),
         }
     }
@@ -111,7 +114,7 @@ impl Provider {
         match self {
             Provider::Anthropic(p) => p.model = model.into(),
             Provider::OpenAi(p) => p.model = model.into(),
-            Provider::ChatGpt(p) => p.model = model.into(),
+            Provider::Responses(p) => p.model = model.into(),
             Provider::Script(_) => {}
         }
     }
@@ -128,7 +131,7 @@ impl Provider {
         match self {
             Provider::Anthropic(p) => Some(&p.model),
             Provider::OpenAi(p) => Some(&p.model),
-            Provider::ChatGpt(p) => Some(&p.model),
+            Provider::Responses(p) => Some(&p.model),
             Provider::Script(_) => None,
         }
     }
@@ -177,9 +180,12 @@ impl Provider {
         }
     }
 
-    /// Streams one completion, retrying transient failures that happen before the first delta.
+    /// Streams one completion. Transient failures before the first delta are retried with
+    /// backoff; a stream that drops after output began is asked for again, at most twice, and
+    /// only the attempt that completes is kept.
     async fn complete_here(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         let mut attempt = 0;
+        let mut restarts = 0;
         loop {
             let mut streamed = false;
             let mut sink = |d: Delta| {
@@ -189,13 +195,21 @@ impl Provider {
             let result = match self {
                 Provider::Anthropic(p) => p.complete(req, &mut sink, cancel).await,
                 Provider::OpenAi(p) => p.complete(req, &mut sink, cancel).await,
-                Provider::ChatGpt(p) => p.complete(req, &mut sink, cancel).await,
+                Provider::Responses(p) => p.complete(req, &mut sink, cancel).await,
                 Provider::Script(p) => p.complete(req, &mut sink).await,
             };
             match result {
-                Err(e) if !streamed && attempt + 1 < ATTEMPTS && e.downcast_ref::<Transient>().is_some() && !cancel.is_fired() => {
-                    attempt += 1;
-                    let wait = Duration::from_millis(500 * 2u64.pow(attempt));
+                Err(e) if e.downcast_ref::<Transient>().is_some() && !cancel.is_fired() => {
+                    let wait = if !streamed && attempt + 1 < ATTEMPTS {
+                        attempt += 1;
+                        Duration::from_millis(500 * 2u64.pow(attempt))
+                    } else if streamed && restarts < 2 {
+                        restarts += 1;
+                        on(Delta::Notice(format!("The response was cut off ({e}); asking again.")));
+                        Duration::from_secs(1)
+                    } else {
+                        return Err(e);
+                    };
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
                         _ = cancel.fired() => return Err(anyhow!("cancelled")),
@@ -203,6 +217,17 @@ impl Provider {
                 }
                 other => return other,
             }
+        }
+    }
+
+    /// A response budget that leaves room for reasoning on models that think before answering.
+    pub fn default_max_tokens(&self) -> u32 {
+        match self {
+            Provider::Anthropic(p) if anthropic::Generation::of(&p.model).adaptive => 32_000,
+            Provider::Anthropic(_) => 8_192,
+            Provider::Responses(_) => 32_000,
+            Provider::OpenAi(p) if p.base.contains("api.openai.com") => 16_384,
+            Provider::OpenAi(_) | Provider::Script(_) => 4_096,
         }
     }
 }

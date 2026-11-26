@@ -403,6 +403,7 @@ impl Agent {
             let mut on = |d: Delta| match d {
                 Delta::Text(text) => host.event(Event::Text { text }),
                 Delta::Thinking(text) => host.event(Event::Thinking { text }),
+                Delta::Notice(text) => host.event(Event::Notice { text }),
                 Delta::ToolStart { .. } => {}
             };
             let done = self.provider.complete(&req, &mut on, &cancel).await?;
@@ -411,6 +412,11 @@ impl Agent {
             let hit_limit = done.stop == Stop::MaxTokens;
             if done.stop == Stop::Other {
                 bail!("Incomplete: the provider did not signal a completed response.");
+            }
+            if done.stop == Stop::Refusal {
+                let why = done.message.text();
+                let why = if why.trim().is_empty() { String::new() } else { format!(" ({})", why.trim()) };
+                bail!("The model declined to continue{why}. Rephrase the request, or switch models with /model.");
             }
             let mut message = done.message;
             for b in &mut message.blocks {

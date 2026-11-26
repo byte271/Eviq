@@ -12,15 +12,17 @@ pub struct OpenAi {
     pub base: String,
     pub key: Option<String>,
     pub model: String,
-    pub reasoning_effort: Option<String>,
+    pub effort: Option<String>,
 }
 
 impl OpenAi {
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        let official = reqwest::Url::parse(&self.base).is_ok_and(|u| u.host_str() == Some("api.openai.com"));
         let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
             &self.model,
             req,
-            self.reasoning_effort.as_deref(),
+            self.effort.as_deref(),
+            official,
         ));
         if let Some(key) = &self.key {
             builder = builder.bearer_auth(key);
@@ -31,9 +33,11 @@ impl OpenAi {
         let mut tools: Vec<(String, String, String)> = Vec::new();
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
+        let mut finished = false;
         let mut gate = super::Gate::new(&req.tools);
         events(resp, cancel, |ev| {
             if ev.data.trim() == "[DONE]" {
+                finished = true;
                 return Ok(false);
             }
             let v: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
@@ -76,16 +80,21 @@ impl OpenAi {
                 }
             }
             if let Some(reason) = choice["finish_reason"].as_str() {
+                finished = true;
                 stop = match reason {
                     "stop" => Stop::EndTurn,
                     "tool_calls" | "function_call" => Stop::ToolUse,
                     "length" => Stop::MaxTokens,
+                    "content_filter" => Stop::Refusal,
                     _ => Stop::Other,
                 };
             }
             Ok(true)
         })
         .await?;
+        if !finished {
+            anyhow::bail!(super::Transient("the response stream ended before it completed".into()));
+        }
         let tail = gate.finish();
         if !tail.is_empty() {
             on(Delta::Text(tail));
@@ -113,7 +122,9 @@ impl OpenAi {
     }
 }
 
-pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
+/// `official` is OpenAI's own endpoint, whose reasoning models take `max_completion_tokens` and
+/// reject `max_tokens`; compatible servers expect `max_tokens`.
+pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool) -> Value {
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
         match m.role {
@@ -168,8 +179,8 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
         "tools": tools,
         "stream": true,
         "stream_options": {"include_usage": true},
-        "max_tokens": req.max_tokens,
     });
+    body[if official { "max_completion_tokens" } else { "max_tokens" }] = json!(req.max_tokens);
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
     }

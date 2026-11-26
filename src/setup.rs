@@ -75,10 +75,10 @@ pub async fn run() -> Result<()> {
         if found.is_empty() { String::new() } else { format!(", {} models", found.len()) }
     );
     let model = if found.is_empty() {
-        ask("Model", if provider == "anthropic" { "claude-sonnet-4-5" } else { "gpt-5" })?
+        ask("Model", if provider == "anthropic" { crate::config::DEFAULT_CLAUDE } else { "gpt-5" })?
     } else {
         let shown: Vec<String> = found.iter().take(15).cloned().collect();
-        let best = shown.iter().position(|m| m.contains("sonnet") || m.contains("coder") || m == "gpt-5").unwrap_or(0);
+        let best = shown.iter().position(|m| m == crate::config::DEFAULT_CLAUDE || m.contains("coder") || m == "gpt-5").unwrap_or(0);
         shown[choose("Model", &shown, best)?].clone()
     };
     let modes = [

@@ -1,5 +1,6 @@
-//! OpenAI Responses API, used for ChatGPT plan usage. The plan route requires `store: false` and
-//! `stream: true`, so every request carries the whole conversation.
+//! OpenAI Responses API, for OpenAI API keys and for ChatGPT plan usage. Requests are stateless
+//! (`store: false`): each one carries the whole conversation, including the model's encrypted
+//! reasoning items, so reasoning models keep their train of thought across tool calls.
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -8,16 +9,28 @@ use super::{Transient, events, send, tool_input};
 use crate::cancel::Cancel;
 use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
 
-pub struct ChatGpt {
+/// Who pays for a request.
+pub enum Auth {
+    /// An OpenAI API key.
+    Key(String),
+    /// The ChatGPT plan the user signed in with (`eviq login`).
+    ChatGpt,
+}
+
+pub struct Responses {
     pub http: reqwest::Client,
     pub base: String,
     pub model: String,
-    pub reasoning_effort: Option<String>,
+    pub effort: Option<String>,
+    pub auth: Auth,
 }
 
-impl ChatGpt {
+impl Responses {
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
-        let token = crate::chatgpt::access_token(&self.http).await?;
+        let token = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            Auth::ChatGpt => crate::chatgpt::access_token(&self.http).await?,
+        };
         self.complete_as(&token, req, on, cancel).await
     }
 
@@ -28,10 +41,11 @@ impl ChatGpt {
         on: &mut (dyn FnMut(Delta) + Send),
         cancel: &Cancel,
     ) -> Result<Completion> {
-        let builder = self.http.post(format!("{}/responses", self.base)).bearer_auth(token).json(&body(
+        let builder = self.http.post(format!("{}/responses", self.base.trim_end_matches('/'))).bearer_auth(token).json(&body(
             &self.model,
             req,
-            self.reasoning_effort.as_deref(),
+            self.effort.as_deref(),
+            matches!(self.auth, Auth::Key(_)),
         ));
         let resp = send(builder, cancel).await?;
         let mut text = String::new();
@@ -59,16 +73,32 @@ impl ChatGpt {
                         input: tool_input(item["arguments"].as_str().unwrap_or_default()),
                     });
                 }
+                "response.output_item.done" if v["item"]["type"] == "reasoning" => {
+                    let item = &v["item"];
+                    if let Some(encrypted) = item["encrypted_content"].as_str().filter(|e| !e.is_empty()) {
+                        let summary = item["summary"]
+                            .as_array()
+                            .map(|s| s.iter().filter_map(|p| p["text"].as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        blocks.push(Block::Reasoning {
+                            id: item["id"].as_str().unwrap_or_default().into(),
+                            encrypted: encrypted.into(),
+                            summary,
+                        });
+                    }
+                }
                 kind @ ("response.completed" | "response.incomplete") => {
                     let u = &v["response"]["usage"];
                     let cached = u.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0);
                     usage.input = u["input_tokens"].as_u64().unwrap_or(0).saturating_sub(cached);
                     usage.cache_read = cached;
                     usage.output = u["output_tokens"].as_u64().unwrap_or(0);
+                    let calls = blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }));
                     stop = Some(match kind {
-                        "response.completed" if blocks.is_empty() => Stop::EndTurn,
-                        "response.completed" => Stop::ToolUse,
+                        "response.completed" if calls => Stop::ToolUse,
+                        "response.completed" => Stop::EndTurn,
                         _ if v.pointer("/response/incomplete_details/reason") == Some(&json!("max_output_tokens")) => Stop::MaxTokens,
+                        _ if v.pointer("/response/incomplete_details/reason") == Some(&json!("content_filter")) => Stop::Refusal,
                         _ => Stop::Other,
                     });
                     return Ok(false);
@@ -76,7 +106,11 @@ impl ChatGpt {
                 "response.failed" | "error" => {
                     let e = v.pointer("/response/error").unwrap_or(&v);
                     let code = e["code"].as_str().unwrap_or("error");
-                    bail!("{code}: {}", e["message"].as_str().unwrap_or("the response failed"));
+                    let msg = format!("{code}: {}", e["message"].as_str().unwrap_or("the response failed"));
+                    if matches!(code, "server_error" | "rate_limit_exceeded" | "server_is_overloaded") {
+                        bail!(Transient(msg));
+                    }
+                    bail!(msg);
                 }
                 _ => {}
             }
@@ -85,13 +119,21 @@ impl ChatGpt {
         .await?;
         let Some(stop) = stop else { bail!(Transient("the response stream ended before it completed".into())) };
         if !text.is_empty() {
-            blocks.insert(0, Block::Text { text });
+            let at = blocks.iter().position(|b| !matches!(b, Block::Reasoning { .. })).unwrap_or(blocks.len());
+            blocks.insert(at, Block::Text { text });
         }
         Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })
     }
 }
 
-fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
+/// Reasoning models take `reasoning` options and return encrypted reasoning items.
+fn reasons(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model);
+    m.starts_with("gpt-5") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("codex")
+}
+
+/// `limit` sends `max_output_tokens`, which the plan route does not take.
+pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, limit: bool) -> Value {
     let mut input = Vec::new();
     for m in &req.messages {
         let mut content = Vec::new();
@@ -109,6 +151,11 @@ fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
                     flush(&mut input, m.role, &mut content);
                     input.push(json!({"type": "function_call", "call_id": id, "name": name, "arguments": args.to_string()}))
                 }
+                (Role::Assistant, Block::Reasoning { id, encrypted, summary }) => {
+                    flush(&mut input, m.role, &mut content);
+                    let summary: Vec<Value> = summary.iter().map(|s| json!({"type": "summary_text", "text": s})).collect();
+                    input.push(json!({"type": "reasoning", "id": id, "encrypted_content": encrypted, "summary": summary}));
+                }
                 _ => {}
             }
         }
@@ -123,8 +170,15 @@ fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
         .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.schema}))
         .collect();
     let mut body = json!({"model": model, "instructions": req.system, "input": input, "tools": tools, "store": false, "stream": true});
+    if limit {
+        body["max_output_tokens"] = json!(req.max_tokens);
+    }
+    if reasons(model) {
+        body["include"] = json!(["reasoning.encrypted_content"]);
+        body["reasoning"] = json!({"summary": "auto"});
+    }
     if let Some(e) = effort {
-        body["reasoning"] = json!({"effort": e});
+        body["reasoning"]["effort"] = json!(e);
     }
     body
 }

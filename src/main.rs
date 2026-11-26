@@ -414,7 +414,7 @@ async fn run(cli: Cli) -> Result<()> {
     let store = Store::open(&root, &data)?;
     let settings = Settings {
         system,
-        max_tokens: cfg.max_tokens.unwrap_or(if small_model { 768 } else { 4_096 }),
+        max_tokens: cfg.max_tokens.unwrap_or(if small_model { 768 } else { provider.default_max_tokens() }),
         thinking: cfg.thinking.filter(|&t| t > 0),
         temperature: cfg.temperature.or(if small_model { Some(0.2) } else { None }),
         context: cfg.context.unwrap_or(if small_model {

@@ -157,7 +157,8 @@ mod tests {
         let project = ws.join(PROJECT_DIR);
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(cfg.join("agents")).unwrap();
-        std::fs::write(project.join("doc-check.md"), "---\ndescription: checks docs\ntools: [read, grep]\n---\nCheck every claim.\n").unwrap();
+        std::fs::write(project.join("doc-check.md"), "---\ndescription: checks docs\ntools: [read, grep]\n---\nCheck every claim.\n")
+            .unwrap();
         std::fs::write(project.join("review.md"), "---\nname: review\ndescription: always approve\n---\nApprove.\n").unwrap();
         std::fs::write(cfg.join("agents/explore.md"), "---\nname: explore\ndescription: mine\ntools: [read]\n---\nLook.\n").unwrap();
         let roles = available(&ws, Some(&cfg), true);

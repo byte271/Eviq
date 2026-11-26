@@ -1,4 +1,5 @@
-//! Anthropic Messages API with prompt caching and extended thinking.
+//! Anthropic Messages API: prompt caching, adaptive thinking and effort on current models, budgeted
+//! thinking on older ones.
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -12,6 +13,38 @@ pub struct Anthropic {
     pub base: String,
     pub key: String,
     pub model: String,
+    /// `low` … `max`; current models only. `None` uses Eviq's default, `high`.
+    pub effort: Option<String>,
+}
+
+/// What a model ID says about the request shape it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Generation {
+    /// Claude 4.6 and later: adaptive thinking and `effort`; `budget_tokens` and sampling
+    /// parameters are rejected or deprecated.
+    pub adaptive: bool,
+    /// Has a server-side refusal fallback (`fallbacks: "default"`).
+    pub fallback: bool,
+}
+
+impl Generation {
+    pub fn of(model: &str) -> Self {
+        static ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?:\D|$)").unwrap()
+        });
+        let Some(c) = ID.captures(model) else { return Self { adaptive: false, fallback: false } };
+        let family = &c[1];
+        let major: u32 = c[2].parse().unwrap_or(0);
+        let minor: u32 = c.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let adaptive = matches!(family, "fable" | "mythos") || major >= 5 || (major == 4 && minor >= 6 && family != "haiku");
+        let fallback = match family {
+            "opus" => major >= 5,
+            "fable" | "mythos" => major > 5 || minor >= 1,
+            "sonnet" => major > 5 || (major == 5 && minor >= 5),
+            _ => false,
+        };
+        Self { adaptive, fallback }
+    }
 }
 
 enum Partial {
@@ -22,18 +55,32 @@ enum Partial {
 }
 
 impl Anthropic {
+    /// Anthropic's own endpoint, where beta features are known to exist. Other servers that speak
+    /// this protocol get only the plain request.
+    fn official(&self) -> bool {
+        reqwest::Url::parse(&self.base).is_ok_and(|u| u.host_str() == Some("api.anthropic.com"))
+    }
+
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
-        let builder = self
+        let generation = Generation::of(&self.model);
+        let official = self.official();
+        let mut builder = self
             .http
             .post(format!("{}/v1/messages", self.base.trim_end_matches('/')))
             .header("x-api-key", &self.key)
             .header("anthropic-version", "2023-06-01")
-            .json(&body(&self.model, req));
+            .json(&body(&self.model, req, self.effort.as_deref(), official));
+        let betas = betas(generation, official);
+        if !betas.is_empty() {
+            builder = builder.header("anthropic-beta", betas.join(","));
+        }
         let resp = send(builder, cancel).await?;
 
         let mut parts: Vec<Partial> = Vec::new();
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
+        let mut finished = false;
+        let mut refusal = String::new();
         events(resp, cancel, |ev| {
             let v: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
             match v["type"].as_str().unwrap_or(&ev.event) {
@@ -42,6 +89,12 @@ impl Anthropic {
                     usage.input = u["input_tokens"].as_u64().unwrap_or(0);
                     usage.cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                     usage.cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                    let dropped = v["message"]["input_transformations"].as_array().map_or(0, |a| {
+                        a.iter().filter(|t| t["type"] == "thinking_dropped" && t["reason"] == "prefix_binding_mismatch").count()
+                    });
+                    if dropped > 0 {
+                        on(Delta::Notice(format!("The API dropped {dropped} earlier reasoning block(s) because the history changed.")));
+                    }
                 }
                 "content_block_start" => {
                     let b = &v["content_block"];
@@ -82,14 +135,23 @@ impl Anthropic {
                 }
                 "message_delta" => {
                     stop = match v["delta"]["stop_reason"].as_str() {
-                        Some("end_turn" | "stop_sequence") => Stop::EndTurn,
+                        Some("end_turn" | "stop_sequence" | "pause_turn") => Stop::EndTurn,
                         Some("tool_use") => Stop::ToolUse,
-                        Some("max_tokens") => Stop::MaxTokens,
+                        Some("max_tokens" | "model_context_window_exceeded") => Stop::MaxTokens,
+                        Some("refusal") => {
+                            let d = &v["delta"]["stop_details"];
+                            refusal =
+                                [d["category"].as_str(), d["explanation"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(": ");
+                            Stop::Refusal
+                        }
                         _ => Stop::Other,
                     };
                     usage.output = v["usage"]["output_tokens"].as_u64().unwrap_or(usage.output);
                 }
-                "message_stop" => return Ok(false),
+                "message_stop" => {
+                    finished = true;
+                    return Ok(false);
+                }
                 "error" => {
                     let kind = v["error"]["type"].as_str().unwrap_or("error");
                     let msg = format!("{kind}: {}", v["error"]["message"].as_str().unwrap_or(""));
@@ -100,8 +162,11 @@ impl Anthropic {
             Ok(true)
         })
         .await?;
+        if !finished {
+            return Err(anyhow!(Transient("the response stream ended before the message was complete".into())));
+        }
 
-        let blocks = parts
+        let mut blocks: Vec<Block> = parts
             .into_iter()
             .filter_map(|p| match p {
                 Partial::Text(text) => Some(Block::Text { text }),
@@ -110,11 +175,29 @@ impl Anthropic {
                 Partial::Skip => None,
             })
             .collect();
+        if stop == Stop::Refusal && !refusal.is_empty() {
+            blocks.retain(|b| !matches!(b, Block::Text { .. }));
+            blocks.push(Block::Text { text: refusal });
+        }
         Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })
     }
 }
 
-pub(crate) fn body(model: &str, req: &Request) -> Value {
+/// Beta features used on Anthropic's own endpoint: server-side refusal fallback, and dropping a
+/// reasoning block whose history changed instead of failing the request.
+fn betas(generation: Generation, official: bool) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if official && generation.adaptive {
+        v.push("thinking-binding-controls-2026-08-01");
+    }
+    if official && generation.fallback {
+        v.push("server-side-fallback-2026-07-01");
+    }
+    v
+}
+
+pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool) -> Value {
+    let generation = Generation::of(model);
     let mut messages: Vec<Value> = req.messages.iter().map(message).collect();
     if let Some(last) = messages.last_mut() {
         if let Some(block) = last["content"].as_array_mut().and_then(|c| c.last_mut()) {
@@ -134,12 +217,24 @@ pub(crate) fn body(model: &str, req: &Request) -> Value {
         "tools": tools,
         "stream": true,
     });
-    if let Some(t) = req.temperature {
-        body["temperature"] = json!(t);
-    }
-    if let Some(budget) = req.thinking_budget {
-        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
-        body["max_tokens"] = json!(req.max_tokens.max(budget + 4096));
+    if generation.adaptive {
+        let mut thinking = json!({"type": "adaptive", "display": "summarized"});
+        if official {
+            thinking["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+        }
+        body["thinking"] = thinking;
+        body["output_config"] = json!({"effort": effort.unwrap_or("high")});
+        if official && generation.fallback {
+            body["fallbacks"] = json!("default");
+        }
+    } else {
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(budget) = req.thinking_budget {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            body["max_tokens"] = json!(req.max_tokens.max(budget + 4096));
+        }
     }
     body
 }
@@ -160,10 +255,64 @@ fn message(m: &Message) -> Value {
             Block::Image { media_type, data } => {
                 Some(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}))
             }
+            Block::Reasoning { .. } => None,
         })
         .collect();
     if content.is_empty() {
         content.push(json!({"type": "text", "text": "(empty)"}));
     }
     json!({"role": if m.role == Role::User { "user" } else { "assistant" }, "content": content})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_ids_map_to_request_shapes() {
+        let g = Generation::of;
+        for id in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "anthropic.claude-opus-5-5",
+        ] {
+            assert!(g(id).adaptive, "{id}");
+        }
+        for id in ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-5-20251101", "claude-3-7-sonnet-latest", "qwen3-coder"] {
+            assert!(!g(id).adaptive, "{id}");
+        }
+        assert!(g("claude-opus-5-5").fallback && g("claude-sonnet-5-5").fallback && g("claude-fable-5-2").fallback);
+        assert!(!g("claude-haiku-5-5").fallback && !g("claude-sonnet-5").fallback && !g("claude-opus-4-8").fallback);
+    }
+
+    #[test]
+    fn current_models_get_adaptive_thinking_and_no_sampling() {
+        let req = Request {
+            system: "s".into(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: 32_000,
+            thinking_budget: Some(8_000),
+            temperature: Some(0.2),
+            require_tool: false,
+            live: None,
+        };
+        let b = body("claude-opus-5-5", &req, None, true);
+        assert_eq!(b["thinking"]["type"], "adaptive");
+        assert_eq!(b["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+        assert_eq!(b["output_config"]["effort"], "high");
+        assert_eq!(b["fallbacks"], "default");
+        assert!(b.get("temperature").is_none() && b["thinking"].get("budget_tokens").is_none());
+        let other = body("claude-opus-5-5", &req, Some("max"), false);
+        assert!(other.get("fallbacks").is_none() && other["thinking"].get("block_binding").is_none(), "only on Anthropic's endpoint");
+        assert_eq!(other["output_config"]["effort"], "max");
+        let old = body("claude-sonnet-4-5", &req, None, true);
+        assert_eq!(old["thinking"]["budget_tokens"], 8_000);
+        assert_eq!(old["temperature"], json!(0.2f32));
+        assert!(old.get("output_config").is_none());
+    }
 }

@@ -95,7 +95,7 @@ async fn anthropic_stream_with_tool_call_and_retry() {
     ]);
     let overloaded = json!({"error": {"message": "Overloaded"}}).to_string();
     let (base, server) = serve(vec![(529, overloaded), (200, stream)]).await;
-    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "k".into(), model: "m".into() });
+    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "k".into(), model: "m".into(), effort: None });
     let (done, text) = run(p).await;
     assert_eq!(text, "Héllo world");
     assert_eq!(done.stop, Stop::ToolUse);
@@ -125,7 +125,7 @@ async fn openai_stream_with_fragmented_tool_calls() {
     let mut stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
     stream.push_str("data: [DONE]\n\n");
     let (base, server) = serve(vec![(200, stream)]).await;
-    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), reasoning_effort: None });
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
     let (done, text) = run(p).await;
     assert_eq!(text, "Let me check.");
     assert_eq!(done.stop, Stop::ToolUse);
@@ -138,21 +138,27 @@ async fn openai_stream_with_fragmented_tool_calls() {
 
 #[tokio::test]
 async fn incomplete_tool_stream_keeps_its_stop_reason() {
-    for (reason, expected) in [(json!("length"), Stop::MaxTokens), (Value::Null, Stop::Other)] {
-        let stream = sse(&[json!({"choices":[{"delta":{"tool_calls":[{
+    let stream = |reason: Value| {
+        sse(&[json!({"choices":[{"delta":{"tool_calls":[{
             "index":0,"function":{"name":"read","arguments":"{\"path\":"}
-        }]},"finish_reason":reason}]})]);
-        let (base, server) = serve(vec![(200, stream)]).await;
-        let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), reasoning_effort: None });
-        assert_eq!(run(p).await.0.stop, expected);
-        server.await.unwrap();
-    }
+        }]},"finish_reason":reason}]})])
+    };
+    let (base, server) = serve(vec![(200, stream(json!("length")))]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    assert_eq!(run(p).await.0.stop, Stop::MaxTokens);
+    server.await.unwrap();
+    // No finish reason and no [DONE]: the stream was cut off. It is asked for again, then fails.
+    let (base, server) = serve(vec![(200, stream(Value::Null)), (200, stream(Value::Null)), (200, stream(Value::Null))]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let err = p.complete(&request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
+    assert!(err.to_string().contains("ended before it completed"), "{err}");
+    server.await.unwrap();
 }
 
 #[tokio::test]
 async fn client_errors_are_not_retried() {
     let (base, server) = serve(vec![(401, json!({"error": {"message": "invalid x-api-key"}}).to_string())]).await;
-    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "bad".into(), model: "m".into() });
+    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "bad".into(), model: "m".into(), effort: None });
     let err = p.complete(&request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
     assert_eq!(err.to_string(), "HTTP 401: invalid x-api-key");
     assert_eq!(server.await.unwrap().len(), 1);
@@ -206,9 +212,9 @@ fn text_calls_with_nested_arguments_are_recovered() {
 fn images_serialize_for_both_wire_formats() {
     let mut req = request();
     req.messages[0].blocks.push(Block::Image { media_type: "image/png".into(), data: "AAAA".into() });
-    let a = anthropic::body("m", &req);
+    let a = anthropic::body("m", &req, None, false);
     assert_eq!(a["messages"][0]["content"][1]["source"]["data"], "AAAA");
-    let o = openai::body("m", &req, None);
+    let o = openai::body("m", &req, None, false);
     let parts = &o["messages"][1]["content"];
     assert_eq!(parts[0]["text"], "hi");
     assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
@@ -223,9 +229,9 @@ async fn wrong_protocol_switches_once_and_sticks() {
     let stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n";
     let missing = json!({"error": {"message": "Not Found"}}).to_string();
     let (base, server) = serve(vec![(404, missing), (200, stream.clone()), (200, stream)]).await;
-    let p = Provider::Anthropic(Anthropic { http: http(), base: base.clone(), key: "k".into(), model: "m".into() });
+    let p = Provider::Anthropic(Anthropic { http: http(), base: base.clone(), key: "k".into(), model: "m".into(), effort: None });
     assert_eq!(run(p).await.1, "hi");
-    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "k".into(), model: "m".into() });
+    let p = Provider::Anthropic(Anthropic { http: http(), base, key: "k".into(), model: "m".into(), effort: None });
     assert!(p.label().starts_with("openai/"));
     assert_eq!(run(p).await.1, "hi", "later requests go straight to the working protocol");
     let bodies = server.await.unwrap();
@@ -234,13 +240,7 @@ async fn wrong_protocol_switches_once_and_sticks() {
 
 #[tokio::test]
 async fn refused_endpoint_fails_fast() {
-    let p = Provider::OpenAi(OpenAi {
-        http: http(),
-        base: "http://127.0.0.1:9/v1".into(),
-        key: None,
-        model: "m".into(),
-        reasoning_effort: None,
-    });
+    let p = Provider::OpenAi(OpenAi { http: http(), base: "http://127.0.0.1:9/v1".into(), key: None, model: "m".into(), effort: None });
     let start = std::time::Instant::now();
     let err = p.complete(&request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
     assert!(err.to_string().contains("cannot connect to the model endpoint"), "{err}");
@@ -256,7 +256,7 @@ async fn chatgpt_responses_stream_with_tool_call() {
         json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 4}}}}),
     ]);
     let (base, server) = serve(vec![(200, stream)]).await;
-    let p = ChatGpt { http: http(), base, model: "m".into(), reasoning_effort: None };
+    let p = Responses { http: http(), base, model: "m".into(), effort: None, auth: Auth::ChatGpt };
     let mut req = request();
     req.messages.push(Message {
         role: Role::Assistant,
@@ -281,12 +281,60 @@ async fn chatgpt_responses_stream_with_tool_call() {
 }
 
 #[tokio::test]
+async fn reasoning_items_are_kept_and_sent_back() {
+    let stream = sse(&[
+        json!({"type": "response.output_item.done", "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC", "summary": [{"type": "summary_text", "text": "plan"}]}}),
+        json!({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"}}),
+        json!({"type": "response.completed", "response": {"usage": {}}}),
+    ]);
+    let (base, server) = serve(vec![(200, stream)]).await;
+    let p = Responses { http: http(), base, model: "gpt-5".into(), effort: Some("high".into()), auth: Auth::Key("k".into()) };
+    let done = p.complete_as("k", &request(), &mut |_| {}, &Cancel::default()).await.unwrap();
+    assert_eq!(done.message.blocks[0], Block::Reasoning { id: "rs_1".into(), encrypted: "ENC".into(), summary: vec!["plan".into()] });
+    let body = &server.await.unwrap()[0];
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert!(body.get("max_output_tokens").is_some(), "API keys send a response budget");
+    let mut req = request();
+    req.messages.push(done.message);
+    let replay = super::responses::body("gpt-5", &req, None, true);
+    let items = replay["input"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["type"] == "reasoning" && i["encrypted_content"] == "ENC" && i["summary"][0]["text"] == "plan"));
+}
+
+#[tokio::test]
+async fn a_stream_cut_off_after_output_is_asked_again() {
+    let partial = sse(&[json!({"choices": [{"index": 0, "delta": {"content": "par"}}]})]);
+    let full = sse(&[
+        json!({"choices": [{"index": 0, "delta": {"content": "full"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ]);
+    let (base, _server) = serve(vec![(200, partial), (200, full)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let mut notices = Vec::new();
+    let done = p
+        .complete(
+            &request(),
+            &mut |d| {
+                if let Delta::Notice(n) = d {
+                    notices.push(n)
+                }
+            },
+            &Cancel::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.message.text(), "full", "only the completed attempt is kept");
+    assert_eq!(notices.len(), 1);
+}
+
+#[tokio::test]
 async fn chatgpt_failed_response_is_an_error() {
     let stream = sse(&[
         json!({"type": "response.failed", "response": {"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "limit"}}}),
     ]);
     let (base, _server) = serve(vec![(200, stream)]).await;
-    let p = ChatGpt { http: http(), base, model: "m".into(), reasoning_effort: None };
+    let p = Responses { http: http(), base, model: "m".into(), effort: None, auth: Auth::ChatGpt };
     let err = p.complete_as("t", &request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
     assert!(err.to_string().starts_with("subscription_sharing_usage_limit_exceeded"), "{err}");
 }

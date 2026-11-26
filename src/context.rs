@@ -60,7 +60,7 @@ fn keep_recent_images(msgs: &mut [Message]) {
 fn strip_stale_thinking(msgs: &mut [Message]) {
     let current = msgs.iter().rposition(Message::is_prompt).unwrap_or(0);
     for m in &mut msgs[..current] {
-        m.blocks.retain(|b| !matches!(b, Block::Thinking { .. }));
+        m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. }));
     }
 }
 
@@ -69,7 +69,7 @@ fn fold(m: &Message, s: &Session) -> Message {
         .blocks
         .iter()
         .filter_map(|b| match b {
-            Block::Thinking { .. } => None,
+            Block::Thinking { .. } | Block::Reasoning { .. } => None,
             Block::Image { media_type, .. } => Some(Block::Text { text: format!("[folded {media_type} image]") }),
             Block::Text { text } if m.role == Role::Assistant => Some(Block::Text { text: truncate(text, FOLDED_TEXT) }),
             Block::ToolUse { id, name, input } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: elide(input) }),

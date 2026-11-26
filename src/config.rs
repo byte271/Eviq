@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::policy::Mode;
-use crate::provider::{Anthropic, ChatGpt, OpenAi, Provider, Script, http};
+use crate::provider::{Anthropic, Auth, OpenAi, Provider, Responses, Script, http};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,8 +32,13 @@ pub struct Config {
     pub allow: Vec<String>,
     /// Extended-thinking budget in tokens (Anthropic); 0 disables it.
     pub thinking: Option<u32>,
-    /// `low`, `medium` or `high` for OpenAI reasoning models.
-    pub reasoning_effort: Option<String>,
+    /// Reasoning effort: `low`, `medium`, `high` (default for current Claude models), `xhigh` or
+    /// `max` on Claude; `minimal` … `high` on OpenAI reasoning models.
+    #[serde(alias = "reasoning_effort")]
+    pub effort: Option<String>,
+    /// OpenAI wire protocol: `responses` (default on api.openai.com) or `chat` (Chat Completions,
+    /// the default everywhere else).
+    pub api: Option<String>,
     pub max_tokens: Option<u32>,
     /// Token budget for conversation history before folding starts.
     pub context: Option<usize>,
@@ -56,6 +61,11 @@ pub struct Config {
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
 }
+
+/// The Claude model used when none is configured.
+pub const DEFAULT_CLAUDE: &str = "claude-opus-5-5";
+
+const OPENAI: &str = "https://api.openai.com/v1";
 
 pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("EVIQ_CONFIG_DIR").map(PathBuf::from).or_else(|| dirs::config_dir().map(|d| d.join("eviq")))
@@ -140,20 +150,32 @@ impl Config {
                 key: key("ANTHROPIC_API_KEY")
                     .or_else(|| crate::setup::stored_key("anthropic"))
                     .context("no Anthropic key; run `eviq setup` or set ANTHROPIC_API_KEY")?,
-                model: model.unwrap_or_else(|| "claude-sonnet-4-5".into()),
+                model: model.unwrap_or_else(|| DEFAULT_CLAUDE.into()),
+                effort: self.effort.clone(),
             })),
-            Some("openai") => Ok(Provider::OpenAi(OpenAi {
-                http: http(),
-                base: base.unwrap_or_else(|| "https://api.openai.com/v1".into()),
-                key: key("OPENAI_API_KEY").or_else(|| crate::setup::stored_key("openai")),
-                model: model.unwrap_or_else(|| "gpt-5".into()),
-                reasoning_effort: self.reasoning_effort.clone(),
-            })),
-            Some("chatgpt") => Ok(Provider::ChatGpt(ChatGpt {
+            Some("openai") => {
+                let base = base.unwrap_or_else(|| OPENAI.into());
+                let key = key("OPENAI_API_KEY").or_else(|| crate::setup::stored_key("openai"));
+                let model = model.unwrap_or_else(|| "gpt-5".into());
+                let responses = match self.api.as_deref() {
+                    Some("responses") => true,
+                    Some("chat") => false,
+                    Some(other) => bail!("api must be `responses` or `chat`, not `{other}`"),
+                    None => base.trim_end_matches('/') == OPENAI,
+                };
+                match (responses, key) {
+                    (true, Some(k)) => {
+                        Ok(Provider::Responses(Responses { http: http(), base, model, effort: self.effort.clone(), auth: Auth::Key(k) }))
+                    }
+                    (_, key) => Ok(Provider::OpenAi(OpenAi { http: http(), base, key, model, effort: self.effort.clone() })),
+                }
+            }
+            Some("chatgpt") => Ok(Provider::Responses(Responses {
                 http: http(),
                 base: crate::chatgpt::API.into(),
                 model: model.context("set a model for chatgpt: `eviq login` picks one")?,
-                reasoning_effort: self.reasoning_effort.clone(),
+                effort: self.effort.clone(),
+                auth: Auth::ChatGpt,
             })),
             Some(id) => {
                 let Some(&(_, url, var)) = PRESETS.iter().find(|p| p.0 == id) else {
@@ -169,7 +191,7 @@ impl Config {
                             .with_context(|| format!("no {id} key; run `eviq setup` or set {var}"))?,
                     ),
                     model: model.with_context(|| format!("set a model for {id}: `eviq setup`, EVIQ_MODEL, or `model` in config.toml"))?,
-                    reasoning_effort: self.reasoning_effort.clone(),
+                    effort: self.effort.clone(),
                 }))
             }
             None => bail!(
