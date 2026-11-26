@@ -105,12 +105,19 @@ what the model receives.
 
 The model gets:
 
-- files and commands: `read`, `find`, `grep`, `outline`, `edit` (`apply_patch` for GPT models),
-  `write`, `shell`, `jobs`, `diagnostics`;
+- files and commands: `search` (ranked, in one call), `read`, `find`, `grep`, `outline`, `edit`
+  (`apply_patch` for GPT models), `write`, `shell`, `jobs`, `diagnostics`;
 - the task and its evidence: `check`, `changes`, `revert`, `note`, `plan`, `focus`;
-- outside help: `fetch`, `web_search` (needs `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SEARXNG_URL`),
-  `recall` (earlier sessions in this workspace), `remember`, `ask`, `task` (subagents), `skill`;
+- the web: `fetch` (pages as Markdown), `browser` (Eviq's own headless Chrome), `web_search` (needs
+  `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SEARXNG_URL`);
+- more: `recall` (earlier sessions in this workspace), `remember`, `ask`, `task` (subagents),
+  `skill`, and `computer` (desktop control, after `/computer on`);
 - tools from MCP servers, named `mcp__<server>__<tool>`.
+
+`browser` runs a real Chrome in a profile of its own, over a pipe rather than a debugging port. Save
+logins with `/chrome`: Eviq fills them into pages when you approve, and the model never sees a
+password. `/chrome` also clears cookies and site data, resets the profile, or installs Chrome for
+Testing when no Chrome is found.
 
 Local models get a compact six-tool protocol.
 

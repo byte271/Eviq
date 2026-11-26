@@ -37,6 +37,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("copy", "copy the last reply"),
     ("export", "[FILE]  write the conversation as Markdown"),
     ("computer", "[on|off]  let Eviq see and control the desktop"),
+    ("chrome", "Eviq's browser: saved logins, cookies and site data, profile"),
     ("keys", "keybindings, and how to change them"),
     ("pause", "pause Eviq and freeze its commands (ctrl+r resumes)"),
     ("resume", "continue after a pause"),
@@ -98,6 +99,8 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
         race(agent, rest, false, io).await
     } else if let Some(rest) = arg(line, "/max") {
         race(agent, rest, true, io).await
+    } else if let Some(rest) = arg(line, "/chrome") {
+        chrome(agent, rest, io).await
     } else if let Some(cmd) = line.strip_prefix('/') {
         match command(agent, cmd, io) {
             Ok(true) => return ControlFlow::Break(()),
@@ -255,6 +258,29 @@ async fn race(agent: &mut Agent, rest: &str, max: bool, io: &mut Io) -> Result<(
         None => io.ui.note(Tone::Info, "Discarded all attempts; the workspace is unchanged."),
     }
     io.ui.send(ToUi::Ended { error: None, interrupted: false });
+    Ok(())
+}
+
+/// The parts of /chrome that touch the browser itself; logins are managed on screen.
+async fn chrome(agent: &mut Agent, what: &str, io: &mut Io) -> Result<()> {
+    match what {
+        "clear-site-data" => io.ui.note(Tone::Good, crate::browser::clear(false)?),
+        "reset" => io.ui.note(Tone::Good, crate::browser::clear(true)?),
+        "install" => {
+            let cancel = arm(agent, io);
+            io.ui.note(Tone::Info, "Downloading Chrome for Testing (about 100 MB)…");
+            let r = tokio::select! {
+                r = crate::browser::install() => r,
+                () = cancel.fired() => Err(anyhow!("cancelled")),
+            };
+            let interrupted = cancel.is_fired();
+            io.ui.send(ToUi::Ended { error: r.as_ref().err().filter(|_| !interrupted).map(|e| format!("{e:#}")), interrupted });
+            if let Ok(done) = r {
+                io.ui.note(Tone::Good, done);
+            }
+        }
+        _ => io.ui.send(ToUi::Panel { title: "Eviq's browser".into(), body: crate::browser::status(), mono: true, open: true }),
+    }
     Ok(())
 }
 

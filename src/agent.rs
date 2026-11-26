@@ -968,7 +968,7 @@ impl Agent {
             }
             let mut o = tool.run(input, &self.ctx).await.unwrap_or_else(|e| Outcome::fail(format!("{e:#}")));
             o.content = redact::redact(&o.content);
-            if matches!(name, "fetch" | "web_search") || name.contains("__") {
+            if matches!(name, "fetch" | "web_search" | "browser") || name.contains("__") {
                 o.content = untrusted(name, &o.content);
             }
             o

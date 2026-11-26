@@ -36,8 +36,27 @@ static ENV: LazyLock<Vec<String>> = LazyLock::new(|| {
     v
 });
 
+/// Secrets learned while running, such as saved browser passwords; masked like the others.
+static KNOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn hide(secret: &str) {
+    if secret.chars().count() < 4 {
+        return;
+    }
+    let mut k = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !k.iter().any(|s| s == secret) {
+        k.push(secret.to_string());
+        k.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    }
+}
+
 pub fn redact(text: &str) -> String {
     let mut out = std::borrow::Cow::Borrowed(text);
+    for v in KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if out.contains(v.as_str()) {
+            out = out.replace(v.as_str(), MARK).into();
+        }
+    }
     for v in ENV.iter() {
         if out.contains(v.as_str()) {
             out = out.replace(v.as_str(), MARK).into();

@@ -3,6 +3,7 @@
 mod agent;
 mod anchor;
 mod brief;
+mod browser;
 mod cancel;
 mod chatgpt;
 mod claim;

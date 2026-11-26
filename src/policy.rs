@@ -51,6 +51,10 @@ impl Policy {
         if self.mode == Mode::Plan {
             return Verdict::Deny("Plan mode is read-only. Investigate and propose changes; do not make them.".into());
         }
+        // Filling a saved password asks every time, whatever was approved before.
+        if tool == "browser" && input["action"] == "login" {
+            return Verdict::Ask;
+        }
         // Installs and `.git` writes ask in every mode but `full`: one reaches outside the project,
         // the other changes what git later runs outside the sandbox.
         if tool == "shell"
@@ -91,6 +95,7 @@ impl Policy {
                 self.commands.insert(rule.clone());
                 Some(rule)
             }
+            Effect::Exec if tool == "browser" && input["action"] == "login" => None,
             Effect::Write | Effect::Exec => {
                 let rule = rule(tool, input);
                 self.tools.insert(rule.clone());
@@ -106,6 +111,10 @@ pub fn rule(tool: &str, input: &Value) -> String {
     match tool {
         "fetch" => format!("fetch {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
         "computer" => format!("computer {}", input.get("action").and_then(Value::as_str).unwrap_or("")),
+        "browser" => match input.get("action").and_then(Value::as_str).unwrap_or("") {
+            "open" => format!("browser open {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
+            action => format!("browser {action}"),
+        },
         _ => tool.to_string(),
     }
 }
@@ -172,6 +181,11 @@ mod tests {
         assert_eq!(p.remember("fetch", Effect::Exec, &docs).as_deref(), Some("fetch docs.rs"));
         assert_eq!(p.check("fetch", Effect::Exec, &json!({"url": "https://docs.rs/y"})), Verdict::Allow);
         assert_eq!(p.check("fetch", Effect::Exec, &json!({"url": "https://evil.test/"})), Verdict::Ask);
+        let login = json!({"action": "login"});
+        let mut auto = Policy::new(Mode::Auto, Vec::<String>::new());
+        assert_eq!(auto.check("browser", Effect::Exec, &login), Verdict::Ask, "a saved password is never filled unasked");
+        assert_eq!(auto.remember("browser", Effect::Exec, &login), None);
+        assert_eq!(rule("browser", &json!({"action": "open", "url": "https://docs.rs/x"})), "browser open docs.rs");
     }
 
     #[test]

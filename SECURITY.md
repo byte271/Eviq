@@ -40,6 +40,8 @@ These are trusted: you, your user account, your config directory and the model e
 | "Read-only" commands that are not | Commands run without asking only when every program and flag is known to read the workspace. `rg --pre`, `sort -o`, `git --output`, `$VAR`, and paths outside the workspace all ask. | `tools/readonly.rs` |
 | The model reads secrets outside the project | `read`, `grep`, `find` and `outline` ask before leaving the workspace. Recognized credentials are masked in output. | `agent.rs`, `redact.rs` |
 | A repository steers the model | Project skills and roles load only after `eviq trust add`, and they can never replace built-in or user roles. Writing agent config files asks. | `trust.rs`, `role.rs`, `skill.rs` |
+| The model sees saved passwords | `/chrome` keeps logins in a file only you can read. `browser login` fills them into the page directly, asks every time, and passwords are masked in everything the model reads. | `browser.rs`, `policy.rs`, `redact.rs` |
+| Another program drives Eviq's browser | Chrome is controlled through a pipe; no debugging port is opened. Its profile is separate from yours. | `browser.rs` |
 | Fetch reaches local services | `fetch` refuses loopback, private, link-local and metadata addresses, and it follows no redirects without a new approval. | `tools/web.rs` |
 | Prompt injection in fetched or MCP content | That content is fenced as untrusted data. It cannot grant permissions; only you can. | `agent.rs` |
 | Subagents escalate | Read-only subagents keep your mode. Writing subagents work in private copies and run commands without asking only while the sandbox is on. | `subagent.rs` |
@@ -59,6 +61,8 @@ These are trusted: you, your user account, your config directory and the model e
   trust.
 - Fencing untrusted content lowers the risk of prompt injection but does not remove it.
 - Computer use (`computer = true`) acts on your real desktop, outside the sandbox and the snapshots.
+- Eviq's browser runs outside the sandbox, as you, and can reach any site, including local ones.
+  Saved logins are stored unencrypted (mode 0600), like `~/.git-credentials`.
 - Snapshots are not a backup. They skip `.git`, ignored files and files over 16 MiB.
 
 `eviq doctor` shows which of these defenses are active on your machine.

@@ -24,7 +24,7 @@ fn bad(label: &str, text: &str) {
 }
 
 pub async fn run(root: &Path, data: &Path) -> Result<()> {
-    println!("{} {}", paint("1", "Eviq"), dim(&format!("{} · Eviq by Eusophic", env!("CARGO_PKG_VERSION"))));
+    println!("{} {}", paint("1", "Eviq"), dim(env!("CARGO_PKG_VERSION")));
     let file = config::config_dir().map(|d| d.join("config.toml"));
     let cfg = match (Config::load(), &file) {
         (Ok(c), Some(f)) if f.exists() => {
@@ -75,6 +75,16 @@ pub async fn run(root: &Path, data: &Path) -> Result<()> {
     match crate::tools::WebSearch::from_env() {
         Some(s) => good("search", &format!("web_search uses {}", s.service())),
         None => warn("search", "no web_search; set BRAVE_API_KEY, TAVILY_API_KEY or SEARXNG_URL to enable it"),
+    }
+    match crate::browser::find() {
+        Some(p) => good("browser", &format!("Chrome at {}; /chrome manages saved logins and site data", p.display())),
+        None => warn("browser", "no Chrome found; /chrome can install Chrome for Testing, or set EVIQ_CHROME"),
+    }
+    let desktop = crate::tools::computer::readiness();
+    if desktop.starts_with("Ready") {
+        good("desktop", &format!("{desktop} /computer turns desktop control on"));
+    } else {
+        warn("desktop", &format!("desktop control: {desktop}"));
     }
     let sessions = crate::session::list(&data.join("sessions")).len();
     good("data", &format!("{} ({sessions} sessions)", data.display()));

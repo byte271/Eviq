@@ -82,7 +82,32 @@ enum Card {
     Strain {
         reason: String,
     },
+    /// /chrome: the browser's settings.
+    Chrome {
+        status: String,
+        sel: usize,
+    },
+    /// Picks a saved login to remove.
+    Logins {
+        list: Vec<String>,
+        sel: usize,
+    },
+    /// Fields typed on screen, such as a new login; secret fields show dots.
+    Form {
+        title: String,
+        fields: Vec<(String, String, bool)>,
+        at: usize,
+    },
 }
+
+const CHROME_MENU: [&str; 6] = [
+    "Add a saved login",
+    "Remove a saved login",
+    "Clear cookies, sign-in tokens and site data",
+    "Remove all saved logins",
+    "Reset the browser profile",
+    "Install Chrome for Testing",
+];
 
 enum Answer {
     Approve(Approval),
@@ -95,6 +120,8 @@ enum CardAct {
     Keep,
     Edit,
     Answer(Answer),
+    /// A choice in the /chrome menu.
+    Chrome(usize),
 }
 
 impl Card {
@@ -390,6 +417,39 @@ impl App {
         } else {
             crate::pressure::pause();
             self.toast(format!("Paused · {} resumes", self.keys.label(Action::Pause)));
+        }
+    }
+
+    /// Runs a /chrome menu choice. Logins never leave the screen thread, so a password typed here
+    /// never reaches the conversation; profile changes run on the agent side, which owns Chrome.
+    fn chrome(&mut self, choice: usize) {
+        match choice {
+            0 => self.cards.push_back(Card::Form {
+                title: "Save a login for Eviq's browser".into(),
+                fields: vec![
+                    ("Site".into(), String::new(), false),
+                    ("User name".into(), String::new(), false),
+                    ("Password".into(), String::new(), true),
+                ],
+                at: 0,
+            }),
+            1 => {
+                let list: Vec<String> = crate::browser::vault::list().iter().map(|l| format!("{} — {}", l.site, l.user)).collect();
+                if list.is_empty() {
+                    self.toast("No saved logins");
+                } else {
+                    self.cards.push_back(Card::Logins { list, sel: 0 });
+                }
+            }
+            3 => match crate::browser::vault::clear() {
+                Ok(()) => self.toast("Removed all saved logins"),
+                Err(e) => self.toast(format!("{e:#}")),
+            },
+            2 | 4 | 5 => {
+                let arg = ["", "", "clear-site-data", "", "reset", "install"][choice];
+                let _ = self.tx.send(FromUi::Submit(format!("/chrome {arg}")));
+            }
+            _ => {}
         }
     }
 
@@ -862,6 +922,7 @@ impl App {
                 }
                 None => self.toast("No reply to copy yet"),
             },
+            "/chrome" if arg.is_none() => self.cards.push_back(Card::Chrome { status: crate::browser::status(), sel: 0 }),
             "/pause" if !crate::pressure::paused() => self.toggle_pause(),
             "/resume" if crate::pressure::paused() => self.toggle_pause(),
             "/pause" | "/resume" => {}
@@ -972,6 +1033,10 @@ impl App {
         match ev {
             Term::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Term::Paste(s) => {
+                if let Some(Card::Form { fields, at, .. }) = self.cards.front_mut() {
+                    fields[*at].1.push_str(s.trim_end_matches(['\r', '\n']));
+                    return;
+                }
                 self.input.insert(&s);
                 self.refresh_popup();
             }
@@ -1258,6 +1323,84 @@ impl App {
                 _ if ctrl_c => CardAct::Answer(Answer::Confirm(false)),
                 _ => CardAct::Keep,
             },
+            Some(Card::Chrome { sel, .. }) => match k.code {
+                KeyCode::Up => {
+                    *sel = sel.checked_sub(1).unwrap_or(CHROME_MENU.len() - 1);
+                    CardAct::Keep
+                }
+                KeyCode::Down => {
+                    *sel = (*sel + 1) % CHROME_MENU.len();
+                    CardAct::Keep
+                }
+                KeyCode::Char(c) if ('1'..='6').contains(&c) => {
+                    *sel = c as usize - '1' as usize;
+                    CardAct::Chrome(*sel)
+                }
+                KeyCode::Enter => CardAct::Chrome(*sel),
+                KeyCode::Esc | KeyCode::Char('q') => CardAct::Answer(Answer::Confirm(false)),
+                _ => CardAct::Keep,
+            },
+            Some(Card::Logins { list, sel }) => match k.code {
+                KeyCode::Up => {
+                    *sel = sel.checked_sub(1).unwrap_or(list.len().max(1) - 1);
+                    CardAct::Keep
+                }
+                KeyCode::Down => {
+                    *sel = (*sel + 1) % list.len().max(1);
+                    CardAct::Keep
+                }
+                KeyCode::Enter => {
+                    let i = *sel;
+                    match crate::browser::vault::remove(i) {
+                        Ok(gone) => self.toast(format!("Removed the login for {}", gone.site)),
+                        Err(e) => self.toast(format!("{e:#}")),
+                    }
+                    CardAct::Answer(Answer::Confirm(false))
+                }
+                KeyCode::Esc => CardAct::Answer(Answer::Confirm(false)),
+                _ => CardAct::Keep,
+            },
+            Some(Card::Form { fields, at, .. }) => {
+                let last = fields.len().saturating_sub(1);
+                match k.code {
+                    KeyCode::Esc => CardAct::Answer(Answer::Confirm(false)),
+                    KeyCode::Tab | KeyCode::Down => {
+                        *at = (*at + 1).min(last);
+                        CardAct::Keep
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        *at = at.saturating_sub(1);
+                        CardAct::Keep
+                    }
+                    KeyCode::Enter if *at < last => {
+                        *at += 1;
+                        CardAct::Keep
+                    }
+                    KeyCode::Enter => {
+                        let v: Vec<String> = fields.iter().map(|f| f.1.clone()).collect();
+                        match crate::browser::vault::add(&v[0], &v[1], &v[2]) {
+                            Ok(()) => {
+                                crate::redact::hide(&v[2]);
+                                self.toast(format!("Saved the login for {}", v[0].trim()));
+                                CardAct::Answer(Answer::Confirm(true))
+                            }
+                            Err(e) => {
+                                self.toast(format!("{e:#}"));
+                                CardAct::Keep
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        fields[*at].1.pop();
+                        CardAct::Keep
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        fields[*at].1.push(c);
+                        CardAct::Keep
+                    }
+                    _ => CardAct::Keep,
+                }
+            }
             Some(Card::Strain { .. }) => match k.code {
                 KeyCode::Char('p') | KeyCode::Enter => {
                     crate::pressure::pause();
@@ -1299,6 +1442,10 @@ impl App {
         match act {
             CardAct::Keep => {}
             CardAct::Edit => self.edit_key(k),
+            CardAct::Chrome(choice) => {
+                self.cards.pop_front();
+                self.chrome(choice);
+            }
             CardAct::Answer(a) => {
                 if let Some(card) = self.cards.pop_front() {
                     card.answer(a);
@@ -1393,6 +1540,9 @@ impl App {
                 Card::Confirm { title, .. } => (format!(" {title} "), p.warn),
                 Card::Pick { .. } => (" Choose ".to_string(), p.accent),
                 Card::Strain { .. } => (" Your device is running into performance problems ".to_string(), p.warn),
+                Card::Chrome { .. } => (" Eviq's browser ".to_string(), p.accent),
+                Card::Logins { .. } => (" Remove a saved login ".to_string(), p.warn),
+                Card::Form { title, .. } => (format!(" {title} "), p.accent),
             };
             let border = Border::default()
                 .borders(Borders::ALL)
@@ -1558,6 +1708,47 @@ impl App {
                     out.extend(wrap(&[Span::raw(l.to_string())], cols, &[], &[]));
                 }
                 out.push(Line::from(vec![key("y"), Span::raw(" yes   "), key("n"), Span::raw(" no")]));
+            }
+            Card::Chrome { status, sel } => {
+                for l in status.lines() {
+                    out.extend(wrap(&[Span::styled(l.to_string(), p.muted())], cols, &[], &[Span::raw("  ")]));
+                }
+                for (i, o) in CHROME_MENU.iter().enumerate() {
+                    let on = i == *sel;
+                    let lead = Span::styled(if on { "› " } else { "  " }, p.bold(p.accent));
+                    let style = if on { p.bold(p.accent) } else { Style::new() };
+                    out.push(Line::from(vec![lead, Span::styled(format!("{}. {o}", i + 1), style)]));
+                }
+                out.push(Line::from(Span::styled("↑↓ or a number picks · enter runs · esc closes", p.faint())));
+            }
+            Card::Logins { list, sel } => {
+                for (i, o) in list.iter().enumerate() {
+                    let on = i == *sel;
+                    let lead = Span::styled(if on { "› " } else { "  " }, p.bold(p.accent));
+                    out.push(Line::from(vec![lead, Span::styled(o.clone(), if on { p.bold(p.accent) } else { Style::new() })]));
+                }
+                out.push(Line::from(Span::styled("↑↓ picks · enter removes · esc cancels", p.faint())));
+            }
+            Card::Form { fields, at, .. } => {
+                for (i, (label, value, secret)) in fields.iter().enumerate() {
+                    let on = i == *at;
+                    let shown = if *secret { "•".repeat(value.chars().count()) } else { value.clone() };
+                    let cursor = if on { "▏" } else { "" };
+                    out.push(Line::from(vec![
+                        Span::styled(if on { "› " } else { "  " }, p.bold(p.accent)),
+                        Span::styled(format!("{label:<10} "), if on { p.bold(p.accent) } else { p.muted() }),
+                        Span::raw(format!("{shown}{cursor}")),
+                    ]));
+                }
+                out.extend(wrap(
+                    &[Span::styled(
+                        "The password stays on this machine and is never shown to the model. tab next · enter saves on the last field · esc cancels",
+                        p.faint(),
+                    )],
+                    cols,
+                    &[],
+                    &[],
+                ));
             }
             Card::Strain { reason } => {
                 let mut first = reason.clone();

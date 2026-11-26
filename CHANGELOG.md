@@ -11,6 +11,9 @@
 - **Keys** are configurable under `[keys]`.
 - **`search`.** Ranked local code search in one call, from an index built in the background.
 - **`fetch`** returns clean Markdown: structure, code blocks and tables kept, page clutter dropped.
+- **`browser`.** Eviq's own headless Chrome with numbered element refs for clicking and typing.
+  `/chrome` saves logins that are filled without the model seeing them, clears site data, and
+  installs Chrome for Testing.
 - **Crash safety.** Durable logs and writes, a resume offer after a crash or power cut, no orphaned
   commands, and the unsent message survives.
 - **Performance guard.** When the machine runs out of memory or is badly overloaded, Eviq asks

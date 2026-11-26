@@ -530,9 +530,20 @@ fn open(w: &mut Writer, n: &str, a: &HashMap<String, String>, void: bool) {
         _ if BLOCK.contains(&n) => w.breaks(2),
         _ => {}
     }
+    // Other clickable elements (role=button, onclick, contenteditable) keep their ref too.
+    if let Some(r) = r
+        && !matches!(n, "a" | "button" | "input" | "textarea" | "select" | "summary")
+        && !void
+    {
+        w.spans.push((format!("ref:{n}"), w.out.len(), format!("#{r}")));
+    }
 }
 
 fn close(w: &mut Writer, n: &str) {
+    if let Some(k) = w.spans.iter().rposition(|(t, ..)| t.strip_prefix("ref:") == Some(n)) {
+        let (_, start, r) = w.spans.remove(k);
+        w.wrap(start, &format!("[{r}: "), "]");
+    }
     match n {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => w.breaks(2),
         "pre" => {
