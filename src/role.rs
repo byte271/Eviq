@@ -108,11 +108,11 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Role> {
 }
 
 fn parse(text: &str, path: &Path) -> Option<Role> {
-    let (front, body) = crate::skills::split(text);
+    let (front, body) = crate::skill::split(text);
     let name =
-        crate::skills::field(front, "name").filter(|n| !n.is_empty()).or_else(|| Some(path.file_stem()?.to_string_lossy().into_owned()))?;
+        crate::skill::field(front, "name").filter(|n| !n.is_empty()).or_else(|| Some(path.file_stem()?.to_string_lossy().into_owned()))?;
     let list = |k: &str| -> Option<Vec<String>> {
-        crate::skills::field(front, k).map(|t| {
+        crate::skill::field(front, k).map(|t| {
             t.trim_matches(['[', ']'])
                 .split(',')
                 .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
@@ -125,12 +125,12 @@ fn parse(text: &str, path: &Path) -> Option<Role> {
     let writes = !steps.is_empty() || tools.as_ref().is_none_or(|t| t.iter().any(|n| MUTATING.contains(&n.as_str())));
     Some(Role {
         name,
-        description: crate::skills::field(front, "description").unwrap_or_default(),
+        description: crate::skill::field(front, "description").unwrap_or_default(),
         prompt: body.trim().to_string(),
         tools,
         writes,
         steps,
-        rounds: crate::skills::field(front, "rounds").and_then(|r| r.parse().ok()).unwrap_or(2),
+        rounds: crate::skill::field(front, "rounds").and_then(|r| r.parse().ok()).unwrap_or(2),
     })
 }
 

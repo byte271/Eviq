@@ -10,7 +10,7 @@ use rustyline::{CompletionType, Config, Editor};
 use crate::agent::{Agent, list_changes};
 use crate::policy::Mode;
 use crate::session::timestamp;
-use crate::store::{self, ChangeKind};
+use crate::snapshot::{self, ChangeKind};
 use crate::tools::{is_binary, render_plan};
 use crate::ui::{Term, dim, paint, usage_line};
 
@@ -43,7 +43,7 @@ While Eviq works, type a line and press Enter to steer it: the model sees it at 
 pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let mut term = Term::new();
     let mut rl: Line = Editor::with_config(Config::builder().completion_type(CompletionType::List).build())?;
-    rl.set_helper(Some(crate::slash::Slash::new(HELP)));
+    rl.set_helper(Some(crate::completion::Slash::new(HELP)));
     let history = crate::config::data_dir()?.join("history.txt");
     let _ = rl.load_history(&history);
     let head = format!(
@@ -56,7 +56,7 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     );
     let sub = dim(&format!("{} · /help for commands · nothing leaves this machine except your model requests", agent.root().display()));
     if crate::ui::color() {
-        for (i, row) in crate::pip::still().iter().enumerate() {
+        for (i, row) in crate::mascot::still().iter().enumerate() {
             println!("{}  {}", row.trim_end(), [String::new(), head.clone(), sub.clone(), String::new()][i]);
         }
     } else {
@@ -71,7 +71,7 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let mut ran: Vec<String> = Vec::new();
     loop {
         if let Some(h) = rl.helper_mut() {
-            h.files = crate::store::walk(agent.root(), agent.root()).unwrap_or_default();
+            h.files = crate::snapshot::walk(agent.root(), agent.root()).unwrap_or_default();
         }
         let line = match pending.take() {
             Some(p) => p,
@@ -236,7 +236,7 @@ fn read(rl: &mut Line, prefill: &str) -> Result<Option<String>> {
     }
 }
 
-type Line = Editor<crate::slash::Slash, DefaultHistory>;
+type Line = Editor<crate::completion::Slash, DefaultHistory>;
 
 enum Flow {
     Continue,
@@ -427,9 +427,9 @@ fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
                 .messages
                 .iter()
                 .rev()
-                .map(crate::model::Message::text)
+                .map(crate::message::Message::text)
                 .zip(agent.session.messages.iter().rev())
-                .find(|(t, m)| m.role == crate::model::Role::Assistant && !t.trim().is_empty())
+                .find(|(t, m)| m.role == crate::message::Role::Assistant && !t.trim().is_empty())
                 .map(|(t, _)| t)
                 .ok_or_else(|| anyhow!("no reply to copy yet"))?;
             copy(reply.trim());
@@ -550,13 +550,13 @@ fn print_diff(agent: &Agent, n: Option<&str>) -> Result<()> {
     .ok_or_else(|| anyhow!("no such checkpoint"))?;
     let old = store.manifest(cp.snap)?;
     let (_, now) = store.snapshot()?;
-    let changes = store::changes(&old, &now);
+    let changes = snapshot::changes(&old, &now);
     if changes.is_empty() {
         println!("No changes since checkpoint #{}.", cp.n);
         return Ok(());
     }
     print!("{}", list_changes(&changes, 100));
-    let bytes = |m: &store::Manifest, p: &str| m.get(p).and_then(|e| store.get(e.hash).ok()).unwrap_or_default();
+    let bytes = |m: &snapshot::Manifest, p: &str| m.get(p).and_then(|e| store.get(e.hash).ok()).unwrap_or_default();
     for c in &changes {
         println!("\n{}", paint("1", &c.path));
         let before = if c.kind == ChangeKind::Added { Vec::new() } else { bytes(&old, &c.path) };

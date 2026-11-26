@@ -5,7 +5,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::{Ctx, Effect, Outcome, Tool, spec};
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 
 const MAX_LINES: usize = 200;
 

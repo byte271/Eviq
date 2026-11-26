@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 use crate::tools::{Ctx, Effect, Outcome, Tool, args, spec};
 
 #[derive(Clone, Debug)]

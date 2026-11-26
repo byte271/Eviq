@@ -134,7 +134,7 @@ the model receives.
 eviq                         # interactive
 eviq "add a --verbose flag"  # interactive, starting with a prompt
 eviq -c                      # continue the last session in this workspace
-eviq -p "explain src/store.rs" > notes.md   # one-shot, answer on stdout
+eviq -p "explain src/snapshot.rs" > notes.md   # one-shot, answer on stdout
 eviq -p --json "run the tests and fix failures" --mode auto   # NDJSON event stream for scripts/CI
 eviq -p --race 4 --check "cargo test -q" "fix the flaky parser test"   # 4 attempts, adopt the best passing one
 eviq -p --max --check "cargo test -q" "fix the flaky parser test"      # same, each attempt a full subagent team

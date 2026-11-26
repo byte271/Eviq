@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::model::{Block, Message, Role};
+use crate::message::{Block, Message, Role};
 use crate::redact::redact;
 use crate::tools::clip;
 

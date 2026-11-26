@@ -10,7 +10,7 @@ use std::fmt::Write;
 
 use serde_json::Value;
 
-use crate::model::{Block, Message, Role};
+use crate::message::{Block, Message, Role};
 use crate::session::{Record, Session};
 
 /// The most recent messages are always sent verbatim.

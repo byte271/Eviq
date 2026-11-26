@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{events, send, tool_input};
 use crate::cancel::Cancel;
-use crate::model::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
 
 pub struct OpenAi {
     pub http: reqwest::Client,

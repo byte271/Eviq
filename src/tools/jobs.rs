@@ -15,7 +15,7 @@ use tokio::process::Child;
 
 use super::shell::{clean, command};
 use super::{Ctx, Effect, Outcome, Tool, args, clip, spec};
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 
 /// Output kept per job; older bytes are discarded so a chatty server cannot exhaust memory.
 const KEEP: usize = 1 << 20;

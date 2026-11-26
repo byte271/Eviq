@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::{Ctx, Effect, Outcome, Tool, args, spec, str_arg};
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 
 /// Screenshots are scaled so the long side is at most this many pixels; the model works in
 /// screenshot coordinates and Eviq maps them back to the screen.

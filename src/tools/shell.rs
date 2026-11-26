@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{Ctx, Effect, Outcome, Tool, args, clip, spec, str_arg};
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 
 const OUTPUT_CHARS: usize = 30_000;
 

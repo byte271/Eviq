@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 
 use crate::cancel::Cancel;
 use crate::context::{self, project};
-use crate::model::{Block, Delta, Message, Request, Role, Stop, ToolSpec, Usage};
+use crate::message::{Block, Delta, Message, Request, Role, Stop, ToolSpec, Usage};
 use crate::policy::{Mode, Policy, Verdict};
 use crate::proof::{self, Evidence};
 use crate::redact;
-use crate::roles::{self, Role as AgentRole};
+use crate::role::{self, Role as AgentRole};
 use crate::session::{Record, Session};
-use crate::store::{self, Change, ChangeKind, Digest, Store};
+use crate::snapshot::{self, Change, ChangeKind, Digest, Store};
 use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, render_plan, spec};
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,7 +137,7 @@ impl Agent {
             settings,
             store: Some(store),
             tools: Toolbox::standard(),
-            roles: roles::builtin(),
+            roles: role::builtin(),
             memory: None,
             ctx,
             depth: 0,
@@ -232,7 +232,7 @@ impl Agent {
         }
     }
 
-    fn snapshot(&self) -> Result<Option<(Digest, store::Manifest)>> {
+    fn snapshot(&self) -> Result<Option<(Digest, snapshot::Manifest)>> {
         self.store.as_ref().map(Store::snapshot).transpose()
     }
 
@@ -242,7 +242,7 @@ impl Agent {
         let mut text = text.to_string();
         if let Some((snap, now)) = self.snapshot()? {
             if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
-                let changes = store::changes(&self.store.as_ref().unwrap().manifest(base)?, &now);
+                let changes = snapshot::changes(&self.store.as_ref().unwrap().manifest(base)?, &now);
                 if !changes.is_empty() {
                     let _ = write!(
                         text,
@@ -851,7 +851,7 @@ impl Agent {
             return Ok(false);
         }
         let changes = match base {
-            Some(b) => store::changes(&self.store.as_ref().unwrap().manifest(b)?, &now),
+            Some(b) => snapshot::changes(&self.store.as_ref().unwrap().manifest(b)?, &now),
             None => Vec::new(),
         };
         let titles: Vec<String> = changes.iter().take(3).map(|c| c.path.clone()).collect();

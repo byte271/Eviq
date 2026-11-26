@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Ctx, Effect, Outcome, Tool, args, clip, spec, str_arg};
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 
 const MAX_BYTES: usize = 4 << 20;
 const MAX_CHARS: usize = 40_000;

@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cancel::Cancel;
-use crate::model::ToolSpec;
-use crate::store::Digest;
+use crate::message::ToolSpec;
+use crate::snapshot::Digest;
 
 pub use fs::line_delta;
 pub use jobs::Jobs;
@@ -94,12 +94,12 @@ impl Ctx {
         if !path.starts_with(&self.root) || path == self.root {
             bail!("{p} is outside the workspace; Eviq only writes where it can rewind");
         }
-        crate::store::reject_link_parents(&self.root, &path)?;
+        crate::snapshot::reject_link_parents(&self.root, &path)?;
         if path.strip_prefix(&self.root)?.components().any(|c| c.as_os_str() == ".git") {
             bail!("refusing to write repository metadata: {p}");
         }
         if let Ok(m) = std::fs::symlink_metadata(&path)
-            && (!m.is_file() || m.len() > crate::store::MAX_FILE)
+            && (!m.is_file() || m.len() > crate::snapshot::MAX_FILE)
         {
             bail!("{p} must be a regular file within the snapshot size limit");
         }

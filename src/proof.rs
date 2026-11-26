@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde_json::json;
 
 use crate::agent::{Agent, Event, Host};
-use crate::store::{self, Manifest};
+use crate::snapshot::{self, Manifest};
 use crate::tools::{Ctx, clip};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,7 @@ impl Agent {
             return Ok(Receipt { changed: vec![], proof: Proof::Skipped });
         };
         let (base, (_, now)) = (store.manifest(start.snap)?, store.snapshot()?);
-        let changed: Vec<String> = store::changes(&base, &now).into_iter().map(|c| c.path).collect();
+        let changed: Vec<String> = snapshot::changes(&base, &now).into_iter().map(|c| c.path).collect();
         let code: Vec<String> = changed.iter().filter(|p| !is_test(p)).cloned().collect();
         let Some(cmd) = cmd else { return Ok(Receipt { changed, proof: Proof::Skipped }) };
         if code.is_empty() {
@@ -165,7 +165,7 @@ const MAX_HUNKS: usize = 8;
 
 /// Each changed hunk of the modified text files in `code`: its path, a `path:lines` label, the
 /// file with only that hunk undone, and the file as it is now.
-fn hunks(store: &store::Store, base: &Manifest, now: &Manifest, code: &[String]) -> Result<Vec<(String, String, String, String)>> {
+fn hunks(store: &snapshot::Store, base: &Manifest, now: &Manifest, code: &[String]) -> Result<Vec<(String, String, String, String)>> {
     let mut out = Vec::new();
     for p in code {
         let (Some(b), Some(n)) = (base.get(p), now.get(p)) else { continue };
@@ -206,7 +206,7 @@ pub(crate) fn is_test(path: &str) -> bool {
 mod tests {
     use crate::agent::Event;
     use crate::agent::tests::{Recorder, agent};
-    use crate::model::Block;
+    use crate::message::Block;
     use serde_json::json;
 
     fn say(text: &str) -> Block {

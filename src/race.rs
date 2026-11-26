@@ -9,10 +9,10 @@ use anyhow::{Result, bail};
 
 use crate::agent::Agent;
 use crate::cancel::Cancel;
-use crate::crew::Confined;
 use crate::policy::{Mode, Policy};
 use crate::session::Session;
-use crate::store::{self, Change, Manifest, Store};
+use crate::snapshot::{self, Change, Manifest, Store};
+use crate::subagent::Confined;
 
 pub struct Attempt {
     pub n: usize,
@@ -118,7 +118,7 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
     let (_, after) = source.snapshot()?;
     let mut a = Attempt {
         n,
-        changes: store::changes(&before, &after),
+        changes: snapshot::changes(&before, &after),
         source,
         before,
         after,
@@ -144,7 +144,7 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
 /// dependency trees and `.git` never become part of a checkpoint, race or proof copy.
 pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     tokio::fs::create_dir_all(to).await?;
-    for rel in crate::store::walk(from, from)? {
+    for rel in crate::snapshot::walk(from, from)? {
         let src = from.join(&rel);
         let dst = to.join(&rel);
         if let Some(parent) = dst.parent() {
@@ -187,7 +187,7 @@ mod tests {
         let (_, after) = store.snapshot().unwrap();
         let mut a = Attempt {
             n: 1,
-            changes: store::changes(&before, &after),
+            changes: snapshot::changes(&before, &after),
             source: store,
             before,
             after,
@@ -218,7 +218,7 @@ mod tests {
     #[tokio::test]
     async fn max_attempts_get_the_brief_and_a_team() {
         let dir = tempfile::tempdir().unwrap();
-        let mut main = crate::agent::tests::agent(dir.path(), vec![vec![crate::model::Block::Text { text: "done".into() }]]);
+        let mut main = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: "done".into() }]]);
         main.tools.add(crate::tools::computer::Computer::new());
         main.settings.check = Some("echo checked >> check.log".into());
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();

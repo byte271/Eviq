@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::{Ctx, Effect, Outcome, Tool, args, clip, is_binary, spec, str_arg};
 use crate::anchor::tag;
-use crate::model::ToolSpec;
-use crate::store::{MAX_FILE, walk};
+use crate::message::ToolSpec;
+use crate::snapshot::{MAX_FILE, walk};
 
 const MAX_CHARS: usize = 30_000;
 /// Files up to this many lines are returned whole: their outline would save nothing.
@@ -117,7 +117,7 @@ impl Tool for Outline {
                 let n = text.lines().count();
                 let safe = crate::redact::redact(&text);
                 if safe == text {
-                    cx.state.lock().unwrap().seen.insert(target.clone(), crate::store::Digest::of(text.as_bytes()));
+                    cx.state.lock().unwrap().seen.insert(target.clone(), crate::snapshot::Digest::of(text.as_bytes()));
                 }
                 return Ok(Outcome::ok(
                     format!("{rel} ({n} lines):\n{}", crate::anchor::render(1, safe.lines())),

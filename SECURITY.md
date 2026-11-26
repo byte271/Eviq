@@ -30,14 +30,14 @@ configure (it receives your prompts and the files the model reads).
 | A command exfiltrates data | Sandboxed commands get no TCP network unless the call sets `network: true`, which is shown to you. | `src/sandbox.rs` |
 | The model runs something destructive | Effects-based policy: `read`, `write`, `exec`. `guarded` asks before any command that is not provably read-only. "Always" approvals cover a command prefix, never an interpreter. | `src/policy.rs` |
 | The model installs software | `pip install`, `npm i`, `cargo add`, `apt`, `brew`, `curl … \| sh` and similar ask in every mode except `full`. | `src/policy.rs` |
-| Unexpected workspace changes | BLAKE3 snapshots capture tracked paths before prompts and after mutating steps, including changes made by shell commands. Restore checks needed objects and refuses collisions with untracked files. | `src/store.rs` |
+| Unexpected workspace changes | BLAKE3 snapshots capture tracked paths before prompts and after mutating steps, including changes made by shell commands. Restore checks needed objects and refuses collisions with untracked files. | `src/snapshot.rs` |
 | Credentials in model context | Eviq masks recognized credentials in tool output and fresh file context. Whole-file writes that would replace masked content are refused. Detection is best effort; do not include secrets in prompts, attachments, shell commands or the workspace. | `src/redact.rs` |
 | Prompt injection through fetched or MCP content | That content is fenced as `<untrusted>` data with an instruction to ignore directions inside it; it cannot grant permissions, because approvals come only from you. | `src/agent.rs` |
 | A repository redirects API traffic or loosens permissions | Provider, keys, mode and allow-lists are read only from your config directory and environment, never from the workspace. | `src/config.rs` |
 | Stored API keys leak | `eviq setup` writes keys to `~/.config/eviq/keys.toml` with mode `0600`. | `src/setup.rs` |
 | Imported sessions run old commands | Tool calls in sessions imported from other agents become plain transcript text; they are never executed. Imports are redacted and deduplicated by BLAKE3 hash. | `src/import.rs` |
 | The model acts on your desktop | The `computer` tool exists only with `computer = true`. Every action asks in `ask` and `guarded` modes, is refused in `plan`, and runs without asking only in `auto` and `full`; "always" covers one action kind (`screenshot`, `click`, `type` …), not all of them. Subagents and race attempts are refused. | `src/tools/computer.rs` |
-| Deleted data lingers | `eviq sessions rm` deletes the log and every snapshot object no other session uses. | `src/store.rs` |
+| Deleted data lingers | `eviq sessions rm` deletes the log and every snapshot object no other session uses. | `src/snapshot.rs` |
 
 ## Limits
 

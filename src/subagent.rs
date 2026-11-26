@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 
 use crate::agent::{Agent, Approval, Event, Host, Settings};
 use crate::cancel::Cancel;
-use crate::model::{Message, ToolSpec};
+use crate::message::{Message, ToolSpec};
 use crate::policy::{Mode, Policy};
-use crate::roles::Role as AgentRole;
+use crate::role::Role as AgentRole;
 use crate::session::Session;
-use crate::store::Store;
+use crate::snapshot::Store;
 use crate::tools::{Ctx, Outcome, clip, spec};
 
 const TASK_LIMIT: usize = 24_000;
@@ -89,7 +89,7 @@ impl Agent {
                 return Outcome::fail(format!("Team `{}` names a role that does not exist: {}", role.name, role.steps.join(", ")));
             };
             return self
-                .crew(&steps, role.rounds, prompt, &what)
+                .team(&steps, role.rounds, prompt, &what)
                 .await
                 .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
         }
@@ -160,7 +160,7 @@ impl Agent {
     /// back. When the last step reports `VERDICT: changes needed`, the work goes back to the first
     /// writing step, at most `rounds` times. A file the parent changed meanwhile is left alone and
     /// reported as a conflict.
-    async fn crew(&self, steps: &[&AgentRole], rounds: usize, prompt: String, what: &str) -> Result<Outcome> {
+    async fn team(&self, steps: &[&AgentRole], rounds: usize, prompt: String, what: &str) -> Result<Outcome> {
         let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
         let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
         let (ws, data) = (dir.path().join("ws"), dir.path().join("data"));
@@ -251,7 +251,7 @@ fn subagent_system(parent: &str, role: &AgentRole) -> String {
 mod tests {
     use super::*;
     use crate::agent::tests::{Recorder, agent, script, tool};
-    use crate::model::Block;
+    use crate::message::Block;
 
     #[tokio::test]
     async fn subagents_run_read_only_and_report() {
@@ -315,7 +315,7 @@ mod tests {
                 ],
             );
             let steps = ["implement", "review"].map(|name| a.roles.iter().find(|r| r.name == name).unwrap());
-            assert!(a.crew(&steps, 0, "Write draft".into(), "doc").await.unwrap_err().to_string().contains("No files merged"));
+            assert!(a.team(&steps, 0, "Write draft".into(), "doc").await.unwrap_err().to_string().contains("No files merged"));
             assert!(!a.root().join("draft.md").exists());
         }
     }

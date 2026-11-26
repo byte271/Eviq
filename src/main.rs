@@ -4,14 +4,14 @@ mod agent;
 mod anchor;
 mod cancel;
 mod chatgpt;
+mod completion;
 mod config;
 mod context;
-mod crew;
 mod import;
+mod mascot;
 mod mcp;
 mod memory;
-mod model;
-mod pip;
+mod message;
 mod policy;
 mod prompt;
 mod proof;
@@ -19,14 +19,14 @@ mod provider;
 mod race;
 mod redact;
 mod repl;
-mod roles;
+mod role;
 mod sandbox;
 mod session;
 mod setup;
-mod skills;
-mod slash;
+mod skill;
+mod snapshot;
 mod sse;
-mod store;
+mod subagent;
 mod tools;
 mod ui;
 
@@ -41,7 +41,7 @@ use agent::{Agent, Settings};
 use config::Config;
 use policy::{Mode, Policy};
 use session::Session;
-use store::Store;
+use snapshot::Store;
 
 #[derive(Parser)]
 #[command(name = "eviq", version, about)]
@@ -187,17 +187,17 @@ async fn run(cli: Cli) -> Result<()> {
         let dest = config::config_dir().context("no config directory")?.join("skills");
         match action {
             SkillAction::Add { source } => {
-                for name in skills::install(source, &dest)? {
+                for name in skill::install(source, &dest)? {
                     println!("installed {name}");
                 }
             }
             SkillAction::List => {
-                for s in skills::with_guides(skills::discover(&skills::roots(&root, config::config_dir().as_deref()))) {
+                for s in skill::with_guides(skill::discover(&skill::roots(&root, config::config_dir().as_deref()))) {
                     let from = if s.builtin.is_some() { "built-in".to_string() } else { s.dir.display().to_string() };
                     println!("{}  {}  {}", s.name, s.description, ui::dim(&from));
                 }
             }
-            SkillAction::Remove { name } => skills::remove(name, &dest)?,
+            SkillAction::Remove { name } => skill::remove(name, &dest)?,
         }
         return Ok(());
     }
@@ -264,10 +264,10 @@ async fn run(cli: Cli) -> Result<()> {
             .with_context(|| format!("no session {id} in this workspace"))?;
         std::fs::remove_file(&path)?;
         let hex = regex::Regex::new("[0-9a-f]{64}").unwrap();
-        let keep: Vec<store::Digest> = session::list(&sessions)
+        let keep: Vec<snapshot::Digest> = session::list(&sessions)
             .iter()
             .filter_map(|p| std::fs::read_to_string(p).ok())
-            .flat_map(|t| hex.find_iter(&t).filter_map(|m| store::Digest::parse(m.as_str()).ok()).collect::<Vec<_>>())
+            .flat_map(|t| hex.find_iter(&t).filter_map(|m| snapshot::Digest::parse(m.as_str()).ok()).collect::<Vec<_>>())
             .collect();
         let (files, bytes) = Store::open(&root, &data)?.gc(&keep)?;
         println!(
@@ -335,7 +335,7 @@ async fn run(cli: Cli) -> Result<()> {
         })
         .or(cfg.small_model)
         .unwrap_or_else(|| provider.is_local() || probe_context.is_some_and(|c| c <= 32_768));
-    let found = skills::with_guides(skills::discover(&skills::roots(&root, config::config_dir().as_deref())));
+    let found = skill::with_guides(skill::discover(&skill::roots(&root, config::config_dir().as_deref())));
     let custom = cfg.custom_prompt()?;
     let replace = cfg.system_prompt_replace.unwrap_or(false);
     let voice = match cfg.personality.as_deref() {
@@ -345,7 +345,7 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let system = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, small_model)
         + voice
-        + &skills::prompt_section(&found);
+        + &skill::prompt_section(&found);
     if let Some(Command::Prompt) = cli.command {
         println!("{system}");
         return Ok(());
@@ -384,9 +384,9 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
-    agent.roles = roles::discover(&roles::roots(&root, config::config_dir().as_deref()));
+    agent.roles = role::discover(&role::roots(&root, config::config_dir().as_deref()));
     if !found.is_empty() {
-        agent.tools.add(skills::SkillTool(found));
+        agent.tools.add(skill::SkillTool(found));
     }
     if cfg.computer.unwrap_or(false) {
         agent.tools.add(tools::computer::Computer::new());

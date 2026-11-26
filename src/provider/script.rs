@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 
-use crate::model::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
 
 pub struct Script {
     turns: Mutex<VecDeque<Vec<Block>>>,

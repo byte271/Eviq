@@ -10,7 +10,7 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::agent::{Approval, Event, Host, list_changes};
 use crate::cancel::Cancel;
-use crate::model::Usage;
+use crate::message::Usage;
 
 static COLOR: AtomicBool = AtomicBool::new(false);
 
@@ -213,7 +213,7 @@ pub fn usage_line(u: &Usage) -> String {
     s
 }
 
-use crate::pip::{self, Act};
+use crate::mascot::{self, Act};
 
 /// The live status block (Pip plus "Cooking… 12s") shown while a turn runs and nothing else is
 /// printing. All terminal output goes through `write` so the block is erased before anything lands.
@@ -271,7 +271,7 @@ pub fn busy(on: bool) {
         st.streamed = 0;
         st.tool = None;
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as usize / 1000);
-        st.idle = pip::idle(seed);
+        st.idle = mascot::idle(seed);
     }
     if !on {
         write("");
@@ -295,12 +295,12 @@ pub fn busy(on: bool) {
                 }
                 let (act, verb) = st.tool.unwrap_or(st.idle);
                 let mut block = String::from(if st.shown { CLEAR } else { "" });
-                for (i, row) in pip::frame(act, tick / 2).iter().enumerate() {
+                for (i, row) in mascot::frame(act, tick / 2).iter().enumerate() {
                     block.push_str(&format!("\r\x1b[2K  {row}"));
-                    if i == pip::ROWS - 2 {
+                    if i == mascot::ROWS - 2 {
                         block.push_str(&format!("  \x1b[1m{verb}…\x1b[0m \x1b[2m({info} · ctrl-c to interrupt)\x1b[0m"));
                     }
-                    if i + 1 < pip::ROWS {
+                    if i + 1 < mascot::ROWS {
                         block.push('\n');
                     }
                 }
@@ -438,7 +438,7 @@ impl Host for Term {
                 self.print(&text);
             }
             Event::Call { id, tool, title } => {
-                status().tool = Some(pip::for_tool(&tool, &title));
+                status().tool = Some(mascot::for_tool(&tool, &title));
                 self.settle();
                 self.print(&format!("{} {}\n", paint("1", "●"), paint("1", &title)));
                 self.last_call = Some(id);

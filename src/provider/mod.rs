@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 
 use crate::cancel::Cancel;
-use crate::model::{Completion, Delta, Request};
+use crate::message::{Completion, Delta, Request};
 use crate::sse;
 
 pub use anthropic::Anthropic;
@@ -275,7 +275,7 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
 /// Tool calls some local models write into their text instead of the tool-call channel:
 /// `<tool_call>{...}</tool_call>` or a JSON object naming a known tool, fenced under any language tag. Returns the calls
 /// and the text with them removed.
-pub(crate) fn calls_in_text(text: &str, tools: &[crate::model::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
+pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>|```[\w+-]*\s*(\{.*?\})\s*```").unwrap());
@@ -319,7 +319,7 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::model::ToolSpec]) -> (Ve
 /// `<tool_call>`, or a code fence opening with `{`) until it is complete, then hides it if it was one.
 /// Everything else streams through immediately.
 pub(crate) struct Gate<'a> {
-    tools: &'a [crate::model::ToolSpec],
+    tools: &'a [crate::message::ToolSpec],
     held: String,
     line_start: bool,
     /// Drop the newline that ended a hidden call, so it leaves no blank line.
@@ -327,7 +327,7 @@ pub(crate) struct Gate<'a> {
 }
 
 impl<'a> Gate<'a> {
-    pub fn new(tools: &'a [crate::model::ToolSpec]) -> Self {
+    pub fn new(tools: &'a [crate::message::ToolSpec]) -> Self {
         Self { tools, held: String::new(), line_start: true, swallow_newline: false }
     }
 

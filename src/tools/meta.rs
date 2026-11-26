@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Ctx, Effect, Outcome, Status, Step, Tool, args, is_binary, spec};
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 
 /// Upper bound on focused file bytes, which are re-sent with every request.
 pub const FOCUS_BUDGET: u64 = 96 * 1024;

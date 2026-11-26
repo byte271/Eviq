@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, spec, str_arg};
 use crate::anchor::{self, Op};
-use crate::model::ToolSpec;
-use crate::store::{Digest, MAX_FILE, walk};
+use crate::message::ToolSpec;
+use crate::snapshot::{Digest, MAX_FILE, walk};
 
 const READ_LINES: usize = 2000;
 const LINE_CHARS: usize = 2000;
@@ -497,7 +497,7 @@ impl Tool for Write {
 
 fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let existing = stdfs::OpenOptions::new().write(true).open(path)?;
-    crate::store::atomic_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
+    crate::snapshot::atomic_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
 }
 
 pub fn line_delta(before: &str, after: &str) -> (usize, usize) {

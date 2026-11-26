@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
 
-use crate::model::ToolSpec;
+use crate::message::ToolSpec;
 use crate::tools::{Ctx, Effect, Outcome, Tool, clip};
 
 const PROTOCOL: &str = "2025-06-18";

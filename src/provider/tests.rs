@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::model::{Block, Message, Role, Stop};
+use crate::message::{Block, Message, Role, Stop};
 
 /// Serves one canned response per connection, in order; returns the base URL and the request bodies.
 async fn serve(responses: Vec<(u16, String)>) -> (String, tokio::task::JoinHandle<Vec<Value>>) {

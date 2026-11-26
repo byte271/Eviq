@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Message, Usage};
-use crate::store::Digest;
+use crate::message::{Message, Usage};
+use crate::snapshot::Digest;
 use crate::tools::Step;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
