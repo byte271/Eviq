@@ -375,6 +375,7 @@ impl Agent {
         let mut empty_replies = 0;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         for step in 0..self.settings.max_steps {
             while let Some(r) = context::rebalance(&self.session, self.settings.context) {
                 self.session.record(r)?;
@@ -622,10 +623,14 @@ impl Agent {
                 .iter()
                 .filter(|(_, name, _)| name != "jobs")
                 .filter_map(|(_, name, input)| {
-                    let n = repeats.entry(mutation_signature(name, input)).or_insert(0);
+                    let exact = format!("{name} {input}");
+                    let n = repeats.entry(exact).or_insert(0);
                     *n += 1;
                     let threshold = if self.settings.small_model { 2 } else { LOOP_AT };
-                    (*n >= threshold).then(|| (self.title(name, input), threshold))
+                    let mutation = mutation_signature(name, input);
+                    let repeated_successful_mutation =
+                        self.settings.small_model && matches!(name.as_str(), "edit" | "write") && applied_mutations.contains(&mutation);
+                    (*n >= threshold || repeated_successful_mutation).then(|| (self.title(name, input), threshold))
                 })
                 .collect();
             let note = (!looping.is_empty()).then(|| {
@@ -635,8 +640,16 @@ impl Agent {
                     looping.first().map(|(_, threshold)| *threshold).unwrap_or(LOOP_AT)
                 )
             });
+            let mutation_keys: Vec<String> = calls
+                .iter()
+                .filter(|(_, name, _)| matches!(name.as_str(), "edit" | "write"))
+                .map(|(_, name, input)| mutation_signature(name, input))
+                .collect();
             let before = evidence;
             let changed = self.execute(calls, note, &mut evidence, host).await?;
+            if changed && self.settings.small_model {
+                applied_mutations.extend(mutation_keys);
+            }
             if evidence != before {
                 prompted = false;
                 check_retries = 0;
