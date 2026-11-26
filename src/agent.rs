@@ -529,7 +529,7 @@ impl Agent {
                     prompted = true;
                     let note = match evidence {
                         Evidence::CheckFailed if self.settings.small_model => {
-                            "The project check still fails. Do not explain or finish. Reply with exactly one tool call that inspects or edits the implementation."
+                            "The project check still fails. Previous edits did not solve it. Do not repeat the same hypothesis or edit; identify a different root cause, then reply with exactly one tool call that inspects or edits the implementation."
                         }
                         Evidence::CheckFailed => {
                             "The project check still fails. Use its output to fix the cause and verify again. If blocked, explain why."
@@ -1186,13 +1186,21 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let completed = completed_json_object(&trimmed[start..])?;
     let value: Value = serde_json::from_str(&completed).ok()?;
     let obj = value.as_object()?;
-    let name = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str)?;
-    if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
-        return None;
+    if let Some(name) = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str) {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+            return None;
+        }
+        let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
+        input.as_object()?;
+        return Some((name.to_string(), input.clone()));
     }
-    let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
-    input.as_object()?;
-    Some((name.to_string(), input.clone()))
+    if obj.contains_key("edits") && obj.contains_key("path") {
+        return Some(("edit".into(), value));
+    }
+    if obj.contains_key("command") {
+        return Some(("shell".into(), value));
+    }
+    None
 }
 
 /// The single shell block a small model emitted instead of a shell tool call. Multi-command or
