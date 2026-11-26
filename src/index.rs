@@ -448,13 +448,16 @@ fn chunk_lines(path: &str, text: &str) -> Vec<(usize, usize, Option<String>)> {
     out
 }
 
+/// A chunk before term ids are assigned: first and last line, declaration, distinct terms with
+/// their counts, and the number of terms.
+type RawChunk = (usize, usize, Option<String>, Vec<(String, u16)>, usize);
+
 /// What a file contributes before term ids are assigned.
 struct Parsed {
     path: String,
     mtime: Option<SystemTime>,
     size: u64,
-    /// Lines, declaration, distinct terms with counts, and the number of terms.
-    chunks: Vec<(usize, usize, Option<String>, Vec<(String, u16)>, usize)>,
+    chunks: Vec<RawChunk>,
 }
 
 fn parse(root: &Path, path: &str) -> Option<Parsed> {
