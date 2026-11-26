@@ -326,16 +326,26 @@ impl Agent {
             if calls.is_empty() && text.trim().is_empty() {
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
-            let stalled = calls.is_empty() && announces_action(&text);
+            let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
+            let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
             if stalled && nudges < 2 {
                 nudges += 1;
-                host.event(Event::Notice { text: "The model described a step without taking it; asking it to act.".into() });
-                self.session.record(Record::Msg {
-                    m: Message::user_text(
-                        "[Eviq] You described a next step but made no tool call. Make the call now, or state that the task is complete.",
+                let (notice, ask) = match &pasted {
+                    Some(path) => (
+                        format!("The model wrote code for {path} into its reply instead of the file; asking it to apply it."),
+                        format!(
+                            "[Eviq] Your reply contains new code for {path}, but the file is unchanged. Apply it with edit or write, or state that it was only an example."
+                        ),
                     ),
-                })?;
+                    None => (
+                        "The model described a step without taking it; asking it to act.".into(),
+                        "[Eviq] You described a next step but made no tool call. Make the call now, or state that the task is complete."
+                            .into(),
+                    ),
+                };
+                host.event(Event::Notice { text: notice });
+                self.session.record(Record::Msg { m: Message::user_text(ask) })?;
                 continue;
             }
             if calls.is_empty() {
@@ -838,6 +848,35 @@ fn ask_user(input: &Value, host: &mut dyn Host) -> Outcome {
     Outcome::ok(out.trim_end(), format!("asked {} question{}", qs.len(), if qs.len() == 1 { "" } else { "s" }))
 }
 
+impl Agent {
+    /// A file the reply rewrites in a code block instead of editing: a block shares a distinctive
+    /// line with a file the model read or the user mentioned, yet is not already in that file.
+    fn pasted_into(&self, text: &str) -> Option<String> {
+        let blocks: Vec<&str> = text
+            .split("```")
+            .skip(1)
+            .step_by(2)
+            .filter_map(|b| b.split_once('\n'))
+            .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
+            .map(|(_, body)| body.trim())
+            .collect();
+        if blocks.is_empty() {
+            return None;
+        }
+        let root = self.root();
+        let mut files: Vec<std::path::PathBuf> = self.ctx.state.lock().unwrap().seen.keys().cloned().collect();
+        files.extend(self.session.focus.iter().map(|f| root.join(f)));
+        files.into_iter().find_map(|path| {
+            let content = std::fs::read_to_string(&path).ok()?;
+            let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
+            blocks
+                .iter()
+                .any(|b| !content.contains(b) && b.lines().any(|l| lines.contains(l.trim())))
+                .then(|| path.strip_prefix(root).unwrap_or(&path).display().to_string())
+        })
+    }
+}
+
 /// Whether a reply without tool calls ends by announcing an action it did not take ("Let's read
 /// the file.", "Next, I'll run the tests:"), which weaker models do instead of calling the tool.
 fn announces_action(text: &str) -> bool {
@@ -1190,6 +1229,25 @@ pub(crate) mod tests {
         let seen = script(&a).seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert!(seen[1].messages.last().unwrap().text().contains("made no tool call"));
+    }
+
+    #[tokio::test]
+    async fn code_pasted_into_the_reply_is_sent_back_to_be_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "Fixed:\n```python\nclass LRUCache:\n    def get(self, key):\n        return 2\n```".into() }],
+                vec![tool("1", "write", json!({"path": "cache.py", "content": "class LRUCache:\n    pass\n"}))],
+                vec![Block::Text { text: "Applied. Example:\n```python\nclass LRUCache:\n    pass\n```".into() }],
+            ],
+        );
+        std::fs::write(a.root().join("cache.py"), "class LRUCache:\n    def get(self, key):\n        return 1\n").unwrap();
+        a.prompt("fix @cache.py", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let asked =
+            seen.last().unwrap().messages.iter().filter(|m| m.text().contains("new code for cache.py, but the file is unchanged")).count();
+        assert_eq!(asked, 1, "code already in the file is not a paste");
     }
 
     #[tokio::test]
