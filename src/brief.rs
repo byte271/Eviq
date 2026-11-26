@@ -40,6 +40,26 @@ pub(crate) struct CheckRun {
     pub at: u64,
 }
 
+/// The task as the brief sees it, sent to the interface after each step.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct TaskState {
+    pub request: String,
+    pub plan: Vec<crate::tools::Step>,
+    pub notes: Vec<crate::tools::Note>,
+    pub changed: Vec<crate::snapshot::Change>,
+    pub checks: Vec<CheckView>,
+    pub checkpoint: Option<usize>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CheckView {
+    pub cmd: String,
+    pub ok: bool,
+    /// A change came after this run.
+    pub stale: bool,
+    pub detail: String,
+}
+
 /// Runtime state behind the brief. It describes the current task only, so a resumed session
 /// starts it fresh and the next brief restates what is known.
 #[derive(Default)]
@@ -113,6 +133,35 @@ pub(crate) fn verifies(cmd: &str) -> bool {
 }
 
 impl Agent {
+    /// Sends the current task state to the interface (main agent only).
+    pub(crate) fn emit_state(&self, host: &mut dyn crate::agent::Host) {
+        if self.depth > 0 {
+            return;
+        }
+        let msgs = &self.session.messages;
+        let request = msgs.iter().rposition(Message::is_prompt).map(|i| msgs[i].words()).unwrap_or_default();
+        let (plan, notes) = {
+            let st = self.ctx.state.lock().unwrap();
+            (st.plan.clone(), st.notes.clone())
+        };
+        let changed = match (&self.store, self.session.baseline, self.session.checkpoints.iter().rev().find(|c| c.prompt)) {
+            (Some(store), Some(now), Some(start)) if start.snap != now => match (store.manifest(start.snap), store.manifest(now)) {
+                (Ok(a), Ok(b)) => snapshot::changes(&a, &b),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let b = self.brief.lock().unwrap();
+        let checks = b
+            .checks
+            .iter()
+            .map(|c| CheckView { cmd: c.cmd.clone(), ok: c.ok, stale: c.at < b.changes, detail: c.detail.clone() })
+            .collect();
+        drop(b);
+        let checkpoint = self.session.checkpoints.last().map(|c| c.n);
+        host.event(crate::agent::Event::State { state: TaskState { request, plan, notes, changed, checks, checkpoint } });
+    }
+
     /// Text blocks to append to the conversation before the next request.
     pub(crate) fn context_update(&self) -> Result<Vec<String>> {
         let mut out = self.file_views();

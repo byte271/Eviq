@@ -44,7 +44,7 @@ impl Responses {
         let builder = self.http.post(format!("{}/responses", self.base.trim_end_matches('/'))).bearer_auth(token).json(&body(
             &self.model,
             req,
-            self.effort.as_deref(),
+            super::effort().map(super::Effort::openai).or(self.effort.as_deref()),
             matches!(self.auth, Auth::Key(_)),
         ));
         let resp = send(builder, cancel).await?;

@@ -6,12 +6,10 @@ mod brief;
 mod cancel;
 mod chatgpt;
 mod claim;
-mod completion;
 mod config;
 mod context;
 mod doctor;
 mod import;
-mod mascot;
 mod mcp;
 mod memory;
 mod message;
@@ -22,7 +20,6 @@ mod provider;
 mod race;
 mod recall;
 mod redact;
-mod repl;
 mod role;
 mod sandbox;
 mod session;
@@ -33,6 +30,7 @@ mod sse;
 mod subagent;
 mod tools;
 mod trust;
+mod tui;
 mod ui;
 mod workspace;
 
@@ -395,6 +393,7 @@ async fn run(cli: Cli) -> Result<()> {
         .or(cfg.small_model)
         .unwrap_or_else(|| provider.is_local() || probe_context.is_some_and(|c| c <= 32_768));
     let interactive = !cli.print && cli.script.is_none() && !matches!(cli.command, Some(Command::Prompt));
+    let keys = tui::keys::KeyMap::new(&cfg.key_map()).context("config [keys]")?;
     let trusted = trust::decide(&root, interactive);
     let found = skill::available(&root, config::config_dir().as_deref(), trusted);
     let custom = cfg.custom_prompt()?;
@@ -496,7 +495,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         return result;
     }
-    repl::run(agent, cli.prompt).await
+    tui::run(agent, cli.prompt, keys).await
 }
 
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).

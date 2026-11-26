@@ -237,6 +237,12 @@ impl Toolbox {
         self.tools.retain(|t| names.iter().any(|n| *n == t.spec().name));
     }
 
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.tools.len();
+        self.tools.retain(|t| t.spec().name != name);
+        self.tools.len() != before
+    }
+
     pub fn add(&mut self, tool: impl Tool + 'static) {
         self.tools.push(Arc::new(tool));
     }

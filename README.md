@@ -60,9 +60,15 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 | `/undo`, `/redo`, `/rewind [N]`, `/diff [N]` | step back through checkpoints |
 | `/check [CMD\|off]` | the command run after every change |
 | `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; adopt the best |
-| `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
-| `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new` | manage the session |
-| `!CMD`, `@path`, typing while it works | run a command, mention a file, steer the next step |
+| `/think [LEVEL]`, `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
+| `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new`, `/computer` | manage the session |
+| `!CMD`, `@path` | run a command, mention a file |
+| Enter while it works | queue a message for after the task |
+| `ctrl+s` while it works | send now: Eviq reads it after its current step |
+| `ctrl+o`, or click a `▸` line | open and close tool output, thinking and diffs |
+| `ctrl+t`, `shift+tab`, `ctrl+b` | thinking level, permission mode, task panel |
+
+Keys are configurable; `/keys` lists them and `/help` lists the commands.
 
 There are five permission modes: `plan` (read-only), `ask`, `guarded` (the default), `auto` and
 `full` (no sandbox, no approvals).
@@ -81,6 +87,10 @@ allow = ["cargo test", "npm run"]
 [mcp.github]
 command = "github-mcp-server"
 args = ["stdio"]
+
+[keys]                           # any action from /keys
+send_now = "ctrl+s"
+newline = ["shift+enter", "alt+enter"]
 ```
 
 Project instructions are read from `EVIQ.md`, `AGENTS.md` or `CLAUDE.md`. A project's own skills and

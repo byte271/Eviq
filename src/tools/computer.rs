@@ -115,6 +115,31 @@ impl Tool for Computer {
     }
 }
 
+/// One line saying whether this machine can be controlled, and what to install if not.
+pub fn readiness() -> String {
+    let has = |p: &str| crate::doctor::on_path(p);
+    match Os::detect() {
+        Err(e) => format!("{e}."),
+        Ok(Os::X11) => {
+            let mut missing = Vec::new();
+            if !has("xdotool") {
+                missing.push("xdotool");
+            }
+            if !has("import") && !has("scrot") {
+                missing.push("imagemagick (or scrot)");
+            }
+            if missing.is_empty() { "Ready on X11.".into() } else { format!("Install {} first.", missing.join(" and ")) }
+        }
+        Ok(Os::Mac) => {
+            if has("cliclick") {
+                "Ready on macOS; allow your terminal under Privacy & Security → Accessibility and Screen Recording.".into()
+            } else {
+                "Mouse control needs `brew install cliclick`; allow your terminal under Privacy & Security → Accessibility.".into()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Os {
     X11,

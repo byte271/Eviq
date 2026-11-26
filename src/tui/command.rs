@@ -1,0 +1,520 @@
+//! What a submitted line does on the agent's side: prompts, `!` commands, and slash commands.
+//! Output goes to the screen as notes and panels; nothing here prints.
+
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+
+use anyhow::{Result, anyhow, bail};
+
+use super::{Bridge, ShellOut, ToUi, Tone};
+use crate::agent::Agent;
+use crate::policy::Mode;
+use crate::session::timestamp;
+use crate::snapshot::{self, ChangeKind};
+use crate::tools::{is_binary, render_plan};
+
+/// Commands with what they take and do, for /help and completion.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("help", "list commands and keys"),
+    ("think", "[low|medium|high|xhigh|max]  how hard the model thinks (ctrl+t cycles)"),
+    ("mode", "[plan|ask|guarded|auto|full]  permission mode (shift+tab cycles)"),
+    ("model", "NAME  switch model"),
+    ("undo", "revert the last prompt: files and conversation"),
+    ("redo", "put back what the last /undo or /rewind removed"),
+    ("rewind", "[N] [code|chat]  list checkpoints, or restore checkpoint N"),
+    ("diff", "[N]  changes since checkpoint N (default: the last prompt)"),
+    ("check", "[CMD|off]  the command run after every change"),
+    ("plan", "show the checklist"),
+    ("focus", "[+path] [-path]  files shown fresh on every request"),
+    ("context", "context usage and fold state"),
+    ("usage", "token usage for this session"),
+    ("memory", "[rm N]  what Eviq remembers about you"),
+    ("btw", "QUESTION  a side question that stays out of the conversation"),
+    ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
+    ("max", "[N] PROMPT  Eviq Max: parallel subagent teams; heavy token use"),
+    ("fork", "[N]  continue in a new session branched at checkpoint N"),
+    ("name", "NAME  name this session for --resume"),
+    ("copy", "copy the last reply"),
+    ("export", "[FILE]  write the conversation as Markdown"),
+    ("computer", "[on|off]  let Eviq see and control the desktop"),
+    ("keys", "keybindings, and how to change them"),
+    ("new", "start a fresh conversation"),
+    ("exit", "quit"),
+];
+
+pub const TIPS: &str = "\
+!CMD runs a shell command; the model sees its output with your next message (!!CMD keeps it private).
+@path mentions a file. While Eviq works, Enter queues a message for after the task and
+send now (ctrl+s) hands it over after the current step.";
+
+pub struct Io {
+    pub ui: Bridge,
+    /// Output of `!` commands, shown to the model with the next prompt.
+    pub ran: Vec<String>,
+}
+
+pub fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Plan => "plan",
+        Mode::Ask => "ask",
+        Mode::Guarded => "guarded",
+        Mode::Auto => "auto",
+        Mode::Full => "full",
+    }
+}
+
+/// `line` is exactly `name` or `name` followed by whitespace; returns the rest.
+fn arg<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(name)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow<()> {
+    let line = line.trim();
+    let result = if let Some(cmd) = line.strip_prefix('!') {
+        shell(agent, cmd, io).await
+    } else if let Some(q) = arg(line, "/btw") {
+        aside(agent, q, io).await
+    } else if let Some(rest) = arg(line, "/race") {
+        race(agent, rest, false, io).await
+    } else if let Some(rest) = arg(line, "/max") {
+        race(agent, rest, true, io).await
+    } else if let Some(cmd) = line.strip_prefix('/') {
+        match command(agent, cmd, io) {
+            Ok(true) => return ControlFlow::Break(()),
+            r => r.map(drop),
+        }
+    } else {
+        prompt(agent, line, io).await
+    };
+    if let Err(e) = result {
+        io.ui.note(Tone::Bad, format!("{e:#}"));
+    }
+    io.ui.send(ToUi::Status(super::status(agent)));
+    ControlFlow::Continue(())
+}
+
+async fn prompt(agent: &mut Agent, line: &str, io: &mut Io) -> Result<()> {
+    let cancel = agent.arm();
+    io.ui.send(ToUi::Busy(cancel.clone()));
+    let text = std::iter::once(line.to_string()).chain(io.ran.drain(..)).collect::<Vec<_>>().join("\n\n");
+    let result = agent.prompt(&text, &mut io.ui).await;
+    let interrupted = cancel.is_fired();
+    io.ui.send(ToUi::Ended { error: result.err().filter(|_| !interrupted).map(|e| format!("{e:#}")), interrupted });
+    Ok(())
+}
+
+async fn aside(agent: &mut Agent, q: &str, io: &mut Io) -> Result<()> {
+    if q.is_empty() {
+        bail!("usage: /btw QUESTION");
+    }
+    let cancel = agent.arm();
+    io.ui.send(ToUi::Busy(cancel.clone()));
+    io.ui.send(ToUi::Aside(true));
+    let result = agent.aside(q, &mut io.ui).await;
+    io.ui.send(ToUi::Aside(false));
+    let interrupted = cancel.is_fired();
+    io.ui.send(ToUi::Ended { error: result.err().filter(|_| !interrupted).map(|e| format!("{e:#}")), interrupted });
+    Ok(())
+}
+
+/// Runs a command the user typed after `!` in the workspace, streaming its output to the screen.
+async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let (private, cmd) = cmd.strip_prefix('!').map_or((false, cmd), |c| (true, c));
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        bail!("usage: !COMMAND (or !!COMMAND to keep the output from the model)");
+    }
+    let mut child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("exec 2>&1\n{cmd}"))
+        .current_dir(agent.root())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let cancel = agent.arm();
+    io.ui.send(ToUi::Busy(cancel.clone()));
+    io.ui.send(ToUi::Shell(ShellOut::Start { cmd: cmd.into(), private }));
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut out = String::new();
+    let status = loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(l)) => {
+                    io.ui.send(ToUi::Shell(ShellOut::Line(l.clone())));
+                    out.push_str(&l);
+                    out.push('\n');
+                }
+                _ => break child.wait().await,
+            },
+            () = cancel.fired() => {
+                let _ = child.kill().await;
+                out.push_str("(interrupted)\n");
+                break child.wait().await;
+            }
+        }
+    };
+    let code = status.ok().and_then(|s| s.code()).map_or("killed".into(), |c| c.to_string());
+    io.ui.send(ToUi::Shell(ShellOut::End(code.clone())));
+    io.ui.send(ToUi::Ended { error: None, interrupted: cancel.is_fired() });
+    if !private {
+        let out = crate::redact::redact(&crate::tools::clip(&out, 12_000));
+        io.ran.push(format!("[Eviq] The user ran `{cmd}` in the workspace (exit {code}):\n```\n{}\n```", out.trim_end()));
+    }
+    Ok(())
+}
+
+fn outcome(a: &crate::race::Attempt) -> String {
+    let check = if a.checked { "✓ check passed" } else { "· not verified" };
+    match &a.error {
+        Some(e) => format!("{check} · {}", crate::tools::clip(e, 60)),
+        None => format!("{check} · {} files +{} -{}", a.changes.len(), a.added, a.removed),
+    }
+}
+
+async fn race(agent: &mut Agent, rest: &str, max: bool, io: &mut Io) -> Result<()> {
+    let (n, prompt) = match rest.split_once(char::is_whitespace) {
+        Some((k, p)) if k.parse::<usize>().is_ok() => (k.parse::<usize>()?, p.trim()),
+        _ => (if max { 4 } else { 3 }, rest),
+    };
+    let name = if max { "max" } else { "race" };
+    if prompt.is_empty() || !(2..=8).contains(&n) {
+        bail!("usage: /{name} [2-8] PROMPT");
+    }
+    if max
+        && !io.ui.confirm(
+            "Start Eviq Max?",
+            &format!(
+                "Eviq Max runs {n} attempts at once, each with its own subagent team that starts without asking.\n\
+                 Expect many times the tokens of a normal prompt; on a paid API that is real money."
+            ),
+        )
+    {
+        io.ui.note(Tone::Info, "Cancelled.");
+        return Ok(());
+    }
+    let cancel = agent.arm();
+    io.ui.send(ToUi::Busy(cancel.clone()));
+    let how = agent.settings.check.as_deref().map_or("no check configured; /check CMD ranks by it".into(), |c| format!("ranked by `{c}`"));
+    io.ui.note(Tone::Info, format!("Racing {n} attempts in private copies of the workspace ({how})"));
+    let ui = &io.ui;
+    let show = |a: &crate::race::Attempt| ui.note(Tone::Info, format!("attempt {} finished: {}", a.n, outcome(a)));
+    let attempts = crate::race::run(agent, n, prompt, max, &cancel, &show).await;
+    let attempts = match attempts {
+        Ok(a) => a,
+        Err(e) => {
+            let interrupted = cancel.is_fired();
+            io.ui.send(ToUi::Ended { error: (!interrupted).then(|| format!("{e:#}")), interrupted });
+            return Ok(());
+        }
+    };
+    let mut options = Vec::new();
+    for (i, a) in attempts.iter().enumerate() {
+        let mut files = Vec::new();
+        for c in &a.changes {
+            let (old, new) = a.versions(&c.path)?;
+            if is_binary(&old) || is_binary(&new) {
+                continue;
+            }
+            files.push((c.path.clone(), String::from_utf8_lossy(&old).into_owned(), String::from_utf8_lossy(&new).into_owned()));
+        }
+        io.ui.send(ToUi::Diffs { title: format!("Attempt {} · {}", i + 1, outcome(a)), files, open: false });
+        let first = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        options.push(format!("{} · {}", outcome(a), crate::tools::clip(first, 80)));
+    }
+    let picked = io.ui.pick("Adopt which attempt? Open the attempts above to see their diffs.", options);
+    match picked.and_then(|i| attempts.get(i)) {
+        Some(a) => {
+            agent.adopt(prompt, a, &mut io.ui)?;
+            io.ui.note(Tone::Good, format!("Adopted attempt {} ({} files). /undo reverts it.", a.n, a.changes.len()));
+        }
+        None => io.ui.note(Tone::Info, "Discarded all attempts; the workspace is unchanged."),
+    }
+    io.ui.send(ToUi::Ended { error: None, interrupted: false });
+    Ok(())
+}
+
+/// Runs a slash command; true means quit.
+fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
+    let mut words = cmd.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let args: Vec<&str> = words.collect();
+    let ui = &io.ui;
+    match name {
+        "exit" | "quit" | "q" => return Ok(true),
+        "memory" => {
+            let m = agent.memory.as_ref().ok_or_else(|| anyhow!("memory is unavailable: no config directory"))?;
+            match args.as_slice() {
+                [] if m.entries().is_empty() => ui.note(Tone::Info, "Nothing remembered yet."),
+                [] => ui.send(ToUi::Panel { title: "Memory".into(), body: m.render(), mono: true, open: true }),
+                ["rm", n] => {
+                    let (k, note) = m.remove(n.parse().map_err(|_| anyhow!("usage: /memory rm N"))?)?;
+                    ui.note(Tone::Good, format!("Forgot [{k}] {note}"));
+                }
+                _ => bail!("usage: /memory [rm N]"),
+            }
+        }
+        "undo" => {
+            let prompt = agent.undo()?;
+            ui.note(Tone::Good, "Reverted files and conversation to before the last prompt.");
+            if let Some(p) = prompt {
+                ui.send(ToUi::Prefill(p));
+            }
+        }
+        "rewind" => {
+            let Some(n) = args.first() else {
+                ui.send(ToUi::Panel { title: "Checkpoints".into(), body: checkpoints(agent), mono: true, open: true });
+                return Ok(false);
+            };
+            let n: usize = n.trim_start_matches('#').parse().map_err(|_| anyhow!("usage: /rewind N [code|chat]"))?;
+            let (code, chat) = match args.get(1).copied() {
+                None | Some("both") => (true, true),
+                Some("code") => (true, false),
+                Some("chat") => (false, true),
+                Some(other) => bail!("unknown rewind target `{other}`; use code, chat or both"),
+            };
+            let prompt = agent.rewind(n, code, chat)?;
+            let what = match (code, chat) {
+                (true, true) => "files and conversation",
+                (true, false) => "files",
+                _ => "conversation",
+            };
+            ui.note(Tone::Good, format!("Restored {what} to checkpoint #{n}."));
+            if let Some(p) = prompt {
+                ui.send(ToUi::Prefill(p));
+            }
+        }
+        "redo" => {
+            agent.redo()?;
+            ui.note(Tone::Good, "Put back what the last rewind removed.");
+        }
+        "fork" => {
+            let upto = match args.first() {
+                None => agent.session.messages.len(),
+                Some(n) => {
+                    let n: usize = n.trim_start_matches('#').parse().map_err(|_| anyhow!("usage: /fork [N]"))?;
+                    agent.session.checkpoints.iter().find(|c| c.n == n).ok_or_else(|| anyhow!("no checkpoint #{n}"))?.at_msg
+                }
+            };
+            let was = agent.session.id.clone();
+            let prompt = agent.session.messages.get(upto).filter(|m| m.is_prompt()).map(crate::message::Message::words);
+            agent.session = agent.session.fork(agent.root(), upto)?;
+            agent.undone.clear();
+            agent.reset_focus(agent.session.focus.clone())?;
+            ui.note(
+                Tone::Good,
+                format!("Now in session {}; {was} is unchanged (eviq --resume {was}). Files were not touched.", agent.session.id),
+            );
+            if let Some(p) = prompt {
+                ui.send(ToUi::Prefill(p));
+            }
+        }
+        "name" => {
+            let name = args.join(" ");
+            if name.is_empty() {
+                bail!("usage: /name NAME");
+            }
+            agent.session.record(crate::session::Record::Name { name: name.clone() })?;
+            ui.note(Tone::Good, format!("Named this session `{name}`; eviq --resume {name} continues it."));
+        }
+        "export" => {
+            let path = match args.first() {
+                Some(p) => agent.root().join(p),
+                None => agent.root().join(format!("eviq-{}.md", agent.session.id)),
+            };
+            std::fs::write(&path, agent.transcript())?;
+            ui.note(Tone::Good, format!("Wrote {}.", path.display()));
+        }
+        "checkpoints" => ui.send(ToUi::Panel { title: "Checkpoints".into(), body: checkpoints(agent), mono: true, open: true }),
+        "diff" => diff(agent, args.first().copied(), ui)?,
+        "check" => {
+            match args.join(" ").trim() {
+                "" => {}
+                "off" => agent.settings.check = None,
+                cmd => agent.settings.check = Some(cmd.to_string()),
+            }
+            ui.note(Tone::Info, format!("check: {}", agent.settings.check.as_deref().unwrap_or("off")));
+        }
+        "mode" => {
+            if let Some(m) = args.first() {
+                agent.policy.mode = match *m {
+                    "plan" => Mode::Plan,
+                    "ask" => Mode::Ask,
+                    "guarded" => Mode::Guarded,
+                    "auto" => Mode::Auto,
+                    "full" => Mode::Full,
+                    // Cycling never lands on full access; that takes an explicit `/mode full`.
+                    "next" => match agent.policy.mode {
+                        Mode::Plan => Mode::Ask,
+                        Mode::Ask => Mode::Guarded,
+                        Mode::Guarded => Mode::Auto,
+                        Mode::Auto | Mode::Full => Mode::Plan,
+                    },
+                    other => bail!("unknown mode `{other}`; use plan, ask, guarded, auto or full"),
+                };
+                crate::sandbox::full_access(agent.policy.mode == Mode::Full);
+                if agent.policy.mode == Mode::Full {
+                    ui.note(Tone::Warn, "Full access: no approvals and no sandbox. Every change is still rewindable.");
+                }
+            }
+            ui.note(Tone::Info, format!("mode: {}", mode_name(agent.policy.mode)));
+        }
+        "model" => {
+            let m = args.first().ok_or_else(|| anyhow!("usage: /model NAME"))?;
+            std::sync::Arc::get_mut(&mut agent.provider).ok_or_else(|| anyhow!("the model is busy; try again in a moment"))?.set_model(m);
+            ui.note(Tone::Info, format!("model: {}", agent.provider.label()));
+        }
+        "think" => {
+            if let Some(level) = args.first() {
+                let e = crate::provider::Effort::parse(level).ok_or_else(|| anyhow!("use low, medium, high, xhigh or max"))?;
+                crate::provider::set_effort(e);
+            }
+            let now = agent.provider.effort_level().map_or("the model's default", |e| e.name());
+            ui.note(Tone::Info, format!("thinking: {now}"));
+        }
+        "plan" => {
+            let plan = render_plan(&agent.session.plan);
+            if plan.is_empty() {
+                ui.note(Tone::Info, "No plan yet.");
+            } else {
+                ui.send(ToUi::Panel { title: "Plan".into(), body: plan, mono: true, open: true });
+            }
+        }
+        "focus" => {
+            let mut focus: BTreeSet<String> = agent.session.focus.clone();
+            for a in &args {
+                match (a.strip_prefix('+'), a.strip_prefix('-')) {
+                    (Some(p), _) => {
+                        if !agent.root().join(p).is_file() {
+                            bail!("{p} is not a file");
+                        }
+                        focus.insert(p.to_string());
+                    }
+                    (_, Some(p)) => {
+                        focus.remove(p);
+                    }
+                    _ => bail!("usage: /focus +path -path"),
+                }
+            }
+            if !args.is_empty() {
+                agent.reset_focus(focus)?;
+            }
+            let list: Vec<&str> = agent.session.focus.iter().map(String::as_str).collect();
+            ui.note(Tone::Info, format!("focus: {}", if list.is_empty() { "(empty)".into() } else { list.join(", ") }));
+        }
+        "context" => {
+            let s = &agent.session;
+            let tokens = crate::context::size(&crate::context::project(s));
+            ui.note(
+                Tone::Info,
+                format!(
+                    "history ≈ {tokens} tokens of {} · {} messages · folded below #{} · condensed below #{}",
+                    agent.settings.context,
+                    s.messages.len(),
+                    s.fold,
+                    s.drop
+                ),
+            );
+        }
+        "usage" => ui.note(Tone::Info, crate::ui::usage_line(&agent.session.usage)),
+        "computer" => {
+            let on = match args.first().copied() {
+                None => agent.tools.get("computer").is_none(),
+                Some("on") => true,
+                Some("off") => false,
+                Some(_) => bail!("usage: /computer [on|off]"),
+            };
+            if on {
+                if agent.tools.get("computer").is_none() {
+                    agent.tools.add(crate::tools::computer::Computer::new());
+                }
+                let ready = crate::tools::computer::readiness();
+                ui.note(
+                    Tone::Warn,
+                    format!("Desktop control is on: Eviq can take screenshots and use the mouse and keyboard, asking before each action. {ready}"),
+                );
+            } else {
+                agent.tools.remove("computer");
+                ui.note(Tone::Info, "Desktop control is off.");
+            }
+        }
+        "new" | "clear" => {
+            let dir = agent.session.dir.clone().ok_or_else(|| anyhow!("this session is not persisted"))?;
+            agent.session = crate::session::Session::create(&dir, agent.root())?;
+            agent.undone.clear();
+            agent.reset_focus(BTreeSet::new())?;
+            ui.note(Tone::Good, format!("Started session {}.", agent.session.id));
+        }
+        other => bail!("unknown command /{other}; /help lists them"),
+    }
+    Ok(false)
+}
+
+fn checkpoints(agent: &Agent) -> String {
+    let cps = &agent.session.checkpoints;
+    if cps.is_empty() {
+        return "No checkpoints yet.".into();
+    }
+    let mut out = String::new();
+    for c in cps.iter().rev().take(30).rev() {
+        let kind = if c.prompt { "prompt" } else { "step  " };
+        out.push_str(&format!("#{:<4} {}  {kind}  {}\n", c.n, &timestamp(c.time)[11..], c.label));
+    }
+    out.push_str("\n/rewind N restores files and conversation; add `code` or `chat` for one side.");
+    out
+}
+
+fn diff(agent: &Agent, n: Option<&str>, ui: &Bridge) -> Result<()> {
+    let store = agent.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
+    let cp = match n {
+        Some(n) => {
+            let n: usize = n.trim_start_matches('#').parse()?;
+            agent.session.checkpoints.iter().find(|c| c.n == n)
+        }
+        None => agent.session.checkpoints.iter().rev().find(|c| c.prompt),
+    }
+    .ok_or_else(|| anyhow!("no such checkpoint"))?;
+    let old = store.manifest(cp.snap)?;
+    let (_, now) = store.snapshot()?;
+    let changes = snapshot::changes(&old, &now);
+    if changes.is_empty() {
+        ui.note(Tone::Info, format!("No changes since checkpoint #{}.", cp.n));
+        return Ok(());
+    }
+    let bytes = |m: &snapshot::Manifest, p: &str| m.get(p).and_then(|e| store.get(e.hash).ok()).unwrap_or_default();
+    let mut files = Vec::new();
+    let mut binary = Vec::new();
+    for c in &changes {
+        let before = if c.kind == ChangeKind::Added { Vec::new() } else { bytes(&old, &c.path) };
+        let after = if c.kind == ChangeKind::Deleted { Vec::new() } else { bytes(&now, &c.path) };
+        if is_binary(&before) || is_binary(&after) {
+            binary.push(format!("{} (binary, {} → {} bytes)", c.path, before.len(), after.len()));
+            continue;
+        }
+        files.push((c.path.clone(), String::from_utf8_lossy(&before).into_owned(), String::from_utf8_lossy(&after).into_owned()));
+    }
+    let s = if changes.len() == 1 { "" } else { "s" };
+    ui.send(ToUi::Diffs { title: format!("Changes since checkpoint #{} · {} file{s}", cp.n, changes.len()), files, open: true });
+    if !binary.is_empty() {
+        ui.note(Tone::Info, binary.join("\n"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_are_unique_and_parse_their_arguments() {
+        let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), COMMANDS.len());
+        assert_eq!(arg("/btw what is this", "/btw"), Some("what is this"));
+        assert_eq!(arg("/btw", "/btw"), Some(""));
+        assert_eq!(arg("/btwx", "/btw"), None);
+    }
+}

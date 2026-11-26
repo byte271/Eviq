@@ -1,0 +1,297 @@
+//! The interactive interface. The screen runs on its own thread and owns the terminal; the agent
+//! runs here and talks to it over channels. Approvals and questions block the agent until the
+//! user answers a card on screen. Lines handed over with "send now" wait in `steer` until the
+//! agent's next step.
+
+mod app;
+mod block;
+mod command;
+mod input;
+pub mod keys;
+mod markdown;
+mod mascot;
+mod motion;
+mod text;
+mod theme;
+
+use std::sync::mpsc::{Sender, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+use crate::agent::{Agent, Approval, Event, Host, Question};
+use crate::cancel::Cancel;
+use crate::message::Role;
+use crate::provider::Effort;
+pub use block::Tone;
+use block::{Block, Body, Call, Done};
+
+pub enum ToUi {
+    Event(Event),
+    /// A turn started; firing the token interrupts it.
+    Busy(Cancel),
+    Ended {
+        error: Option<String>,
+        interrupted: bool,
+    },
+    Ask(Ask),
+    Note(Tone, String),
+    Panel {
+        title: String,
+        body: String,
+        mono: bool,
+        open: bool,
+    },
+    Shell(ShellOut),
+    Status(Status),
+    /// Text to put back in the input box, e.g. the prompt an /undo removed.
+    Prefill(String),
+    /// Output that follows belongs to a /btw side question, until `Aside(false)`.
+    Aside(bool),
+    /// A message sent from outside the input box, such as the prompt on the command line.
+    Echo(String),
+    Diffs {
+        title: String,
+        files: Vec<(String, String, String)>,
+        open: bool,
+    },
+}
+
+pub enum ShellOut {
+    Start { cmd: String, private: bool },
+    Line(String),
+    End(String),
+}
+
+pub enum Ask {
+    Approve { tool: String, title: String, detail: String, hint: String, reply: SyncSender<Approval> },
+    Questions { questions: Vec<Question>, reply: SyncSender<Option<Vec<String>>> },
+    Confirm { title: String, body: String, reply: SyncSender<bool> },
+    Pick { title: String, options: Vec<String>, reply: SyncSender<Option<usize>> },
+}
+
+pub enum FromUi {
+    Submit(String),
+    Quit,
+}
+
+#[derive(Clone, Default)]
+pub struct Status {
+    pub model: String,
+    pub mode: String,
+    pub session: String,
+    pub name: Option<String>,
+    pub effort: Option<Effort>,
+    pub context: (usize, usize),
+    pub computer: bool,
+    pub root: String,
+}
+
+/// The agent's side of the bridge.
+pub struct Bridge {
+    tx: Sender<ToUi>,
+    steer: Arc<Mutex<Vec<String>>>,
+}
+
+impl Bridge {
+    pub fn send(&self, m: ToUi) {
+        let _ = self.tx.send(m);
+    }
+
+    pub fn note(&self, tone: Tone, text: impl Into<String>) {
+        self.send(ToUi::Note(tone, text.into()));
+    }
+
+    /// Puts a card on screen and waits for the answer; `None` when the screen is gone.
+    fn wait<T>(&self, make: impl FnOnce(SyncSender<T>) -> Ask) -> Option<T> {
+        let (reply, answer) = sync_channel(1);
+        self.send(ToUi::Ask(make(reply)));
+        answer.recv().ok()
+    }
+
+    pub fn confirm(&self, title: &str, body: &str) -> bool {
+        self.wait(|reply| Ask::Confirm { title: title.into(), body: body.into(), reply }).unwrap_or(false)
+    }
+
+    pub fn pick(&self, title: &str, options: Vec<String>) -> Option<usize> {
+        self.wait(|reply| Ask::Pick { title: title.into(), options, reply }).flatten()
+    }
+}
+
+impl Host for Bridge {
+    fn event(&mut self, e: Event) {
+        self.send(ToUi::Event(e));
+    }
+
+    fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
+        let cmd = input.get("command").and_then(Value::as_str);
+        let detail = cmd.map_or_else(|| preview(tool, input).unwrap_or_default(), str::to_string);
+        let hint = match crate::policy::prefix(cmd.unwrap_or("")) {
+            Some(p) if tool == "shell" => format!("always `{p}`"),
+            _ if tool == "shell" => "always this exact command".into(),
+            _ => format!("always {}", crate::policy::rule(tool, input)),
+        };
+        self.wait(|reply| Ask::Approve { tool: tool.into(), title: title.into(), detail, hint, reply })
+            .unwrap_or_else(|| Approval::Deny("the interface closed".into()))
+    }
+
+    fn ask(&mut self, questions: &[Question]) -> Option<Vec<String>> {
+        self.wait(|reply| Ask::Questions { questions: questions.to_vec(), reply }).flatten()
+    }
+
+    fn steer(&mut self) -> Vec<String> {
+        std::mem::take(&mut *self.steer.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// What a change would do, for an approval card: `-` lines go, `+` lines come.
+fn preview(tool: &str, input: &Value) -> Option<String> {
+    let lines = |prefix: &str, text: &str, max: usize| {
+        let all: Vec<&str> = text.lines().collect();
+        let mut out: Vec<String> = all.iter().take(max).map(|l| format!("{prefix}{l}")).collect();
+        if all.len() > max {
+            out.push(format!("  … {} more lines", all.len() - max));
+        }
+        out
+    };
+    let mut out = Vec::new();
+    match tool {
+        "write" => out.extend(lines("+ ", input.get("content")?.as_str()?, 14)),
+        "apply_patch" => {
+            let patch = ["input", "patch", "diff"].iter().find_map(|k| input.get(*k).and_then(Value::as_str))?;
+            out.extend(patch.lines().filter(|l| !l.starts_with("*** Begin") && !l.starts_with("*** End")).take(24).map(str::to_string));
+        }
+        "edit" => {
+            for op in input.get("edits")?.as_array()?.iter().take(4) {
+                let s = |k: &str| op.get(k).and_then(Value::as_str);
+                if let (Some(old), Some(new)) = (s("old"), s("new")) {
+                    out.extend(lines("- ", old, 8));
+                    out.extend(lines("+ ", new, 8));
+                } else if let Some(text) = s("text") {
+                    match (op.get("range").and_then(Value::as_array), s("after")) {
+                        (Some(r), _) => out.push(format!(
+                            "  replace lines {} to {}:",
+                            r.first().and_then(Value::as_str).and_then(|a| a.split(':').next()).unwrap_or("?"),
+                            r.get(1).and_then(Value::as_str).and_then(|a| a.split(':').next()).unwrap_or("?")
+                        )),
+                        (None, Some(a)) => out.push(format!("  insert after line {}:", a.split(':').next().unwrap_or("?"))),
+                        _ => {}
+                    }
+                    out.extend(lines("+ ", text, 8));
+                }
+            }
+        }
+        _ => return None,
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
+pub fn status(agent: &Agent) -> Status {
+    let s = &agent.session;
+    Status {
+        model: agent.provider.label(),
+        mode: command::mode_name(agent.policy.mode).into(),
+        session: s.id.clone(),
+        name: s.name.clone(),
+        effort: agent.provider.effort_level(),
+        context: (crate::context::size(&crate::context::project(s)), agent.settings.context),
+        computer: agent.tools.get("computer").is_some(),
+        root: agent.root().display().to_string(),
+    }
+}
+
+/// The conversation so far, for a resumed session.
+fn replay(agent: &Agent) -> Vec<Block> {
+    let mut out = Vec::new();
+    for m in &agent.session.messages {
+        match m.role {
+            Role::User if m.is_prompt() => out.push(Block::new(Body::User(m.words()))),
+            Role::Assistant => {
+                let text = m.text();
+                if !text.trim().is_empty() {
+                    out.push(Block::new(Body::Reply(text)));
+                }
+                for (id, name, input) in m.tool_uses() {
+                    let title = agent.tools.get(name).map_or_else(|| name.to_string(), |t| t.title(input));
+                    let done = Done { summary: String::new(), error: false, content: String::new(), lines: 0, diff: None, secs: 0.0 };
+                    let call = Call { id: id.into(), tool: name.into(), title, started: std::time::Instant::now(), done: Some(done) };
+                    match out.last_mut().map(|b| &mut b.body) {
+                        Some(Body::Calls(calls)) if block::explores(name) && calls.iter().all(|c| block::explores(&c.tool)) => {
+                            calls.push(call)
+                        }
+                        _ => out.push(Block::closed(Body::Calls(vec![call]))),
+                    }
+                }
+            }
+            Role::User => {}
+        }
+    }
+    if !out.is_empty() {
+        out.push(Block::new(Body::Note(
+            Tone::Quiet,
+            format!("resumed session {} · {} messages", agent.session.id, agent.session.messages.len()),
+        )));
+    }
+    out
+}
+
+/// Set when the terminal closes or Eviq is told to stop; the screen then interrupts the running
+/// step, whose commands are killed with their process group, and exits cleanly.
+pub static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub async fn run(mut agent: Agent, first: Option<String>, keys: keys::KeyMap) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("the interactive interface needs a terminal; use --print for scripts and pipes");
+    }
+    tokio::spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else { return };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+        SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (to_agent, mut from_ui) = tokio::sync::mpsc::unbounded_channel();
+    let steer = Arc::new(Mutex::new(Vec::new()));
+    let history = crate::config::data_dir().map(|d| d.join("history.jsonl")).ok();
+    let init = app::Init {
+        keys,
+        history: history.clone(),
+        root: agent.root().to_path_buf(),
+        status: status(&agent),
+        blocks: replay(&agent),
+        steer: steer.clone(),
+    };
+    let screen = std::thread::Builder::new().name("eviq-screen".into()).spawn(move || app::run(rx, to_agent, init))?;
+    let mut io = command::Io { ui: Bridge { tx, steer }, ran: Vec::new() };
+    if let Some(p) = first.filter(|p| !p.trim().is_empty()) {
+        io.ui.send(ToUi::Echo(p.clone()));
+        let _ = command::handle(&mut agent, p, &mut io).await;
+    }
+    while let Some(msg) = from_ui.recv().await {
+        match msg {
+            FromUi::Submit(line) => {
+                if command::handle(&mut agent, line, &mut io).await.is_break() {
+                    break;
+                }
+            }
+            FromUi::Quit => break,
+        }
+    }
+    drop(io);
+    match screen.join() {
+        Ok(r) => r?,
+        Err(_) => bail!("the screen thread panicked"),
+    }
+    let s = &agent.session;
+    let name = s.name.as_deref().unwrap_or(&s.id);
+    if !s.messages.is_empty() {
+        println!("{} {}", crate::ui::dim("Session"), s.id);
+        println!("{}", crate::ui::dim(&format!("Continue with: eviq --resume {name}")));
+    }
+    Ok(())
+}

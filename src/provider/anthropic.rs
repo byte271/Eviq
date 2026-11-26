@@ -69,7 +69,7 @@ impl Anthropic {
             .post(format!("{}/v1/messages", self.base.trim_end_matches('/')))
             .header("x-api-key", &self.key)
             .header("anthropic-version", "2023-06-01")
-            .json(&body(&self.model, req, self.effort.as_deref(), official));
+            .json(&body(&self.model, req, super::effort().map(super::Effort::name).or(self.effort.as_deref()), official));
         let betas = betas(generation, official);
         if !betas.is_empty() {
             builder = builder.header("anthropic-beta", betas.join(","));
@@ -226,7 +226,7 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: b
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
         }
-        if let Some(budget) = req.thinking_budget {
+        if let Some(budget) = super::effort().map(super::Effort::budget).or(req.thinking_budget) {
             body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
             body["max_tokens"] = json!(req.max_tokens.max(budget + 4096));
         }

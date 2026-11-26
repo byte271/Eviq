@@ -60,6 +60,31 @@ pub struct Config {
     /// MCP servers by name, started over stdio.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
+    /// Keybindings by action, e.g. `send_now = "ctrl+s"`; `/keys` lists the actions.
+    #[serde(default)]
+    pub keys: std::collections::BTreeMap<String, Keys>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Keys {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Config {
+    pub fn key_map(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.keys
+            .iter()
+            .map(|(k, v)| {
+                let v = match v {
+                    Keys::One(s) => vec![s.clone()],
+                    Keys::Many(v) => v.clone(),
+                };
+                (k.clone(), v)
+            })
+            .collect()
+    }
 }
 
 /// The Claude model used when none is configured.

@@ -35,6 +35,78 @@ pub enum Provider {
     Script(Script),
 }
 
+/// How hard the model thinks before it answers. `/think` and ctrl+t set a process-wide level that
+/// every request uses from its next call, subagents included; config `effort` is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 5] = [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "low" => Effort::Low,
+            "medium" | "med" => Effort::Medium,
+            "high" => Effort::High,
+            "xhigh" | "extra" | "extra-high" => Effort::Xhigh,
+            "max" | "maximum" => Effort::Max,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|e| *e == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// OpenAI reasoning models stop at `high`.
+    fn openai(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            _ => "high",
+        }
+    }
+
+    /// Thinking tokens for Claude models that take a budget instead of an effort.
+    pub fn budget(self) -> u32 {
+        match self {
+            Effort::Low => 2_048,
+            Effort::Medium => 8_192,
+            Effort::High => 16_384,
+            Effort::Xhigh => 32_768,
+            Effort::Max => 63_999,
+        }
+    }
+}
+
+static EFFORT: std::sync::Mutex<Option<Effort>> = std::sync::Mutex::new(None);
+
+pub fn set_effort(e: Effort) {
+    *EFFORT.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+}
+
+/// The level chosen in this process, if any.
+pub fn effort() -> Option<Effort> {
+    *EFFORT.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// A failure worth retrying (rate limit, overload, dropped connection) if nothing was streamed yet.
 #[derive(Debug)]
 pub struct Transient(pub String);
@@ -108,6 +180,19 @@ impl Provider {
             Provider::Responses(p) => format!("openai/{}", p.model),
             Provider::Script(_) => "script".into(),
         }
+    }
+
+    /// The thinking level requests use now: the one chosen in this process, else the configured one.
+    pub fn effort_level(&self) -> Option<Effort> {
+        effort().or_else(|| {
+            let configured = match self {
+                Provider::Anthropic(p) => p.effort.as_deref(),
+                Provider::OpenAi(p) => p.effort.as_deref(),
+                Provider::Responses(p) => p.effort.as_deref(),
+                Provider::Script(_) => None,
+            };
+            configured.and_then(Effort::parse)
+        })
     }
 
     pub fn set_model(&mut self, model: &str) {

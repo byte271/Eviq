@@ -118,7 +118,7 @@ impl Tool for Shell {
                     let body = if text.trim().is_empty() { "(no output)".to_string() } else { text };
                     Outcome {
                         content: format!("{body}\n[exit {code}, {secs:.1}s]"),
-                        summary: format!("$ {short} → exit {code} ({lines} lines, {secs:.1}s)"),
+                        summary: format!("$ {short} → exit {code} ({lines} line{}, {secs:.1}s)", if lines == 1 { "" } else { "s" }),
                         error: !s.success(),
                         diff: None,
                         image: None,

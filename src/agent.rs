@@ -25,15 +25,44 @@ use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, spec};
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Text { text: String },
-    Thinking { text: String },
-    Call { id: String, tool: String, title: String },
-    Result { id: String, title: String, outcome: Outcome },
-    External { changes: Vec<Change> },
-    Checkpoint { n: usize, changes: Vec<Change> },
-    Context { fold: usize, drop: usize, tokens: usize },
-    Usage { usage: Usage },
-    Notice { text: String },
+    Text {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    Call {
+        id: String,
+        tool: String,
+        title: String,
+    },
+    Result {
+        id: String,
+        title: String,
+        outcome: Outcome,
+    },
+    External {
+        changes: Vec<Change>,
+    },
+    Checkpoint {
+        n: usize,
+        changes: Vec<Change>,
+    },
+    Context {
+        fold: usize,
+        drop: usize,
+        tokens: usize,
+    },
+    Usage {
+        usage: Usage,
+    },
+    Notice {
+        text: String,
+    },
+    /// What the task brief knows after each step, for live displays.
+    State {
+        state: crate::brief::TaskState,
+    },
 }
 
 pub enum Approval {
@@ -425,6 +454,7 @@ impl Agent {
             for text in self.context_update()? {
                 self.session.record(Record::Append { text })?;
             }
+            self.emit_state(host);
             let budget = (self.settings.context as f64 / self.scale) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
@@ -688,6 +718,7 @@ impl Agent {
                         }
                     }
                 }
+                self.emit_state(host);
                 return Ok(());
             }
             if self.settings.small_model {

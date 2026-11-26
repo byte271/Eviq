@@ -21,7 +21,9 @@ impl OpenAi {
         let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
             &self.model,
             req,
-            self.effort.as_deref(),
+            // Servers other than OpenAI's may reject the field, so a level chosen in the session
+            // applies there only when the config already sends one.
+            super::effort().filter(|_| official || self.effort.is_some()).map(super::Effort::openai).or(self.effort.as_deref()),
             official,
         ));
         if let Some(key) = &self.key {
