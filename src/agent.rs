@@ -325,13 +325,14 @@ impl Agent {
                 || name.contains(".test.")
                 || name.contains(".spec.")
                 || matches!(parent.as_str(), "test" | "tests" | "spec" | "specs");
-            if is_test {
+            let source = matches!(name.rsplit('.').next(), Some("py" | "js" | "ts" | "rs" | "go" | "java" | "c" | "cc" | "cpp"));
+            if is_test || source {
                 out.push(self.ctx.rel(path));
             }
         }
         out.sort();
         out.dedup();
-        out.truncate(3);
+        out.truncate(5);
         out
     }
 
@@ -1132,7 +1133,7 @@ fn completed_json_object(text: &str) -> Option<String> {
     let mut stack = Vec::new();
     let mut string = false;
     let mut escape = false;
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
         if escape {
             escape = false;
             continue;
@@ -1149,12 +1150,18 @@ fn completed_json_object(text: &str) -> Option<String> {
             '"' => string = true,
             '{' => stack.push('}'),
             '[' => stack.push(']'),
-            '}' | ']' if stack.pop() != Some(c) => return None,
-            '}' | ']' => {}
+            '}' | ']' => {
+                if stack.pop() != Some(c) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(text[..i + c.len_utf8()].to_string());
+                }
+            }
             _ => {}
         }
     }
-    if string || stack.len() > 8 {
+    if string || stack.is_empty() || stack.len() > 8 {
         return None;
     }
     let mut out = text.to_string();
@@ -1868,6 +1875,14 @@ pub(crate) mod tests {
         let (name, input) = displayed_tool_call(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["path"], "a.py");
+    }
+
+    #[test]
+    fn trailing_prose_after_json_tool_call_is_ignored() {
+        let text = "Hypothesis: x.\n\nTool: `edit`\n{\"path\":\"a.py\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}\n\nAfterward, check it.";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "b");
     }
 
     #[test]
