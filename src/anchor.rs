@@ -316,6 +316,11 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 if old.is_empty() {
                     bail!("`old` must not be empty; use an insert to add text");
                 }
+                if !new.is_empty() && old != new && new.contains(old.as_str()) && text.contains(new.as_str()) {
+                    bail!(
+                        "`new` text already exists in the file; this edit appears already applied. Inspect the current file before choosing a different exact edit."
+                    );
+                }
                 let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
                 match (hits.len(), all) {
                     (0, _) => {
@@ -562,5 +567,21 @@ more text";
         let op = Op::Exact { old: "append(x)\n".into(), new: "append(x)\nstep()\n".into(), all: false };
         let out = apply(before, &[op]).unwrap();
         assert!(out.text.contains("    append(x)\n    step()\n    step()"), "{}", out.text);
+    }
+
+    #[test]
+    fn repeated_insertion_edit_is_rejected_instead_of_duplicated() {
+        let before = "def f():\n    return items\n";
+        let op = Op::Exact { old: "return items".into(), new: "return items + [end]".into(), all: false };
+        let once = match apply(before, std::slice::from_ref(&op)) {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(once.text.contains("    return items + [end]"));
+        let err = match apply(&once.text, &[op]) {
+            Ok(_) => panic!("repeated edit unexpectedly applied"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("already applied"), "{err}");
     }
 }
