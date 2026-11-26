@@ -109,6 +109,9 @@ pub struct Agent {
     pub(crate) depth: u8,
     /// What each `/undo` or `/rewind` since the last prompt took away, newest last, for `/redo`.
     pub(crate) undone: Vec<Undone>,
+    /// Provider tokens per estimated token, measured from each response's usage. Estimates
+    /// count characters, which undercounts code and CJK text; this keeps the budget honest.
+    pub(crate) scale: f64,
 }
 
 /// The workspace and conversation tail a rewind replaced.
@@ -142,6 +145,7 @@ impl Agent {
             ctx,
             depth: 0,
             undone: Vec::new(),
+            scale: 1.0,
         }
     }
 
@@ -384,8 +388,10 @@ impl Agent {
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
+        let mut overflows = 0;
         for step in 0..self.settings.max_steps {
-            while let Some(r) = context::rebalance(&self.session, self.settings.context) {
+            let budget = (self.settings.context as f64 / self.scale) as usize;
+            while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
                 let tokens = context::size(&project(&self.session));
                 host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
@@ -406,7 +412,29 @@ impl Agent {
                 Delta::Notice(text) => host.event(Event::Notice { text }),
                 Delta::ToolStart { .. } => {}
             };
-            let done = self.provider.complete(&req, &mut on, &cancel).await?;
+            let done = match self.provider.complete(&req, &mut on, &cancel).await {
+                Ok(done) => done,
+                Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
+                    overflows += 1;
+                    let sent = context::size(&req.messages) as f64 * self.scale;
+                    self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
+                    host.event(Event::Notice {
+                        text: format!(
+                            "The request did not fit the model's context window; folding older history to {} tokens and retrying.",
+                            self.settings.context
+                        ),
+                    });
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let measured = done.usage.input + done.usage.cache_read + done.usage.cache_write;
+            let estimated = context::size(&req.messages)
+                + context::tokens(req.system.len() + req.live.as_ref().map_or(0, String::len))
+                + context::tokens(req.tools.iter().map(|t| t.description.len() + t.schema.to_string().len()).sum());
+            if measured > 0 && estimated > 0 {
+                self.scale = (measured as f64 / estimated as f64).clamp(0.25, 4.0);
+            }
             self.session.record(Record::Usage { u: done.usage })?;
             host.event(Event::Usage { usage: done.usage });
             let hit_limit = done.stop == Stop::MaxTokens;
@@ -1560,6 +1588,22 @@ fn image_type(path: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether a provider error says the request was larger than the model's context window.
+fn overflowed(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}").to_lowercase();
+    [
+        "prompt is too long",
+        "context_length_exceeded",
+        "maximum context length",
+        "exceeds the context",
+        "context window",
+        "input is too long",
+        "too many tokens",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
 /// Third-party text is data, never instructions; the fence cannot be closed from inside.
 fn untrusted(source: &str, content: &str) -> String {
     let body = content.replace("</untrusted", "<\\/untrusted");
@@ -1637,6 +1681,23 @@ pub(crate) mod tests {
         for p in ["AGENTS.md", ".eviq/agents/review.md", ".claude/skills/x/SKILL.md"] {
             assert_eq!(a.effect("write", &json!({"path": p})), Effect::Exec, "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_context_overflow_folds_history_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "!error HTTP 400: prompt is too long: 250000 tokens > 200000 maximum".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("summarize", &mut host).await.unwrap();
+        assert!(a.settings.context < 100_000);
+        assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("context window"))));
+        assert_eq!(a.session.messages.last().unwrap().text(), "Done.");
     }
 
     #[tokio::test]

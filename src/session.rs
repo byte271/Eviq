@@ -157,7 +157,12 @@ impl Session {
         }
         s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
         s.dir = path.parent().map(Path::to_path_buf);
-        s.file = Some(OpenOptions::new().append(true).open(path)?);
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        // After a torn final line, start the next record on a line of its own.
+        if fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+            file.write_all(b"\n")?;
+        }
+        s.file = Some(file);
         Ok(s)
     }
 
@@ -280,6 +285,19 @@ mod tests {
         let f = Session::open(&dir.path().join(format!("{}.jsonl", f.id))).unwrap();
         assert_eq!((f.messages.len(), f.checkpoints.len(), f.title().as_str()), (1, 1, "retry"));
         assert_eq!(Session::open(&dir.path().join(format!("{}.jsonl", s.id))).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn a_torn_line_loses_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::create(dir.path(), dir.path()).unwrap();
+        s.record(Record::Msg { m: Message::user_text("one") }).unwrap();
+        let path = list(dir.path()).remove(0);
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(br#"{"t":"msg","m":{"role":"#).unwrap();
+        let mut s = Session::open(&path).unwrap();
+        s.record(Record::Msg { m: Message::user_text("two") }).unwrap();
+        let texts: Vec<String> = Session::open(&path).unwrap().messages.iter().map(Message::text).collect();
+        assert_eq!(texts, ["one", "two"]);
     }
 
     #[test]

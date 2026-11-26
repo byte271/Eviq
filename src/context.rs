@@ -38,7 +38,76 @@ pub fn project(s: &Session) -> Vec<Message> {
     }
     strip_stale_thinking(&mut out);
     keep_recent_images(&mut out);
+    repair(&mut out);
     out
+}
+
+/// What a tool call gets as its result when the log has none: the process stopped (a crash, a
+/// kill, a closed terminal) between recording the call and recording its result.
+const NOT_RUN: &str = "Not run: the session stopped before this call finished. Check the workspace before repeating it.";
+
+/// Makes the conversation valid for every provider, whatever happened to the log. Same-role
+/// neighbours are merged, every tool call gets exactly one result in the next user message (a
+/// missing one says it never ran), results without a call are dropped, and the conversation
+/// starts with the user. A pure function of the log, so the repaired request is the same on every
+/// turn and prompt caches keep hitting.
+fn repair(msgs: &mut Vec<Message>) {
+    let not_run = |id: &str| Block::ToolResult { id: id.to_string(), content: NOT_RUN.into(), is_error: true };
+    let mut merged: Vec<Message> = Vec::with_capacity(msgs.len());
+    for m in msgs.drain(..) {
+        match merged.last_mut() {
+            Some(last) if last.role == m.role => last.blocks.extend(m.blocks),
+            _ => merged.push(m),
+        }
+    }
+    let mut out: Vec<Message> = Vec::with_capacity(merged.len() + 1);
+    let mut pending: Vec<String> = Vec::new();
+    for mut m in merged {
+        match m.role {
+            Role::User => {
+                let mut results: Vec<Block> = Vec::new();
+                let mut rest: Vec<Block> = Vec::new();
+                for b in m.blocks.drain(..) {
+                    match &b {
+                        Block::ToolResult { id, .. } => {
+                            let answered = results.iter().any(|r| matches!(r, Block::ToolResult { id: done, .. } if done == id));
+                            if pending.contains(id) && !answered {
+                                results.push(b);
+                            }
+                        }
+                        _ => rest.push(b),
+                    }
+                }
+                for id in &pending {
+                    if !results.iter().any(|r| matches!(r, Block::ToolResult { id: done, .. } if done == id)) {
+                        results.push(not_run(id));
+                    }
+                }
+                pending.clear();
+                results.extend(rest);
+                if !results.is_empty() {
+                    m.blocks = results;
+                    out.push(m);
+                }
+            }
+            Role::Assistant => {
+                if !pending.is_empty() {
+                    out.push(Message { role: Role::User, blocks: pending.drain(..).map(|id| not_run(&id)).collect() });
+                }
+                pending = m.tool_uses().map(|(id, _, _)| id.to_string()).collect();
+                if !m.blocks.is_empty() {
+                    out.push(m);
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        out.push(Message { role: Role::User, blocks: pending.iter().map(|id| not_run(id)).collect() });
+    }
+    if out.first().is_some_and(|m| m.role == Role::Assistant) {
+        out.insert(0, Message::user_text("(continuing an earlier conversation)"));
+    }
+    *msgs = out;
 }
 
 /// Screenshots go stale as soon as the screen changes; only the newest few are worth their tokens.
@@ -201,6 +270,41 @@ mod tests {
             assert!(moves < 100);
         }
         moves
+    }
+
+    #[test]
+    fn broken_logs_are_repaired_into_valid_conversations() {
+        let call = |id: &str| Block::ToolUse { id: id.into(), name: "read".into(), input: json!({}) };
+        let result = |id: &str| Block::ToolResult { id: id.into(), content: "ok".into(), is_error: false };
+        let mut s = Session::ephemeral();
+        s.messages = vec![
+            Message { role: Role::Assistant, blocks: vec![Block::Text { text: "hello".into() }] },
+            Message::user_text("go"),
+            Message { role: Role::Assistant, blocks: vec![call("a"), call("b")] },
+            Message { role: Role::User, blocks: vec![result("a"), result("zzz")] },
+            Message { role: Role::Assistant, blocks: vec![call("c")] },
+            Message::user_text("still there?"),
+            Message { role: Role::Assistant, blocks: vec![call("d")] },
+        ];
+        let p = project(&s);
+        assert_eq!(p[0].role, Role::User, "a conversation starts with the user");
+        for w in p.windows(2) {
+            assert_ne!(w[0].role, w[1].role, "roles alternate");
+            let calls: Vec<&str> = w[0].tool_uses().map(|(id, _, _)| id).collect();
+            if w[0].role == Role::Assistant && !calls.is_empty() {
+                let results: Vec<&str> = w[1]
+                    .blocks
+                    .iter()
+                    .filter_map(|b| if let Block::ToolResult { id, .. } = b { Some(id.as_str()) } else { None })
+                    .collect();
+                assert_eq!(results, calls, "every call has exactly one result, and no stray ones");
+            }
+        }
+        let last = p.last().unwrap();
+        assert!(
+            matches!(&last.blocks[0], Block::ToolResult { id, is_error: true, content } if id == "d" && content.starts_with("Not run"))
+        );
+        assert_eq!(project(&s), p, "the repair is the same every time");
     }
 
     #[test]

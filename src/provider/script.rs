@@ -1,6 +1,7 @@
 //! Replays scripted assistant turns from a JSON file — deterministic, offline, for tests and demos.
 //!
 //! Format: `[[{"type":"text","text":"..."}, {"type":"tool_use","id":"1","name":"read","input":{...}}], ...]`
+//! A turn holding only the text `!error MESSAGE` fails that request with MESSAGE.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -28,6 +29,11 @@ impl Script {
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {
         self.seen.lock().unwrap().push(req.clone());
         let blocks = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| vec![Block::Text { text: "(script finished)".into() }]);
+        if let [Block::Text { text }] = blocks.as_slice()
+            && let Some(error) = text.strip_prefix("!error ")
+        {
+            anyhow::bail!("{error}");
+        }
         for b in &blocks {
             match b {
                 Block::Text { text } => {
