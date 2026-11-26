@@ -37,7 +37,8 @@ pub const HELP: &str = "\
 /new                  start a fresh conversation (the time machine keeps history)
 /exit                 quit
 !CMD runs a shell command and shows its output to the model with your next prompt; !!CMD keeps it private.
-@path mentions a file (Tab completes). End a line with \\ to continue on the next line. Ctrl-C interrupts.";
+@path mentions a file (Tab completes). End a line with \\ to continue on the next line. Ctrl-C interrupts.
+While Eviq works, type a line and press Enter to steer it: the model sees it at its next step.";
 
 pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
     let mut term = Term::new();
@@ -141,6 +142,9 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
         crate::ui::busy(false);
         watch.abort();
         term.settle();
+        if !term.steered.is_empty() {
+            prefill = std::mem::take(&mut term.steered).join(" ");
+        }
         match result {
             Ok(()) if term.turn_usage.output > 0 => println!("{}", dim(&format!("  {}", usage_line(&term.turn_usage)))),
             Ok(()) => {}

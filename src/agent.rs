@@ -50,6 +50,20 @@ pub trait Host: Send {
     fn ask(&mut self, _questions: &[Question]) -> Option<Vec<String>> {
         None
     }
+    /// Lines the user typed while the agent worked; they join the conversation at the next step.
+    fn steer(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// The note that hands typed-ahead lines to the model, if the user typed any.
+fn steering(host: &mut dyn Host) -> Option<String> {
+    let lines = host.steer();
+    if lines.is_empty() {
+        return None;
+    }
+    host.event(Event::Notice { text: format!("Steering: {}", lines.join(" / ")) });
+    Some(format!("[Eviq] The user added while you worked: {}", lines.join("\n")))
 }
 
 /// One question of an `ask` call: free text, or a choice among `options`.
@@ -349,6 +363,10 @@ impl Agent {
                 continue;
             }
             if calls.is_empty() {
+                if let Some(note) = steering(host) {
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
+                }
                 if evidence == Evidence::NeedsCheck
                     && let Some(cmd) = &self.settings.check
                 {
@@ -572,6 +590,7 @@ impl Agent {
         {
             blocks.push(Block::Text { text: self.check(cmd, evidence, host).await });
         }
+        blocks.extend(steering(host).map(|text| Block::Text { text }));
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
         self.sync_state()?;
         Ok(changed)
@@ -954,6 +973,7 @@ pub(crate) mod tests {
         pub(crate) events: Vec<Event>,
         pub(crate) asked: usize,
         pub(crate) answers: Option<Vec<String>>,
+        pub(crate) typed: Vec<String>,
     }
 
     impl Host for Recorder {
@@ -966,6 +986,9 @@ pub(crate) mod tests {
         }
         fn ask(&mut self, _: &[Question]) -> Option<Vec<String>> {
             self.answers.clone()
+        }
+        fn steer(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.typed)
         }
     }
 
@@ -1248,6 +1271,24 @@ pub(crate) mod tests {
         let asked =
             seen.last().unwrap().messages.iter().filter(|m| m.text().contains("new code for cache.py, but the file is unchanged")).count();
         assert_eq!(asked, 1, "code already in the file is not a paste");
+    }
+
+    #[tokio::test]
+    async fn typed_lines_steer_the_next_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "read", json!({"path": "a.txt"}))],
+                vec![Block::Text { text: "It says one.".into() }],
+                vec![Block::Text { text: "Also fine.".into() }],
+            ],
+        );
+        let mut host = Recorder { typed: vec!["also check b".into()], ..Default::default() };
+        a.prompt("what is in a.txt", &mut host).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one step, then the final answer");
+        assert!(seen[1].messages.last().unwrap().text().contains("The user added while you worked: also check b"));
     }
 
     #[tokio::test]

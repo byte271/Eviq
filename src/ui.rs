@@ -321,11 +321,21 @@ pub struct Term {
     pub cancel: Option<Cancel>,
     pub turn_usage: Usage,
     pub show_thinking: bool,
+    /// Lines typed during the turn that the model has not seen yet.
+    pub steered: Vec<String>,
 }
 
 impl Term {
     pub fn new() -> Self {
-        Self { md: Markdown::new(), thinking: false, last_call: None, cancel: None, turn_usage: Usage::default(), show_thinking: true }
+        Self {
+            md: Markdown::new(),
+            thinking: false,
+            last_call: None,
+            cancel: None,
+            turn_usage: Usage::default(),
+            show_thinking: true,
+            steered: Vec::new(),
+        }
     }
 
     fn print(&self, s: &str) {
@@ -344,7 +354,39 @@ impl Term {
         self.print(&out);
     }
 
-    fn key(&self) -> Approval {
+    /// Collects lines typed during a turn. The terminal stays in line mode while Eviq works, so
+    /// stdin turns readable only once the user presses Enter.
+    fn take_typed(&mut self) {
+        #[cfg(unix)]
+        while std::io::stdin().is_terminal() {
+            let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd, zero timeout.
+            if unsafe { libc::poll(&mut fd, 1, 0) } <= 0 {
+                break;
+            }
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if !line.trim().is_empty() {
+                self.steered.push(line.trim().to_string());
+            }
+        }
+    }
+
+    /// Keeps finished typed lines for steering and drops a half-typed one, so keys pressed
+    /// before a prompt was shown cannot answer it.
+    fn clear_typeahead(&mut self) {
+        self.take_typed();
+        #[cfg(unix)]
+        // SAFETY: discards pending input on stdin; no memory is involved.
+        unsafe {
+            libc::tcflush(0, libc::TCIFLUSH);
+        }
+    }
+
+    fn key(&mut self) -> Approval {
+        self.clear_typeahead();
         if !std::io::stdin().is_terminal() || terminal::enable_raw_mode().is_err() {
             return Approval::Deny("no terminal available to approve this".into());
         }
@@ -467,11 +509,17 @@ impl Host for Term {
         answer
     }
 
+    fn steer(&mut self) -> Vec<String> {
+        self.take_typed();
+        std::mem::take(&mut self.steered)
+    }
+
     fn ask(&mut self, questions: &[crate::agent::Question]) -> Option<Vec<String>> {
         self.settle();
         if !std::io::stdin().is_terminal() {
             return None;
         }
+        self.clear_typeahead();
         let mut answers = Vec::with_capacity(questions.len());
         for q in questions {
             let mut text = format!("{} {}\n", paint("33", "?"), paint("1", &q.question));

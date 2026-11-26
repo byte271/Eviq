@@ -158,6 +158,7 @@ eviq setup                   # choose endpoint, key, model and mode
 | `/copy`, `/export [FILE]` | copy the last reply (OSC 52, works over SSH); write the conversation as Markdown |
 | `/new` | fresh conversation (snapshots are kept) |
 | `!CMD`, `!!CMD` | run a shell command yourself; `!` shows its output to the model with your next prompt, `!!` keeps it private |
+| type while it works | press Enter to steer: the model sees the line at its next step |
 
 Typing `/` shows the best-matching command inline (→ accepts it); Tab lists every match, ranked
 by prefix, substring, letters in order, then a one-letter typo.
