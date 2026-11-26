@@ -316,15 +316,26 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 if old.is_empty() {
                     bail!("`old` must not be empty; use an insert to add text");
                 }
-                if !new.is_empty() && old != new && new.contains(old.as_str()) {
+                let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
+                if !new.is_empty() && old != new && new.contains(old.as_str()) && !hits.is_empty() {
                     let unindented = |s: &str| s.lines().map(str::trim_start).collect::<Vec<_>>().join("\n");
-                    if text.contains(new.as_str()) || unindented(text).contains(&unindented(new)) {
+                    let new_present = text.contains(new.as_str()) || unindented(text).contains(&unindented(new));
+                    let all_hits_inside_new = new_present
+                        && hits.iter().all(|&h| {
+                            text.match_indices(new.as_str()).any(|(ns, _)| h >= ns && h + old.len() <= ns + new.len())
+                                || unindented(text).contains(&unindented(new)) && text[..h].lines().last().is_some_and(|_| false)
+                        });
+                    if new_present
+                        && (all_hits_inside_new
+                            || hits
+                                .iter()
+                                .all(|&h| text.match_indices(new.as_str()).any(|(ns, _)| h >= ns && h + old.len() <= ns + new.len())))
+                    {
                         bail!(
                             "`new` text already exists in the file; this edit appears already applied. Inspect the current file before choosing a different exact edit."
                         );
                     }
                 }
-                let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
                 match (hits.len(), all) {
                     (0, _) => {
                         if let Some((splice, warning)) = flexible_line_hit(text, &lines, old, new) {
