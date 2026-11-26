@@ -582,6 +582,33 @@ impl Agent {
                 }
                 return Ok(());
             }
+            if self.settings.small_model {
+                let protected = self.session.messages.iter().find(|m| m.is_prompt()).is_some_and(|m| {
+                    let t = m.text().to_lowercase();
+                    t.contains("do not change") && t.contains("test")
+                });
+                let bad_test_edit = protected
+                    && calls.iter().any(|(_, name, input)| {
+                        matches!(name.as_str(), "edit" | "write")
+                            && input.get("path").and_then(Value::as_str).is_some_and(|p| {
+                                let rel = self.ctx.rel(&self.ctx.path(p)).to_lowercase();
+                                rel.starts_with("tests/")
+                                    || rel.contains("/tests/")
+                                    || rel.contains(".test.")
+                                    || rel.contains(".spec.")
+                                    || rel.ends_with("_test.rs")
+                            })
+                    });
+                if bad_test_edit {
+                    host.event(Event::Notice {
+                        text: "The model tried to edit tests despite the user's constraint; redirecting it.".into(),
+                    });
+                    self.session.record(Record::Msg {
+                        m: Message::user_text("[Eviq] Do not change, weaken or delete tests. That edit was refused. Call `edit` on the implementation file only."),
+                    })?;
+                    continue;
+                }
+            }
             let looping: Vec<String> = calls
                 .iter()
                 .filter(|(_, name, _)| name != "jobs")
@@ -1137,6 +1164,24 @@ fn completed_json_object(text: &str) -> Option<String> {
 
 fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let trimmed = text.trim();
+    for (i, line) in trimmed.lines().enumerate() {
+        let Some(raw_name) = line.strip_prefix("Tool:") else { continue };
+        let name = raw_name.trim().trim_matches('`');
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+            continue;
+        }
+        let rest = trimmed.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
+        let rest = rest.trim();
+        if rest.starts_with('{') {
+            let completed = completed_json_object(rest)?;
+            let input: Value = serde_json::from_str(&completed).ok()?;
+            input.as_object()?;
+            return Some((name.to_string(), input));
+        }
+        if name == "read" && !rest.is_empty() {
+            return Some((name.to_string(), json!({"path": rest})));
+        }
+    }
     let start = trimmed.find('{')?;
     let completed = completed_json_object(&trimmed[start..])?;
     let value: Value = serde_json::from_str(&completed).ok()?;
@@ -1807,6 +1852,14 @@ pub(crate) mod tests {
         let (name, input) = displayed_tool_call(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["edits"][0]["new"], "d <= end");
+    }
+
+    #[test]
+    fn tool_directive_json_is_recovered() {
+        let text = "Hypothesis: x.\n\nTool: `edit`\n{\"path\": \"a.py\", \"edits\": [{\"old\": \"a\", \"new\": \"b\"}]}";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
     }
 
     #[test]
