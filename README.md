@@ -89,6 +89,12 @@ Named services: `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `xai`, `t
 `huggingface`. `eviq setup` lists them, finds Ollama, LM Studio and llama.cpp running locally,
 and checks a key by listing models before saving it.
 
+A ChatGPT Plus or Pro plan works without an API key: `eviq login` opens OpenAI's
+[Sign in with ChatGPT](https://developers.openai.com/siwc) page, you approve plan usage, and
+Eviq picks one of your account's models. Usage counts against your plan's limits. The tokens stay
+in `~/.config/eviq/chatgpt.json` (owner-only) and are sent only to `auth.openai.com` and
+`api.openai.com`. `eviq logout` revokes them at OpenAI and deletes the file.
+
 Claude Pro and Max plans cannot be used: Anthropic allows third-party tools only with API keys.
 
 Optional `~/.config/eviq/config.toml`:

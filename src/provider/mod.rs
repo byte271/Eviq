@@ -2,6 +2,7 @@
 
 mod anthropic;
 mod openai;
+mod responses;
 mod script;
 
 use std::time::Duration;
@@ -15,11 +16,13 @@ use crate::sse;
 
 pub use anthropic::Anthropic;
 pub use openai::OpenAi;
+pub use responses::ChatGpt;
 pub use script::Script;
 
 pub enum Provider {
     Anthropic(Anthropic),
     OpenAi(OpenAi),
+    ChatGpt(ChatGpt),
     Script(Script),
 }
 
@@ -51,7 +54,7 @@ impl Provider {
         match self {
             Provider::Anthropic(p) => &p.base,
             Provider::OpenAi(p) => &p.base,
-            Provider::Script(_) => "",
+            Provider::ChatGpt(_) | Provider::Script(_) => "",
         }
     }
 
@@ -75,7 +78,7 @@ impl Provider {
                 key: p.key.clone().unwrap_or_default(),
                 model: p.model.clone(),
             }),
-            Provider::Script(_) => return None,
+            Provider::ChatGpt(_) | Provider::Script(_) => return None,
         })
     }
 
@@ -90,6 +93,7 @@ impl Provider {
         match self {
             Provider::Anthropic(p) => format!("anthropic/{}", p.model),
             Provider::OpenAi(p) => format!("openai/{}", p.model),
+            Provider::ChatGpt(p) => format!("chatgpt/{}", p.model),
             Provider::Script(_) => "script".into(),
         }
     }
@@ -98,6 +102,7 @@ impl Provider {
         match self {
             Provider::Anthropic(p) => p.model = model.into(),
             Provider::OpenAi(p) => p.model = model.into(),
+            Provider::ChatGpt(p) => p.model = model.into(),
             Provider::Script(_) => {}
         }
     }
@@ -132,6 +137,7 @@ impl Provider {
             let result = match self {
                 Provider::Anthropic(p) => p.complete(req, &mut sink, cancel).await,
                 Provider::OpenAi(p) => p.complete(req, &mut sink, cancel).await,
+                Provider::ChatGpt(p) => p.complete(req, &mut sink, cancel).await,
                 Provider::Script(p) => p.complete(req, &mut sink).await,
             };
             match result {

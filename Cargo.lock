@@ -499,6 +499,7 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest",
+ "ring",
  "rustyline",
  "serde",
  "serde_json",

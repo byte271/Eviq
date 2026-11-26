@@ -1,0 +1,138 @@
+//! OpenAI Responses API, used for ChatGPT plan usage. The plan route requires `store: false` and
+//! `stream: true`, so every request carries the whole conversation.
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+
+use super::{Transient, events, send, tool_input};
+use crate::cancel::Cancel;
+use crate::model::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+
+pub struct ChatGpt {
+    pub http: reqwest::Client,
+    pub base: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+impl ChatGpt {
+    pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        let token = crate::chatgpt::access_token(&self.http).await?;
+        self.complete_as(&token, req, on, cancel).await
+    }
+
+    pub(super) async fn complete_as(
+        &self,
+        token: &str,
+        req: &Request,
+        on: &mut (dyn FnMut(Delta) + Send),
+        cancel: &Cancel,
+    ) -> Result<Completion> {
+        let builder = self.http.post(format!("{}/responses", self.base)).bearer_auth(token).json(&body(
+            &self.model,
+            req,
+            self.reasoning_effort.as_deref(),
+        ));
+        let resp = send(builder, cancel).await?;
+        let mut text = String::new();
+        let mut blocks = Vec::new();
+        let mut usage = Usage::default();
+        let mut stop = None;
+        events(resp, cancel, |ev| {
+            let v: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+            match v["type"].as_str().unwrap_or_default() {
+                "response.output_text.delta" => {
+                    let d = v["delta"].as_str().unwrap_or_default();
+                    text.push_str(d);
+                    on(Delta::Text(d.into()));
+                }
+                "response.reasoning_summary_text.delta" => on(Delta::Thinking(v["delta"].as_str().unwrap_or_default().into())),
+                "response.output_item.added" if v["item"]["type"] == "function_call" => on(Delta::ToolStart {
+                    id: v["item"]["call_id"].as_str().unwrap_or_default().into(),
+                    name: v["item"]["name"].as_str().unwrap_or_default().into(),
+                }),
+                "response.output_item.done" if v["item"]["type"] == "function_call" => {
+                    let item = &v["item"];
+                    blocks.push(Block::ToolUse {
+                        id: item["call_id"].as_str().unwrap_or_default().into(),
+                        name: item["name"].as_str().unwrap_or_default().into(),
+                        input: tool_input(item["arguments"].as_str().unwrap_or_default()),
+                    });
+                }
+                kind @ ("response.completed" | "response.incomplete") => {
+                    let u = &v["response"]["usage"];
+                    let cached = u.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    usage.input = u["input_tokens"].as_u64().unwrap_or(0).saturating_sub(cached);
+                    usage.cache_read = cached;
+                    usage.output = u["output_tokens"].as_u64().unwrap_or(0);
+                    stop = Some(match kind {
+                        "response.completed" if blocks.is_empty() => Stop::EndTurn,
+                        "response.completed" => Stop::ToolUse,
+                        _ if v.pointer("/response/incomplete_details/reason") == Some(&json!("max_output_tokens")) => Stop::MaxTokens,
+                        _ => Stop::Other,
+                    });
+                    return Ok(false);
+                }
+                "response.failed" | "error" => {
+                    let e = v.pointer("/response/error").unwrap_or(&v);
+                    let code = e["code"].as_str().unwrap_or("error");
+                    bail!("{code}: {}", e["message"].as_str().unwrap_or("the response failed"));
+                }
+                _ => {}
+            }
+            Ok(true)
+        })
+        .await?;
+        let Some(stop) = stop else { bail!(Transient("the response stream ended before it completed".into())) };
+        if !text.is_empty() {
+            blocks.insert(0, Block::Text { text });
+        }
+        Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })
+    }
+}
+
+fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
+    let mut input = Vec::new();
+    for m in &req.messages {
+        let mut content = Vec::new();
+        for b in &m.blocks {
+            match (m.role, b) {
+                (Role::User, Block::Text { text }) => content.push(json!({"type": "input_text", "text": text})),
+                (Role::User, Block::Image { media_type, data }) => {
+                    content.push(json!({"type": "input_image", "image_url": format!("data:{media_type};base64,{data}")}))
+                }
+                (Role::User, Block::ToolResult { id, content, .. }) => {
+                    input.push(json!({"type": "function_call_output", "call_id": id, "output": content}))
+                }
+                (Role::Assistant, Block::Text { text }) => content.push(json!({"type": "output_text", "text": text})),
+                (Role::Assistant, Block::ToolUse { id, name, input: args }) => {
+                    flush(&mut input, m.role, &mut content);
+                    input.push(json!({"type": "function_call", "call_id": id, "name": name, "arguments": args.to_string()}))
+                }
+                _ => {}
+            }
+        }
+        flush(&mut input, m.role, &mut content);
+    }
+    if let Some(live) = &req.live {
+        input.push(json!({"role": "user", "content": [{"type": "input_text", "text": live}]}));
+    }
+    let tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.schema}))
+        .collect();
+    let mut body = json!({"model": model, "instructions": req.system, "input": input, "tools": tools, "store": false, "stream": true});
+    if let Some(e) = effort {
+        body["reasoning"] = json!({"effort": e});
+    }
+    body
+}
+
+/// Emits the pending content parts as one message, keeping text and calls in their order.
+fn flush(input: &mut Vec<Value>, role: Role, content: &mut Vec<Value>) {
+    if !content.is_empty() {
+        let role = if role == Role::User { "user" } else { "assistant" };
+        input.push(json!({"role": role, "content": std::mem::take(content)}));
+    }
+}

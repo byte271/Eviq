@@ -8,12 +8,13 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::policy::Mode;
-use crate::provider::{Anthropic, OpenAi, Provider, Script, http};
+use crate::provider::{Anthropic, ChatGpt, OpenAi, Provider, Script, http};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// `anthropic`, `openai` (any OpenAI-compatible endpoint), or a name from `PRESETS`.
+    /// `anthropic`, `openai` (any OpenAI-compatible endpoint), `chatgpt` (ChatGPT plan, after
+    /// `eviq login`), or a name from `PRESETS`.
     pub provider: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -144,10 +145,16 @@ impl Config {
                 model: model.unwrap_or_else(|| "gpt-5".into()),
                 reasoning_effort: self.reasoning_effort.clone(),
             })),
+            Some("chatgpt") => Ok(Provider::ChatGpt(ChatGpt {
+                http: http(),
+                base: crate::chatgpt::API.into(),
+                model: model.context("set a model for chatgpt: `eviq login` picks one")?,
+                reasoning_effort: self.reasoning_effort.clone(),
+            })),
             Some(id) => {
                 let Some(&(_, url, var)) = PRESETS.iter().find(|p| p.0 == id) else {
                     let ids: Vec<&str> = PRESETS.iter().map(|p| p.0).collect();
-                    bail!("unknown provider `{id}`; use anthropic, openai or one of: {}", ids.join(", "))
+                    bail!("unknown provider `{id}`; use anthropic, openai, chatgpt or one of: {}", ids.join(", "))
                 };
                 Ok(Provider::OpenAi(OpenAi {
                     http: http(),

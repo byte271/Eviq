@@ -29,12 +29,7 @@ pub async fn run() -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!("setup needs an interactive terminal");
     }
-    let dir = config_dir().context("no config directory")?;
-    println!(
-        "{}  {}\n",
-        paint("1", "Eviq setup"),
-        dim("nothing here leaves this machine except a model-list request to the endpoint you pick")
-    );
+    println!("{}  {}\n", paint("1", "Eviq setup"), dim("nothing here leaves this machine except requests to the endpoint you pick"));
     let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(600)).timeout(Duration::from_secs(15)).build()?;
     let mut local = Vec::new();
     for (name, base) in LOCAL {
@@ -43,11 +38,15 @@ pub async fn run() -> Result<()> {
         }
     }
     let presets = crate::config::PRESETS;
-    let mut options = vec!["Anthropic (Claude)".to_string(), "OpenAI".to_string()];
+    let mut options = vec!["ChatGPT Plus or Pro plan (sign in, no API key)".to_string(), "Anthropic (Claude)".into(), "OpenAI".into()];
     options.extend(local.iter().map(|(n, b, m)| format!("{n} at {b} ({} models)", m.len())));
     options.extend(presets.iter().map(|(id, url, _)| format!("{id:<12}{}", dim(url))));
     options.push("Other OpenAI- or Anthropic-compatible endpoint".into());
-    let pick = choose("Model endpoint", &options, 0)?;
+    let pick = choose("Model endpoint", &options, 1)?;
+    if pick == 0 {
+        return login().await;
+    }
+    let pick = pick - 1;
     let first_preset = 2 + local.len();
     let (provider, base, key, found) = if (first_preset..first_preset + presets.len()).contains(&pick) {
         let (id, url, _) = presets[pick - first_preset];
@@ -90,20 +89,41 @@ pub async fn run() -> Result<()> {
     ];
     let mode = modes[choose("Permission mode", &modes.map(String::from), 0)?].split_whitespace().next().unwrap().to_string();
 
+    if let Some(key) = key {
+        save_key(provider, &key)?;
+    }
+    save(provider, &model, base, Some(mode))
+}
+
+/// Signs in with ChatGPT, picks one of the account's models and makes it the default.
+pub async fn login() -> Result<()> {
+    let http = crate::provider::http();
+    let email = crate::chatgpt::login(&http).await?;
+    println!("{} signed in as {email}; requests count against your ChatGPT plan", paint("1", "✓"));
+    let found = crate::chatgpt::models(&http).await?;
+    if found.is_empty() {
+        bail!("this account lists no models for ChatGPT plan usage");
+    }
+    let shown: Vec<String> = found.into_iter().take(15).collect();
+    let model = shown[choose("Model", &shown, 0)?].clone();
+    save("chatgpt", &model, None, None)
+}
+
+fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>) -> Result<()> {
+    let dir = config_dir().context("no config directory")?;
     fs::create_dir_all(&dir)?;
     let path = dir.join("config.toml");
     let mut table: toml::Table = fs::read_to_string(&path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
     table.insert("provider".into(), provider.into());
-    table.insert("model".into(), model.clone().into());
-    table.insert("mode".into(), mode.into());
+    table.insert("model".into(), model.into());
+    if let Some(mode) = mode {
+        table.insert("mode".into(), mode.into());
+    }
     match base {
         Some(b) => table.insert("base_url".into(), b.into()),
         None => table.remove("base_url"),
     };
     fs::write(&path, toml::to_string(&table)?)?;
-    if let Some(key) = key {
-        save_key(provider, &key)?;
-    }
     println!("{} saved {}\n\n{}", paint("1", "✓"), path.display(), dim(&format!("Run `eviq` in a project. Model: {model}.")));
     Ok(())
 }

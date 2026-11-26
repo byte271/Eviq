@@ -243,3 +243,47 @@ async fn refused_endpoint_fails_fast() {
     assert!(err.to_string().contains("cannot connect to the model endpoint"), "{err}");
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "refused endpoint must not be retried: {:?}", start.elapsed());
 }
+
+#[tokio::test]
+async fn chatgpt_responses_stream_with_tool_call() {
+    let stream = sse(&[
+        json!({"type": "response.output_text.delta", "delta": "Reading."}),
+        json!({"type": "response.output_item.added", "item": {"type": "function_call", "call_id": "c1", "name": "read"}}),
+        json!({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{\"path\":\"a\"}"}}),
+        json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 4}}}}),
+    ]);
+    let (base, server) = serve(vec![(200, stream)]).await;
+    let p = ChatGpt { http: http(), base, model: "m".into(), reasoning_effort: None };
+    let mut req = request();
+    req.messages.push(Message {
+        role: Role::Assistant,
+        blocks: vec![
+            Block::Text { text: "ok".into() },
+            Block::ToolUse { id: "c0".into(), name: "read".into(), input: json!({"path": "b"}) },
+        ],
+    });
+    req.messages
+        .push(Message { role: Role::User, blocks: vec![Block::ToolResult { id: "c0".into(), content: "B".into(), is_error: false }] });
+    let done = p.complete_as("t", &req, &mut |_| {}, &Cancel::default()).await.unwrap();
+    assert_eq!(done.stop, Stop::ToolUse);
+    assert_eq!((done.usage.input, done.usage.cache_read, done.usage.output), (6, 4, 3));
+    assert_eq!(done.message.blocks[0], Block::Text { text: "Reading.".into() });
+    assert_eq!(done.message.blocks[1], Block::ToolUse { id: "c1".into(), name: "read".into(), input: json!({"path": "a"}) });
+    let body = &server.await.unwrap()[0];
+    assert_eq!((body["store"].clone(), body["stream"].clone(), body["instructions"].clone()), (json!(false), json!(true), json!("sys")));
+    let kinds: Vec<String> =
+        body["input"].as_array().unwrap().iter().map(|i| i.get("type").unwrap_or(&i["role"]).as_str().unwrap().to_string()).collect();
+    assert_eq!(kinds, ["user", "assistant", "function_call", "function_call_output", "user"]);
+    assert_eq!(body["tools"][0]["name"], "read");
+}
+
+#[tokio::test]
+async fn chatgpt_failed_response_is_an_error() {
+    let stream = sse(&[
+        json!({"type": "response.failed", "response": {"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "limit"}}}),
+    ]);
+    let (base, _server) = serve(vec![(200, stream)]).await;
+    let p = ChatGpt { http: http(), base, model: "m".into(), reasoning_effort: None };
+    let err = p.complete_as("t", &request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
+    assert!(err.to_string().starts_with("subscription_sharing_usage_limit_exceeded"), "{err}");
+}

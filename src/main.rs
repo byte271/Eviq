@@ -3,6 +3,7 @@
 mod agent;
 mod anchor;
 mod cancel;
+mod chatgpt;
 mod config;
 mod context;
 mod crew;
@@ -98,6 +99,10 @@ enum Command {
     Prompt,
     /// Choose a model endpoint, key, model and permission mode.
     Setup,
+    /// Sign in with ChatGPT so a Plus or Pro plan pays for requests (no API key).
+    Login,
+    /// Sign out of ChatGPT: revoke the session at OpenAI and delete it here.
+    Logout,
     /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
     Import { source: Option<String> },
     /// Show what Eviq remembers about you (~/.config/eviq/memory.md), or remove entries.
@@ -280,8 +285,15 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    if let Some(Command::Setup) = cli.command {
-        return setup::run().await;
+    match cli.command {
+        Some(Command::Setup) => return setup::run().await,
+        Some(Command::Login) => return setup::login().await,
+        Some(Command::Logout) => {
+            chatgpt::logout(&provider::http()).await?;
+            println!("signed out of ChatGPT");
+            return Ok(());
+        }
+        _ => {}
     }
     let mut cfg = Config::load()?;
     if cli.script.is_none()
