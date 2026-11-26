@@ -532,7 +532,11 @@ impl Agent {
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
             let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
-            if let Some((path, Some(input))) = &pasted {
+            // Only small models paste code instead of calling a tool; from a model that calls tools,
+            // code in prose is an illustration, and it is never written without a call.
+            if self.settings.small_model
+                && let Some((path, Some(input))) = &pasted
+            {
                 host.event(Event::Notice { text: format!("The model wrote code for {path} into its reply; applying it as an edit.") });
                 let id = format!("eviq-apply-{step}");
                 let name = if input.get("content").is_some() { "write" } else { "edit" };
@@ -1205,7 +1209,9 @@ impl Agent {
         files.into_iter().find_map(|path| {
             let content = std::fs::read_to_string(&path).ok()?;
             let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
-            let block = blocks.iter().find(|b| !content.contains(b.trim()) && b.lines().any(|l| lines.contains(l.trim())))?;
+            let block = blocks
+                .iter()
+                .find(|b| !content.contains(b.trim()) && !quotes(&content, b) && b.lines().any(|l| lines.contains(l.trim())))?;
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             if full_rewrite(&content, block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
@@ -1398,6 +1404,14 @@ fn displayed_anchor_blocks(text: &str) -> Vec<String> {
     }
     finish(&mut cur);
     out
+}
+
+/// Whether `block` already appears in `content` as consecutive lines, ignoring indentation: a
+/// quotation of existing code, not new code.
+fn quotes(content: &str, block: &str) -> bool {
+    let want: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let have: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    want.is_empty() || have.windows(want.len()).any(|w| w == want.as_slice())
 }
 
 /// A fenced block is treated as a full-file rewrite only when it closely resembles the file:
@@ -2091,6 +2105,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn quoted_code_in_a_reply_never_edits_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "def dates(d, end):\n    out = []\n    while d <= end:\n        out.append(d)\n        d += 1\n    return out\n";
+        let reply = "Fixed: the loop now includes the end.\n\n```python\nwhile d <= end:\n    out.append(d)\n```";
+        for small in [false, true] {
+            let mut a = agent(&dir.path().join(small.to_string()), vec![vec![Block::Text { text: reply.into() }]]);
+            a.settings.small_model = small;
+            std::fs::write(a.root().join("dates.py"), original).unwrap();
+            a.prompt("fix @dates.py", &mut Recorder::default()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(a.root().join("dates.py")).unwrap(), original, "small model: {small}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_pasted_function_is_spliced_into_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
@@ -2103,6 +2131,7 @@ pub(crate) mod tests {
         let file = a.root().join("cache.py");
         std::fs::write(&file, "class LRUCache:\n    def get(self, key):\n        return 1\n\n    def put(self, k, v):\n        pass\n")
             .unwrap();
+        a.settings.small_model = true;
         a.prompt("fix @cache.py", &mut Recorder::default()).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
