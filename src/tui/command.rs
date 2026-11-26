@@ -40,6 +40,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("computer", "[on|off]  let Eviq see and control the desktop"),
     ("chrome", "Eviq's browser: saved logins, cookies and site data, profile"),
     ("main", "ask the main model the question the scout just answered"),
+    ("review", "[BRANCH]  review uncommitted changes, or everything since BRANCH"),
+    ("init", "write the project instructions file (EVIQ.md) from the repository"),
+    ("watch", "[on|off]  act on comments ending in eviq! or eviq? saved in any editor"),
     ("keys", "keybindings, and how to change them"),
     ("mouse", "let the mouse select text, or click to fold again (f2)"),
     ("pause", "pause Eviq and freeze its commands (ctrl+r resumes)"),
@@ -59,6 +62,18 @@ pub struct Io {
     pub ran: Vec<String>,
     /// The last question the scout answered, and the conversation length before it, for /main.
     pub routed: Option<(usize, String)>,
+    /// The user's own slash commands.
+    pub templates: Vec<crate::template::Template>,
+    /// Watch mode, or why it is not running.
+    pub watch: Result<crate::watch::Watch, String>,
+}
+
+/// Starts watch mode for `root`, noting it for the status line.
+pub fn start_watch(root: &std::path::Path) -> Result<crate::watch::Watch, String> {
+    let locks = crate::config::data_dir().ok().map(|d| d.join("watch"));
+    let w = crate::watch::Watch::start(root.to_path_buf(), locks.as_deref());
+    super::WATCHING.store(w.is_ok(), std::sync::atomic::Ordering::SeqCst);
+    w
 }
 
 pub fn mode_name(m: Mode) -> &'static str {
@@ -85,15 +100,6 @@ fn arm(agent: &mut Agent, io: &Io) -> crate::cancel::Cancel {
     cancel
 }
 
-/// Tells the reaper a `!` command is done, however its turn ends.
-struct Untrack(Option<u32>);
-
-impl Drop for Untrack {
-    fn drop(&mut self) {
-        crate::reaper::untrack(self.0);
-    }
-}
-
 pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow<()> {
     let line = line.trim();
     let result = if let Some(cmd) = line.strip_prefix('!') {
@@ -108,6 +114,15 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
         chrome(agent, rest, io).await
     } else if arg(line, "/main").is_some() {
         main_model(agent, io).await
+    } else if let Some(target) = arg(line, "/review") {
+        review(agent, target, io).await
+    } else if arg(line, "/init").is_some() {
+        prompt(agent, INIT, io).await
+    } else if let Some(text) = line.strip_prefix('/').and_then(|c| {
+        let (name, rest) = c.split_once(char::is_whitespace).unwrap_or((c, ""));
+        io.templates.iter().find(|t| t.name == name).map(|t| t.expand(rest))
+    }) {
+        prompt(agent, &text, io).await
     } else if let Some(cmd) = line.strip_prefix('/') {
         match command(agent, cmd, io) {
             Ok(true) => return ControlFlow::Break(()),
@@ -157,6 +172,74 @@ async fn prompt(agent: &mut Agent, line: &str, io: &mut Io) -> Result<()> {
     let interrupted = cancel.is_fired();
     io.ui.send(ToUi::Ended { error: result.err().filter(|_| !interrupted).map(|e| format!("{e:#}")), interrupted });
     habits(agent, io);
+    Ok(())
+}
+
+/// Runs the message watch mode built from comments in the code. It already says where to look,
+/// and it holds code rather than the user's words, so it skips the scout and its habits.
+pub async fn watched(agent: &mut Agent, text: &str, io: &mut Io) {
+    let cancel = arm(agent, io);
+    io.routed = None;
+    let text = std::iter::once(text.to_string()).chain(io.ran.drain(..)).collect::<Vec<_>>().join("\n\n");
+    let result = agent.prompt(&text, &mut io.ui).await;
+    let interrupted = cancel.is_fired();
+    io.ui.send(ToUi::Ended { error: result.err().filter(|_| !interrupted).map(|e| format!("{e:#}")), interrupted });
+}
+
+const INIT: &str = "Write the project instructions file for this repository. First read its build files, CI \
+configuration, README and a sample of the code. Then write, in under 60 lines and with no generic advice: how to \
+build, test, lint and run it (exact commands you confirmed exist), the layout (main directories and what lives in \
+them), conventions visible in the code (naming, error handling, test style), and anything surprising. Write it to \
+EVIQ.md, or update AGENTS.md or CLAUDE.md instead if one of them exists.";
+
+/// The diff `/review` looks at: uncommitted changes (new files included), or everything since
+/// `target`; with what to call it.
+fn review_diff(root: &std::path::Path, target: &str) -> Result<(String, String)> {
+    let git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git").args(args).current_dir(root).output()?;
+        if !out.status.success() {
+            bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if target.is_empty() {
+        let mut diff = git(&["diff", "HEAD"])?;
+        for path in git(&["ls-files", "--others", "--exclude-standard"])?.lines().take(20) {
+            let Ok(text) = std::fs::read_to_string(root.join(path)) else { continue };
+            diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n"));
+            for l in text.lines().take(300) {
+                diff.push_str(&format!("+{l}\n"));
+            }
+        }
+        return Ok(("the uncommitted changes".into(), diff));
+    }
+    let range = format!("{target}...HEAD");
+    Ok((format!("the changes since {target}"), git(&["diff", &range])?))
+}
+
+/// A read-only reviewer reads a diff and reports real problems; nothing is changed.
+async fn review(agent: &mut Agent, target: &str, io: &mut Io) -> Result<()> {
+    let (what, diff) = review_diff(agent.root(), target.trim())?;
+    if diff.trim().is_empty() {
+        io.ui.note(Tone::Info, format!("Nothing to review: no {}.", what.trim_start_matches("the ")));
+        return Ok(());
+    }
+    let diff = crate::tools::clip(&diff, 40_000);
+    let cancel = arm(agent, io);
+    io.ui.note(Tone::Info, format!("Reviewing {what}…"));
+    let request = format!(
+        "Review {what}. Report only real problems (bugs, security issues, missing or broken tests, breaking changes), \
+         each with `path:line`, why it matters and a concrete fix, most severe first. Read the surrounding code to verify \
+         every finding.\n\n```diff\n{diff}\n```"
+    );
+    let out = tokio::select! {
+        o = agent.review("review", request) => Some(o),
+        () = cancel.fired() => None,
+    };
+    io.ui.send(ToUi::Ended { error: None, interrupted: out.is_none() });
+    if let Some(o) = out {
+        io.ui.send(ToUi::Panel { title: format!("Review of {what}"), body: o.content, mono: false, open: true });
+    }
     Ok(())
 }
 
@@ -224,8 +307,7 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
         .kill_on_drop(true)
         .spawn()?;
     let cancel = arm(agent, io);
-    crate::reaper::track(child.id());
-    let _untrack = Untrack(child.id());
+    let _tracked = crate::reaper::Tracked::new(child.id());
     io.ui.send(ToUi::Shell(ShellOut::Start { cmd: cmd.into(), private }));
     let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped")).lines();
     let mut out = String::new();
@@ -371,6 +453,34 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 _ => bail!("usage: /memory [rm N]"),
             }
         }
+        "watch" => {
+            let on = match args.as_slice() {
+                [] => io.watch.as_ref().map_or(true, |w| !w.on()),
+                ["on"] => true,
+                ["off"] => false,
+                _ => bail!("usage: /watch [on|off]"),
+            };
+            if on && io.watch.is_err() {
+                io.watch = start_watch(agent.root());
+            }
+            match &mut io.watch {
+                Ok(w) => {
+                    w.set(on);
+                    super::WATCHING.store(on, std::sync::atomic::Ordering::SeqCst);
+                    if on {
+                        io.ui.note(
+                            Tone::Good,
+                            "Watching: save a comment ending in eviq! for a change, or eviq? for a question, in any editor.",
+                        );
+                    } else {
+                        io.ui.note(Tone::Info, "Stopped watching for eviq comments.");
+                    }
+                }
+                Err(why) if on => io.ui.note(Tone::Warn, format!("Cannot watch: {why}")),
+                Err(_) => io.ui.note(Tone::Info, "Not watching."),
+            }
+            io.ui.send(ToUi::Status(super::status(agent)));
+        }
         "undo" => {
             let prompt = agent.undo()?;
             ui.note(Tone::Good, "Reverted files and conversation to before the last prompt.");
@@ -434,10 +544,12 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
             ui.note(Tone::Good, format!("Named this session `{name}`; eviq --resume {name} continues it."));
         }
         "export" => {
-            let path = match args.first() {
-                Some(p) => agent.root().join(p),
-                None => agent.root().join(format!("eviq-{}.md", agent.session.id)),
-            };
+            let own = agent.root().join(format!("eviq-{}.md", agent.session.id));
+            let path = args.first().map_or_else(|| own.clone(), |p| agent.root().join(p));
+            // Only this session's own export is ever replaced; any other file stays as it is.
+            if path != own && path.exists() {
+                bail!("{} already exists; /export only writes new files", path.display());
+            }
             std::fs::write(&path, agent.transcript())?;
             ui.note(Tone::Good, format!("Wrote {}.", path.display()));
         }

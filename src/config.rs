@@ -68,6 +68,11 @@ pub struct Config {
     /// Keybindings by action, e.g. `send_now = "ctrl+s"`; `/keys` lists the actions.
     #[serde(default)]
     pub keys: std::collections::BTreeMap<String, Keys>,
+    /// Your commands at moments in a task: `[[hooks]]` with `on` and `run` (see `hook.rs`).
+    #[serde(default)]
+    pub hooks: Vec<crate::hook::Hook>,
+    /// Act on `eviq!` and `eviq?` comments saved in any editor (default true).
+    pub watch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

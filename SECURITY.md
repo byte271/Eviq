@@ -45,7 +45,8 @@ These are trusted: you, your user account, your config directory and the model e
 | Fetch reaches local services | `fetch` refuses loopback, private, link-local and metadata addresses, and it follows no redirects without a new approval. | `tools/web.rs` |
 | Prompt injection in fetched or MCP content | That content is fenced as untrusted data. It cannot grant permissions; only you can. | `agent.rs` |
 | Subagents escalate | Read-only subagents keep your mode. Writing subagents work in private copies and run commands without asking only while the sandbox is on. | `subagent.rs` |
-| Configuration hijacked by the workspace | The provider, keys, mode and allow-lists come only from your config directory and environment. | `config.rs` |
+| Configuration hijacked by the workspace | The provider, keys, mode, allow-lists and hooks come only from your config directory and environment. A project's slash commands load only after `eviq trust add`. | `config.rs`, `hook.rs`, `template.rs` |
+| Someone else's comment steers Eviq | Watch mode acts only on comments that appear while it watches. Comments already in a file, committed ones (from a pull or a checkout), ones Eviq wrote and ones restored by `/undo` never count. One Eviq watches a folder at a time. | `watch.rs`, `tui/mod.rs` |
 | Changes you cannot undo | Snapshots of the whole tree are taken before each prompt and after each step. Restores refuse to overwrite untracked files. | `snapshot.rs` |
 
 ## Limits
@@ -57,8 +58,10 @@ These are trusted: you, your user account, your config directory and the model e
 - Landlock needs Linux 5.13+, and TCP blocking needs 6.7+. UDP and Unix sockets are not covered.
 - Making `.git` read-only on Linux needs mount namespaces. Without them Eviq warns at startup.
 - Windows has no sandbox yet. `full` mode turns off the sandbox and every approval.
-- Built-in tools and MCP servers run as you, outside the sandbox, so configure only MCP servers you
-  trust.
+- Built-in tools, hooks and MCP servers run as you, outside the sandbox, so configure only hooks and
+  MCP servers you trust.
+- Watch mode takes a new `eviq!` comment in an uncommitted file as yours, so a program that writes
+  one there can steer Eviq. `/watch off` or `watch = false` turns it off.
 - Fencing untrusted content lowers the risk of prompt injection but does not remove it.
 - Computer use (`computer = true`) acts on your real desktop, outside the sandbox and the snapshots.
 - Eviq's browser runs outside the sandbox, as you, and can reach any site, including local ones.

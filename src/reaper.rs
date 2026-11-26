@@ -65,6 +65,22 @@ pub fn untrack(pgid: Option<u32>) {
     }
 }
 
+/// Keeps a command's group listed until dropped, however the call that started it ends.
+pub struct Tracked(Option<u32>);
+
+impl Tracked {
+    pub fn new(pgid: Option<u32>) -> Self {
+        track(pgid);
+        Self(pgid)
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        untrack(self.0);
+    }
+}
+
 /// One report from Eviq: `+PGID` started, `-PGID` ended. Groups 0 and 1 are never listed, so a
 /// bad line cannot make the reaper signal every process.
 fn apply(groups: &mut BTreeSet<i32>, line: &str) {

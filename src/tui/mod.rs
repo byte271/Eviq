@@ -89,6 +89,8 @@ pub struct Status {
     pub context: (usize, usize),
     pub computer: bool,
     pub root: String,
+    /// Watch mode is on.
+    pub watching: bool,
 }
 
 /// The agent's side of the bridge.
@@ -206,6 +208,7 @@ pub fn status(agent: &Agent) -> Status {
         context: (crate::context::size(&crate::context::project(s)), agent.settings.context),
         computer: agent.tools.get("computer").is_some(),
         root: agent.root().display().to_string(),
+        watching: WATCHING.load(std::sync::atomic::Ordering::SeqCst),
     }
 }
 
@@ -251,6 +254,8 @@ pub static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static TURN: Mutex<Option<Cancel>> = Mutex::new(None);
 /// The current session's log, so a stop between tasks counts as a clean exit.
 static LOG: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// Whether watch mode is on, for the status line.
+pub(crate) static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn turn(c: Option<Cancel>) {
     *TURN.lock().unwrap_or_else(|e| e.into_inner()) = c;
@@ -284,7 +289,56 @@ async fn on_stop() {
     std::process::exit(if busy.is_some() { 1 } else { 0 });
 }
 
-pub async fn run(mut agent: Agent, first: Option<String>, keys: keys::KeyMap, recover: Option<std::path::PathBuf>) -> Result<()> {
+/// The next report from watch mode; never, while it is off.
+async fn watched(watch: &mut Result<crate::watch::Watch, String>) -> Option<crate::watch::Report> {
+    match watch {
+        Ok(w) => w.next().await,
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// The comments that appeared while Eviq worked, minus the ones it wrote itself: those whose text
+/// is in its tool calls since message `mark`. After commands that restore or rewrite files, none
+/// count.
+fn settle(agent: &Agent, io: &mut command::Io, mark: usize, restores: bool) -> Vec<crate::watch::Marker> {
+    let Ok(w) = io.watch.as_mut() else { return Vec::new() };
+    let found = w.settle();
+    if found.is_empty() || restores {
+        return Vec::new();
+    }
+    fn strings(v: &Value, out: &mut String) {
+        match v {
+            Value::String(s) => {
+                out.push_str(s);
+                out.push('\n');
+            }
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    let mut written = String::new();
+    for m in agent.session.messages.get(mark..).unwrap_or_default() {
+        for (_, _, input) in m.tool_uses() {
+            strings(input, &mut written);
+        }
+    }
+    found.into_iter().filter(|m| !written.contains(&m.text)).collect()
+}
+
+/// Names of the built-in commands, which custom commands cannot take.
+pub fn command_names() -> Vec<&'static str> {
+    command::COMMANDS.iter().map(|c| c.0).chain(["q", "quit", "clear", "checkpoints", "?"]).collect()
+}
+
+pub async fn run(
+    mut agent: Agent,
+    first: Option<String>,
+    keys: keys::KeyMap,
+    recover: Option<std::path::PathBuf>,
+    templates: Vec<crate::template::Template>,
+    watch: bool,
+) -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("the interactive interface needs a terminal; use --print for scripts and pipes");
@@ -302,25 +356,71 @@ pub async fn run(mut agent: Agent, first: Option<String>, keys: keys::KeyMap, re
         blocks: replay(&agent),
         steer: steer.clone(),
         draft: agent.session.dir.as_ref().map(|d| d.join("draft.txt")),
+        custom: templates.iter().map(|t| (t.name.clone(), t.description.clone())).collect(),
     };
     let screen = std::thread::Builder::new().name("eviq-screen".into()).spawn(move || app::run(rx, to_agent, init))?;
-    let mut io = command::Io { ui: Bridge { tx, steer }, ran: Vec::new(), routed: None };
+    let watch = if watch { command::start_watch(agent.root()) } else { Err("watch mode is off in config.toml (`watch = false`)".into()) };
+    let mut io = command::Io { ui: Bridge { tx, steer }, ran: Vec::new(), routed: None, templates, watch };
     if let Some(log) = recover {
         command::recover(&mut agent, &log, &mut io);
-        io.ui.send(ToUi::Status(status(&agent)));
     }
-    if let Some(p) = first.filter(|p| !p.trim().is_empty()) {
+    io.ui.send(ToUi::Status(status(&agent)));
+    // Comments found right after Eviq worked wait briefly, so messages queued meanwhile go first.
+    let mut found: Vec<crate::watch::Marker> = Vec::new();
+    // `eviq` context comments, waiting for an `eviq!` or `eviq?`.
+    let mut context: Vec<crate::watch::Marker> = Vec::new();
+    let mut next = first.filter(|p| !p.trim().is_empty()).map(|p| {
         io.ui.send(ToUi::Echo(p.clone()));
-        let _ = command::handle(&mut agent, p, &mut io).await;
-    }
-    while let Some(msg) = from_ui.recv().await {
-        match msg {
-            FromUi::Submit(line) => {
+        FromUi::Submit(p)
+    });
+    loop {
+        enum Next {
+            Ui(Option<FromUi>),
+            Found(Vec<crate::watch::Marker>),
+            Stopped(String),
+            Due,
+        }
+        let event = match next.take() {
+            Some(m) => Next::Ui(Some(m)),
+            None => tokio::select! {
+                biased;
+                m = from_ui.recv() => Next::Ui(m),
+                () = tokio::time::sleep(std::time::Duration::from_millis(600)), if !found.is_empty() => Next::Due,
+                Some(r) = watched(&mut io.watch) => match r {
+                    crate::watch::Report::Found(f) => Next::Found(f),
+                    crate::watch::Report::Stopped(why) => Next::Stopped(why),
+                },
+            },
+        };
+        match event {
+            Next::Ui(None | Some(FromUi::Quit)) => break,
+            Next::Ui(Some(FromUi::Submit(line))) => {
+                let mark = agent.session.messages.len();
+                let restores = ["!", "/undo", "/redo", "/rewind", "/race", "/max"].iter().any(|c| line.trim_start().starts_with(c));
                 if command::handle(&mut agent, line, &mut io).await.is_break() {
                     break;
                 }
+                found.extend(settle(&agent, &mut io, mark, restores));
             }
-            FromUi::Quit => break,
+            Next::Found(f) => found.extend(f),
+            Next::Stopped(why) => {
+                WATCHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                io.ui.note(Tone::Warn, format!("Stopped watching for eviq comments: {why}"));
+                io.ui.send(ToUi::Status(status(&agent)));
+            }
+            Next::Due => {
+                let (asks, notes): (Vec<_>, Vec<_>) = found.drain(..).partition(|m| m.kind != crate::watch::Kind::Note);
+                context.extend(notes);
+                if asks.is_empty() {
+                    continue;
+                }
+                let batch = crate::watch::uncommitted(agent.root(), context.drain(..).chain(asks).collect());
+                let Some(text) = crate::watch::prompt(agent.root(), &batch) else { continue };
+                io.ui.send(ToUi::Echo(crate::watch::summary(&batch)));
+                let mark = agent.session.messages.len();
+                command::watched(&mut agent, &text, &mut io).await;
+                found.extend(settle(&agent, &mut io, mark, false));
+            }
         }
     }
     drop(io);

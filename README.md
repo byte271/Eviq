@@ -19,6 +19,9 @@ under Apache-2.0 with no telemetry.
 - **Commands are sandboxed.** Commands can write only to the workspace, temp directories and package
   caches, and `.git` is read-only. They get no network unless the call asks for it. Linux uses
   Landlock and macOS uses Seatbelt.
+- **Your editor can drive it.** Save a comment that ends in `eviq!` in any editor and Eviq makes the
+  change, then deletes the comment. End it in `eviq?` and Eviq answers. Only comments you just
+  wrote count: not ones already there, committed ones, or ones Eviq wrote.
 
 New here? [Eviq in ten minutes](docs/TUTORIAL.md) covers everything, and `/tutorial` shows it inside
 Eviq.
@@ -73,6 +76,9 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 |---|---|
 | `/undo`, `/redo`, `/rewind [N]`, `/diff [N]` | step back through checkpoints |
 | `/check [CMD\|off]` | the command run after every change |
+| `/review [BRANCH]` | a fresh reviewer reads your uncommitted changes, or everything since `BRANCH` |
+| `/init` | write `EVIQ.md`, the project instructions, from the repository |
+| `/watch [on\|off]` | act on `eviq!` and `eviq?` comments (on by default) |
 | `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; adopt the best |
 | `/think [LEVEL]`, `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
 | `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new`, `/computer` | manage the session |
@@ -91,6 +97,7 @@ habits it noticed, quoting your words, and saves one only when you confirm it.
 
 When your machine runs short of memory or is badly overloaded while Eviq works, Eviq offers to pause.
 If Eviq stops abruptly (a crash, a power cut, a closed terminal), the next start offers to resume.
+When a long task finishes or Eviq needs an answer, your terminal shows a notification.
 
 Keys are configurable; `/keys` lists them and `/help` lists the commands.
 
@@ -116,7 +123,21 @@ args = ["stdio"]
 [keys]                           # any action from /keys
 send_now = "ctrl+s"
 newline = ["shift+enter", "alt+enter"]
+
+[[hooks]]
+on = "after_edit"                # before_tool | after_edit | prompt | done
+run = "cargo fmt"
 ```
+
+Hooks run your own commands in the workspace with JSON on stdin. `before_tool` sees each call (also
+in `EVIQ_TOOL`, `EVIQ_COMMAND`, `EVIQ_PATH`; `tools = [...]` narrows it) and blocks it by exiting
+with 2, giving the reason on stderr. `after_edit` runs after each step that changed files
+(`EVIQ_FILES`), and Eviq tells the model which files it rewrote. `prompt` adds what it prints to
+your message. `done` runs when a task ends (`EVIQ_STATUS`); exiting with 2 sends the task back.
+
+Your own slash commands are Markdown files in `~/.config/eviq/commands/`: `/ship 1.2` sends
+`ship.md`, with `$ARGUMENTS` replaced by `1.2`. A trusted project adds its own in `.eviq/commands/`
+(or `.claude/commands/`). They never replace built-in commands.
 
 Project instructions are read from `EVIQ.md`, `AGENTS.md` or `CLAUDE.md`. A project's own skills and
 roles (`.eviq/skills`, `.eviq/agents`) load only after `eviq trust add`. `eviq prompt` prints exactly

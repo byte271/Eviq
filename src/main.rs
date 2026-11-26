@@ -10,6 +10,7 @@ mod claim;
 mod config;
 mod context;
 mod doctor;
+mod hook;
 mod html;
 mod import;
 mod index;
@@ -34,10 +35,12 @@ mod skill;
 mod snapshot;
 mod sse;
 mod subagent;
+mod template;
 mod tools;
 mod trust;
 mod tui;
 mod ui;
+mod watch;
 mod workspace;
 
 use std::io::{IsTerminal, Read};
@@ -456,6 +459,7 @@ async fn run(cli: Cli) -> Result<()> {
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),
         small_model,
+        hooks: cfg.hooks.clone(),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
     if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !m.is_empty() && !small_model) {
@@ -517,7 +521,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         return result;
     }
-    tui::run(agent, cli.prompt, keys, recover).await
+    let reserved: Vec<&str> = tui::command_names();
+    let templates = template::available(&root, config::config_dir().as_deref(), trusted, &reserved);
+    tui::run(agent, cli.prompt, keys, recover, templates, cfg.watch.unwrap_or(true)).await
 }
 
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).

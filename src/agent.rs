@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::cancel::Cancel;
 use crate::context::{self, project};
+use crate::hook::{self, Hook, When};
 use crate::message::{Block, Delta, Message, Request, Role, Stop, ToolSpec, Usage};
 use crate::policy::{Mode, Policy, Verdict};
 use crate::proof::{self, Evidence};
@@ -120,6 +121,8 @@ pub struct Settings {
     pub ask_subagents: bool,
     /// Use the compact low-context protocol: fewer tools, one action per reply, short outputs.
     pub small_model: bool,
+    /// The user's own commands at moments in a task (see `hook.rs`).
+    pub hooks: Vec<crate::hook::Hook>,
 }
 
 pub struct Agent {
@@ -172,6 +175,21 @@ pub(crate) struct Undone {
 }
 
 const LOOP_AT: usize = 3;
+
+fn hook_failed(h: &Hook, r: &hook::Ran, host: &mut dyn Host) {
+    let how = if r.code < 0 { String::new() } else { format!(" (exit {})", r.code) };
+    let said = r.said().lines().take(3).collect::<Vec<_>>().join(" ");
+    host.event(Event::Notice { text: format!("Hook `{}` failed{how}: {said}", h.run) });
+}
+
+fn list_short(paths: &[String]) -> String {
+    match paths {
+        [] => "nothing".into(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+    }
+}
 
 /// Tools the agent itself answers rather than the toolbox; call repair leaves them alone.
 const AGENT_TOOLS: [&str; 6] = ["task", "ask", "remember", "changes", "revert", "recall"];
@@ -332,10 +350,11 @@ impl Agent {
 
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
+        let added = if self.depth == 0 { self.prompt_hooks(text, host).await? } else { String::new() };
         self.undone.clear();
         self.brief.lock().unwrap().start_task();
         self.start_typecheck();
-        let mut text = text.to_string();
+        let mut text = format!("{text}{added}");
         if let Some((snap, now)) = self.snapshot()? {
             if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
                 let changes = snapshot::changes(&self.store.as_ref().unwrap().manifest(base)?, &now);
@@ -406,7 +425,14 @@ impl Agent {
             host.event(Event::Notice { text: format!("Focused {}", focused.join(", ")) });
         }
         self.session.record(Record::Msg { m: message })?;
-        self.run(host, evidence).await
+        let result = self.run(host, evidence).await;
+        if let Err(e) = &result
+            && self.depth == 0
+            && !self.ctx.cancel.is_fired()
+        {
+            self.done_hooks(false, false, &format!("{e:#}"), host).await;
+        }
+        result
     }
 
     /// Small-model test repair needs the expected behavior in context, not just the broken
@@ -487,6 +513,7 @@ impl Agent {
         let mut overflows = 0;
         let mut claims_checked = false;
         let mut reviewed = false;
+        let mut sent_back = 0;
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
@@ -774,6 +801,14 @@ impl Agent {
                         }
                     }
                 }
+                if self.depth == 0
+                    && !cancel.is_fired()
+                    && let Some(note) = self.done_hooks(true, sent_back < 3, &text, host).await
+                {
+                    sent_back += 1;
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
+                }
                 self.emit_state(host);
                 return Ok(());
             }
@@ -882,12 +917,13 @@ impl Agent {
                 for (id, name, input) in batch {
                     let title = self.title(name, input);
                     host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
-                    refused.push(match name.as_str() {
+                    let blocked = self.guard(name, input, host).await;
+                    refused.push(blocked.or_else(|| match name.as_str() {
                         "task" => self.ask_spawn(&title, input, host),
                         "ask" if self.depth == 0 => Some(ask_user(input, host)),
                         "remember" if self.depth == 0 => self.memory.as_ref().map(|m| remember(m, input)),
                         _ => None,
-                    });
+                    }));
                 }
                 let this = &*self;
                 let outs = join_all(batch.iter().zip(refused).map(|((_, name, input), no)| async move {
@@ -908,7 +944,11 @@ impl Agent {
             let effect = self.effect(name, input);
             let title = self.title(name, input);
             host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
-            let allowed = match self.policy.check(name, effect, input) {
+            let verdict = match self.guard(name, input, host).await {
+                Some(o) => Verdict::Deny(o.content),
+                None => self.policy.check(name, effect, input),
+            };
+            let allowed = match verdict {
                 Verdict::Allow if name == "task" => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
                 Verdict::Allow => Ok(()),
                 Verdict::Deny(why) => Err(Outcome::fail(why)),
@@ -985,6 +1025,13 @@ impl Agent {
             host.event(Event::Notice { text: "The model is repeating identical calls; asking it to change course.".into() });
             blocks.push(Block::Text { text: note });
         }
+        if changed
+            && self.depth == 0
+            && !cancel.is_fired()
+            && let Some(note) = self.after_edit(host).await?
+        {
+            blocks.push(Block::Text { text: note });
+        }
         if (changed || self.ctx.jobs.any_running())
             && !cancel.is_fired()
             && let Some(cmd) = &self.settings.check
@@ -1030,6 +1077,110 @@ impl Agent {
             }
             o
         })
+    }
+
+    fn hooks(&self, when: When, tool: Option<&str>) -> Vec<Hook> {
+        self.settings.hooks.iter().filter(|h| h.applies(when, tool)).cloned().collect()
+    }
+
+    /// The `before_tool` hooks' verdict on a call: the refusal when one says no.
+    async fn guard(&self, name: &str, input: &Value, host: &mut dyn Host) -> Option<Outcome> {
+        let hooks = self.hooks(When::BeforeTool, Some(name));
+        if hooks.is_empty() {
+            return None;
+        }
+        let stdin = json!({"tool": name, "input": input}).to_string();
+        let env = [
+            ("EVIQ_TOOL", name),
+            ("EVIQ_COMMAND", input["command"].as_str().unwrap_or("")),
+            ("EVIQ_PATH", input["path"].as_str().unwrap_or("")),
+        ];
+        for h in hooks {
+            let r = h.run(&self.ctx.root, &stdin, &env, &self.ctx.cancel).await;
+            match r.code {
+                0 => {}
+                hook::BLOCK => return Some(Outcome::fail(format!("Blocked by the user's hook: {}", r.said()))),
+                _ => hook_failed(&h, &r, host),
+            }
+        }
+        None
+    }
+
+    /// Runs the `prompt` hooks on a message; returns what they printed, to join it.
+    async fn prompt_hooks(&self, text: &str, host: &mut dyn Host) -> Result<String> {
+        let mut added = String::new();
+        let stdin = json!({"prompt": text}).to_string();
+        for h in self.hooks(When::Prompt, None) {
+            let r = h.run(&self.ctx.root, &stdin, &[], &self.ctx.cancel).await;
+            match r.code {
+                0 if !r.out.is_empty() => {
+                    let _ = write!(added, "\n\n[Eviq] From the user's `{}` hook:\n{}", h.run, r.out);
+                }
+                0 => {}
+                hook::BLOCK => bail!("Your hook `{}` stopped this message: {}", h.run, r.said()),
+                _ => hook_failed(&h, &r, host),
+            }
+        }
+        Ok(added)
+    }
+
+    /// Runs the `after_edit` hooks once a step changed files. Returns what the model must know:
+    /// files the hooks rewrote, so it re-reads them before editing, and their complaints.
+    async fn after_edit(&self, host: &mut dyn Host) -> Result<Option<String>> {
+        let hooks = self.hooks(When::AfterEdit, None);
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        let (Some((before, now)), Some(base)) = (self.snapshot()?, self.session.baseline) else { return Ok(None) };
+        if before == base {
+            return Ok(None);
+        }
+        let store = self.store.as_ref().expect("snapshots need a store");
+        let files: Vec<String> =
+            snapshot::changes(&store.manifest(base)?, &now).into_iter().filter(|c| c.kind != ChangeKind::Deleted).map(|c| c.path).collect();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let stdin = json!({"files": files}).to_string();
+        let list = files.join(" ");
+        let mut notes = Vec::new();
+        for h in hooks {
+            let r = h.run(&self.ctx.root, &stdin, &[("EVIQ_FILES", &list)], &self.ctx.cancel).await;
+            match r.code {
+                0 => {}
+                hook::BLOCK => notes.push(format!("[Eviq] The user's `{}` hook reports a problem with this change:\n{}", h.run, r.said())),
+                _ => hook_failed(&h, &r, host),
+            }
+        }
+        if let Some((after, now)) = self.snapshot()?
+            && after != before
+        {
+            let rewritten: Vec<String> = snapshot::changes(&store.manifest(before)?, &now).into_iter().map(|c| c.path).collect();
+            host.event(Event::Notice { text: format!("Your hooks changed {}", list_short(&rewritten)) });
+            notes.insert(0, format!("[Eviq] The user's hooks rewrote {}; re-read them before editing.", rewritten.join(", ")));
+        }
+        Ok((!notes.is_empty()).then(|| notes.join("\n\n")))
+    }
+
+    /// Runs the `done` hooks as a task ends. When a hook says no and `may_send_back`, returns
+    /// its reason, which sends the task back to work.
+    async fn done_hooks(&self, ok: bool, may_send_back: bool, text: &str, host: &mut dyn Host) -> Option<String> {
+        let status = if ok { "ok" } else { "error" };
+        let stdin = json!({"status": status, "reply": text}).to_string();
+        let mut back = None;
+        for h in self.hooks(When::Done, None) {
+            let r = h.run(&self.ctx.root, &stdin, &[("EVIQ_STATUS", status)], &Cancel::default()).await;
+            match r.code {
+                0 => {}
+                hook::BLOCK if may_send_back => {
+                    host.event(Event::Notice { text: format!("Your hook `{}` sent the task back: {}", h.run, r.said()) });
+                    back = Some(format!("[Eviq] The task is not done yet, says the user's `{}` hook:\n{}", h.run, r.said()));
+                    break;
+                }
+                _ => hook_failed(&h, &r, host),
+            }
+        }
+        back
     }
 
     fn sync_state(&mut self) -> Result<()> {
@@ -1334,7 +1485,7 @@ impl Agent {
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
              Read the surrounding code to verify each finding."
         );
-        let out = Box::pin(self.task(json!({"role": "review", "description": "self-review", "prompt": prompt}))).await;
+        let out = self.review("self-review", prompt).await;
         if out.error || out.content.contains("VERDICT: approve") {
             if !out.error {
                 host.event(Event::Notice { text: "Review: approved.".into() });
@@ -2028,6 +2179,7 @@ pub(crate) mod tests {
             check: None,
             ask_subagents: false,
             small_model: false,
+            hooks: Vec::new(),
         };
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
     }
@@ -2233,6 +2385,48 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n");
         assert!(!ws.join("b.txt").exists());
         assert!(a.session.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hooks_guard_calls_format_edits_add_context_and_send_tasks_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "shell", json!({"command": "rm -rf build"}))],
+                vec![tool("2", "write", json!({"path": "b.txt", "content": "messy\n"}))],
+                vec![tool("3", "shell", json!({"command": "touch b.ok"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done, with notes.".into() }],
+            ],
+        );
+        let hook =
+            |on: hook::When, run: &str, tools: &[&str]| Hook { on, run: run.into(), tools: tools.iter().map(|t| t.to_string()).collect() };
+        a.settings.hooks = vec![
+            hook(When::Prompt, "echo 'branch: main'", &[]),
+            hook(When::BeforeTool, r#"case "$EVIQ_COMMAND" in *"rm -rf"*) echo 'use trash instead' >&2; exit 2;; esac"#, &["shell"]),
+            hook(When::AfterEdit, "for f in $EVIQ_FILES; do tr a-z A-Z < $f > $f.tmp && mv $f.tmp $f; done", &[]),
+            hook(When::Done, "test -f .sent-back && exit 0; touch .sent-back; echo 'add notes' >&2; exit 2", &[]),
+        ];
+        let mut host = Recorder::default();
+        a.prompt("tidy up", &mut host).await.unwrap();
+        let ws = a.root().to_path_buf();
+        assert!(a.session.messages[0].text().contains("From the user's `echo 'branch: main'` hook:\nbranch: main"));
+        assert_eq!(host.asked, 1, "the blocked command never asked; `touch` did");
+        let seen = script(&a).seen.lock().unwrap();
+        let after_block = seen[1].messages.last().unwrap();
+        assert!(
+            after_block
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::ToolResult { content, is_error: true, .. } if content.contains("use trash instead"))),
+            "{after_block:?}"
+        );
+        assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "MESSY\n");
+        assert!(seen[2].messages.last().unwrap().text().contains("rewrote b.txt; re-read"), "the model learns of the rewrite");
+        assert!(seen[4].messages.last().unwrap().text().contains("not done yet") && seen.len() == 5);
+        drop(seen);
+        assert_eq!(a.session.messages.last().unwrap().text(), "Done, with notes.");
     }
 
     #[tokio::test]

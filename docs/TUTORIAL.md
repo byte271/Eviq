@@ -10,7 +10,8 @@ eviq
 ```
 
 Pip the penguin says hello. Type what you want and press **Enter**. Run `eviq doctor` any time to see
-what works on your machine and what to fix.
+what works on your machine and what to fix. In a new project, `/init` writes `EVIQ.md`: how to build
+and test it, read by Eviq at every start.
 
 ## 2. Your first task
 
@@ -70,10 +71,20 @@ every change must pass:
 ```
 
 For big tasks Eviq keeps a live checklist (**ctrl+b** shows the task panel). To try several
-approaches at once and keep the best: `/race 3 make the parser faster`.
+approaches at once and keep the best: `/race 3 make the parser faster`. Before you commit,
+`/review` has a fresh reviewer read your changes and report real problems.
 
-## 7. Files, commands and the web
+## 7. Your editor, files, commands and the web
 
+- Stay in your editor: write a comment that ends in `eviq!` and save. Eviq makes the change and
+  deletes the comment. End the comment in `eviq?` to ask about that code instead. `/watch off`
+  stops this.
+
+  ```python
+  def average(xs):
+      # return 0 for an empty list eviq!
+      return sum(xs) / len(xs)
+  ```
 - `@src/main.rs` mentions a file (Tab completes names).
 - `!git status` runs a command; its output goes to Eviq with your next message. `!!` keeps it private.
 - Eviq reads web pages as clean Markdown and has its own Chrome for sites that need JavaScript or a
@@ -112,3 +123,13 @@ newline = ["shift+enter", "alt+enter"]
 
 `/keys` lists every key, `/help` every command. If your machine runs short of memory while Eviq
 works, it offers to pause (**ctrl+r** resumes).
+
+A Markdown file in `~/.config/eviq/commands/` becomes a command: `ship.md` is `/ship`, and
+`$ARGUMENTS` in it is what you type after the name. Hooks run your own commands as Eviq works, for
+example a formatter after every edit:
+
+```toml
+[[hooks]]
+on = "after_edit"
+run = "cargo fmt"
+```

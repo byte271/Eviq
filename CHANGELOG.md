@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Watch mode.** Save a comment that ends in `eviq!` in any editor and Eviq makes the change and
+  deletes the comment; `eviq?` gets an answer, and a comment starting with `eviq` adds context.
+  Comments already in a file, committed ones and Eviq's own never count, and only one Eviq watches
+  a folder. `/watch` turns it off and on.
+- **Hooks.** Your commands at four moments: `before_tool` can block a call, `after_edit` formats
+  (and the model learns what it rewrote), `prompt` adds context, and `done` can send a task back.
+- **Your own slash commands**, from Markdown files with `$ARGUMENTS`.
+- **`/review`** has a fresh read-only reviewer go over your uncommitted changes or a branch, and
+  **`/init`** writes `EVIQ.md` from the repository.
+- **Notifications** when a long task finishes or Eviq needs an answer.
+- **Fixes.** The reviewer at xhigh and max now runs as the read-only `review` role (it ran as
+  `explore`), and `/export` never overwrites a file other than its own earlier export.
 - **New interface.** Full screen, with folding: tool calls, thinking and output collapse to one line
   you can open. Approval cards preview the exact change. A live checklist and a task panel. Pip,
   a pixel-art penguin, says hello.

@@ -53,6 +53,11 @@ impl Agent {
         self.roles.iter().find(|r| r.name == want)
     }
 
+    /// A read-only review of `prompt` by the `review` role, as Eviq itself asks for one.
+    pub(crate) async fn review(&self, description: &str, prompt: String) -> Outcome {
+        Box::pin(self.task(review_input(description, prompt))).await
+    }
+
     /// Asks before a subagent starts unless the user turned that off. `Some` is the refusal.
     pub(crate) fn ask_spawn(&mut self, title: &str, input: &Value, host: &mut dyn Host) -> Option<Outcome> {
         if !self.settings.ask_subagents || self.policy.mode == Mode::Full {
@@ -270,11 +275,22 @@ fn subagent_system(parent: &str, role: &AgentRole) -> String {
     format!("{parent}\n\n# Subagent: {}\n{}\nYour final message is all the caller will see.", role.name, role.prompt)
 }
 
+fn review_input(description: &str, prompt: String) -> Value {
+    json!({"agent": "review", "description": description, "prompt": prompt})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::tests::{Recorder, agent, script, tool};
     use crate::message::Block;
+
+    #[test]
+    fn eviqs_own_reviews_use_the_review_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(dir.path(), vec![]);
+        assert_eq!(a.role(&review_input("x", "y".into())).map(|r| r.name.as_str()), Some("review"));
+    }
 
     #[tokio::test]
     async fn subagents_run_read_only_and_report() {

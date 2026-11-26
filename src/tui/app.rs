@@ -41,6 +41,8 @@ pub struct Init {
     pub steer: Arc<Mutex<Vec<String>>>,
     /// Where the unsent message is kept, so a crash or a closed terminal does not lose it.
     pub draft: Option<PathBuf>,
+    /// The user's own slash commands: name and description.
+    pub custom: Vec<(String, String)>,
 }
 
 struct Busy {
@@ -190,6 +192,7 @@ pub struct App {
     /// `plan` calls whose result redraws the checklist.
     plan_ids: Vec<String>,
     draft: Option<PathBuf>,
+    custom: Vec<(String, String)>,
     draft_saved: String,
     draft_changed: Option<Instant>,
     /// Device pressure: when it was last read, how many readings in a row were strained, and
@@ -270,6 +273,15 @@ fn osc52(text: &str) {
     let data = base64::engine::general_purpose::STANDARD.encode(text);
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{data}\x07");
+    let _ = out.flush();
+}
+
+/// A desktop notification through the terminal (OSC 9; iTerm2, WezTerm, Windows Terminal, Ghostty
+/// and others show it) and a bell, which most terminals turn into a badge or a bounce.
+fn notify(text: &str) {
+    let clean: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]9;{clean}\x07\x07");
     let _ = out.flush();
 }
 
@@ -389,6 +401,7 @@ impl App {
             clear: false,
             plan_ids: Vec::new(),
             draft: init.draft,
+            custom: init.custom,
             draft_saved: String::new(),
             draft_changed: None,
             strain_at: Instant::now(),
@@ -677,15 +690,12 @@ impl App {
                 self.stream = None;
             }
             ToUi::Ended { error, interrupted } => self.end_turn(error, interrupted),
-            ToUi::Ask(a) => self.cards.push_back(match a {
-                Ask::Approve { tool, title, detail, hint, reply } => Card::Approve { tool, title, detail, hint, reply, feedback: false },
-                Ask::Questions { questions, reply } => {
-                    let n = questions.first().map_or(0, |q| q.options.len());
-                    Card::Questions { list: questions, at: 0, sel: 0, marks: vec![false; n], answers: Vec::new(), reply }
+            ToUi::Ask(a) => {
+                if self.busy.as_ref().is_some_and(|b| b.since.elapsed() >= Duration::from_secs(20)) {
+                    notify("Eviq needs your answer");
                 }
-                Ask::Confirm { title, body, reply } => Card::Confirm { title, body, reply },
-                Ask::Pick { title, options, reply } => Card::Pick { title, options, sel: 0, reply },
-            }),
+                self.ask(a);
+            }
             ToUi::Note(tone, text) => self.note(tone, text),
             ToUi::Panel { title, body, mono, open } => {
                 let mut b = Block::new(Body::Panel { title, body, mono });
@@ -884,9 +894,25 @@ impl App {
         }
     }
 
+    fn ask(&mut self, a: Ask) {
+        self.cards.push_back(match a {
+            Ask::Approve { tool, title, detail, hint, reply } => Card::Approve { tool, title, detail, hint, reply, feedback: false },
+            Ask::Questions { questions, reply } => {
+                let n = questions.first().map_or(0, |q| q.options.len());
+                Card::Questions { list: questions, at: 0, sel: 0, marks: vec![false; n], answers: Vec::new(), reply }
+            }
+            Ask::Confirm { title, body, reply } => Card::Confirm { title, body, reply },
+            Ask::Pick { title, options, reply } => Card::Pick { title, options, sel: 0, reply },
+        });
+    }
+
     fn end_turn(&mut self, error: Option<String>, interrupted: bool) {
         self.settle_thinking();
         let elapsed = self.busy.as_ref().map_or(0.0, |b| b.since.elapsed().as_secs_f32());
+        // Someone who waited this long has probably looked away.
+        if elapsed >= 20.0 && !interrupted {
+            notify(if error.is_some() { "Eviq stopped with an error" } else { "Eviq is done" });
+        }
         for b in &mut self.blocks {
             let mut changed = false;
             if let Body::Calls(calls) = &mut b.body {
@@ -982,6 +1008,12 @@ impl App {
                 for (n, d) in COMMANDS {
                     let (args, about) = d.split_once("  ").unwrap_or(("", d));
                     body.push_str(&format!("/{:<34} {about}\n", format!("{n} {args}").trim_end()));
+                }
+                if !self.custom.is_empty() {
+                    body.push_str("\nYour commands:\n");
+                    for (n, d) in &self.custom {
+                        body.push_str(&format!("/{n:<34} {d}\n"));
+                    }
                 }
                 body.push_str(&format!("\n{TIPS}\n\nKeys: {} interrupt · {} send now · {} browse and fold · {} task panel · {} thinking · {} mode · /keys for all",
                     self.keys.label(Action::Interrupt), self.keys.label(Action::SendNow), self.keys.label(Action::Browse),
@@ -1101,7 +1133,8 @@ impl App {
             return;
         }
         let items: Vec<(String, String)> = if let Some(q) = tok.strip_prefix('/') {
-            COMMANDS.iter().filter(|(n, _)| n.starts_with(q)).map(|(n, d)| (format!("/{n}"), d.to_string())).collect()
+            let builtin = COMMANDS.iter().map(|(n, d)| (n.to_string(), d.to_string()));
+            builtin.chain(self.custom.iter().cloned()).filter(|(n, _)| n.starts_with(q)).map(|(n, d)| (format!("/{n}"), d)).collect()
         } else {
             let q = &tok[1..];
             let root = self.root.clone();
@@ -1978,6 +2011,9 @@ impl App {
         }
         if s.computer {
             spans.push(Span::styled("  desktop on", p.fg(p.warn)));
+        }
+        if s.watching {
+            spans.push(Span::styled("  watching", p.faint()));
         }
         if let Some(name) = &s.name {
             spans.push(Span::styled(format!("  {name}"), p.faint()));
