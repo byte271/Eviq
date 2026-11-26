@@ -269,6 +269,7 @@ impl Agent {
             let _ = write!(text, "\n\n{}", self.check(&cmd, &mut e, host).await);
             evidence = Some(e);
         }
+        let test_focus = if self.settings.small_model { self.test_files(&text) } else { Vec::new() };
         let mut message = Message::user_text(text);
         for rel in &images {
             let bytes = match self.ctx.attachment(rel, MAX_IMAGE as u64) {
@@ -283,13 +284,55 @@ impl Agent {
             message.blocks.push(Block::Image { media_type: image_type(rel).unwrap().into(), data });
             host.event(Event::Notice { text: format!("Attached {rel}") });
         }
-        if !mentioned.is_empty() {
-            self.ctx.state.lock().unwrap().focus.extend(mentioned.iter().cloned());
+        let mut focused = mentioned;
+        if self.settings.small_model {
+            for rel in test_focus {
+                if !focused.contains(&rel) {
+                    focused.push(rel);
+                }
+            }
+        }
+        if !focused.is_empty() {
+            self.ctx.state.lock().unwrap().focus.extend(focused.iter().cloned());
             self.sync_state()?;
-            host.event(Event::Notice { text: format!("Focused {}", mentioned.join(", ")) });
+            host.event(Event::Notice { text: format!("Focused {}", focused.join(", ")) });
         }
         self.session.record(Record::Msg { m: message })?;
         self.run(host, evidence).await
+    }
+
+    /// Small-model test repair needs the expected behavior in context, not just the broken
+    /// implementation. When a prompt is about failing tests, focus a few small test files
+    /// automatically; they are usually the only precise specification in the workspace.
+    fn test_files(&self, text: &str) -> Vec<String> {
+        let lower = text.to_lowercase();
+        if !lower.contains("test") {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for entry in ignore::WalkBuilder::new(&self.ctx.root).max_depth(Some(4)).build().flatten() {
+            let path = entry.path();
+            if !path.is_file()
+                || path.components().any(|c| matches!(c, std::path::Component::Normal(n) if matches!(n.to_str(), Some(".git" | "node_modules" | "target" | "__pycache__" | ".pytest_cache" | ".venv" | "venv"))))
+                || path.metadata().is_ok_and(|m| m.len() > 24 * 1024)
+            {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+            let parent = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+            let is_test = name.starts_with("test_")
+                || name.ends_with("_test.rs")
+                || name.contains(".test.")
+                || name.contains(".spec.")
+                || matches!(parent.as_str(), "test" | "tests" | "spec" | "specs");
+            if is_test {
+                out.push(self.ctx.rel(path));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out.truncate(3);
+        out
     }
 
     /// Workspace files a prompt names, as `@path` or as a bare path such as `src/lib.rs`; they join
@@ -1636,6 +1679,17 @@ pub(crate) mod tests {
         a.prompt("Fix the bug in `a.txt`.", &mut Recorder::default()).await.unwrap();
         assert_eq!(a.session.focus.iter().collect::<Vec<_>>(), ["a.txt"], "a bare path is focused too");
         assert!(script(&a).seen.lock().unwrap()[0].live.as_deref().unwrap().contains("|one"));
+    }
+
+    #[tokio::test]
+    async fn small_model_test_prompt_focuses_test_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }]]);
+        a.settings.small_model = true;
+        std::fs::create_dir(a.root().join("tests")).unwrap();
+        std::fs::write(a.root().join("tests/test_a.py"), "def test_a():\n    assert True\n").unwrap();
+        a.prompt("the unit tests fail; fix the implementation", &mut Recorder::default()).await.unwrap();
+        assert!(a.session.focus.contains("tests/test_a.py"));
     }
 
     #[tokio::test]
