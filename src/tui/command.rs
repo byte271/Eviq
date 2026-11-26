@@ -41,6 +41,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("chrome", "Eviq's browser: saved logins, cookies and site data, profile"),
     ("main", "ask the main model the question the scout just answered"),
     ("keys", "keybindings, and how to change them"),
+    ("mouse", "let the mouse select text, or click to fold again (f2)"),
     ("pause", "pause Eviq and freeze its commands (ctrl+r resumes)"),
     ("resume", "continue after a pause"),
     ("new", "start a fresh conversation"),

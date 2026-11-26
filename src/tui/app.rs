@@ -198,6 +198,8 @@ pub struct App {
     strained: u8,
     strain_quiet: Option<Instant>,
     strain_off: bool,
+    /// Clicks fold blocks; off, the terminal's own text selection works.
+    mouse: bool,
     /// Code related to the message being typed, from the local index, found off the screen thread.
     related: Vec<String>,
     related_due: Option<Instant>,
@@ -393,6 +395,7 @@ impl App {
             strained: 0,
             strain_quiet: None,
             strain_off: false,
+            mouse: true,
             related: Vec::new(),
             related_due: None,
             related_ask: None,
@@ -472,6 +475,24 @@ impl App {
             }
         }
         changed
+    }
+
+    fn toggle_mouse(&mut self) {
+        use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+        self.mouse = !self.mouse;
+        let done = if self.mouse {
+            crossterm::execute!(std::io::stdout(), EnableMouseCapture)
+        } else {
+            crossterm::execute!(std::io::stdout(), DisableMouseCapture)
+        };
+        if done.is_ok() {
+            let key = self.keys.label(Action::Mouse);
+            self.toast(if self.mouse {
+                format!("Mouse clicks fold blocks again · {key} selects text")
+            } else {
+                format!("Select text with the mouse now · {key} turns clicks back on")
+            });
+        }
     }
 
     fn toggle_pause(&mut self) {
@@ -997,6 +1018,7 @@ impl App {
                 None => self.toast("No reply to copy yet"),
             },
             "/chrome" if arg.is_none() => self.cards.push_back(Card::Chrome { status: crate::browser::status(), sel: 0 }),
+            "/mouse" => self.toggle_mouse(),
             "/pause" if !crate::pressure::paused() => self.toggle_pause(),
             "/resume" if crate::pressure::paused() => self.toggle_pause(),
             "/pause" | "/resume" => {}
@@ -1245,6 +1267,10 @@ impl App {
         }
         if km.is(Action::Pause, &k) {
             self.toggle_pause();
+            return;
+        }
+        if km.is(Action::Mouse, &k) {
+            self.toggle_mouse();
             return;
         }
         if km.is(Action::ScrollUp, &k) {
@@ -1961,10 +1987,11 @@ impl App {
             None if self.browse.is_some() => Span::styled("↑↓ move · enter fold · a open all · z close all · y copy · esc done", p.faint()),
             None => Span::styled(
                 format!(
-                    "{} fold · {} panel · {} think · /help",
+                    "{} fold · {} panel · {} think · {} select · /help",
                     self.keys.label(Action::Browse),
                     self.keys.label(Action::Panel),
-                    self.keys.label(Action::Think)
+                    self.keys.label(Action::Think),
+                    self.keys.label(Action::Mouse)
                 ),
                 p.faint(),
             ),

@@ -159,6 +159,8 @@ type Errors = Vec<(String, String)>;
 pub(crate) struct TypeCheck {
     pending: Option<tokio::task::JoinHandle<Option<Result<Errors, ()>>>>,
     baseline: Option<Errors>,
+    /// The check of the latest change, running while the model goes on.
+    running: Option<tokio::task::JoinHandle<Option<Result<Errors, ()>>>>,
     /// Too slow or unavailable here; `diagnostics` still works on request.
     off: bool,
 }
@@ -487,6 +489,9 @@ impl Agent {
         let mut reviewed = false;
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
+            if let Some(note) = self.type_feedback(false, &cancel, host).await {
+                self.session.record(Record::Append { text: note })?;
+            }
             for text in self.context_update()? {
                 self.session.record(Record::Append { text })?;
             }
@@ -716,6 +721,11 @@ impl Agent {
                     host.event(Event::Notice {
                         text: "The reply claims what Eviq did not observe; asking the model to correct it.".into(),
                     });
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
+                }
+                // The last type check must be in before the task is reported done.
+                if let Some(note) = self.type_feedback(true, &cancel, host).await {
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
@@ -985,7 +995,7 @@ impl Agent {
             let note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
             blocks.push(Block::Text { text: note });
         } else if changed && !cancel.is_fired() {
-            blocks.extend(self.type_feedback(&cancel, host).await.map(|text| Block::Text { text }));
+            self.kick_typecheck();
         }
         blocks.extend(steering(host).map(|text| Block::Text { text }));
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
@@ -1184,7 +1194,7 @@ impl Agent {
     /// no check is configured; it becomes the baseline new errors are measured against.
     fn start_typecheck(&mut self) {
         self.typecheck.baseline = None;
-        if let Some(h) = self.typecheck.pending.take() {
+        for h in [self.typecheck.pending.take(), self.typecheck.running.take()].into_iter().flatten() {
             h.abort();
         }
         if self.typecheck.off || self.depth > 0 || self.settings.small_model || self.settings.check.is_some() || self.store.is_none() {
@@ -1198,13 +1208,33 @@ impl Agent {
             Some(tokio::spawn(async move { crate::tools::type_errors(&root, std::time::Duration::from_secs(120)).await }));
     }
 
-    /// After a step that changed files: the type errors the model introduced, as a note for it, or
-    /// nothing when there are none. A checker too slow for this project is switched off.
-    async fn type_feedback(&mut self, cancel: &Cancel, host: &mut dyn Host) -> Option<String> {
-        if self.typecheck.off {
+    /// Starts checking the latest change in the background; a newer change replaces a check that
+    /// is still running, so the result always matches the files as they are.
+    fn kick_typecheck(&mut self) {
+        let t = &mut self.typecheck;
+        if t.off || (t.pending.is_none() && t.baseline.is_none()) {
+            return;
+        }
+        if let Some(h) = t.running.take() {
+            h.abort();
+        }
+        let root = self.ctx.root.clone();
+        self.typecheck.running =
+            Some(tokio::spawn(async move { crate::tools::type_errors(&root, std::time::Duration::from_secs(45)).await }));
+    }
+
+    /// The type errors the model introduced, as a note for it, once the latest check is in. Without
+    /// `wait` it only takes a finished check, so the model never waits on the checker mid-task;
+    /// with `wait` (before the task is reported done) it waits for it. A checker slower than 45
+    /// seconds is switched off.
+    async fn type_feedback(&mut self, wait: bool, cancel: &Cancel, host: &mut dyn Host) -> Option<String> {
+        if self.typecheck.off || !self.typecheck.running.as_ref().is_some_and(|h| wait || h.is_finished()) {
             return None;
         }
         if self.typecheck.baseline.is_none() {
+            if !wait && !self.typecheck.pending.as_ref()?.is_finished() {
+                return None;
+            }
             let pending = self.typecheck.pending.take()?;
             match tokio::time::timeout(std::time::Duration::from_secs(60), pending).await {
                 Ok(Ok(Some(Ok(errors)))) => self.typecheck.baseline = Some(errors),
@@ -1221,10 +1251,9 @@ impl Agent {
                 }
             }
         }
-        let root = self.root().to_path_buf();
-        let run = crate::tools::type_errors(&root, std::time::Duration::from_secs(45));
+        let running = self.typecheck.running.take()?;
         let now = tokio::select! {
-            r = run => r,
+            r = running => r.ok().flatten(),
             () = cancel.fired() => return None,
         };
         let now = match now {
@@ -1244,7 +1273,7 @@ impl Agent {
         }
         let s = if fresh.len() == 1 { "" } else { "s" };
         host.event(Event::Notice { text: format!("Type check: {} new error{s} since this task started.", fresh.len()) });
-        let cmd = crate::tools::diag_checker(&root).unwrap_or("the type checker");
+        let cmd = crate::tools::diag_checker(self.root()).unwrap_or("the type checker");
         let shown: Vec<&str> = fresh.iter().take(15).map(String::as_str).collect();
         let more = if fresh.len() > 15 { format!("\n… and {} more", fresh.len() - 15) } else { String::new() };
         Some(format!(
