@@ -1,0 +1,1 @@
+{"prompt": "The unit tests in this project fail. Fix the bugs in the inventory package so all tests pass. Do not change, weaken or delete tests.", "check": "python3 -m unittest discover -s tests -q"}

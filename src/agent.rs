@@ -1446,46 +1446,24 @@ fn failure_history(session: &Session) -> Vec<String> {
     session.messages.iter().filter_map(|m| failure_name(&m.text())).collect()
 }
 
-fn semantic_hints(note: &str) -> String {
-    // Compact language facts retrieved only when the failing evidence uses the relevant API;
-    // small models often know the pattern but not this exact runtime semantics.
-    let mut out = String::new();
-    if note.contains(".get(") {
-        out.push_str("\n\nPython semantics: use a dict subclass for this pattern: store only the entries allowed by exact equality, and implement `get(self, key, default=0)` with `super().get(key, default)`. Do not use `defaultdict` or `__missing__`; neither changes what `.get(key)` returns. Required shape: the stored mapping omits missing keys, while `mapping.get(missing)` returns the fallback. Do not insert missing keys or zero rows into storage: query only rows that should be stored, and let the overridden `get` supply missing keys. An outer join fabricates rows for missing keys; when exact equality rejects those keys, use an inner join or filter instead.");
-    }
-    if note.contains("None != 0") {
-        out.push_str(
-            "\n\nSQL semantics: `SUM` over no matching rows is `NULL`/`None`, not zero; use `COALESCE(SUM(...), 0)` when zero is required.",
-        );
-    }
-    if note.contains("comment") || note.contains("quote") {
-        out.push_str("\n\nParser semantics: `strip` removes whitespace only, never comment text. Use this scan: for each character in the value, toggle `in_quotes` on an unescaped quote; when a comment marker appears while `in_quotes` is false, truncate the value there and stop. Text inside quotes is literal and stays in the value; text after a marker outside quotes is discarded. After scanning, trim whitespace, then remove one surrounding quote pair.");
-    }
-    out
-}
-
+/// Repair guidance for small models after a check run. It is about the failure sequence only:
+/// Eviq never adds hints about a particular language, library or task.
 fn guided_check_note(session: &Session, note: &str) -> String {
     let Some(current) = failure_name(note) else { return note.to_string() };
     let history = failure_history(session);
     let guidance = match history.last() {
         Some(last) if *last == current => format!(
-            "
-
-[Eviq guidance] `{current}` survived the last edit. Do not patch the same fragment again or repeat a rejected edit. Probe uncertain language semantics, or replace the complete small function/block with a correct algorithm (for parsing, a character scan with quote/depth state) that satisfies every requirement."
+            "\n\n[Eviq guidance] `{current}` survived the last edit. Do not patch the same fragment again or repeat a \
+             rejected edit. Probe uncertain semantics with a minimal shell command, or replace the complete small \
+             function or block with a correct algorithm that satisfies every requirement."
         ),
         Some(last) => format!(
-            "
-
-[Eviq guidance] The failure changed from `{last}` to `{current}`. `{last}` is now a fixed requirement: satisfy both at once; do not oscillate or undo the behavior that fixed it. Exact equality concerns stored contents; accessor behavior may supply defaults. If exact equality rejects an extra default entry, omit that entry from stored contents and make the accessor supply the default instead."
+            "\n\n[Eviq guidance] The failure changed from `{last}` to `{current}`. `{last}` is now a fixed \
+             requirement: satisfy both at once; do not oscillate or undo the behavior that fixed it."
         ),
         None => String::new(),
     };
-    let mut evidence = note.to_string();
-    for message in session.messages.iter().filter(|m| m.role == Role::User) {
-        evidence.push('\n');
-        evidence.push_str(&message.text());
-    }
-    format!("{note}{guidance}{}", semantic_hints(&evidence))
+    format!("{note}{guidance}")
 }
 
 fn failure_sequence(session: &Session) -> Vec<String> {
@@ -1500,7 +1478,7 @@ fn failure_sequence(session: &Session) -> Vec<String> {
 
 fn repeated_failure_note(name: &str) -> String {
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Either run a minimal shell probe, or replace the complete small function/block with a correct algorithm (for parsing, a character scan with quote/depth state) that satisfies every requirement. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines, then output exactly one plain ACTION block."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Either run a minimal shell probe, or replace the complete small function or block with a correct algorithm that satisfies every requirement. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines, then output exactly one plain ACTION block."
     )
 }
 

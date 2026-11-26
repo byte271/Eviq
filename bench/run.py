@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Run coding agents on the same tasks with the same local model and keep the evidence.
 
-Each direct child of bench/tasks with a task.json is one fixture: {"prompt", "check"}.
-For every task x agent the fixture is copied into run-dir/workspace, the agent runs
-with a timeout, and then the task's original test files are restored over whatever
-the agent left. The check runs once, fresh, and pass/fail is the score. Agent output,
-check output, configuration and the final workspace are preserved beside results.jsonl.
+Each direct child of the tasks directory with a task.json is one fixture: {"prompt", "check"}.
+For every task x agent the fixture is copied into run-dir/workspace, the agent runs with a
+timeout, and then the task's original test files are restored over whatever the agent left.
+The check runs once, fresh, and pass/fail is the score.
 
-Usage: python3 bench/run.py --agents eviq --out bench/runs/round1
+Every agent gets the same prompt, which names the check command. No agent gets extra
+information or a verification loop the others lack: `--eviq-check` adds Eviq's auto-verify
+as a separately labelled agent, `eviq+check`.
+
+Usage: python3 bench/run.py --agents eviq,opencode --out bench/runs/round1
 """
 
 import argparse
@@ -22,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / "bench/tasks"
-DEFAULT_BENCH = Path(os.environ.get("EVIQ_BENCH_ROOT", "/home/ubuntu/bench"))
+DEFAULT_BENCH = Path(os.environ.get("EVIQ_BENCH_ROOT", str(Path.home() / "bench")))
 DEFAULT_MODEL = os.environ.get("EVIQ_BENCH_MODEL", "qwen2.5-coder:7b")
 
 
@@ -47,9 +50,14 @@ def test_files(fixture: Path):
     return out
 
 
-def direct_tasks() -> list[str]:
+def direct_tasks(tasks_dir: Path) -> list[str]:
     """Only direct children are tasks; nested copies inside a fixture are project files."""
-    return sorted(p.name for p in TASKS.iterdir() if p.is_dir() and (p / "task.json").is_file())
+    return sorted(p.name for p in tasks_dir.iterdir() if p.is_dir() and (p / "task.json").is_file())
+
+
+def task_prompt(spec: dict) -> str:
+    """The one prompt every agent receives for a task."""
+    return f"{spec['prompt']}\n\nCheck command: `{spec['check']}`"
 
 
 def commands(args):
@@ -57,15 +65,19 @@ def commands(args):
     aider = args.bench_root / "venv/bin/aider"
     opencode = args.bench_root / "tools/opencode"
 
-    def eviq_cmd(prompt, check):
-        cmd = [str(eviq), "-p", "--json", "--mode", "auto"]
-        if check:
-            cmd += ["--check", check]
-        cmd.append(prompt)
-        return cmd
+    def eviq_cmd(verify):
+        def build(prompt, check):
+            cmd = [str(eviq), "-p", "--json", "--mode", "auto"]
+            if verify:
+                cmd += ["--check", check]
+            cmd.append(prompt)
+            return cmd
+
+        return build
 
     return {
-        "eviq": (eviq_cmd, eviq),
+        "eviq": (eviq_cmd(False), eviq),
+        "eviq+check": (eviq_cmd(True), eviq),
         "aider": (
             lambda prompt, check: [
                 str(aider), "--model", f"ollama_chat/{args.model}", "--yes-always", "--no-auto-commits",
@@ -128,19 +140,23 @@ def main():
     ap.add_argument("--timeout", type=int, default=480)
     ap.add_argument("--check-timeout", type=int, default=180)
     ap.add_argument("--bench-root", type=Path, default=DEFAULT_BENCH)
-    ap.add_argument("--node-bin", type=Path, default=DEFAULT_BENCH / "tools/node-v24.18.0-linux-x64/bin")
+    ap.add_argument("--node-bin", type=Path, default=None, help="directory prepended to PATH for node-based agents")
+    ap.add_argument("--tasks-dir", type=Path, default=TASKS, help="fixtures to run; keep held-out tasks outside the repo")
+    ap.add_argument("--eviq-check", action="store_true", help="also run eviq with --check, reported as eviq+check")
     ap.add_argument("--no-preflight", action="store_true")
     ap.add_argument("--discard-workspace", action="store_true", help="delete final workspaces after recording results")
     args = ap.parse_args()
 
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     (out / "run-config.json").write_text(json.dumps({
-        "agents": args.agents, "tasks": args.tasks, "model": args.model,
-        "timeout": args.timeout, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "agents": args.agents, "tasks": args.tasks, "tasks_dir": str(args.tasks_dir), "model": args.model,
+        "timeout": args.timeout, "eviq_commit": commit or None, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }, indent=2) + "\n")
 
-    tasks = direct_tasks()
+    tasks_dir = args.tasks_dir.resolve()
+    tasks = direct_tasks(tasks_dir)
     if args.tasks != "all":
         wanted = set(args.tasks.split(","))
         missing = wanted.difference(tasks)
@@ -149,6 +165,8 @@ def main():
         tasks = [t for t in tasks if t in wanted]
 
     agents = args.agents.split(",")
+    if args.eviq_check and "eviq+check" not in agents:
+        agents.append("eviq+check")
     cmddefs = commands(args)
     unknown = [a for a in agents if a not in cmddefs]
     if unknown:
@@ -161,11 +179,11 @@ def main():
         if not ok:
             raise SystemExit(why + " (use --no-preflight for offline/scripted experiments)")
 
-    node_bin = str(args.node_bin) if args.node_bin.exists() else ""
+    node_bin = str(args.node_bin) if args.node_bin and args.node_bin.exists() else ""
     path = os.environ["PATH"] if not node_bin else f"{node_bin}:{os.environ['PATH']}"
 
     for task in tasks:
-        fixture = TASKS / task
+        fixture = tasks_dir / task
         spec = json.loads((fixture / "task.json").read_text())
         originals = {str(rel): (fixture / rel).read_bytes() for rel in test_files(fixture)}
         for agent in agents:
@@ -193,7 +211,7 @@ def main():
                 "workspace": str(ws), "node_bin": node_bin or None,
             }, indent=2) + "\n")
 
-            cmd = cmddefs[agent][0](spec["prompt"], spec["check"])
+            cmd = cmddefs[agent][0](task_prompt(spec), spec["check"])
             (run_dir / "command.json").write_text(json.dumps(cmd) + "\n")
             start = time.time()
             try:
@@ -231,7 +249,7 @@ def main():
                 "run_dir": str(run_dir.relative_to(out)), "agent_log": str((run_dir / "agent.log").relative_to(out)),
                 "check_log": str((run_dir / "check.log").relative_to(out)),
             }
-            if agent == "eviq":
+            if agent.startswith("eviq"):
                 rec["eviq"] = usage_from_ndjson(run_dir / "agent.log")
             with (out / "results.jsonl").open("a") as f:
                 f.write(json.dumps(rec) + "\n")
