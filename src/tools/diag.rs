@@ -13,7 +13,11 @@ pub struct Diagnostics;
 
 /// The checker for the first project marker found at the workspace root.
 fn checker(cx: &Ctx) -> Option<&'static str> {
-    let has = |f: &str| cx.root.join(f).exists();
+    checker_at(&cx.root)
+}
+
+pub(crate) fn checker_at(root: &std::path::Path) -> Option<&'static str> {
+    let has = |f: &str| root.join(f).exists();
     if has("Cargo.toml") {
         Some("cargo check --all-targets --message-format=short 2>&1")
     } else if has("tsconfig.json") {
@@ -85,6 +89,54 @@ pub fn test_command(root: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Error lines from a checker's output, keyed without line and column numbers, so an error that
+/// only moved because lines were added above it counts as the same error.
+pub(crate) fn errors(out: &str) -> Vec<(String, String)> {
+    static NUMS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r":\d+(:\d+)?|\(\d+,\d+\)").unwrap());
+    located(out)
+        .into_iter()
+        .filter(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("error") || l.contains(".go:") || lower.contains("syntaxerror")
+        })
+        .filter(|l| !l.to_ascii_lowercase().contains("warning"))
+        .map(|l| (NUMS.replace_all(l.trim(), "").into_owned(), l.trim().to_string()))
+        .collect()
+}
+
+/// Errors in `now` that were not in `before`, by key.
+pub(crate) fn new_errors(before: &[(String, String)], now: &[(String, String)]) -> Vec<String> {
+    let old: std::collections::HashSet<&str> = before.iter().map(|e| e.0.as_str()).collect();
+    let mut seen = std::collections::HashSet::new();
+    now.iter().filter(|e| !old.contains(e.0.as_str()) && seen.insert(e.0.as_str())).map(|e| e.1.clone()).collect()
+}
+
+/// Runs the project's checker at `root` with a time limit. `None` when there is no checker or it
+/// cannot run here; `Some(Err(()))` when it took too long.
+pub(crate) async fn type_errors(root: &std::path::Path, limit: std::time::Duration) -> Option<Result<Vec<(String, String)>, ()>> {
+    let cmd = checker_at(root)?;
+    let run = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(limit, run).await {
+        Err(_) => return Some(Err(())),
+        Ok(r) => r.ok()?,
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let found = errors(&text);
+    // A failing checker that names no location is missing or misconfigured, not a verdict.
+    if !out.status.success() && found.is_empty() {
+        return None;
+    }
+    Some(Ok(found))
+}
+
 /// Keeps lines that point at a source location, which is what the model acts on.
 fn located(out: &str) -> Vec<&str> {
     static LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[\w./-]+\.\w+[:(]\d+").unwrap());
@@ -138,6 +190,15 @@ impl Tool for Diagnostics {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_new_errors_count() {
+        let before = super::errors("src/a.rs:3:5: error[E0425]: cannot find value `x`\nsrc/a.rs:9:1: warning: unused\n");
+        let after = "src/a.rs:7:5: error[E0425]: cannot find value `x`\nsrc/b.rs:2:9: error[E0308]: mismatched types\nsrc/b.rs:4:1: warning: dead code\n";
+        assert_eq!(super::new_errors(&before, &super::errors(after)), ["src/b.rs:2:9: error[E0308]: mismatched types"]);
+        let ts = "src/c.ts(10,2): error TS2304: Cannot find name 'y'.";
+        assert_eq!(super::errors(ts).len(), 1);
+    }
+
     #[test]
     fn keeps_only_located_lines() {
         let out = "   Compiling x\nsrc/a.rs:3:5: error: bad\nwarning: summary\nsrc/b.ts(10,2): error TS1\n";

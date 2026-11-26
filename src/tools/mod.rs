@@ -12,6 +12,7 @@ mod readonly;
 mod repair;
 mod search;
 mod shell;
+mod syntax;
 mod web;
 
 use std::collections::{BTreeSet, HashMap};
@@ -29,6 +30,7 @@ use crate::message::ToolSpec;
 use crate::snapshot::Digest;
 
 pub use diag::test_command;
+pub(crate) use diag::{checker_at as diag_checker, new_errors, type_errors};
 pub use fs::line_delta;
 pub use jobs::Jobs;
 pub use meta::{FOCUS_BUDGET, render_plan};

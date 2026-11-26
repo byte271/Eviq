@@ -27,6 +27,10 @@ This file lists the rules the code is held to and why each one exists.
 taken before each prompt and after each step that changes something. `/undo`, `/rewind`, `revert`,
 races and fix proofs all restore from them exactly.
 
+**Orientation** (`index.rs`). A session's first message carries a map of the workspace: source
+files ranked by how often other code mentions their declarations. The brief names the tests that
+mention what changed.
+
 **Context** (`context.rs`, `brief.rs`). Each request is a projection of the append-only log. Eviq
 appends `<eviq-file>` views of focused files that changed, and an `<eviq-brief>` whenever its content
 changes. The brief is also appended again when the last one has drifted far back. Old tool output
@@ -40,8 +44,12 @@ edit made against a stale view fails instead of corrupting the file. GPT models 
 the format they are trained on, instead. Local models get exact replacement through a one-action text
 protocol.
 
-**Verification** (`proof.rs`, `claim.rs`, `workspace.rs`). A configured check runs after each
-change, and failures go back to the model. A fix counts as proven only when the check fails with the
+**Verification** (`proof.rs`, `claim.rs`, `workspace.rs`, `tools/syntax.rs`, `tools/diag.rs`). Every
+edited file is parsed at once, so a broken edit is caught at the step that made it. Without a
+configured check, the project's type checker runs after each change and only errors that were not
+there when the task started go back to the model. A configured check runs after each change, and
+failures go back to the model. At xhigh and max effort a fresh reviewer reads large changes once
+before the task is reported done. A fix counts as proven only when the check fails with the
 fix reverted in a private copy. `changes`, `revert` and `check` let the model work from evidence. A
 final reply that claims a pass Eviq never saw, or names files that do not exist, goes back once.
 

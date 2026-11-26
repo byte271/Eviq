@@ -751,6 +751,162 @@ pub fn hint(root: &Path, request: &str) -> Option<Vec<String>> {
     (!strong.is_empty()).then_some(strong)
 }
 
+/// Waits up to `patience` for the index lock, so a first prompt can use an index still being built
+/// without hanging on a large one.
+fn ready(index: &Mutex<Index>, patience: std::time::Duration) -> Option<std::sync::MutexGuard<'_, Index>> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(ix) = index.try_lock() {
+            return (!ix.files.is_empty()).then_some(ix);
+        }
+        if start.elapsed() >= patience {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Names too generic to tell a reader where anything is.
+const GENERIC: &[&str] = &[
+    "new", "run", "main", "get", "set", "init", "test", "default", "from", "into", "fmt", "drop", "clone", "len", "is_empty", "build",
+    "start", "stop", "load", "save", "read", "write", "open", "close", "next", "call", "handle", "update", "render", "string", "vec",
+    "option", "result", "box", "self", "mut", "spec", "title", "effect", "push", "parse", "text", "name", "path", "list", "remove", "add",
+    "find", "send", "lines", "str", "tests", "note",
+];
+
+/// A map of the workspace for the start of a task: the files whose declarations the rest of the
+/// code mentions most, each with those declarations, in at most `budget` characters.
+pub fn map(root: &Path, budget: usize) -> Option<String> {
+    let index = shared(root);
+    let ix = ready(&index, std::time::Duration::from_millis(1500))?;
+    ix.map(budget)
+}
+
+/// Test files that mention what changed, from the shared index if it is free right now.
+pub fn tests_for(root: &Path, changed: &[String]) -> Vec<String> {
+    let index = shared(root);
+    let Ok(ix) = index.try_lock() else { return Vec::new() };
+    ix.tests_for(changed)
+}
+
+impl Index {
+    pub fn map(&self, budget: usize) -> Option<String> {
+        let ix = self;
+        // Per file: its weight, its path, and its declarations with how often they are mentioned.
+        type Entry<'a> = (u64, &'a String, Vec<(u32, &'a str)>);
+        let mut files: Vec<Entry> = Vec::new();
+        for (path, f) in &ix.files {
+            let ext = path.rsplit('.').next().unwrap_or("");
+            if matches!(ext, "md" | "mdx" | "txt" | "json" | "lock" | "toml" | "yaml" | "yml") {
+                continue;
+            }
+            let mut syms: Vec<(u32, &str)> = Vec::new();
+            let all = ix.chunks.max(1);
+            for c in &f.chunks {
+                let Some(sym) = c.symbol.as_deref().filter(|s| !s.ends_with("(cont.)") && s.len() > 2) else { continue };
+                let lower = sym.to_ascii_lowercase();
+                if syms.iter().any(|(_, s)| *s == sym) || GENERIC.contains(&lower.as_str()) || lower == "tests" || lower.starts_with("test")
+                {
+                    continue;
+                }
+                // How many chunks mention the name: its first term is the whole identifier.
+                let mut t = Vec::new();
+                terms(sym, &mut t);
+                let Some(df) = t.first().and_then(|w| ix.ids.get(w)).map(|id| ix.df[*id as usize]) else { continue };
+                let refs = df.saturating_sub(1);
+                // A plain word found all over the code says little about where something lives;
+                // a compound identifier is specific.
+                let score = if t.len() > 1 {
+                    refs * 2
+                } else if df as usize * 50 > all {
+                    refs / 10
+                } else {
+                    refs
+                };
+                if score > 0 {
+                    syms.push((score, sym));
+                }
+            }
+            if syms.is_empty() {
+                continue;
+            }
+            syms.sort_by_key(|s| std::cmp::Reverse(s.0));
+            let lower = path.to_lowercase();
+            let noise = ["test", "spec", "vendor", "fixture", "example", "bench"].iter().any(|n| lower.contains(n));
+            let weight: u64 = syms.iter().take(6).map(|s| u64::from(s.0) + 1).sum::<u64>() / if noise { 3 } else { 1 };
+            files.push((weight, path, syms));
+        }
+        if files.is_empty() {
+            return None;
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let total = ix.files.len();
+        let mut out = String::new();
+        let mut listed = 0;
+        for (_, path, syms) in &files {
+            let names: Vec<&str> = syms.iter().take(8).map(|s| s.1).collect();
+            let line = format!("{path}: {}\n", names.join(", "));
+            if out.len() + line.len() > budget {
+                break;
+            }
+            out.push_str(&line);
+            listed += 1;
+        }
+        if listed < files.len() {
+            out.push_str(&format!(
+                "… {} more source files; {total} files in all. Use `search` to find anything else.\n",
+                files.len() - listed
+            ));
+        }
+        Some(out)
+    }
+
+    /// Test files that mention what changed: the changed files' module names and declarations.
+    pub fn tests_for(&self, changed: &[String]) -> Vec<String> {
+        let ix = self;
+        let is_test = |p: &str| {
+            let l = p.to_lowercase();
+            l.split('/').any(|seg| seg == "tests" || seg == "test" || seg == "__tests__" || seg == "spec")
+                || l.rsplit('/')
+                    .next()
+                    .is_some_and(|f| f.starts_with("test_") || f.contains("_test.") || f.contains(".test.") || f.contains(".spec."))
+        };
+        let mut names: Vec<u32> = Vec::new();
+        for path in changed.iter().filter(|p| !is_test(p)) {
+            let stem = path.rsplit('/').next().unwrap_or(path).split('.').next().unwrap_or("");
+            let mut t = Vec::new();
+            if stem.len() >= 3 && !matches!(stem, "mod" | "lib" | "main" | "index" | "__init__") {
+                terms(stem, &mut t);
+            }
+            if let Some(f) = ix.files.get(path.as_str()) {
+                for c in &f.chunks {
+                    if let Some(sym) = c.symbol.as_deref().filter(|s| s.len() > 3 && !GENERIC.contains(&s.to_ascii_lowercase().as_str())) {
+                        terms(sym, &mut t);
+                    }
+                }
+            }
+            // The whole identifier is the specific part; its pieces would match everything.
+            names.extend(t.iter().filter(|w| w.len() >= 4).filter_map(|w| ix.ids.get(w)).copied());
+        }
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<(usize, &String)> = ix
+            .files
+            .iter()
+            .filter(|(p, _)| is_test(p) && !changed.contains(p))
+            .filter_map(|(p, f)| {
+                let n = names.iter().filter(|id| f.chunks.iter().any(|c| c.terms.binary_search_by_key(*id, |x| x.0).is_ok())).count();
+                (n > 0).then_some((n, p))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        hits.into_iter().take(5).map(|(_, p)| p.clone()).collect()
+    }
+}
+
 /// Lines of a chunk worth showing for the query: those with the most query terms, with one line of
 /// context, at most `max` lines.
 pub fn best_lines(lines: &[&str], start: usize, end: usize, query: &str, max: usize) -> Vec<usize> {
@@ -859,6 +1015,12 @@ mod tests {
         assert!(gone.definitions.is_empty());
         let scoped = ix.search("session", 5, &|p| p.starts_with("tests/"));
         assert!(scoped.hits.iter().all(|h| h.path.starts_with("tests/")));
+        w("src/app.rs", "fn go() { store_session(); }\n");
+        ix.refresh(dir.path());
+        let m = ix.map(2000).unwrap_or_default();
+        assert!(m.starts_with("src/session.rs: store_session"), "a declaration other code calls is on the map: {m}");
+        assert!(!m.contains("src/app.rs"), "one nothing calls is not: {m}");
+        assert_eq!(ix.tests_for(&["src/session.rs".to_string()]), ["tests/session_test.rs"]);
         let lines: Vec<&str> = "fn a() {\n  x\n  save the session\n  y\n}".lines().collect();
         assert_eq!(best_lines(&lines, 0, 4, "session saved", 4), [0, 1, 2, 3]);
     }
@@ -879,6 +1041,9 @@ mod bench {
         let t = std::time::Instant::now();
         let again = ix.refresh(root);
         println!("refresh with no changes: {again} re-read in {:?}", t.elapsed());
+        if std::env::var_os("EVIQ_BENCH_MAP").is_some() {
+            println!("{}", ix.map(3_500).unwrap_or_default());
+        }
         for q in std::env::var("EVIQ_BENCH_QUERIES").unwrap_or_default().split('|').filter(|q| !q.is_empty()) {
             let t = std::time::Instant::now();
             let f = ix.search(q, 5, &|_| true);

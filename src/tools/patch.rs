@@ -322,7 +322,15 @@ impl Tool for ApplyPatch {
             for s in &summary {
                 let _ = writeln!(out, "{s}");
             }
-            Ok(Outcome::ok(out, format!("apply_patch {}", summary.join(", "))))
+            let mut broken = 0;
+            for (abs, _, _) in &writes {
+                if let Some(e) = super::syntax::check(abs).await {
+                    out.push_str(&super::syntax::note(&cx.rel(abs), &e));
+                    broken += 1;
+                }
+            }
+            let flag = if broken > 0 { format!(" · {broken} do not parse") } else { String::new() };
+            Ok(Outcome::ok(out, format!("apply_patch {}{flag}", summary.join(", "))))
         })
     }
 }

@@ -393,18 +393,24 @@ impl Tool for Edit {
                 );
             }
             replace_file(&path, applied.text.as_bytes())?;
-            let mut st = cx.state.lock().unwrap();
-            if st.seen.remove(&path) == Some(Digest::of(before.as_bytes())) {
-                st.seen.insert(path, Digest::of(applied.text.as_bytes()));
+            {
+                let mut st = cx.state.lock().unwrap();
+                if st.seen.remove(&path) == Some(Digest::of(before.as_bytes())) {
+                    st.seen.insert(path.clone(), Digest::of(applied.text.as_bytes()));
+                }
             }
-            drop(st);
             let (add, del) = line_delta(&before, &applied.text);
             let echo =
                 if cx.small { anchor::echo_plain(&applied.text, &applied.touched) } else { anchor::echo(&applied.text, &applied.touched) };
-            let warn: String = applied.warnings.iter().map(|w| format!("\n{w}")).collect();
+            let mut warn: String = applied.warnings.iter().map(|w| format!("\n{w}")).collect();
+            let broken = super::syntax::check(&path).await;
+            if let Some(e) = &broken {
+                warn.push_str(&super::syntax::note(&rel, e));
+            }
+            let flag = if broken.is_some() { " · does not parse" } else { "" };
             Ok(Outcome {
                 content: format!("Edited {rel} (+{add} -{del}). Current lines around each change:\n{echo}{warn}"),
-                summary: format!("edit {rel} (+{add} -{del})"),
+                summary: format!("edit {rel} (+{add} -{del}){flag}"),
                 error: false,
                 diff: Some(Diff { path: rel, before, after: applied.text }),
                 image: None,
@@ -486,11 +492,14 @@ impl Tool for Write {
                 }
                 "Created"
             };
+            let broken = super::syntax::check(&path).await;
             cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
             let lines = a.content.lines().count();
+            let warn = broken.as_deref().map(|e| super::syntax::note(&rel, e)).unwrap_or_default();
+            let flag = if broken.is_some() { " · does not parse" } else { "" };
             Ok(Outcome {
-                content: format!("{verb} {rel} ({lines} lines)"),
-                summary: format!("write {rel} ({lines} lines)"),
+                content: format!("{verb} {rel} ({lines} lines){warn}"),
+                summary: format!("write {rel} ({lines} lines){flag}"),
                 error: false,
                 diff: Some(Diff { path: rel, before: before.unwrap_or_default(), after: a.content }),
                 image: None,

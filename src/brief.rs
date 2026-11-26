@@ -272,6 +272,11 @@ impl Agent {
                         .collect();
                     let more = if changes.len() > LIST { format!(", and {} more", changes.len() - LIST) } else { String::new() };
                     let _ = writeln!(s, "Changed in this task: {}{more}", shown.join(", "));
+                    let paths: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
+                    let tests = crate::index::tests_for(self.root(), &paths);
+                    if !tests.is_empty() {
+                        let _ = writeln!(s, "Tests that mention what changed (run them before you finish): {}", tests.join(", "));
+                    }
                 }
             }
             let mut stale: Vec<String> = seen

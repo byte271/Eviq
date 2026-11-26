@@ -143,10 +143,24 @@ pub struct Agent {
     pub(crate) scale: f64,
     /// What the task brief restates: checks, declined calls, views already shown.
     pub(crate) brief: Mutex<crate::brief::Brief>,
+    /// Type-checker feedback after edits when no check is configured.
+    pub(crate) typecheck: TypeCheck,
     /// A fast, cheap model for simple questions and habit suggestions (see `scout.rs`).
     pub scout: Option<Arc<crate::provider::Provider>>,
     /// Send simple questions to the scout.
     pub route: bool,
+}
+
+type Errors = Vec<(String, String)>;
+
+/// The project's type checker as automatic feedback: what it reported when the task started, so
+/// only errors the model introduced are reported after each change.
+#[derive(Default)]
+pub(crate) struct TypeCheck {
+    pending: Option<tokio::task::JoinHandle<Option<Result<Errors, ()>>>>,
+    baseline: Option<Errors>,
+    /// Too slow or unavailable here; `diagnostics` still works on request.
+    off: bool,
 }
 
 /// The workspace and conversation tail a rewind replaced.
@@ -184,6 +198,7 @@ impl Agent {
             undone: Vec::new(),
             scale: 1.0,
             brief: Mutex::default(),
+            typecheck: TypeCheck::default(),
             scout: None,
             route: false,
         }
@@ -317,6 +332,7 @@ impl Agent {
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
         self.undone.clear();
         self.brief.lock().unwrap().start_task();
+        self.start_typecheck();
         let mut text = text.to_string();
         if let Some((snap, now)) = self.snapshot()? {
             if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
@@ -332,6 +348,18 @@ impl Agent {
             }
             self.session.checkpoint(snap, label(&text), true)?;
             self.session.record(Record::Baseline { snap })?;
+        }
+        // The first message of a session carries a map of the workspace, so the model knows where
+        // things live before it searches. It is sent once and stays in the cached prefix.
+        if self.session.messages.is_empty() && self.depth == 0 && !self.settings.small_model && self.store.is_some() {
+            let root = self.root().to_path_buf();
+            if let Ok(Some(map)) = tokio::task::spawn_blocking(move || crate::index::map(&root, 3_500)).await {
+                let _ = write!(
+                    text,
+                    "\n\n[Eviq] Map of this workspace: source files by how often the rest of the code mentions their \
+                     declarations, with those declarations. Use `search` for anything else.\n{map}"
+                );
+            }
         }
         let (images, mentioned): (Vec<String>, Vec<String>) = self.mentions(&text).into_iter().partition(|p| image_type(p).is_some());
         // The check's current state is the first evidence the model needs; without it, weak
@@ -456,6 +484,7 @@ impl Agent {
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         let mut overflows = 0;
         let mut claims_checked = false;
+        let mut reviewed = false;
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
             for text in self.context_update()? {
@@ -690,6 +719,16 @@ impl Agent {
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
+                if self.depth == 0
+                    && !reviewed
+                    && !cancel.is_fired()
+                    && let Some(note) = self.self_review(host).await
+                {
+                    reviewed = true;
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
+                }
+                reviewed = true;
                 if self.depth == 0 && self.session.dir.is_some() && evidence == Evidence::Clear {
                     let receipt = self.verify(self.settings.check.as_deref()).await?;
                     if !receipt.changed.is_empty() {
@@ -945,6 +984,8 @@ impl Agent {
             let note = self.check(cmd, evidence, host).await;
             let note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
             blocks.push(Block::Text { text: note });
+        } else if changed && !cancel.is_fired() {
+            blocks.extend(self.type_feedback(&cancel, host).await.map(|text| Block::Text { text }));
         }
         blocks.extend(steering(host).map(|text| Block::Text { text }));
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
@@ -1137,6 +1178,146 @@ impl Agent {
         self.session.record(Record::Usage { u: done.usage })?;
         host.event(Event::Usage { usage: done.usage });
         Ok(())
+    }
+
+    /// Starts reading the type checker's verdict on the untouched tree, in the background, when
+    /// no check is configured; it becomes the baseline new errors are measured against.
+    fn start_typecheck(&mut self) {
+        self.typecheck.baseline = None;
+        if let Some(h) = self.typecheck.pending.take() {
+            h.abort();
+        }
+        if self.typecheck.off || self.depth > 0 || self.settings.small_model || self.settings.check.is_some() || self.store.is_none() {
+            return;
+        }
+        let root = self.root().to_path_buf();
+        if crate::tools::diag_checker(&root).is_none() {
+            return;
+        }
+        self.typecheck.pending =
+            Some(tokio::spawn(async move { crate::tools::type_errors(&root, std::time::Duration::from_secs(120)).await }));
+    }
+
+    /// After a step that changed files: the type errors the model introduced, as a note for it, or
+    /// nothing when there are none. A checker too slow for this project is switched off.
+    async fn type_feedback(&mut self, cancel: &Cancel, host: &mut dyn Host) -> Option<String> {
+        if self.typecheck.off {
+            return None;
+        }
+        if self.typecheck.baseline.is_none() {
+            let pending = self.typecheck.pending.take()?;
+            match tokio::time::timeout(std::time::Duration::from_secs(60), pending).await {
+                Ok(Ok(Some(Ok(errors)))) => self.typecheck.baseline = Some(errors),
+                Ok(Ok(Some(Err(())))) | Err(_) => {
+                    self.typecheck.off = true;
+                    host.event(Event::Notice {
+                        text: "Type checking is too slow here to run after every change; the model can still call diagnostics.".into(),
+                    });
+                    return None;
+                }
+                _ => {
+                    self.typecheck.off = true;
+                    return None;
+                }
+            }
+        }
+        let root = self.root().to_path_buf();
+        let run = crate::tools::type_errors(&root, std::time::Duration::from_secs(45));
+        let now = tokio::select! {
+            r = run => r,
+            () = cancel.fired() => return None,
+        };
+        let now = match now {
+            Some(Ok(errors)) => errors,
+            Some(Err(())) => {
+                self.typecheck.off = true;
+                host.event(Event::Notice {
+                    text: "Type checking took over 45 seconds; Eviq stopped running it after each change. diagnostics still works.".into(),
+                });
+                return None;
+            }
+            None => return None,
+        };
+        let fresh = crate::tools::new_errors(self.typecheck.baseline.as_deref().unwrap_or(&[]), &now);
+        if fresh.is_empty() {
+            return None;
+        }
+        let s = if fresh.len() == 1 { "" } else { "s" };
+        host.event(Event::Notice { text: format!("Type check: {} new error{s} since this task started.", fresh.len()) });
+        let cmd = crate::tools::diag_checker(&root).unwrap_or("the type checker");
+        let shown: Vec<&str> = fresh.iter().take(15).map(String::as_str).collect();
+        let more = if fresh.len() > 15 { format!("\n… and {} more", fresh.len() - 15) } else { String::new() };
+        Some(format!(
+            "[Eviq] `{cmd}` reports errors that were not there when this task started. Fix them before moving on:\n{}{more}",
+            shown.join("\n")
+        ))
+    }
+
+    /// The changes of this task as a unified diff of at most `limit` characters, and how many files
+    /// and lines they touch.
+    fn task_diff(&self, limit: usize) -> Option<(String, usize, usize)> {
+        let store = self.store.as_ref()?;
+        let start = self.session.checkpoints.iter().rev().find(|c| c.prompt)?.snap;
+        let (_, now) = store.snapshot().ok()?;
+        let before = store.manifest(start).ok()?;
+        let changes = snapshot::changes(&before, &now);
+        if changes.is_empty() {
+            return None;
+        }
+        let read = |m: &snapshot::Manifest, p: &str| m.get(p).and_then(|e| store.get(e.hash).ok()).unwrap_or_default();
+        let (mut out, mut lines) = (String::new(), 0);
+        for c in changes.iter().take(40) {
+            let (a, b) = (read(&before, &c.path), read(&now, &c.path));
+            if crate::tools::is_binary(&a) || crate::tools::is_binary(&b) {
+                continue;
+            }
+            let (a, b) = (String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
+            let (added, removed) = crate::tools::line_delta(&a, &b);
+            lines += added + removed;
+            if out.len() < limit {
+                let d = similar::TextDiff::from_lines(a.as_ref(), b.as_ref());
+                out.push_str(&d.unified_diff().context_radius(3).header(&format!("a/{}", c.path), &format!("b/{}", c.path)).to_string());
+            }
+        }
+        if out.len() > limit {
+            let cut = (0..=limit).rev().find(|&i| out.is_char_boundary(i)).unwrap_or(0);
+            out.truncate(cut);
+            out.push_str("\n… diff cut; read the files for the rest\n");
+        }
+        Some((out, changes.len(), lines))
+    }
+
+    /// At the deepest thinking levels, a fresh read-only reviewer checks a substantial change once
+    /// before the task is reported done. Returns a note for the model when it found problems.
+    async fn self_review(&mut self, host: &mut dyn Host) -> Option<String> {
+        let deep = matches!(self.provider.effort_level(), Some(crate::provider::Effort::Xhigh | crate::provider::Effort::Max));
+        if !deep || self.settings.small_model || !self.roles.iter().any(|r| r.name == "review") {
+            return None;
+        }
+        let (diff, files, lines) = self.task_diff(24_000)?;
+        if files < 3 && lines < 40 {
+            return None;
+        }
+        let request = self.session.messages.iter().rev().find(|m| m.is_prompt()).map(Message::words).unwrap_or_default();
+        host.event(Event::Notice { text: format!("Reviewing the change before finishing ({files} files, {lines} lines)…") });
+        let prompt = format!(
+            "Review this change before it is handed to the user. The request was:\n{request}\n\nThe diff:\n```diff\n{diff}```\n\
+             Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
+             Read the surrounding code to verify each finding."
+        );
+        let out = Box::pin(self.task(json!({"role": "review", "description": "self-review", "prompt": prompt}))).await;
+        if out.error || out.content.contains("VERDICT: approve") {
+            if !out.error {
+                host.event(Event::Notice { text: "Review: approved.".into() });
+            }
+            return None;
+        }
+        host.event(Event::Notice { text: "Review found problems; the model is addressing them.".into() });
+        Some(format!(
+            "[Eviq] A fresh reviewer checked your change before you finish and found problems. Fix each real one and \
+             verify again; if one is not a problem, say why in your summary.\n\n{}",
+            out.content
+        ))
     }
 
     /// Asks the scout a simple question. Its answer streams to the screen and joins the conversation

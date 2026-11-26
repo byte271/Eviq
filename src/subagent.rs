@@ -137,6 +137,7 @@ impl Agent {
             undone: Vec::new(),
             scale: self.scale,
             brief: Default::default(),
+            typecheck: Default::default(),
             scout: None,
             route: false,
         };

@@ -7,6 +7,11 @@
   a pixel-art penguin, says hello.
 - **Talk while it works.** Enter queues a message for after the task; `ctrl+s` sends it now, and
   Eviq reads it after its current step.
+- **Fewer errors, fewer made-up APIs.** Each edited file is parsed right away (Python names that
+  are never defined are caught too, with pyflakes). New type errors from the project's own checker
+  go back to the model after every change, without the noise of errors that were already there. A
+  map of the workspace comes with the first message, and the brief names the tests to run. At
+  xhigh and max, a fresh reviewer checks large changes before they are reported done.
 - **Thinking levels.** `/think` or `ctrl+t` picks low to max, each with its own animation.
 - **Keys** are configurable under `[keys]`.
 - **`search`.** Ranked local code search in one call, from an index built in the background.
