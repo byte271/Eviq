@@ -48,6 +48,8 @@ pub struct Config {
     pub computer: Option<bool>,
     /// `ask` (default) asks before each subagent starts; `auto` starts them without asking.
     pub subagents: Option<String>,
+    /// Force the compact small-model protocol on/off; by default it is on for local endpoints.
+    pub small_model: Option<bool>,
     /// MCP servers by name, started over stdio.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,

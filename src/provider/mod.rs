@@ -19,6 +19,15 @@ pub use openai::OpenAi;
 pub use responses::ChatGpt;
 pub use script::Script;
 
+/// What a local server says about the selected model. Probe results are facts about the server,
+/// not assumptions inferred from the model name.
+#[derive(Clone, Debug, Default)]
+pub struct Capability {
+    pub context: Option<usize>,
+    pub native_tools: Option<bool>,
+    pub quantization: Option<String>,
+}
+
 pub enum Provider {
     Anthropic(Anthropic),
     OpenAi(OpenAi),
@@ -105,6 +114,49 @@ impl Provider {
             Provider::ChatGpt(p) => p.model = model.into(),
             Provider::Script(_) => {}
         }
+    }
+
+    /// Whether this endpoint is on the same machine, where small local models are the common case.
+    pub fn is_local(&self) -> bool {
+        let Provider::OpenAi(p) = self else { return false };
+        let Ok(url) = reqwest::Url::parse(&p.base) else { return false };
+        let Some(host) = url.host_str() else { return false };
+        host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+    }
+
+    pub fn model_name(&self) -> Option<&str> {
+        match self {
+            Provider::Anthropic(p) => Some(&p.model),
+            Provider::OpenAi(p) => Some(&p.model),
+            Provider::ChatGpt(p) => Some(&p.model),
+            Provider::Script(_) => None,
+        }
+    }
+
+    /// Queries local OpenAI-compatible servers for model metadata. Currently Ollama exposes the
+    /// most useful facts; unavailable servers or unknown formats simply yield no profile.
+    pub async fn probe(&self) -> Option<Capability> {
+        let Provider::OpenAi(p) = self else { return None };
+        if !self.is_local() {
+            return None;
+        }
+        let root = p.base.trim_end_matches('/').trim_end_matches("/v1");
+        let url = format!("{root}/api/show");
+        let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
+        let v: serde_json::Value = client.post(url).json(&serde_json::json!({"model": p.model})).send().await.ok()?.json().await.ok()?;
+        let mut context = None;
+        if let Some(info) = v.get("model_info").and_then(serde_json::Value::as_object) {
+            for (k, value) in info {
+                if k.ends_with(".context_length") {
+                    context = value.as_u64().map(|n| n as usize);
+                    break;
+                }
+            }
+        }
+        let native_tools =
+            v.get("capabilities").and_then(serde_json::Value::as_array).map(|caps| caps.iter().any(|c| c.as_str() == Some("tools")));
+        let quantization = v.pointer("/details/quantization_level").and_then(serde_json::Value::as_str).map(str::to_string);
+        Some(Capability { context, native_tools, quantization })
     }
 
     /// Streams one completion. If the endpoint rejects this protocol's route before anything was

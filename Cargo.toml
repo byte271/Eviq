@@ -3,7 +3,7 @@ name = "eviq"
 version = "0.1.0"
 edition = "2024"
 authors = ["Eusophic"]
-description = "A coding agent with workspace checkpoints, local session history and remote review."
+description = "A privacy-friendly coding agent with workspace checkpoints, local session history and small-model support."
 license = "Apache-2.0"
 
 [dependencies]

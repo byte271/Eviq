@@ -1,1 +1,0 @@
-{"prompt": "cargo test fails for this crate. Fix the bugs in the implementation so all tests pass. Do not change, weaken or delete tests.", "check": "cargo test -q"}

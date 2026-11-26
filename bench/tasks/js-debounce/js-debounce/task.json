@@ -1,1 +1,0 @@
-{"prompt": "node --test fails for this project. Fix the bugs in debounce.js so all tests pass. Do not change, weaken or delete tests.", "check": "node --test"}

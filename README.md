@@ -24,7 +24,8 @@ Run it in the terminal. Apache-2.0; no telemetry.
 - **Background jobs.** `shell` with `background: true` starts dev servers, watchers and long test runs in their own process group; `jobs` reads new output, waits, or kills them. Changes they make are still checkpointed.
 - **Auto-verify.** Outside plan mode, a configured `check` runs after checkpointed changes, or at completion if no check has run. Failures go back to the model for repair. Unresolved failures produce a nonzero exit in print mode.
 - **Fix proof.** When a passing check is first reached, the task's non-test changes are reverted in a private copy and the check is re-run: a check that still passes cannot show the change works, so the model is asked for a covering test. If it never gains one, completion is reported as unproven instead of verified. When the proof holds, each changed hunk is then undone alone (up to 8): line ranges the check still passes without are named, so you know which parts of the change nothing tested.
-- **Tolerant tool calls.** `<tool_call>` tags, JSON naming a known tool under any code fence, and bare JSON are recovered as real calls; misnamed tools (`read_file`, `Bash`), aliased arguments (`file_path`, `cmd`), stringified arguments and string-typed numbers are repaired against each tool's schema. A reply that pastes a rewritten function or class for a file the model has read, instead of editing it, has that unit spliced into the file as an ordinary, rewindable edit; a paste Eviq cannot place unambiguously goes back to the model.
+- **Small-model protocol.** Local endpoints automatically use a compact system prompt, a six-tool core schema, short output budgets and one action per reply. Malformed calls are repaired, copied line anchors are stripped, output-limit truncation gets one bounded retry, and pasted full-file rewrites are accepted only when they overlap the original enough to be a genuine edit. Set `small_model = false` to opt out or `true` to force it.
+- **Tolerant tool calls. `<tool_call>` tags, JSON naming a known tool under any code fence, and bare JSON are recovered as real calls; misnamed tools (`read_file`, `Bash`), aliased arguments (`file_path`, `cmd`), stringified arguments and string-typed numbers are repaired against each tool's schema. A reply that pastes a rewritten function or class for a file the model has read, instead of editing it, has that unit spliced into the file as an ordinary, rewindable edit; a paste Eviq cannot place unambiguously goes back to the model.
 - **One native binary.** Raw HTTPS + SSE; no vendor SDKs, no Node, no daemon.
 
 The research behind these choices is in [DESIGN.md](DESIGN.md).
@@ -107,6 +108,7 @@ allow = ["cargo test", "npm run"]  # command prefixes that never ask
 thinking = 8000                 # extended-thinking budget (Anthropic), 0 = off
 reasoning_effort = "medium"     # OpenAI reasoning models
 context = 120000                # history token budget before folding
+small_model = true              # compact one-action protocol; auto-detected for local endpoints
 check = "cargo check -q"        # run after every step that changes files
 computer = false                # true = `computer` tool: screenshots, mouse, keyboard (X11, macOS)
 subagents = "ask"               # ask | auto
@@ -202,7 +204,7 @@ Installed skills live in `~/.config/eviq/skills`; projects can ship their own in
 
 ## Tools the model gets
 
-`read` (anchored lines, directories), `find` (gitignore-aware globs), `grep` (parallel regex, anchored
+In small-model mode the roster is the six coding essentials (`read`, `find`, `grep`, `edit`, `write`, `shell`) with compact schemas. The full roster is  `find` (gitignore-aware globs), `grep` (parallel regex, anchored
 matches), `edit` (anchored ranges, inserts, or unique exact replacements; atomic), `write`
 (refuses to overwrite files it has not seen), `shell` (bash, timeouts, process-group cancellation,
 ANSI-cleaned and clipped output, `background: true` for long-running processes), `jobs` (poll, wait,

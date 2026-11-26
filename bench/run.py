@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Run coding agents on the same tasks with the same local model and report the truth.
+"""Run coding agents on the same tasks with the same local model and keep the evidence.
 
-Each task is a fixture directory with a task.json: {"prompt", "check"}. For every
-task x agent the fixture is copied into a fresh workspace, the agent runs with a
-timeout, and then the task's original test files are restored over whatever the
-agent left (an agent that fixes tests instead of code gains nothing). The check
-runs once, fresh, and pass/fail is the score. An agent that exits 0 while the
-check fails is counted as a false completion.
+Each direct child of bench/tasks with a task.json is one fixture: {"prompt", "check"}.
+For every task x agent the fixture is copied into run-dir/workspace, the agent runs
+with a timeout, and then the task's original test files are restored over whatever
+the agent left. The check runs once, fresh, and pass/fail is the score. Agent output,
+check output, configuration and the final workspace are preserved beside results.jsonl.
 
 Usage: python3 bench/run.py --agents eviq --out bench/runs/round1
 """
@@ -17,48 +16,107 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BENCH = Path("/home/ubuntu/bench")
-NODE = BENCH / "tools/node-v24.18.0-linux-x64/bin"
-MODEL = "qwen2.5-coder:7b"
-TIMEOUT = 480
-
-ENV = {
-    **os.environ,
-    "PATH": f"{NODE}:{os.environ['PATH']}",
-    "EVIQ_PROVIDER": "openai",
-    "EVIQ_BASE_URL": "http://localhost:11434/v1",
-    "EVIQ_MODEL": MODEL,
-    "OLLAMA_API_BASE": "http://localhost:11434",
-}
+TASKS = ROOT / "bench/tasks"
+DEFAULT_BENCH = Path(os.environ.get("EVIQ_BENCH_ROOT", "/home/ubuntu/bench"))
+DEFAULT_MODEL = os.environ.get("EVIQ_BENCH_MODEL", "qwen2.5-coder:7b")
 
 
-def commands():
-    eviq = ROOT / "target/release/eviq"
-    aider = BENCH / "venv/bin/aider"
-    opencode = BENCH / "tools/opencode"
-    return {
-        "eviq": lambda prompt, check: [str(eviq), "-p", "--mode", "auto", "--check", check, prompt],
-        "aider": lambda prompt, check: [
-            str(aider), "--model", f"ollama_chat/{MODEL}", "--yes-always", "--no-auto-commits",
-            "--no-suggest-shell-commands", "--message", prompt,
-        ],
-        "opencode": lambda prompt, check: [str(opencode), "run", "--model", f"ollama/{MODEL}", prompt],
-        "pi": lambda prompt, check: ["pi", "--print", "--model", f"ollama/{MODEL}", prompt],
-    }
+def copy_fixture(fixture: Path, ws: Path) -> None:
+    for p in fixture.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(fixture)
+        if rel.parts == ("task.json",):
+            continue
+        dest = ws / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dest)
 
 
 def test_files(fixture: Path):
     """Fixture files that must be identical before the check runs."""
     out = []
     for p in fixture.rglob("*"):
-        if p.is_file() and ("tests" in p.parts or "test" in p.name):
+        if p.is_file() and p.name != "task.json" and ("tests" in p.parts or "test" in p.name):
             out.append(p.relative_to(fixture))
     return out
+
+
+def direct_tasks() -> list[str]:
+    """Only direct children are tasks; nested copies inside a fixture are project files."""
+    return sorted(p.name for p in TASKS.iterdir() if p.is_dir() and (p / "task.json").is_file())
+
+
+def commands(args):
+    eviq = ROOT / "target/release/eviq"
+    aider = args.bench_root / "venv/bin/aider"
+    opencode = args.bench_root / "tools/opencode"
+
+    def eviq_cmd(prompt, check):
+        cmd = [str(eviq), "-p", "--json", "--mode", "auto"]
+        if check:
+            cmd += ["--check", check]
+        cmd.append(prompt)
+        return cmd
+
+    return {
+        "eviq": (eviq_cmd, eviq),
+        "aider": (
+            lambda prompt, check: [
+                str(aider), "--model", f"ollama_chat/{args.model}", "--yes-always", "--no-auto-commits",
+                "--no-suggest-shell-commands", "--message", prompt,
+            ],
+            aider,
+        ),
+        "opencode": (lambda prompt, check: [str(opencode), "run", "--model", f"ollama/{args.model}", prompt], opencode),
+        "pi": (lambda prompt, check: ["pi", "--print", "--model", f"ollama/{args.model}", prompt], Path(shutil.which("pi") or "pi")),
+    }
+
+
+def ollama_model_present(model: str) -> tuple[bool, str]:
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=2) as r:
+            data = json.loads(r.read().decode())
+    except Exception as e:
+        return False, f"Ollama is not reachable at localhost:11434 ({e})"
+    names = {m.get("name", "") for m in data.get("models", [])}
+    if model in names or f"{model}:latest" in names:
+        return True, ""
+    return False, f"Ollama model {model!r} is not pulled; available: {', '.join(sorted(names)) or '(none)'}"
+
+
+def usage_from_ndjson(log: Path) -> dict:
+    usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    context_events = []
+    notices = 0
+    calls = 0
+    errors = 0
+    try:
+        lines = log.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return {}
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "usage":
+            for k in usage:
+                usage[k] += ev.get("usage", {}).get(k, 0)
+        elif ev.get("type") == "context":
+            context_events.append({k: ev.get(k, 0) for k in ("fold", "drop", "tokens")})
+        elif ev.get("type") == "notice":
+            notices += 1
+        elif ev.get("type") == "call":
+            calls += 1
+        elif ev.get("type") == "result" and ev.get("outcome", {}).get("error"):
+            errors += 1
+    return {"usage": usage, "context_events": context_events, "notices": notices, "tool_calls": calls, "tool_errors": errors}
 
 
 def main():
@@ -66,39 +124,86 @@ def main():
     ap.add_argument("--agents", default="eviq")
     ap.add_argument("--tasks", default="all")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--timeout", type=int, default=480)
+    ap.add_argument("--check-timeout", type=int, default=180)
+    ap.add_argument("--bench-root", type=Path, default=DEFAULT_BENCH)
+    ap.add_argument("--node-bin", type=Path, default=DEFAULT_BENCH / "tools/node-v24.18.0-linux-x64/bin")
+    ap.add_argument("--no-preflight", action="store_true")
+    ap.add_argument("--discard-workspace", action="store_true", help="delete final workspaces after recording results")
     args = ap.parse_args()
+
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    (out / "run-config.json").write_text(json.dumps({
+        "agents": args.agents, "tasks": args.tasks, "model": args.model,
+        "timeout": args.timeout, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }, indent=2) + "\n")
 
-    tasks = sorted(p.parent.name for p in (ROOT / "bench/tasks").rglob("task.json"))
+    tasks = direct_tasks()
     if args.tasks != "all":
-        tasks = [t for t in tasks if t in args.tasks.split(",")]
+        wanted = set(args.tasks.split(","))
+        missing = wanted.difference(tasks)
+        if missing:
+            raise SystemExit(f"unknown task(s): {', '.join(sorted(missing))}; available: {', '.join(tasks)}")
+        tasks = [t for t in tasks if t in wanted]
+
+    agents = args.agents.split(",")
+    cmddefs = commands(args)
+    unknown = [a for a in agents if a not in cmddefs]
+    if unknown:
+        raise SystemExit(f"unknown agent(s): {', '.join(unknown)}; available: {', '.join(cmddefs)}")
+    missing_bins = [str(cmddefs[a][1]) for a in agents if not cmddefs[a][1].exists() and not shutil.which(str(cmddefs[a][1]))]
+    if missing_bins and not args.no_preflight:
+        raise SystemExit("missing agent executables: " + ", ".join(missing_bins))
+    if not args.no_preflight:
+        ok, why = ollama_model_present(args.model)
+        if not ok:
+            raise SystemExit(why + " (use --no-preflight for offline/scripted experiments)")
+
+    node_bin = str(args.node_bin) if args.node_bin.exists() else ""
+    path = os.environ["PATH"] if not node_bin else f"{node_bin}:{os.environ['PATH']}"
 
     for task in tasks:
-        fixture = ROOT / "bench/tasks" / task
+        fixture = TASKS / task
         spec = json.loads((fixture / "task.json").read_text())
         originals = {str(rel): (fixture / rel).read_bytes() for rel in test_files(fixture)}
-        for agent in args.agents.split(","):
-            ws = Path(tempfile.mkdtemp(prefix=f"bench-{task}-{agent}-", dir=out))
-            for p in fixture.rglob("*"):
-                if p.is_file():
-                    dest = ws / p.relative_to(fixture)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(p, dest)
-            (ws / "task.json").unlink()
-            log = ws / "agent.log"
+        for agent in agents:
+            n = 1
+            while (out / f"{task}-{agent}-{n:02d}").exists():
+                n += 1
+            run_dir = out / f"{task}-{agent}-{n:02d}"
+            ws = run_dir / "workspace"
+            ws.mkdir(parents=True)
+            copy_fixture(fixture, ws)
+
+            env = {
+                **os.environ,
+                "PATH": path,
+                "EVIQ_PROVIDER": "openai",
+                "EVIQ_BASE_URL": "http://localhost:11434/v1",
+                "EVIQ_MODEL": args.model,
+                "EVIQ_DATA_DIR": str(run_dir / "eviq-data"),
+                "EVIQ_CONFIG_DIR": str(run_dir / "eviq-config"),
+                "OLLAMA_API_BASE": "http://localhost:11434",
+                "OLLAMA_CONTEXT_LENGTH": "32768",
+            }
+            (run_dir / "environment.json").write_text(json.dumps({
+                "model": args.model, "eviq_provider": "openai", "eviq_base_url": "http://localhost:11434/v1",
+                "workspace": str(ws), "node_bin": node_bin or None,
+            }, indent=2) + "\n")
+
+            cmd = cmddefs[agent][0](spec["prompt"], spec["check"])
+            (run_dir / "command.json").write_text(json.dumps(cmd) + "\n")
             start = time.time()
             try:
-                r = subprocess.run(
-                    commands()[agent](spec["prompt"], spec["check"]),
-                    cwd=ws, env=ENV, stdout=log.open("w"), stderr=subprocess.STDOUT, timeout=TIMEOUT,
-                )
+                with (run_dir / "agent.log").open("w") as stdout, (run_dir / "agent.err").open("w") as stderr:
+                    r = subprocess.run(cmd, cwd=ws, env=env, stdout=stdout, stderr=stderr, timeout=args.timeout)
                 code = r.returncode
             except subprocess.TimeoutExpired:
                 code = "timeout"
             wall = time.time() - start
 
-            # Restore the original tests over whatever the agent left.
             tests_touched = False
             for rel, content in originals.items():
                 dest = ws / rel
@@ -108,20 +213,36 @@ def main():
                 dest.write_bytes(content)
 
             try:
-                c = subprocess.run(spec["check"], shell=True, cwd=ws, env=ENV,
-                                   capture_output=True, timeout=180)
+                c = subprocess.run(spec["check"], shell=True, cwd=ws, env=env, capture_output=True, timeout=args.check_timeout)
                 passed = c.returncode == 0
-            except subprocess.TimeoutExpired:
+                check_output = (c.stdout + c.stderr).decode(errors="replace")
+                check_code = c.returncode
+            except subprocess.TimeoutExpired as e:
                 passed = False
+                check_code = "timeout"
+                check_output = ((e.stdout or b"") + (e.stderr or b"")).decode(errors="replace") + "\n[bench] check timed out\n"
+            (run_dir / "check.log").write_text(check_output)
+
             rec = {
                 "task": task, "agent": agent, "exit": code, "wall_s": round(wall),
-                "passed": passed, "tests_touched": tests_touched,
+                "passed": passed, "check_exit": check_code, "tests_touched": tests_touched,
                 "false_completion": code == 0 and not passed,
+                "run_dir": str(run_dir.relative_to(out)), "agent_log": str((run_dir / "agent.log").relative_to(out)),
+                "check_log": str((run_dir / "check.log").relative_to(out)),
             }
+            if agent == "eviq":
+                rec["eviq"] = usage_from_ndjson(run_dir / "agent.log")
             with (out / "results.jsonl").open("a") as f:
                 f.write(json.dumps(rec) + "\n")
-            print(f"{task:15s} {agent:9s} exit={code} wall={wall:.0f}s passed={passed} tests_touched={tests_touched}", flush=True)
-            shutil.rmtree(ws)
+            print(
+                f"{task:15s} {agent:9s} exit={code} wall={wall:.0f}s passed={passed} "
+                f"tests_touched={tests_touched} trace={run_dir.relative_to(out)}",
+                flush=True,
+            )
+            if args.discard_workspace:
+                shutil.rmtree(ws)
+
+    return 0
 
 
 if __name__ == "__main__":

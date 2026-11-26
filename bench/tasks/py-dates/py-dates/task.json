@@ -1,1 +1,0 @@
-{"prompt": "The unit tests in this project fail. Fix the bugs in daterange.py so all tests pass. Do not change, weaken or delete tests.", "check": "python3 -m unittest discover -s tests -q"}

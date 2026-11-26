@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::agent::Agent;
 use crate::cancel::Cancel;
@@ -140,17 +140,25 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
     Ok(a)
 }
 
+/// Copies files selected by the same ignore-aware walker as the file index: build artifacts,
+/// dependency trees and `.git` never become part of a checkpoint, race or proof copy.
 pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    let mut cp = tokio::process::Command::new("cp");
-    cp.arg("-a");
-    if cfg!(target_os = "linux") {
-        cp.arg("--reflink=auto");
-    } else if cfg!(target_os = "macos") {
-        cp.arg("-c");
-    }
-    let status = cp.arg(format!("{}/.", from.display())).arg(to).status().await.context("running cp")?;
-    if !status.success() {
-        bail!("could not copy the workspace for racing");
+    tokio::fs::create_dir_all(to).await?;
+    for rel in crate::store::walk(from, from)? {
+        let src = from.join(&rel);
+        let dst = to.join(&rel);
+        if let Some(parent) = dst.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if src.is_symlink() {
+            let target = std::fs::read_link(&src)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &dst)?;
+            #[cfg(not(unix))]
+            std::os::windows::fs::symlink_file(target, &dst)?;
+        } else {
+            tokio::fs::copy(&src, &dst).await?;
+        }
     }
     Ok(())
 }

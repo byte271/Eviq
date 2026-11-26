@@ -245,6 +245,25 @@ pub fn echo(text: &str, touched: &[(usize, usize)]) -> String {
     out
 }
 
+/// Removes display anchors (`12:a3f|`) that a model copied into source text. The conversion
+/// only triggers when anchored prefixes dominate the block, so ordinary data containing one
+/// coincidental line of that shape is left unchanged.
+pub fn strip_display_prefixes(text: &str) -> String {
+    static PREFIX: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^(\s*)\d+:[0-9a-fA-F]{3}\|").unwrap());
+    let lines: Vec<&str> = text.lines().collect();
+    let nonempty = lines.iter().filter(|l| !l.trim().is_empty()).count();
+    let anchored = lines.iter().filter(|l| PREFIX.is_match(l)).count();
+    if anchored == 0 || (anchored < 2 && anchored < nonempty) || anchored * 2 < nonempty {
+        return text.to_string();
+    }
+    let mut out: Vec<String> = lines.iter().map(|line| PREFIX.replace(line, "").into_owned()).collect();
+    if text.ends_with('\n') {
+        out.push(String::new());
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -331,5 +350,24 @@ mod tests {
         assert!(matches!(ops[0], Op::Replace { .. }));
         assert!(matches!(ops[1], Op::Insert { .. }));
         assert!(matches!(ops[2], Op::Exact { all: false, .. }));
+    }
+
+    #[test]
+    fn strips_copied_display_anchors_only_when_they_dominate() {
+        let copied = "1:da8|// hi
+2:df0|export function f() {
+3:aaa|}
+";
+        assert_eq!(
+            strip_display_prefixes(copied),
+            "// hi
+export function f() {
+}
+"
+        );
+        let data = "1:abc|not really source
+ordinary text
+more text";
+        assert_eq!(strip_display_prefixes(data), data);
     }
 }

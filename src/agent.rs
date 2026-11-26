@@ -88,6 +88,8 @@ pub struct Settings {
     pub check: Option<String>,
     /// Ask before every subagent starts (config `subagents = "ask"`, the default).
     pub ask_subagents: bool,
+    /// Use the compact low-context protocol: fewer tools, one action per reply, short outputs.
+    pub small_model: bool,
 }
 
 pub struct Agent {
@@ -153,6 +155,11 @@ impl Agent {
 
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
+        if self.settings.small_model {
+            const CORE: &[&str] = &["read", "find", "grep", "edit", "write", "shell"];
+            specs.retain(|t| CORE.contains(&t.name.as_str()));
+            return specs.into_iter().map(compact_spec).collect();
+        }
         if self.depth == 0 {
             specs.push(spec(
                 "ask",
@@ -313,6 +320,7 @@ impl Agent {
         });
         let mut prompted = false;
         let mut proof_requested = false;
+        let mut truncations = 0;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for step in 0..self.settings.max_steps {
@@ -337,10 +345,9 @@ impl Agent {
             let done = self.provider.complete(&req, &mut on, &cancel).await?;
             self.session.record(Record::Usage { u: done.usage })?;
             host.event(Event::Usage { usage: done.usage });
-            match done.stop {
-                Stop::MaxTokens => bail!("Incomplete: the response hit the output token limit."),
-                Stop::Other => bail!("Incomplete: the provider did not signal a completed response."),
-                _ => {}
+            let hit_limit = done.stop == Stop::MaxTokens;
+            if done.stop == Stop::Other {
+                bail!("Incomplete: the provider did not signal a completed response.");
             }
             let mut message = done.message;
             for b in &mut message.blocks {
@@ -356,6 +363,15 @@ impl Agent {
             }
             let mut calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
+            if self.settings.small_model && calls.len() > 1 {
+                let keep = calls[0].0.clone();
+                let dropped = calls.len() - 1;
+                message.blocks.retain(|b| !matches!(b, Block::ToolUse { id, .. } if *id != keep));
+                calls.truncate(1);
+                host.event(Event::Notice {
+                    text: format!("Small-model protocol: running only the first action; dropped {dropped} extra call(s)."),
+                });
+            }
             let text = message.text();
             if calls.is_empty() && text.trim().is_empty() {
                 bail!("Incomplete: the provider returned no answer or tool call.");
@@ -364,11 +380,23 @@ impl Agent {
             if let Some((path, Some(input))) = &pasted {
                 host.event(Event::Notice { text: format!("The model wrote code for {path} into its reply; applying it as an edit.") });
                 let id = format!("eviq-apply-{step}");
-                message.blocks.push(Block::ToolUse { id: id.clone(), name: "edit".into(), input: input.clone() });
-                calls.push((id, "edit".into(), input.clone()));
+                let name = if input.get("content").is_some() { "write" } else { "edit" };
+                message.blocks.push(Block::ToolUse { id: id.clone(), name: name.into(), input: input.clone() });
+                calls.push((id, name.into(), input.clone()));
             }
             let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
+            if hit_limit && calls.is_empty() {
+                if self.settings.small_model && truncations < 2 {
+                    truncations += 1;
+                    host.event(Event::Notice { text: "The response hit the output limit; asking for one short action.".into() });
+                    self.session.record(Record::Msg {
+                        m: Message::user_text("[Eviq] Your output was truncated. Reply with exactly one complete tool call and no prose."),
+                    })?;
+                    continue;
+                }
+                bail!("Incomplete: the response hit the output token limit.");
+            }
             if stalled && nudges < 2 {
                 nudges += 1;
                 let (notice, ask) = match &pasted {
@@ -857,6 +885,35 @@ impl Agent {
     }
 }
 
+/// Small-model tool schemas keep the machine-checkable shape but drop explanatory repetition.
+fn compact_spec(mut t: ToolSpec) -> ToolSpec {
+    t.description = match t.name.as_str() {
+        "read" => "Read a text file as anchored lines; optional offset/limit.",
+        "find" => "Find workspace files by glob; respects ignore rules.",
+        "grep" => "Search file contents with a regex; returns anchored lines.",
+        "edit" => "Atomically edit a file with small anchored ranges or exact old/new text.",
+        "write" => "Create a file, or rewrite one only after reading it fully.",
+        "shell" => "Run a shell command; use background only for long-running servers.",
+        _ => t.description.as_str(),
+    }
+    .to_string();
+    strip_descriptions(&mut t.schema);
+    t
+}
+
+fn strip_descriptions(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.remove("description");
+            for v in o.values_mut() {
+                strip_descriptions(v);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(strip_descriptions),
+        _ => {}
+    }
+}
+
 fn remember(m: &crate::memory::Memory, input: &Value) -> Outcome {
     let result = match input.get("forget").and_then(Value::as_u64) {
         Some(n) => m.remove(n as usize).map(|(k, n)| format!("Forgot [{k}] {n}.")),
@@ -900,13 +957,13 @@ impl Agent {
     /// The focused or read file that a fenced block in a reply rewrites without the file having
     /// changed, with an `edit` input that splices the block in when it is one self-contained unit.
     fn pasted_into(&self, text: &str) -> Option<(String, Option<Value>)> {
-        let blocks: Vec<&str> = text
+        let blocks: Vec<String> = text
             .split("```")
             .skip(1)
             .step_by(2)
             .filter_map(|b| b.split_once('\n'))
             .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
-            .map(|(_, body)| body.trim_end())
+            .map(|(_, body)| crate::anchor::strip_display_prefixes(body.trim_end()))
             .collect();
         if blocks.is_empty() {
             return None;
@@ -919,10 +976,27 @@ impl Agent {
             let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
             let block = blocks.iter().find(|b| !content.contains(b.trim()) && b.lines().any(|l| lines.contains(l.trim())))?;
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+            if full_rewrite(&content, block) {
+                return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
+            }
             let edit = splice(&content, block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
             Some((rel, edit))
         })
     }
+}
+
+/// A fenced block is treated as a full-file rewrite only when it closely resembles the file:
+/// enough exact lines must survive that a hallucinated clean-room rewrite cannot pass the gate.
+fn full_rewrite(content: &str, block: &str) -> bool {
+    let meaningful =
+        |s: &str| s.lines().map(str::trim).filter(|l| l.len() >= 3).map(str::to_string).collect::<std::collections::HashSet<_>>();
+    let before = meaningful(content);
+    let after = meaningful(block);
+    if before.len() < 3 || after.len() < 3 || content.lines().count() > 500 {
+        return false;
+    }
+    let common = before.intersection(&after).count();
+    common >= 3 && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
@@ -1070,6 +1144,7 @@ pub(crate) mod tests {
             max_steps: 20,
             check: None,
             ask_subagents: false,
+            small_model: false,
         };
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
     }
@@ -1216,7 +1291,7 @@ pub(crate) mod tests {
         a.memory = Some(crate::memory::Memory::new(&dir.path().join("cfg")));
         a.prompt("from now on run tests; and I hate emoji", &mut Recorder::default()).await.unwrap();
         assert_eq!(a.memory.as_ref().unwrap().render(), "1. [dislike] emoji\n");
-        let prompt = crate::prompt::system(&dir.path().join("ws"), Some(&dir.path().join("cfg")), None, false);
+        let prompt = crate::prompt::system(&dir.path().join("ws"), Some(&dir.path().join("cfg")), None, false, false);
         assert!(prompt.contains("# What you know about this user") && prompt.contains("[dislike] emoji"));
     }
 
@@ -1455,5 +1530,55 @@ pub(crate) mod tests {
         assert!(seen[1].live.as_deref().unwrap().contains("|one"));
         assert!(seen[2].live.as_deref().unwrap().contains("|fresh"));
         assert_eq!(a.session.focus.len(), 1);
+    }
+
+    #[test]
+    fn small_model_specs_are_core_and_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        a.settings.small_model = true;
+        let specs = a.specs();
+        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "find", "grep", "edit", "write", "shell"]);
+        for t in &specs {
+            assert!(!serde_json::to_string(&t.schema).unwrap().contains("description"), "{}", t.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn small_model_runs_only_the_first_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "write", json!({"path": "b.txt", "content": "two\n"})), tool("2", "find", json!({"pattern": "*.txt"}))],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("write b", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        let seen = script(&a).seen.lock().unwrap();
+        let results = seen[1].messages.last().unwrap().blocks.iter().filter(|b| matches!(b, Block::ToolResult { .. })).count();
+        assert_eq!(results, 1);
+    }
+
+    #[tokio::test]
+    async fn pasted_full_rewrite_is_applied_after_anchor_stripping() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "def add(a, b):\n    return a - b\n\ndef main():\n    print(add(2, 3))\n";
+        let pasted = "```python\n1:000|def add(a, b):\n2:000|    return a + b\n3:000|\n4:000|def main():\n5:000|    print(add(2, 3))\n```";
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "read", json!({"path": "a.txt"}))],
+                vec![Block::Text { text: pasted.into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        std::fs::write(a.root().join("a.txt"), original).unwrap();
+        a.prompt("fix addition", &mut Recorder::default()).await.unwrap();
+        let got = std::fs::read_to_string(a.root().join("a.txt")).unwrap();
+        assert!(got.contains("return a + b") && !got.contains(":000|"), "{got}");
     }
 }

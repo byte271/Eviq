@@ -311,23 +311,44 @@ async fn run(cli: Cli) -> Result<()> {
         enabled: !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos")),
         network: cfg.network.unwrap_or(false),
     });
+    let mut provider = cfg.provider(cli.script.as_deref())?;
+    if let Some(m) = &cli.model {
+        provider.set_model(m);
+    }
+    let capability = provider.probe().await;
+    if let Some(c) = &capability {
+        eprintln!(
+            "eviq: {} profile: context {}, native tools {}, quantization {}",
+            provider.model_name().unwrap_or("model"),
+            c.context.map_or("unknown".into(), |n| n.to_string()),
+            c.native_tools.map_or("unknown".into(), |b| b.to_string()),
+            c.quantization.as_deref().unwrap_or("unknown")
+        );
+    }
+    let probe_context = capability.as_ref().and_then(|c| c.context);
+    let small_model = std::env::var("EVIQ_SMALL_MODEL")
+        .ok()
+        .and_then(|v| match v.as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        })
+        .or(cfg.small_model)
+        .unwrap_or_else(|| provider.is_local() || probe_context.is_some_and(|c| c <= 32_768));
     let found = skills::with_guides(skills::discover(&skills::roots(&root, config::config_dir().as_deref())));
     let custom = cfg.custom_prompt()?;
     let replace = cfg.system_prompt_replace.unwrap_or(false);
     let voice = match cfg.personality.as_deref() {
-        None | Some("warm") if !replace => prompt::VOICE,
+        None | Some("warm") if !replace && !small_model => prompt::VOICE,
         None | Some("warm" | "plain") => "",
         Some(other) => bail!("personality must be `warm` or `plain`, not `{other}`"),
     };
-    let system =
-        prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace) + voice + &skills::prompt_section(&found);
+    let system = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, small_model)
+        + voice
+        + &skills::prompt_section(&found);
     if let Some(Command::Prompt) = cli.command {
         println!("{system}");
         return Ok(());
-    }
-    let mut provider = cfg.provider(cli.script.as_deref())?;
-    if let Some(m) = &cli.model {
-        provider.set_model(m);
     }
     let session = if let Some(id) = &cli.resume {
         let by_id = sessions.join(format!("{id}.jsonl"));
@@ -348,12 +369,17 @@ async fn run(cli: Cli) -> Result<()> {
     let store = Store::open(&root, &data)?;
     let settings = Settings {
         system,
-        max_tokens: cfg.max_tokens.unwrap_or(32_000),
+        max_tokens: cfg.max_tokens.unwrap_or(if small_model { 768 } else { 4_096 }),
         thinking: cfg.thinking.filter(|&t| t > 0),
-        context: cfg.context.unwrap_or(120_000),
+        context: cfg.context.unwrap_or(if small_model {
+            probe_context.map_or(16_000, |c| (c * 3 / 4).clamp(2_048, 16_000))
+        } else {
+            120_000
+        }),
         max_steps: cfg.max_steps.unwrap_or(200),
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),
+        small_model,
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));

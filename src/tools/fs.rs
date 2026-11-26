@@ -359,7 +359,13 @@ impl Tool for Edit {
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
-            let a: EditArgs = args(input)?;
+            let mut a: EditArgs = args(input)?;
+            for op in &mut a.edits {
+                match op {
+                    anchor::Op::Replace { text, .. } | anchor::Op::Insert { text, .. } => *text = anchor::strip_display_prefixes(text),
+                    anchor::Op::Exact { new, .. } => *new = anchor::strip_display_prefixes(new),
+                }
+            }
             let path = cx.writable(&a.path)?;
             let rel = cx.rel(&path);
             let bytes = stdfs::read(&path).with_context(|| format!("{rel} does not exist; use `write` to create it"))?;
@@ -427,7 +433,8 @@ impl Tool for Write {
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
-            let a: WriteArgs = args(input)?;
+            let mut a: WriteArgs = args(input)?;
+            a.content = anchor::strip_display_prefixes(&a.content);
             if a.content.len() as u64 > MAX_FILE {
                 bail!("content exceeds the snapshot size limit");
             }
