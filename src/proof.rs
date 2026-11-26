@@ -38,7 +38,16 @@ impl Agent {
         let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
         host.event(Event::Notice { text: format!("check: {}", o.summary) });
         *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
-        let status = if o.error { format!("failed:\n{}", clip(&o.content, 12_000)) } else { "passed.".into() };
+        let missing = o.summary.contains("→ exit 127 ") || o.summary.contains("→ exit 126 ");
+        let status = match (o.error, missing) {
+            (false, _) => "passed.".into(),
+            (true, false) => format!("failed:\n{}", clip(&o.content, 12_000)),
+            (true, true) => format!(
+                "could not run: the shell could not find or execute its command. This is the environment, not the code: \
+                 do not edit code for it; tell the user what is missing.\n{}",
+                clip(&o.content, 2_000)
+            ),
+        };
         format!("[Eviq] The project check `{cmd}` {status}")
     }
 
@@ -159,6 +168,16 @@ mod tests {
         let mut host = Recorder::default();
         a.prompt("create it", &mut host).await.unwrap();
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.starts_with("Fix proved"))));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_run_is_reported_as_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![say("done")], vec![say("node is not installed")]]);
+        a.settings.check = Some("no-such-tool-eviq --test".into());
+        assert!(a.prompt("fix it", &mut Recorder::default()).await.is_err());
+        let seen = crate::agent::tests::script(&a).seen.lock().unwrap();
+        assert!(seen.iter().any(|r| r.messages.last().unwrap().text().contains("This is the environment, not the code")));
     }
 
     #[tokio::test]
