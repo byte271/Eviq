@@ -242,6 +242,7 @@ impl Agent {
             self.session.checkpoint(snap, label(&text), true)?;
             self.session.record(Record::Baseline { snap })?;
         }
+        let (images, mentioned): (Vec<String>, Vec<String>) = self.mentions(&text).into_iter().partition(|p| image_type(p).is_some());
         // The check's current state is the first evidence the model needs; without it, weak
         // models guess at test commands (`pytest` where only `unittest` exists) before reading any.
         let mut evidence = None;
@@ -255,7 +256,6 @@ impl Agent {
             let _ = write!(text, "\n\n{}", self.check(&cmd, &mut e, host).await);
             evidence = Some(e);
         }
-        let (images, mentioned): (Vec<String>, Vec<String>) = self.mentions(&text).into_iter().partition(|p| image_type(p).is_some());
         let mut message = Message::user_text(text);
         for rel in &images {
             let bytes = match self.ctx.attachment(rel, MAX_IMAGE as u64) {
@@ -279,12 +279,18 @@ impl Agent {
         self.run(host, evidence).await
     }
 
-    /// Workspace files named as `@path` in a prompt; they join the focus set so the model sees them fresh.
+    /// Workspace files a prompt names, as `@path` or as a bare path such as `src/lib.rs`; they join
+    /// the focus set so the model works from their real content instead of guessing it. Images
+    /// are attached only when named with `@`.
     fn mentions(&self, text: &str) -> Vec<String> {
-        static AT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|\s)@([\w./-]+)").unwrap());
+        static AT: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r#"(?:^|[\s`'"(])(@?)([\w./-]+)"#).unwrap());
         let mut out: Vec<String> = Vec::new();
         for c in AT.captures_iter(text) {
-            let rel = c[1].trim_end_matches(['.', ',']);
+            let rel = c[2].trim_end_matches(['.', ',']);
+            if c[1].is_empty() && (!rel.contains(['.', '/']) || image_type(rel).is_some()) {
+                continue;
+            }
             let path = self.ctx.path(rel);
             if path.starts_with(&self.ctx.root) && path.is_file() {
                 let rel = self.ctx.rel(&path);
@@ -1383,8 +1389,12 @@ pub(crate) mod tests {
     async fn mentions_focus_files() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }]]);
-        a.prompt("look at @a.txt, and @missing.rs", &mut Recorder::default()).await.unwrap();
+        std::fs::write(dir.path().join("b.png"), "x").unwrap();
+        a.prompt("look at @a.txt, @missing.rs and b.png", &mut Recorder::default()).await.unwrap();
         assert_eq!(a.session.focus.iter().collect::<Vec<_>>(), ["a.txt"]);
+        a.session.focus.clear();
+        a.prompt("Fix the bug in `a.txt`.", &mut Recorder::default()).await.unwrap();
+        assert_eq!(a.session.focus.iter().collect::<Vec<_>>(), ["a.txt"], "a bare path is focused too");
         assert!(script(&a).seen.lock().unwrap()[0].live.as_deref().unwrap().contains("|one"));
     }
 
