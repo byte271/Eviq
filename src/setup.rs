@@ -31,6 +31,9 @@ pub async fn run() -> Result<()> {
     }
     println!("{}  {}\n", paint("1", "Eviq setup"), dim("nothing here leaves this machine except requests to the endpoint you pick"));
     let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(600)).timeout(Duration::from_secs(15)).build()?;
+    if quick(&http).await? {
+        return Ok(());
+    }
     let mut local = Vec::new();
     for (name, base) in LOCAL {
         if let Ok(models) = models(&http, "openai", base, None).await {
@@ -78,7 +81,8 @@ pub async fn run() -> Result<()> {
         ask("Model", if provider == "anthropic" { crate::config::DEFAULT_CLAUDE } else { "gpt-5" })?
     } else {
         let shown: Vec<String> = found.iter().take(15).cloned().collect();
-        let best = shown.iter().position(|m| m == crate::config::DEFAULT_CLAUDE || m.contains("coder") || m == "gpt-5").unwrap_or(0);
+        let default = best(provider, &found);
+        let best = shown.iter().position(|m| *m == default || m.contains("coder")).unwrap_or(0);
         shown[choose("Model", &shown, best)?].clone()
     };
     let modes = [
@@ -94,6 +98,58 @@ pub async fn run() -> Result<()> {
         save_key(provider, &key)?;
     }
     save(provider, &model, base, Some(mode), scout)
+}
+
+/// The one-step start: paste an Anthropic or OpenAI key, and everything else takes its default.
+/// Returns false to fall through to the full menu.
+async fn quick(http: &reqwest::Client) -> Result<bool> {
+    println!(
+        "{}",
+        dim(
+            "Paste an Anthropic or OpenAI API key to start right away, or press Enter for more choices\n(ChatGPT sign-in, local models, other providers)."
+        )
+    );
+    let key = secret("API key")?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Ok(false);
+    }
+    let (provider, base) = if key.starts_with("sk-ant-") {
+        ("anthropic", "https://api.anthropic.com")
+    } else if key.starts_with("sk-") && !key.starts_with("sk-or-") {
+        ("openai", "https://api.openai.com/v1")
+    } else {
+        println!("{}", dim("Not sure which service that key is for; choose it below."));
+        return Ok(false);
+    };
+    let found = match models(http, provider, base, Some(key)).await {
+        Ok(found) => found,
+        Err(e) => {
+            println!("{} {provider} did not accept that key ({e:#}); choose the endpoint below.", paint("33", "!"));
+            return Ok(false);
+        }
+    };
+    let model = best(provider, &found);
+    let scout = found.iter().find(|m| m.contains("haiku") || m.ends_with("-mini") || m.contains("-mini-")).cloned();
+    save_key(provider, key)?;
+    save(provider, &model, None, Some("guarded".into()), scout.clone())?;
+    let scout = scout.map_or(String::new(), |s| format!(", scout {s}"));
+    println!("{}", dim(&format!("Using {model}{scout}, guarded mode. Change any of it with `eviq setup` or in config.toml.")));
+    Ok(true)
+}
+
+/// The strongest sensible default among the models an endpoint lists.
+fn best(provider: &str, found: &[String]) -> String {
+    if let Some(m) = found.iter().find(|m| *m == crate::config::DEFAULT_CLAUDE) {
+        return m.clone();
+    }
+    let prefer: &[&str] = if provider == "anthropic" { &["opus", "sonnet"] } else { &["gpt-5"] };
+    for p in prefer {
+        if let Some(m) = found.iter().find(|m| m.contains(p) && !m.contains("mini") && !m.contains("nano")) {
+            return m.clone();
+        }
+    }
+    found.first().cloned().unwrap_or_else(|| if provider == "anthropic" { crate::config::DEFAULT_CLAUDE.into() } else { "gpt-5".into() })
 }
 
 /// Offers a fast, cheap model to answer simple questions and suggest habits; skipping is fine.
@@ -244,4 +300,16 @@ fn secret(label: &str) -> Result<String> {
     crossterm::terminal::disable_raw_mode()?;
     println!("{}", dim(if result.as_ref().is_ok_and(|k| !k.is_empty()) { "(hidden)" } else { "" }));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn picks_the_strongest_listed_model() {
+        let s = |v: &[&str]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::best("anthropic", &s(&["claude-haiku-5-5", crate::config::DEFAULT_CLAUDE])), crate::config::DEFAULT_CLAUDE);
+        assert_eq!(super::best("anthropic", &s(&["claude-haiku-4-5", "claude-sonnet-4-6"])), "claude-sonnet-4-6");
+        assert_eq!(super::best("openai", &s(&["gpt-5-mini", "gpt-5.2", "o3"])), "gpt-5.2");
+        assert_eq!(super::best("openai", &[]), "gpt-5");
+    }
 }
