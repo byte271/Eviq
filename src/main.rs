@@ -19,6 +19,7 @@ mod prompt;
 mod proof;
 mod provider;
 mod race;
+mod recall;
 mod redact;
 mod repl;
 mod role;
@@ -435,6 +436,10 @@ async fn run(cli: Cli) -> Result<()> {
     agent.roles = role::available(&root, config::config_dir().as_deref(), trusted);
     if !found.is_empty() {
         agent.tools.add(skill::SkillTool(found));
+    }
+    if let Some(search) = tools::WebSearch::from_env() {
+        eprintln!("eviq: web_search uses {}", search.service());
+        agent.tools.add(search);
     }
     if cfg.computer.unwrap_or(false) {
         agent.tools.add(tools::computer::Computer::new());

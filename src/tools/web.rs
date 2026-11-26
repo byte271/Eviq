@@ -1,6 +1,7 @@
 //! `fetch`: read a web page or raw file the user or task points to. Network access is an effect
 //! the policy gates per host; nothing is fetched unless the model asks and the policy allows it.
 
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -97,6 +98,125 @@ impl Tool for Fetch {
                 diff: None,
                 image: None,
             })
+        })
+    }
+}
+
+/// `web_search`, available when a search service is configured through the environment:
+/// `BRAVE_API_KEY`, `TAVILY_API_KEY`, or `SEARXNG_URL` for a SearXNG instance you run.
+pub struct WebSearch {
+    backend: Backend,
+}
+
+enum Backend {
+    Brave(String),
+    Tavily(String),
+    Searxng(String),
+}
+
+impl WebSearch {
+    pub fn from_env() -> Option<Self> {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let backend = if let Some(k) = env("BRAVE_API_KEY") {
+            Backend::Brave(k)
+        } else if let Some(k) = env("TAVILY_API_KEY") {
+            Backend::Tavily(k)
+        } else {
+            Backend::Searxng(env("SEARXNG_URL")?.trim_end_matches('/').to_string())
+        };
+        Some(Self { backend })
+    }
+
+    pub fn service(&self) -> &'static str {
+        match self.backend {
+            Backend::Brave(_) => "Brave Search",
+            Backend::Tavily(_) => "Tavily",
+            Backend::Searxng(_) => "SearXNG",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchArgs {
+    query: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+impl Tool for WebSearch {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "web_search",
+            "Search the web and return titles, URLs and snippets. Use it for documentation, error messages and \
+             current facts you cannot find in the workspace; then `fetch` the pages worth reading.",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
+                "required": ["query"]
+            }),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Exec
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("web_search {}", str_arg(input, "query"))
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let a: SearchArgs = args(input)?;
+            let n = a.limit.unwrap_or(5).clamp(1, 10);
+            let http = reqwest::Client::builder()
+                .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(20))
+                .build()?;
+            let with = |base: &str, pairs: &[(&str, &str)]| -> Result<reqwest::Url> {
+                let mut u = reqwest::Url::parse(base)?;
+                u.query_pairs_mut().extend_pairs(pairs);
+                Ok(u)
+            };
+            let req = match &self.backend {
+                Backend::Brave(key) => http
+                    .get(with("https://api.search.brave.com/res/v1/web/search", &[("q", &a.query), ("count", &n.to_string())])?)
+                    .header("X-Subscription-Token", key),
+                Backend::Tavily(key) => {
+                    http.post("https://api.tavily.com/search").json(&json!({"api_key": key, "query": a.query, "max_results": n}))
+                }
+                Backend::Searxng(base) => http.get(with(&format!("{base}/search"), &[("q", &a.query), ("format", "json")])?),
+            };
+            let resp = tokio::select! {
+                r = req.send() => r?,
+                _ = cx.cancel.fired() => bail!("cancelled"),
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                bail!("{} answered {status}", self.service());
+            }
+            let v: Value = resp.json().await?;
+            let items = match &self.backend {
+                Backend::Brave(_) => v.pointer("/web/results"),
+                Backend::Tavily(_) | Backend::Searxng(_) => v.get("results"),
+            };
+            let mut out = String::new();
+            for (i, r) in items.and_then(Value::as_array).into_iter().flatten().take(n).enumerate() {
+                let field = |k: &[&str]| k.iter().find_map(|k| r.get(*k).and_then(Value::as_str)).unwrap_or("").trim();
+                let _ = writeln!(
+                    out,
+                    "{}. {} — {}\n   {}",
+                    i + 1,
+                    field(&["title"]),
+                    field(&["url"]),
+                    field(&["description", "content", "snippet"])
+                );
+            }
+            let count = out.lines().filter(|l| !l.starts_with(' ')).count();
+            if out.is_empty() {
+                out = format!("No results for {:?}.", a.query);
+            }
+            Ok(Outcome::ok(out, format!("web_search {:?} → {count} results", a.query)))
         })
     }
 }
@@ -226,6 +346,30 @@ fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn searxng_results_are_listed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /search?q=rust+lifetimes&format=json"));
+            let body = r#"{"results":[{"title":"Lifetimes","url":"https://doc.rust-lang.org/book/ch10-03.html","content":"Validating references"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let search = WebSearch { backend: Backend::Searxng(base) };
+        let dir = tempfile::tempdir().unwrap();
+        let o = search.run(json!({"query": "rust lifetimes"}), &crate::tools::test_ctx(dir.path())).await.unwrap();
+        assert!(o.content.starts_with("1. Lifetimes — https://doc.rust-lang.org/book/ch10-03.html"), "{}", o.content);
+        assert!(o.content.contains("Validating references"));
+    }
 
     #[test]
     fn only_public_addresses_are_fetched() {

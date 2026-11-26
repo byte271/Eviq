@@ -125,7 +125,7 @@ pub(crate) struct Undone {
 const LOOP_AT: usize = 3;
 
 /// Tools the agent itself answers rather than the toolbox; call repair leaves them alone.
-const AGENT_TOOLS: [&str; 5] = ["task", "ask", "remember", "changes", "revert"];
+const AGENT_TOOLS: [&str; 6] = ["task", "ask", "remember", "changes", "revert", "recall"];
 
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
@@ -217,9 +217,25 @@ impl Agent {
                 }),
             ));
         }
+        // GPT models are trained on `apply_patch`; everyone else edits with anchors or exact text.
+        let gpt = self.patch_native();
+        specs.retain(|t| match t.name.as_str() {
+            "apply_patch" => gpt,
+            "edit" => !gpt,
+            _ => true,
+        });
         specs.extend(self.workspace_specs());
+        if self.depth == 0 && self.session.dir.is_some() {
+            specs.push(crate::recall::spec_for());
+        }
         specs.extend(self.task_spec());
         specs
+    }
+
+    /// Whether the model writes OpenAI's patch format natively.
+    fn patch_native(&self) -> bool {
+        let m = self.provider.model_name().unwrap_or("").rsplit('/').next().unwrap_or("");
+        m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("codex")
     }
 
     /// A tool's effect for this call. Reading outside the workspace and writing agent
@@ -235,6 +251,13 @@ impl Agent {
         match (effect, name, path) {
             (Effect::Read, "read" | "find" | "grep" | "outline", Some(p)) if !p.starts_with(&self.ctx.root) => Effect::Exec,
             (Effect::Write, "edit" | "write", Some(p)) if crate::tools::is_agent_config(&self.ctx.rel(&p)) => Effect::Exec,
+            (Effect::Write, "apply_patch", _)
+                if crate::tools::patch_paths(crate::tools::patch_text(input))
+                    .iter()
+                    .any(|p| crate::tools::is_agent_config(&self.ctx.rel(&self.ctx.path(p)))) =>
+            {
+                Effect::Exec
+            }
             _ => effect,
         }
     }
@@ -894,6 +917,7 @@ impl Agent {
             match name {
                 "changes" if self.store.is_some() => return self.changes_tool(&input),
                 "revert" if self.store.is_some() => return self.revert_tool(&input),
+                "recall" => return self.recall_tool(&input),
                 _ => {}
             }
             let Some(tool) = self.tools.get(name) else {
@@ -907,7 +931,7 @@ impl Agent {
             }
             let mut o = tool.run(input, &self.ctx).await.unwrap_or_else(|e| Outcome::fail(format!("{e:#}")));
             o.content = redact::redact(&o.content);
-            if name == "fetch" || name.contains("__") {
+            if matches!(name, "fetch" | "web_search") || name.contains("__") {
                 o.content = untrusted(name, &o.content);
             }
             o

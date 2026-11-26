@@ -6,6 +6,7 @@ mod fs;
 mod jobs;
 mod meta;
 mod outline;
+mod patch;
 mod readonly;
 mod repair;
 mod shell;
@@ -29,8 +30,9 @@ pub use diag::test_command;
 pub use fs::line_delta;
 pub use jobs::Jobs;
 pub use meta::{FOCUS_BUDGET, render_plan};
+pub use patch::{patch_paths, patch_text};
 pub use readonly::is_read_only;
-pub use web::host;
+pub use web::{WebSearch, host};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -208,6 +210,7 @@ impl Toolbox {
                 Arc::new(outline::Outline),
                 Arc::new(diag::Diagnostics),
                 Arc::new(fs::Edit),
+                Arc::new(patch::ApplyPatch),
                 Arc::new(fs::Write),
                 Arc::new(shell::Shell),
                 Arc::new(jobs::JobsTool),
@@ -224,7 +227,7 @@ impl Toolbox {
         let mut tb = self.clone();
         tb.tools.retain(|t| match t.spec().name.as_str() {
             "read" | "find" | "grep" | "outline" | "focus" | "note" => true,
-            "write" | "edit" | "shell" | "diagnostics" | "jobs" | "plan" => writes,
+            "write" | "edit" | "apply_patch" | "shell" | "diagnostics" | "jobs" | "plan" => writes,
             _ => false,
         });
         tb
