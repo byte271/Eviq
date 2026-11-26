@@ -98,8 +98,8 @@ impl Jobs {
         self.list.lock().unwrap().iter_mut().any(|j| j.poll().is_none())
     }
 
-    pub fn start(&self, cx: &Ctx, cmd: &str, network: bool) -> Result<usize> {
-        let mut child = command(cx, cmd, network).spawn()?;
+    pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant) -> Result<usize> {
+        let mut child = command(cx, cmd, grant).spawn()?;
         let out = Arc::new(Mutex::new(Tail::default()));
         tokio::spawn(pump(child.stdout.take().unwrap(), out.clone()));
         tokio::spawn(pump(child.stderr.take().unwrap(), out.clone()));
@@ -229,7 +229,7 @@ mod tests {
     async fn background_jobs_stream_and_die() {
         let dir = tempfile::tempdir().unwrap();
         let cx = test_ctx(dir.path());
-        let id = cx.jobs.start(&cx, "echo one; sleep 0.3; echo two; sleep 30", false).unwrap();
+        let id = cx.jobs.start(&cx, "echo one; sleep 0.3; echo two; sleep 30", Default::default()).unwrap();
         cx.jobs.wait(id, Duration::from_millis(150), &cx).await;
         let (first, state) = cx.jobs.read(id, false).unwrap();
         assert_eq!((first.trim(), state.starts_with("running")), ("one", true));

@@ -6,6 +6,7 @@ mod fs;
 mod jobs;
 mod meta;
 mod outline;
+mod readonly;
 mod repair;
 mod shell;
 mod web;
@@ -27,7 +28,7 @@ use crate::snapshot::Digest;
 pub use fs::line_delta;
 pub use jobs::Jobs;
 pub use meta::{FOCUS_BUDGET, render_plan};
-pub use shell::is_read_only;
+pub use readonly::is_read_only;
 pub use web::host;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

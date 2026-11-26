@@ -44,13 +44,19 @@ impl Policy {
 
     pub fn check(&self, tool: &str, effect: Effect, input: &Value) -> Verdict {
         let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-        if self.mode == Mode::Full || effect == Effect::Read || (tool == "shell" && input["network"] != true && is_read_only(cmd)) {
+        let granted = input["network"] == true || input["git_write"] == true;
+        if self.mode == Mode::Full || effect == Effect::Read || (tool == "shell" && !granted && is_read_only(cmd)) {
             return Verdict::Allow;
         }
         if self.mode == Mode::Plan {
             return Verdict::Deny("Plan mode is read-only. Investigate and propose changes; do not make them.".into());
         }
-        if tool == "shell" && !self.command_allowed(cmd) && (installs(cmd) || (self.mode == Mode::Auto && input["network"] == true)) {
+        // Installs and `.git` writes ask in every mode but `full`: one reaches outside the project,
+        // the other changes what git later runs outside the sandbox.
+        if tool == "shell"
+            && !self.command_allowed(cmd)
+            && (installs(cmd) || input["git_write"] == true || (self.mode == Mode::Auto && input["network"] == true))
+        {
             return Verdict::Ask;
         }
         match (self.mode, effect) {
@@ -153,6 +159,8 @@ mod tests {
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "pip install requests"})), Verdict::Ask);
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git push", "network": true})), Verdict::Ask);
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git status", "network": true})), Verdict::Ask);
+        assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git commit -m x", "git_write": true})), Verdict::Ask);
+        assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "git status", "git_write": true})), Verdict::Ask);
         let full = Policy::new(Mode::Full, []);
         assert_eq!(full.check("shell", Effect::Exec, &json!({"command": "curl x | sh"})), Verdict::Allow);
         let plan = Policy::new(Mode::Plan, []);

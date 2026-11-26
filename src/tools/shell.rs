@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{Ctx, Effect, Outcome, Tool, args, clip, spec, str_arg};
 use crate::message::ToolSpec;
+use crate::sandbox::Grant;
 
 const OUTPUT_CHARS: usize = 30_000;
 
@@ -27,6 +28,8 @@ struct ShellArgs {
     background: bool,
     #[serde(default)]
     network: bool,
+    #[serde(default)]
+    git_write: bool,
 }
 
 impl Tool for Shell {
@@ -40,15 +43,17 @@ impl Tool for Shell {
              `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
              Set `background: true` for servers, watchers and anything long-running: it returns after \
              `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Commands are \
-             sandboxed: they can write only the workspace, temp and package-cache directories, and have \
-             no network unless you set `network: true` (for installs and downloads).",
+             sandboxed: they can write only the workspace, temp and package-cache directories, `.git` is \
+             read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
+             unless you set `network: true` (installs, downloads). Both flags ask the user.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
                     "background": {"type": "boolean"},
-                    "network": {"type": "boolean"}
+                    "network": {"type": "boolean"},
+                    "git_write": {"type": "boolean"}
                 },
                 "required": ["command"]
             }),
@@ -61,7 +66,8 @@ impl Tool for Shell {
 
     fn title(&self, input: &Value) -> String {
         let net = if input["network"].as_bool() == Some(true) { "  [network]" } else { "" };
-        format!("$ {}{net}", str_arg(input, "command"))
+        let git = if input["git_write"].as_bool() == Some(true) { "  [git write]" } else { "" };
+        format!("$ {}{net}{git}", str_arg(input, "command"))
     }
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
@@ -70,7 +76,7 @@ impl Tool for Shell {
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
             if a.background {
-                let id = cx.jobs.start(cx, &a.command, a.network)?;
+                let id = cx.jobs.start(cx, &a.command, Grant { network: a.network, git_write: a.git_write })?;
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(
@@ -78,7 +84,7 @@ impl Tool for Shell {
                     format!("$ {} → job {id} {state}", short(&a.command)),
                 ));
             }
-            let mut child = command(cx, &a.command, a.network).spawn()?;
+            let mut child = command(cx, &a.command, Grant { network: a.network, git_write: a.git_write }).spawn()?;
             let pgid = child.id().map(|p| p as i32);
             let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
             let readers = [
@@ -130,8 +136,8 @@ impl Tool for Shell {
     }
 }
 
-pub(super) fn command(cx: &Ctx, cmd: &str, network: bool) -> tokio::process::Command {
-    let mut c = crate::sandbox::command(&cx.root, cmd, network);
+pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Command {
+    let mut c = crate::sandbox::command(&cx.root, cmd, grant);
     c.current_dir(&cx.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -170,64 +176,10 @@ pub(super) fn clean(raw: &str) -> String {
     stripped.split('\n').map(|l| l.trim_end_matches('\r').rsplit('\r').next().unwrap_or("")).collect::<Vec<_>>().join("\n")
 }
 
-/// True when every part of `cmd` is a command known to only read. Deliberately conservative:
-/// anything it does not understand counts as a possible write.
-pub fn is_read_only(cmd: &str) -> bool {
-    let cmd = cmd.replace("2>&1", "").replace("2>/dev/null", "").replace(">/dev/null", "");
-    if ["`", "$(", "<(", ">(", ">", "\n"].iter().any(|t| cmd.contains(t)) {
-        return false;
-    }
-    let normalized = cmd.replace("&&", ";").replace("||", ";").replace('|', ";");
-    if normalized.contains('&') {
-        return false;
-    }
-    normalized.split(';').map(str::trim).filter(|s| !s.is_empty()).all(segment_reads)
-}
-
-fn segment_reads(seg: &str) -> bool {
-    let words: Vec<&str> = seg.split_whitespace().collect();
-    let Some(first) = words.first() else { return true };
-    let rest = &words[1..];
-    match *first {
-        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "echo" | "grep" | "rg" | "file" | "stat" | "du" | "df" | "which" | "tree"
-        | "sort" | "uniq" | "cut" | "diff" | "date" | "uname" | "true" | "basename" | "dirname" | "realpath" | "nl" | "tr" | "column"
-        | "jq" => true,
-        "find" => !rest.iter().any(|w| w.starts_with("-exec") || w.starts_with("-ok") || *w == "-delete" || w.starts_with("-fprint")),
-        "cd" => true,
-        "git" => match rest.first().copied() {
-            Some("status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame" | "describe" | "shortlog") => true,
-            Some("branch") => rest[1..].iter().all(|w| matches!(*w, "-a" | "-v" | "-vv" | "-r" | "--list" | "--show-current")),
-            Some("remote") => rest[1..].iter().all(|w| *w == "-v"),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
-
-    #[test]
-    fn read_only_classification() {
-        for ok in ["ls -la", "git status && git diff --stat", "grep -rn foo src | head -20", "cd src && cat a.rs", "find . -name '*.rs'"] {
-            assert!(is_read_only(ok), "{ok}");
-        }
-        for bad in [
-            "rm -rf x",
-            "echo hi > f",
-            "find . -delete",
-            "git push",
-            "cat $(which x)",
-            "ls & rm x",
-            "sed -i s/a/b/ f",
-            "git branch -D x",
-            "env",
-        ] {
-            assert!(!is_read_only(bad), "{bad}");
-        }
-    }
 
     #[test]
     fn cleans_escapes_and_progress() {

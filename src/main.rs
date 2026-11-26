@@ -307,10 +307,12 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
     sandbox::full_access(mode == Mode::Full);
-    sandbox::set(sandbox::Sandbox {
-        enabled: !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos")),
-        network: cfg.network.unwrap_or(false),
-    });
+    let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
+    let protect = enabled && sandbox::can_protect();
+    if enabled && !protect {
+        eprintln!("{} this system cannot make .git read-only for commands (no mount namespaces)", ui::paint("33", "warning:"));
+    }
+    sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
     let mut provider = cfg.provider(cli.script.as_deref())?;
     if let Some(m) = &cli.model {
         provider.set_model(m);
