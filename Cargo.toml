@@ -1,9 +1,9 @@
 [package]
 name = "eviq"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Eusophic"]
-description = "A privacy-friendly coding agent with workspace checkpoints, local session history and small-model support."
+description = "A command-line coding agent that keeps the state so the model can reason. Eviq by Eusophic."
 license = "Apache-2.0"
 
 [dependencies]

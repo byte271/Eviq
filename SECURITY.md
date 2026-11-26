@@ -1,70 +1,69 @@
 # Security
 
-Eviq runs a language model's tool calls on your machine. This document states what Eviq defends
-against, how, and where the defenses end. If a claim here is wrong, that is a security bug.
+Eviq runs a language model's tool calls on your machine. This file says what Eviq defends against,
+how it does so, and where each defense stops. If a claim here is wrong, that is a security bug.
 
 ## Reporting
 
-Please report vulnerabilities privately through GitHub security advisories on this repository.
-Do not open a public issue for an unfixed vulnerability.
+Report vulnerabilities privately through **Security → Report a vulnerability** on GitHub. Please do
+not open a public issue for a vulnerability that is not fixed yet. We reply as soon as we can, work
+on the fix with you, and credit you in the advisory and in [CONTRIBUTORS.md](CONTRIBUTORS.md),
+unless you would rather not be named.
+
+## Security is a community project
+
+You do not need to find a vulnerability to help:
+
+- Try to break a defense listed below, then send the bypass as a failing test next to the code it
+  defeats (`tools/readonly.rs`, `sandbox.rs`, `tools/web.rs`, `trust.rs`, `policy.rs`).
+- Narrow something in **Limits**, such as the list of writable package caches.
+- Review this threat model and open an issue where it is unclear or incomplete.
+- Review a pull request labeled `security`.
+
+Every one of these counts as a contribution and earns a place in CONTRIBUTORS.md.
 
 ## Threat model
 
-Eviq treats three things as untrusted:
+These are untrusted: the model, everything the model reads (files, web pages, MCP output) and the
+workspace itself. A cloned repository must not be able to change how Eviq behaves beyond its
+project instructions (`EVIQ.md`, `AGENTS.md`, `CLAUDE.md`).
 
-1. **The model.** It may be wrong, manipulated, or adversarial. Every action it takes goes through
-   the permission policy, and every shell command through the OS sandbox.
-2. **Content the model reads.** Web pages (`fetch`), MCP tool output, and files in the workspace
-   may carry prompt injections.
-3. **The workspace itself.** A cloned repository must not be able to change how Eviq behaves
-   beyond adding project instructions (`EVIQ.md`, `AGENTS.md`, `CLAUDE.md`).
-
-Eviq trusts you, your user account, your configuration directory, and the model endpoint you
-configure (it receives your prompts and the files the model reads).
+These are trusted: you, your user account, your config directory and the model endpoint you chose.
 
 ## Defenses
 
 | Risk | Defense | Code |
 |---|---|---|
-| A command writes outside the project | Linux: Landlock (re-exec into a fresh process, writes allowed only to the workspace, temp and toolchain caches). macOS: Seatbelt profile with the same rules. | `src/sandbox.rs` |
-| A command exfiltrates data | Sandboxed commands get no TCP network unless the call sets `network: true`, which is shown to you. | `src/sandbox.rs` |
-| The model runs something destructive | Effects-based policy: `read`, `write`, `exec`. `guarded` asks before any command that is not provably read-only. "Always" approvals cover a command prefix, never an interpreter. | `src/policy.rs` |
-| The model installs software | `pip install`, `npm i`, `cargo add`, `apt`, `brew`, `curl … \| sh` and similar ask in every mode except `full`. | `src/policy.rs` |
-| Unexpected workspace changes | BLAKE3 snapshots capture tracked paths before prompts and after mutating steps, including changes made by shell commands. Restore checks needed objects and refuses collisions with untracked files. | `src/snapshot.rs` |
-| Credentials in model context | Eviq masks recognized credentials in tool output and fresh file context. Whole-file writes that would replace masked content are refused. Detection is best effort; do not include secrets in prompts, attachments, shell commands or the workspace. | `src/redact.rs` |
-| Prompt injection through fetched or MCP content | That content is fenced as `<untrusted>` data with an instruction to ignore directions inside it; it cannot grant permissions, because approvals come only from you. | `src/agent.rs` |
-| A repository redirects API traffic or loosens permissions | Provider, keys, mode and allow-lists are read only from your config directory and environment, never from the workspace. | `src/config.rs` |
-| Stored API keys leak | `eviq setup` writes keys to `~/.config/eviq/keys.toml` with mode `0600`. | `src/setup.rs` |
-| Imported sessions run old commands | Tool calls in sessions imported from other agents become plain transcript text; they are never executed. Imports are redacted and deduplicated by BLAKE3 hash. | `src/import.rs` |
-| The model acts on your desktop | The `computer` tool exists only with `computer = true`. Every action asks in `ask` and `guarded` modes, is refused in `plan`, and runs without asking only in `auto` and `full`; "always" covers one action kind (`screenshot`, `click`, `type` …), not all of them. Subagents and race attempts are refused. | `src/tools/computer.rs` |
-| Deleted data lingers | `eviq sessions rm` deletes the log and every snapshot object no other session uses. | `src/snapshot.rs` |
+| A command writes outside the project | Landlock (Linux) or Seatbelt (macOS) let commands write only the workspace, temp directories and package download caches. Program directories in your home (`~/.cargo/bin`, `~/go/bin`, `~/.local/bin`) stay read-only. | `sandbox.rs` |
+| A command plants a git hook or edits agent config | `.git`, `.eviq`, `.claude` and `.agents` are read-only for commands, through a private mount namespace or the Seatbelt profile. `git_write` lifts this for `.git` only and always asks. | `sandbox.rs` |
+| A command exfiltrates data | Commands get no TCP network unless the call sets `network`, which you see and approve. | `sandbox.rs` |
+| "Read-only" commands that are not | Commands run without asking only when every program and flag is known to read the workspace. `rg --pre`, `sort -o`, `git --output`, `$VAR`, and paths outside the workspace all ask. | `tools/readonly.rs` |
+| The model reads secrets outside the project | `read`, `grep`, `find` and `outline` ask before leaving the workspace. Recognized credentials are masked in output. | `agent.rs`, `redact.rs` |
+| A repository steers the model | Project skills and roles load only after `eviq trust add`, and they can never replace built-in or user roles. Writing agent config files asks. | `trust.rs`, `role.rs`, `skill.rs` |
+| Fetch reaches local services | `fetch` refuses loopback, private, link-local and metadata addresses, and it follows no redirects without a new approval. | `tools/web.rs` |
+| Prompt injection in fetched or MCP content | That content is fenced as untrusted data. It cannot grant permissions; only you can. | `agent.rs` |
+| Subagents escalate | Read-only subagents keep your mode. Writing subagents work in private copies and run commands without asking only while the sandbox is on. | `subagent.rs` |
+| Configuration hijacked by the workspace | The provider, keys, mode and allow-lists come only from your config directory and environment. | `config.rs` |
+| Changes you cannot undo | Snapshots of the whole tree are taken before each prompt and after each step. Restores refuse to overwrite untracked files. | `snapshot.rs` |
 
 ## Limits
 
-These are real gaps. They are listed so you can decide what to trust.
+- Commands can read any file your account can. Masking catches common credential shapes, not every
+  secret.
+- Package caches are writable, so a command could alter cached sources that a later unsandboxed
+  build uses.
+- Landlock needs Linux 5.13+, and TCP blocking needs 6.7+. UDP and Unix sockets are not covered.
+- Making `.git` read-only on Linux needs mount namespaces. Without them Eviq warns at startup.
+- Windows has no sandbox yet. `full` mode turns off the sandbox and every approval.
+- Built-in tools and MCP servers run as you, outside the sandbox, so configure only MCP servers you
+  trust.
+- Fencing untrusted content lowers the risk of prompt injection but does not remove it.
+- Computer use (`computer = true`) acts on your real desktop, outside the sandbox and the snapshots.
+- Snapshots are not a backup. They skip `.git`, ignored files and files over 16 MiB.
 
-- **Reads are not sandboxed.** A command may read any file your user can, including `~/.ssh`.
-  With the network blocked it cannot send them anywhere, but the model can still see what a
-  command prints. Redaction catches common credential shapes, not every secret.
-- **Landlock needs Linux 5.13+, and TCP blocking needs 6.7+.** On older kernels Eviq prints a
-  warning and runs the command unsandboxed. UDP and Unix sockets are not covered by Landlock.
-- **No sandbox on Windows** yet.
-- **`full` mode disables the sandbox and every approval.** Use it only in a disposable machine or
-  container.
-- **Built-in tools run in the Eviq process,** not in the sandbox. They are confined by path checks
-  and the permission policy instead.
-- **Computer use acts outside the sandbox and the time machine.** Clicks and keystrokes reach your
-  real apps and cannot be undone by `/undo`; screenshots show the model whatever is on screen. Use
-  `guarded` mode and keep unrelated windows closed. Linux support is X11 only; the macOS backend
-  has not been tested on a Mac yet.
-
-- **MCP servers run with your full privileges.** Only configure servers you trust.
-- **Prompt-injection fencing reduces risk; it does not eliminate it.** Keep `guarded` mode when the
-  model reads content you do not control.
-- **Snapshots are not a backup.** They skip Git metadata, ignored files and files larger than 16 MiB. They record regular files, basic Unix permission bits and symlink targets, not ACLs, ownership, hard-link relationships or extended attributes. Old snapshots without full mode information restore with owner-only permissions. Regular file contents are written by atomic rename; a multi-file restore is not a filesystem transaction. Do not run restores while other processes are modifying the workspace.
+`eviq doctor` shows which of these defenses are active on your machine.
 
 ## Supply chain
 
-CI runs `cargo deny` on every change: known vulnerabilities (RustSec), yanked crates, crates from
-outside crates.io, and licenses incompatible with Apache-2.0 fail the build. `Cargo.lock` is
-committed and tests run with `--locked`.
+CI runs `cargo deny`, which checks RustSec advisories, yanked crates, unknown sources and licenses.
+`Cargo.lock` is committed and the tests run with `--locked`.

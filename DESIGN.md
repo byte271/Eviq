@@ -1,147 +1,64 @@
-# Eviq — Design
+# Design
 
-Eviq is a terminal coding agent. This document records the research behind it and the
-decisions that follow. It is the contract the code is held to.
+This file lists the rules the code is held to and why each one exists.
 
-## What we studied
+## What goes wrong in coding agents
 
-Public documentation of Claude Code, Codex CLI, OpenCode, Aider and T3 Code (Nov 2026).
-The limits below are quoted or paraphrased from those vendors' own docs.
+- **Rewriting history that was already sent.** The prompt cache is lost, and current Claude models
+  drop or reject reasoning that was bound to the edited history.
+- **Relying on the model's memory.** As the context grows, models forget constraints, retry actions
+  the user declined, and report results they never saw.
+- **Partial undo.** Claude Code's checkpoints do not cover changes made by shell commands.
+- **One bad log entry ends a session.** A tool call recorded without its result, after a crash or a
+  kill, gets the same API error on every resume.
 
-| Problem in existing agents | Source | Consequence |
-| - | - | - |
-| Checkpoints only cover the agent's own edit tool; files changed only by shell commands are not tracked | Claude Code, *Checkpointing → Limitations* | `/rewind` after `npm run codegen` or `sed -i` restores nothing |
-| External edits and subagent edits are not restored | same page | Rewind is a partial undo you cannot trust |
-| Context overflow triggers an LLM-written summary; "detailed instructions from early in the conversation may be lost"; can thrash | *How Claude Code works → When context fills up* | Long sessions silently forget; summaries cost a full extra call |
-| A cache prefix match is exact; any change early in the request recomputes everything after it | *How Claude Code uses prompt caching* | Naive context editing destroys the cache |
-| String search/replace edits fail when the model's copy of the text is stale or not unique | Aider, *Edit formats* (several fallbacks exist for this reason) | Retries, wasted tokens, wrong-location edits |
-| File contents read early stay in the transcript as stale copies | inherent to transcript-based agents | The model reasons about code that no longer exists |
-| T3 Code is a control plane over other agents, not an agent | T3 Code README | The engine underneath is still one of the above |
+## Rules
 
-## Principles
+1. The workspace and what Eviq observed are the truth. The transcript and the model's memory are not.
+2. The conversation is append-only. Nothing already sent is rewritten, except at a fold epoch.
+3. Every workspace state is recoverable, whatever changed it.
+4. A claim needs evidence that Eviq saw itself.
+5. Nothing leaves the machine except model requests and calls the user approves.
+6. Eviq is one static binary with no daemon.
 
-1. **The workspace is the source of truth, not the transcript.**
-2. **Every state is recoverable.** Undo must be exact, whatever changed the files.
-3. **Determinism over summarization.** No hidden LLM calls; context shrinking is a pure function.
-4. **Nothing leaves the machine except the request to the model you chose.** No telemetry, no
-   analytics, no update pings, no accounts.
-5. **One static binary.** No runtime, no daemon, no install script.
+## How
 
-## Architecture
+**Snapshots** (`snapshot.rs`). BLAKE3 content-addressed snapshots of every file that is not ignored,
+taken before each prompt and after each step that changes something. `/undo`, `/rewind`, `revert`,
+races and fix proofs all restore from them exactly.
 
-```
-            ┌──────────────┐  events   ┌─────────────┐
- prompt ──▶ │  Agent loop  │ ────────▶ │ UI / NDJSON │
-            └──────┬───────┘           └─────────────┘
-     compile ▲     │ tool calls (parallel when read-only)
-             │     ▼
- ┌───────────┴──┐ ┌──────────┐ ┌──────────────┐
- │ Context      │ │ Tools    │ │ Policy       │
- │ compiler     │ │ + anchors│ │ (effects)    │
- └───────┬──────┘ └────┬─────┘ └──────────────┘
-         │             ▼
- ┌───────┴─────────────────────┐   ┌──────────────┐
- │ Time machine (CAS snapshots)│   │ Session log  │
- └─────────────────────────────┘   │ (JSONL)      │
-                                   └──────────────┘
-```
+**Context** (`context.rs`, `brief.rs`). Each request is a projection of the append-only log. Eviq
+appends `<eviq-file>` views of focused files that changed, and an `<eviq-brief>` whenever its content
+changes. The brief is also appended again when the last one has drifted far back. Old tool output
+folds to one-line summaries in halving epochs, so the prefix stays byte-identical in between, and
+the user's own words are never summarized. Before sending, Eviq repairs the projection: every tool
+call gets exactly one result, and roles alternate. Reasoning blocks are kept only where their
+history is unchanged.
 
-### 1. Time machine
+**Edits** (`anchor.rs`, `tools/patch.rs`). Lines carry content-hash anchors (`12:a3f|text`), so an
+edit made against a stale view fails instead of corrupting the file. GPT models get `apply_patch`,
+the format they are trained on, instead. Local models get exact replacement through a one-action text
+protocol.
 
-A content-addressed store (BLAKE3) under the user data directory — never inside the repo.
-A snapshot is a manifest of every non-ignored file in the workspace (respecting `.gitignore`),
-hashed in parallel, with an mtime/size index so unchanged files are not re-read. Eviq snapshots
-before every prompt and after every tool batch. Because it captures the *whole tree*, it records
-shell side effects, subagent edits and edits you make in your editor. `/rewind` restores the tree
-byte-for-byte (including the executable bit) and can keep or drop the conversation.
+**Verification** (`proof.rs`, `claim.rs`, `workspace.rs`). A configured check runs after each
+change, and failures go back to the model. A fix counts as proven only when the check fails with the
+fix reverted in a private copy. `changes`, `revert` and `check` let the model work from evidence. A
+final reply that claims a pass Eviq never saw, or names files that do not exist, goes back once.
 
-### 2. Context compiler
+**Policy and sandbox** (`policy.rs`, `tools/readonly.rs`, `sandbox.rs`, `trust.rs`). Every tool call
+has an effect: read, write or exec. Commands run under Landlock or Seatbelt. `.git` and agent
+configuration are read-only through a private mount namespace on Linux and the profile on macOS.
+Project skills and roles need the user's trust.
 
-The conversation is an append-only event log. Each request is *compiled* from it:
+**Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
+Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
+reasoning items carried across turns) and Chat Completions for everything else.
 
-- **Stable prefix**: system prompt, tool schemas, project rules (`EVIQ.md`, `AGENTS.md`, `CLAUDE.md`).
-- **History**: past turns. Old tool output is *folded* to the one-line summary each tool already
-  produces (`read src/lib.rs 1-240`, `shell cargo test → exit 101, 3 failed`). Folding happens in
-  **epochs**: nothing changes until the history crosses its budget, then the oldest half is
-  folded at once. Between epochs the prefix is byte-identical, so the provider cache keeps hitting.
-- **Live view** (last message, never cached): the plan, the *current* contents of focused files
-  read from disk at compile time, and a list of files changed outside Eviq since the last turn.
-  The model never reasons about a stale copy of a focused file.
+## Prior work
 
-When even folded history exceeds the window, whole early turns become a deterministic ledger
-line (what was asked, what was touched). There is no summarization call and no thrashing loop.
+Anchored edits follow the hashline idea from oh-my-pi. Restating the plan near the end of the context
+follows Manus's "recitation".
 
-Once a turn runs past eight messages, the live view also repeats the user's current request, so
-it stays at the end of the context, where models attend best, without touching the cached prefix.
+## Non-goals before 1.0
 
-### 3. Anchored edits
-
-`read` prints each line as `LINE:TAG|text`, where `TAG` is three hex digits of the line's hash.
-`edit` addresses ranges by anchor (`"12:a3f"`). If the line moved or changed, the anchor fails
-and Eviq returns the fresh lines around it, so the model re-targets instead of corrupting the file.
-Exact-string replacement remains as a fallback for models trained on it.
-
-### 4. Effects-based policy
-
-Every tool call declares its effect: `read`, `write` or `exec`. Because writes are always
-rewindable, the default `guarded` mode lets reads and writes through and asks only for shell
-commands that are not provably read-only. `ask` asks for every write and exec; `auto` asks for
-nothing. Approvals can be remembered per command prefix for the session.
-
-### 5. Agent loop
-
-Stream → collect tool calls → check policy → run read-only calls concurrently and writes in
-order → snapshot → loop. Ctrl-C cancels the in-flight request or process group at once.
-`task` spawns a subagent with a fresh context and a role (`explore`, `review`, `implement`, `test`,
-or a custom `.eviq/agents/*.md` with its own prompt and `tools` list). Read-only roles share the
-workspace and run concurrently. Roles that write or run commands get a private copy (reflinked
-where the filesystem allows), run under `auto` policy without network or installs, and on return
-their changed files are copied back unless the parent's copy changed since the subagent started;
-those are reported as conflicts. The merge is one parent step, so `/undo` removes it.
-A team (`steps:`) runs its roles in order in one copy; each step sees the task plus the earlier
-steps' reports, and a final `VERDICT: changes needed` restarts from the first writing step, up to
-`rounds` times, before the single merge.
-
-### 6. Providers
-
-Raw HTTPS with streaming SSE, no vendor SDKs: Anthropic Messages API (prompt caching, extended
-thinking) and any OpenAI-compatible Chat Completions endpoint (OpenAI, OpenRouter, Ollama, vLLM,
-LM Studio). Retries with backoff on 429/5xx before the first token. A scripted provider replays a
-JSON file for tests and demos.
-
-### 7. Race
-
-`/race N` (and `-p --race N`) copies the workspace N times (reflinks where the filesystem allows),
-runs one agent per copy concurrently with its own time machine, and ranks the results: check
-passes first, then clean exits, then the smallest diff. Adopting an attempt copies its changed
-paths into the real workspace between two checkpoints, so one `/undo` reverts it. Sampling
-diversity becomes a feature instead of a risk.
-
-Eviq Max (`/max N`, `-p --max`) is a race where cost is not the constraint. Each attempt is told to
-fan out parallel `explore` subagents, verify its change, and iterate with the `review` role until it
-approves; its subagents start without asking and its step budget doubles. Attempts after the first
-are asked to take a different approach where a sound one exists, so the ranking chooses between
-genuinely different solutions. `/max` states the cost and asks before it starts.
-
-### 8. Verification and weak-model tolerance
-
-A `check` command runs after every step that changed the tree; a failure is appended to that
-step's tool results, so the model sees it before it can claim success. For models that are not
-fluent in tool calling, text-embedded calls (`<tool_call>`, fenced or bare JSON naming a known
-tool) are recovered and hidden from the stream, a range replacement that overruns into the
-following lines is flagged, and a turn that ends by announcing an action it did not take is
-nudged (at most twice per prompt). Every call is repaired against its tool's schema before it
-runs and before it is recorded: misnamed tools, aliased argument names, stringified arguments and
-string-typed numbers or booleans are corrected only when exactly one reading fits. A third
-identical read-only call with nothing changed in between gets a note to change course.
-
-### 9. Extensions
-
-MCP servers (stdio, JSON-RPC 2.0) contribute namespaced tools; they are `exec` unless marked
-`readOnlyHint` or trusted. `fetch` is approved per host. Background jobs run in their own process
-groups with bounded output buffers and die with the session.
-
-## Non-goals
-
-- No cloud, no accounts, no plugin marketplace, no telemetry.
-- No TUI framework: a line-oriented renderer keeps scrollback, copy/paste and pipes working.
+Eviq has no desktop, IDE, web or mobile app, no account, no telemetry and no hosted service.
