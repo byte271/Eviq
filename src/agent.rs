@@ -441,7 +441,7 @@ impl Agent {
             }
             let looping: Vec<String> = calls
                 .iter()
-                .filter(|(_, name, input)| self.effect(name, input) == Effect::Read)
+                .filter(|(_, name, _)| name != "jobs")
                 .filter_map(|(_, name, input)| {
                     let n = repeats.entry(format!("{name} {input}")).or_insert(0);
                     *n += 1;
@@ -461,11 +461,9 @@ impl Agent {
                 prompted = false;
                 proof_requested = false;
             }
-            if changed {
+            let moved = (changed || self.ctx.jobs.any_running()) && (self.checkpoint_step(host)? || self.store.is_none());
+            if moved {
                 repeats.clear();
-            }
-            if changed || self.ctx.jobs.any_running() {
-                self.checkpoint_step(host)?;
             }
             if cancel.is_fired() {
                 bail!("interrupted");
@@ -476,7 +474,7 @@ impl Agent {
 
     /// Runs tool calls in order, parallelizing consecutive read-only calls. Returns whether any
     /// call could have changed the workspace.
-    /// `repeat_note` is appended when nothing changed, to break a loop of identical calls.
+    /// `repeat_note` is appended to break a loop of identical calls.
     async fn execute(
         &mut self,
         calls: Vec<(String, String, Value)>,
@@ -584,7 +582,7 @@ impl Agent {
             blocks.push(Block::ToolResult { id, content: o.content, is_error: o.error });
         }
         blocks.extend(images);
-        if !changed && let Some(note) = repeat_note {
+        if let Some(note) = repeat_note {
             host.event(Event::Notice { text: "The model is repeating identical calls; asking it to change course.".into() });
             blocks.push(Block::Text { text: note });
         }
@@ -639,11 +637,12 @@ impl Agent {
         Ok(())
     }
 
-    fn checkpoint_step(&mut self, host: &mut dyn Host) -> Result<()> {
-        let Some((snap, now)) = self.snapshot()? else { return Ok(()) };
+    /// Checkpoints the workspace if it changed since the last checkpoint; returns whether it did.
+    fn checkpoint_step(&mut self, host: &mut dyn Host) -> Result<bool> {
+        let Some((snap, now)) = self.snapshot()? else { return Ok(false) };
         let base = self.session.baseline;
         if base == Some(snap) {
-            return Ok(());
+            return Ok(false);
         }
         let changes = match base {
             Some(b) => store::changes(&self.store.as_ref().unwrap().manifest(b)?, &now),
@@ -653,7 +652,7 @@ impl Agent {
         let n = self.session.checkpoint(snap, format!("changed {}", titles.join(", ")), false)?;
         self.session.record(Record::Baseline { snap })?;
         host.event(Event::Checkpoint { n, changes });
-        Ok(())
+        Ok(true)
     }
 
     /// The fresh working set appended after the cacheable history.
@@ -749,7 +748,7 @@ impl Agent {
         self.session.record(Record::Msg { m: Message::user_text(prompt) })?;
         self.session
             .record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![Block::Text { text: attempt.report.clone() }] } })?;
-        self.checkpoint_step(host)
+        self.checkpoint_step(host).map(drop)
     }
 
     pub fn undo(&mut self) -> Result<Option<String>> {
@@ -1056,6 +1055,18 @@ pub(crate) mod tests {
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[tokio::test]
+    async fn identical_commands_count_as_a_loop_only_while_nothing_changes() {
+        for (cmd, expected) in [("exit 3", 1), ("echo x >> log", 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = || vec![tool("1", "shell", json!({"command": cmd}))];
+            let mut a = agent(dir.path(), vec![run(), run(), run(), vec![Block::Text { text: "Done.".into() }]]);
+            a.prompt("go", &mut Recorder::default()).await.unwrap();
+            let nudges = a.session.messages.iter().filter(|m| m.text().contains("3 times with nothing changed")).count();
+            assert_eq!(nudges, expected, "{cmd}");
+        }
     }
 
     #[tokio::test]
