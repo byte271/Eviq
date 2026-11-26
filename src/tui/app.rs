@@ -39,6 +39,8 @@ pub struct Init {
     pub status: Status,
     pub blocks: Vec<Block>,
     pub steer: Arc<Mutex<Vec<String>>>,
+    /// Where the unsent message is kept, so a crash or a closed terminal does not lose it.
+    pub draft: Option<PathBuf>,
 }
 
 struct Busy {
@@ -131,6 +133,9 @@ pub struct App {
     clear: bool,
     /// `plan` calls whose result redraws the checklist.
     plan_ids: Vec<String>,
+    draft: Option<PathBuf>,
+    draft_saved: String,
+    draft_changed: Option<Instant>,
 }
 
 type Screen = Terminal<CrosstermBackend<std::io::Stdout>>;
@@ -150,6 +155,7 @@ pub fn run(rx: Receiver<ToUi>, tx: UnboundedSender<FromUi>, init: Init) -> Resul
             b.cancel.fire();
         }
         app.save_history();
+        app.save_draft(true);
         r
     })();
     restore(enhanced);
@@ -170,7 +176,7 @@ fn setup() -> Result<bool> {
     Ok(enhanced)
 }
 
-fn restore(enhanced: bool) {
+pub(super) fn restore(enhanced: bool) {
     use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, PopKeyboardEnhancementFlags};
     use crossterm::terminal::{LeaveAlternateScreen, disable_raw_mode};
     let mut out = std::io::stdout();
@@ -272,7 +278,7 @@ impl App {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|t| t.lines().filter_map(|l| serde_json::from_str::<String>(l).ok()).collect())
             .unwrap_or_default();
-        Self {
+        let mut app = Self {
             p: theme::palette(),
             keys: init.keys,
             tx,
@@ -305,6 +311,38 @@ impl App {
             quit: false,
             clear: false,
             plan_ids: Vec::new(),
+            draft: init.draft,
+            draft_saved: String::new(),
+            draft_changed: None,
+        };
+        if let Some(text) = app.draft.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| !t.trim().is_empty()) {
+            app.input.set(&text);
+            app.draft_saved = text;
+            app.toast("Restored the message you had not sent");
+        }
+        app
+    }
+
+    /// Keeps the unsent message on disk, at most every second and a half while it changes.
+    fn save_draft(&mut self, now: bool) {
+        let Some(path) = self.draft.clone() else { return };
+        if self.input.text == self.draft_saved {
+            self.draft_changed = None;
+            return;
+        }
+        let since = *self.draft_changed.get_or_insert_with(Instant::now);
+        if !now && since.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        let text = self.input.text.clone();
+        let done = if text.trim().is_empty() {
+            std::fs::remove_file(&path).is_ok() || !path.exists()
+        } else {
+            crate::snapshot::durable_write(&path, text.as_bytes(), Some(0o600)).is_ok()
+        };
+        if done {
+            self.draft_saved = text;
+            self.draft_changed = None;
         }
     }
 
@@ -333,7 +371,9 @@ impl App {
                 }
             }
             if super::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                self.quit = true;
+                // The signal handler restores the terminal and exits; drawing now would undo it.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
             }
             if self.quit {
                 return Ok(());
@@ -348,6 +388,7 @@ impl App {
                 term.draw(|f| self.draw(f))?;
                 dirty = false;
             }
+            self.save_draft(false);
             if event::poll(Duration::from_millis(if moving { 33 } else { 200 }))? {
                 loop {
                     let ev = event::read()?;
@@ -470,6 +511,13 @@ impl App {
                 }
             }
             ToUi::Echo(t) => self.push(Block::new(Body::User(t))),
+            ToUi::Replay(blocks) => {
+                self.blocks = blocks;
+                self.stream = None;
+                self.aside = None;
+                self.scroll = 0;
+                self.task = None;
+            }
         }
     }
 

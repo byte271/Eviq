@@ -26,7 +26,7 @@ fn load() -> Trusted {
 fn save(t: &Trusted) -> Result<()> {
     let path = file().context("no config directory")?;
     std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(&path, toml::to_string(t)?).with_context(|| format!("writing {}", path.display()))
+    crate::snapshot::durable_write(&path, toml::to_string(t)?.as_bytes(), Some(0o600))
 }
 
 pub fn list() -> Vec<PathBuf> {

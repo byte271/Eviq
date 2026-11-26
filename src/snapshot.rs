@@ -395,6 +395,29 @@ pub fn walk(root: &Path, dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Like `atomic_write`, and on disk before it returns: the data is flushed before the rename that
+/// publishes it, and the directory after, so a power cut leaves the old file or the new one,
+/// never a truncated mix.
+pub fn durable_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    let dir = path.parent().context("missing parent directory")?;
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(bytes)?;
+    if let Some(mode) = mode {
+        f.as_file().set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    f.as_file().sync_all()?;
+    f.persist(path).with_context(|| format!("writing {}", path.display()))?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// Flushes a directory entry change (a rename or a new file) to disk; best effort.
+pub fn sync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
     f.write_all(bytes)?;

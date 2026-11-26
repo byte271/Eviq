@@ -69,6 +69,23 @@ fn arg<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
+/// Starts a turn: the screen shows it as busy and SIGHUP or SIGTERM can interrupt it.
+fn arm(agent: &mut Agent, io: &Io) -> crate::cancel::Cancel {
+    let cancel = agent.arm();
+    super::turn(Some(cancel.clone()));
+    io.ui.send(ToUi::Busy(cancel.clone()));
+    cancel
+}
+
+/// Tells the reaper a `!` command is done, however its turn ends.
+struct Untrack(Option<u32>);
+
+impl Drop for Untrack {
+    fn drop(&mut self) {
+        crate::reaper::untrack(self.0);
+    }
+}
+
 pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow<()> {
     let line = line.trim();
     let result = if let Some(cmd) = line.strip_prefix('!') {
@@ -87,6 +104,7 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
     } else {
         prompt(agent, line, io).await
     };
+    super::turn(None);
     if let Err(e) = result {
         io.ui.note(Tone::Bad, format!("{e:#}"));
     }
@@ -95,8 +113,7 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
 }
 
 async fn prompt(agent: &mut Agent, line: &str, io: &mut Io) -> Result<()> {
-    let cancel = agent.arm();
-    io.ui.send(ToUi::Busy(cancel.clone()));
+    let cancel = arm(agent, io);
     let text = std::iter::once(line.to_string()).chain(io.ran.drain(..)).collect::<Vec<_>>().join("\n\n");
     let result = agent.prompt(&text, &mut io.ui).await;
     let interrupted = cancel.is_fired();
@@ -108,8 +125,7 @@ async fn aside(agent: &mut Agent, q: &str, io: &mut Io) -> Result<()> {
     if q.is_empty() {
         bail!("usage: /btw QUESTION");
     }
-    let cancel = agent.arm();
-    io.ui.send(ToUi::Busy(cancel.clone()));
+    let cancel = arm(agent, io);
     io.ui.send(ToUi::Aside(true));
     let result = agent.aside(q, &mut io.ui).await;
     io.ui.send(ToUi::Aside(false));
@@ -132,10 +148,12 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
         .current_dir(agent.root())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()?;
-    let cancel = agent.arm();
-    io.ui.send(ToUi::Busy(cancel.clone()));
+    let cancel = arm(agent, io);
+    crate::reaper::track(child.id());
+    let _untrack = Untrack(child.id());
     io.ui.send(ToUi::Shell(ShellOut::Start { cmd: cmd.into(), private }));
     let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped")).lines();
     let mut out = String::new();
@@ -150,7 +168,10 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
                 _ => break child.wait().await,
             },
             () = cancel.fired() => {
-                let _ = child.kill().await;
+                if let Some(id) = child.id() {
+                    // SAFETY: signals the process group this command was started in.
+                    unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                }
                 out.push_str("(interrupted)\n");
                 break child.wait().await;
             }
@@ -195,8 +216,7 @@ async fn race(agent: &mut Agent, rest: &str, max: bool, io: &mut Io) -> Result<(
         io.ui.note(Tone::Info, "Cancelled.");
         return Ok(());
     }
-    let cancel = agent.arm();
-    io.ui.send(ToUi::Busy(cancel.clone()));
+    let cancel = arm(agent, io);
     let how = agent.settings.check.as_deref().map_or("no check configured; /check CMD ranks by it".into(), |c| format!("ranked by `{c}`"));
     io.ui.note(Tone::Info, format!("Racing {n} attempts in private copies of the workspace ({how})"));
     let ui = &io.ui;
@@ -300,9 +320,8 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
             };
             let was = agent.session.id.clone();
             let prompt = agent.session.messages.get(upto).filter(|m| m.is_prompt()).map(crate::message::Message::words);
-            agent.session = agent.session.fork(agent.root(), upto)?;
-            agent.undone.clear();
-            agent.reset_focus(agent.session.focus.clone())?;
+            let forked = agent.session.fork(agent.root(), upto)?;
+            agent.switch_session(forked);
             ui.note(
                 Tone::Good,
                 format!("Now in session {}; {was} is unchanged (eviq --resume {was}). Files were not touched.", agent.session.id),
@@ -442,14 +461,53 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
         }
         "new" | "clear" => {
             let dir = agent.session.dir.clone().ok_or_else(|| anyhow!("this session is not persisted"))?;
-            agent.session = crate::session::Session::create(&dir, agent.root())?;
-            agent.undone.clear();
-            agent.reset_focus(BTreeSet::new())?;
+            let fresh = crate::session::Session::create(&dir, agent.root())?;
+            agent.switch_session(fresh);
             ui.note(Tone::Good, format!("Started session {}.", agent.session.id));
         }
         other => bail!("unknown command /{other}; /help lists them"),
     }
     Ok(false)
+}
+
+/// Offers to continue a session whose process stopped without closing it.
+pub fn recover(agent: &mut Agent, log: &std::path::Path, io: &mut Io) {
+    let old = match crate::session::Session::open(log) {
+        Ok(s) if !s.messages.is_empty() => s,
+        _ => {
+            crate::session::settle(log);
+            return;
+        }
+    };
+    let when = timestamp(old.created);
+    let title: String = old.title().lines().next().unwrap_or("").chars().take(120).collect();
+    let pending: Vec<String> = match old.messages.last() {
+        Some(m) if m.role == crate::message::Role::Assistant => {
+            m.tool_uses().map(|(_, name, input)| agent.tools.get(name).map_or_else(|| name.to_string(), |t| t.title(input))).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut body =
+        format!("Eviq stopped without closing the session from {} (a crash, a power cut or a closed terminal):\n“{title}”", &when[..16]);
+    if !pending.is_empty() {
+        body.push_str(&format!(
+            "\nIt was in the middle of: {}. That may have run partly; Eviq checks its effects before repeating it.",
+            pending.join(", ")
+        ));
+    }
+    body.push_str("\nResuming brings back the conversation, plan and notes. Files are as they are on disk; /diff shows what changed.");
+    if !io.ui.confirm("Resume the interrupted session?", &body) {
+        crate::session::settle(log);
+        io.ui.note(Tone::Info, format!("Started fresh. eviq --resume {} still opens the interrupted session.", old.id));
+        return;
+    }
+    let fresh = agent.session.path().filter(|_| agent.session.messages.is_empty());
+    agent.switch_session(old);
+    if let Some(p) = fresh {
+        let _ = std::fs::remove_file(p);
+    }
+    io.ui.send(ToUi::Replay(super::replay(agent)));
+    io.ui.note(Tone::Good, "Resumed where Eviq stopped.");
 }
 
 fn checkpoints(agent: &Agent) -> String {

@@ -123,7 +123,7 @@ fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>)
         Some(b) => table.insert("base_url".into(), b.into()),
         None => table.remove("base_url"),
     };
-    fs::write(&path, toml::to_string(&table)?)?;
+    crate::snapshot::durable_write(&path, toml::to_string(&table)?.as_bytes(), None)?;
     println!("{} saved {}\n\n{}", paint("1", "✓"), path.display(), dim(&format!("Run `eviq` in a project. Model: {model}.")));
     Ok(())
 }
@@ -135,15 +135,9 @@ fn save_key(provider: &str, key: &str) -> Result<()> {
     write_private(&path, &toml::to_string(&table)?)
 }
 
+/// Writes a file only the user can read, atomically and durably.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
-    let mut o = fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(path)?.write_all(text.as_bytes())?;
-    #[cfg(unix)]
-    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    Ok(())
+    crate::snapshot::durable_write(path, text.as_bytes(), Some(0o600))
 }
 
 /// Lists model ids; a successful list proves the endpoint, protocol and key without spending tokens.

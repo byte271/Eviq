@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **New interface.** Full screen, with folding: tool calls, thinking and output collapse to one line
+  you can open. Approval cards preview the exact change. A live checklist and a task panel. Pip,
+  a pixel-art penguin, says hello.
+- **Talk while it works.** Enter queues a message for after the task; `ctrl+s` sends it now, and
+  Eviq reads it after its current step.
+- **Thinking levels.** `/think` or `ctrl+t` picks low to max, each with its own animation.
+- **Keys** are configurable under `[keys]`.
+- **`search`.** Ranked local code search in one call, from an index built in the background.
+- **`fetch`** returns clean Markdown: structure, code blocks and tables kept, page clutter dropped.
+- **Crash safety.** Durable logs and writes, a resume offer after a crash or power cut, no orphaned
+  commands, and the unsent message survives.
+
 ## 0.2.0
 
 The command-line foundation: sessions that neither break nor forget, claims backed by evidence,

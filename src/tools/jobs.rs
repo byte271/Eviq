@@ -71,6 +71,7 @@ impl Job {
     fn kill(&mut self) {
         if let Some(pgid) = self.pgid.take() {
             unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            crate::reaper::untrack(u32::try_from(pgid).ok());
         }
     }
 
@@ -100,6 +101,7 @@ impl Jobs {
 
     pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant) -> Result<usize> {
         let mut child = command(cx, cmd, grant).spawn()?;
+        crate::reaper::track(child.id());
         let out = Arc::new(Mutex::new(Tail::default()));
         tokio::spawn(pump(child.stdout.take().unwrap(), out.clone()));
         tokio::spawn(pump(child.stderr.take().unwrap(), out.clone()));

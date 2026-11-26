@@ -107,6 +107,99 @@ pub struct Session {
     /// Directory of the log, for starting sibling sessions.
     pub dir: Option<PathBuf>,
     file: Option<File>,
+    _live: Option<Live>,
+}
+
+/// Says a session is running in this process; removed when the session is dropped. A marker that
+/// outlives its process (a crash, a power cut, a killed terminal) is how the next start finds the
+/// interrupted session.
+#[derive(Serialize, Deserialize)]
+struct Marker {
+    pid: u32,
+    /// When the process started, in kernel clock ticks (Linux), so a reused pid is not mistaken
+    /// for the process that wrote the marker.
+    #[serde(default)]
+    since: u64,
+    boot: String,
+    started: u64,
+}
+
+struct Live(PathBuf);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn boot_id() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("sysctl")
+            .args(["-n", "kern.boottime"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// Fields of `/proc/PID/stat` after the parenthesized command name, which may contain spaces.
+fn proc_stat(pid: u32) -> Option<Vec<String>> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(stat.rsplit_once(')')?.1.split_whitespace().map(str::to_string).collect())
+}
+
+/// Start time of a process in clock ticks since boot (Linux), or 0 where unknown.
+fn process_start(pid: u32) -> u64 {
+    proc_stat(pid).and_then(|f| f.get(19)?.parse().ok()).unwrap_or(0)
+}
+
+fn alive(m: &Marker) -> bool {
+    if m.boot != boot_id() {
+        return false;
+    }
+    // A killed process can linger as a zombie until its parent reaps it; it is not running.
+    if proc_stat(m.pid).is_some_and(|f| matches!(f.first().map(String::as_str), Some("Z" | "X"))) {
+        return false;
+    }
+    // SAFETY: signal 0 delivers nothing; it only asks whether the process exists.
+    let exists = unsafe { libc::kill(m.pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    exists && (m.since == 0 || process_start(m.pid) == m.since)
+}
+
+/// Logs in `dir` whose process stopped without closing them, newest first.
+pub fn interrupted(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "live") {
+            continue;
+        }
+        let Some(m) = fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Marker>(&b).ok()) else {
+            let _ = fs::remove_file(&p);
+            continue;
+        };
+        if alive(&m) {
+            continue;
+        }
+        let log = p.with_extension("jsonl");
+        if log.is_file() {
+            found.push((m.started, log));
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|x| x.1).collect()
+}
+
+/// Stops reporting a log as interrupted.
+pub fn settle(log: &Path) {
+    let _ = fs::remove_file(log.with_extension("live"));
 }
 
 pub fn now() -> u64 {
@@ -182,9 +275,32 @@ impl Session {
             let mut line = serde_json::to_string(&r)?;
             line.push('\n');
             f.write_all(line.as_bytes()).context("writing session log")?;
+            // Messages, checkpoints and rewinds are commit points: once recorded they survive a
+            // power cut, so a resumed session never forgets a step that already happened.
+            if matches!(r, Record::Msg { .. } | Record::Checkpoint { .. } | Record::Baseline { .. } | Record::Truncate { .. }) {
+                f.sync_data().context("syncing session log")?;
+            }
         }
         self.apply(r);
         Ok(())
+    }
+
+    /// Where the log is, for a persisted session.
+    pub fn path(&self) -> Option<PathBuf> {
+        Some(self.dir.as_ref()?.join(format!("{}.jsonl", self.id)))
+    }
+
+    /// Marks the session as running here until it is dropped.
+    pub fn mark_live(&mut self) {
+        let Some(log) = self.path() else { return };
+        let marker = log.with_extension("live");
+        let pid = std::process::id();
+        let m = Marker { pid, since: process_start(pid), boot: boot_id(), started: now() };
+        if let Ok(json) = serde_json::to_vec(&m)
+            && crate::snapshot::durable_write(&marker, &json, Some(0o600)).is_ok()
+        {
+            self._live = Some(Live(marker));
+        }
     }
 
     fn apply(&mut self, r: Record) {
@@ -322,6 +438,26 @@ mod tests {
         s.record(Record::Msg { m: Message::user_text("two") }).unwrap();
         let texts: Vec<String> = Session::open(&path).unwrap().messages.iter().map(Message::text).collect();
         assert_eq!(texts, ["one", "two"]);
+    }
+
+    #[test]
+    fn a_marker_left_by_a_dead_process_reports_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::create(dir.path(), dir.path()).unwrap();
+        s.mark_live();
+        let log = s.path().unwrap();
+        assert!(interrupted(dir.path()).is_empty(), "this process is alive");
+        let dead = Marker { pid: 999_999, since: 1, boot: boot_id(), started: now() };
+        std::fs::write(log.with_extension("live"), serde_json::to_vec(&dead).unwrap()).unwrap();
+        assert_eq!(interrupted(dir.path()), std::slice::from_ref(&log));
+        let rebooted = Marker { pid: std::process::id(), since: 0, boot: "another boot".into(), started: now() };
+        std::fs::write(log.with_extension("live"), serde_json::to_vec(&rebooted).unwrap()).unwrap();
+        assert_eq!(interrupted(dir.path()), std::slice::from_ref(&log));
+        settle(&log);
+        assert!(interrupted(dir.path()).is_empty());
+        s.mark_live();
+        drop(s);
+        assert!(!log.with_extension("live").exists(), "a clean close removes the marker");
     }
 
     #[test]

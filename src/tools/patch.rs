@@ -305,7 +305,7 @@ impl Tool for ApplyPatch {
                     fs::create_dir_all(parent)?;
                 }
                 let mode = fs::metadata(abs).ok().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()));
-                crate::snapshot::atomic_write(abs, text.as_bytes(), mode.or(Some(0o644)))?;
+                crate::snapshot::durable_write(abs, text.as_bytes(), mode.or(Some(0o644)))?;
                 let mut st = cx.state.lock().unwrap();
                 let was_seen = before.as_ref().is_some_and(|b| st.seen.get(abs) == Some(&Digest::of(b.as_bytes())));
                 if before.is_none() || was_seen {

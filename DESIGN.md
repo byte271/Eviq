@@ -50,6 +50,13 @@ has an effect: read, write or exec. Commands run under Landlock or Seatbelt. `.g
 configuration are read-only through a private mount namespace on Linux and the profile on macOS.
 Project skills and roles need the user's trust.
 
+**Crash safety** (`session.rs`, `reaper.rs`). Messages, checkpoints and rewinds reach the disk before
+Eviq acts on them, and file writes are atomic and durable, so a power cut leaves the old file or the
+new one. A marker says which process holds a session; one left by a process that is gone, or from
+before the last boot, makes the next start offer to resume, and a call that was in flight comes back
+as interrupted, never silently repeated. A small reaper process started with each session kills the
+commands of an Eviq that dies, even from SIGKILL. The unsent message is saved as you type.
+
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
 reasoning items carried across turns) and Chat Completions for everything else.

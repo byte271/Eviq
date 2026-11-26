@@ -51,6 +51,8 @@ pub enum ToUi {
     Aside(bool),
     /// A message sent from outside the input box, such as the prompt on the command line.
     Echo(String),
+    /// The whole conversation, after switching to another session.
+    Replay(Vec<Block>),
     Diffs {
         title: String,
         files: Vec<(String, String, String)>,
@@ -189,6 +191,7 @@ fn preview(tool: &str, input: &Value) -> Option<String> {
 
 pub fn status(agent: &Agent) -> Status {
     let s = &agent.session;
+    *LOG.lock().unwrap_or_else(|e| e.into_inner()) = s.path();
     Status {
         model: agent.provider.label(),
         mode: command::mode_name(agent.policy.mode).into(),
@@ -202,7 +205,7 @@ pub fn status(agent: &Agent) -> Status {
 }
 
 /// The conversation so far, for a resumed session.
-fn replay(agent: &Agent) -> Vec<Block> {
+pub fn replay(agent: &Agent) -> Vec<Block> {
     let mut out = Vec::new();
     for m in &agent.session.messages {
         match m.role {
@@ -236,24 +239,52 @@ fn replay(agent: &Agent) -> Vec<Block> {
     out
 }
 
-/// Set when the terminal closes or Eviq is told to stop; the screen then interrupts the running
-/// step, whose commands are killed with their process group, and exits cleanly.
+/// Set when the terminal closes or Eviq is told to stop (SIGHUP, SIGTERM); the screen stops
+/// drawing and the process exits from the signal handler.
 pub static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The running turn, for the signal handler to interrupt.
+static TURN: Mutex<Option<Cancel>> = Mutex::new(None);
+/// The current session's log, so a stop between tasks counts as a clean exit.
+static LOG: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-pub async fn run(mut agent: Agent, first: Option<String>, keys: keys::KeyMap) -> Result<()> {
+pub(crate) fn turn(c: Option<Cancel>) {
+    *TURN.lock().unwrap_or_else(|e| e.into_inner()) = c;
+}
+
+/// Stops Eviq after SIGHUP or SIGTERM. A running task is interrupted, which kills its commands,
+/// and its session stays marked as interrupted so the next start offers to resume it; between
+/// tasks the session is closed as on a normal exit. This does not wait for the screen thread,
+/// which a vanished terminal can leave stuck.
+async fn on_stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else { return };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = hup.recv() => {}
+    }
+    SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    let busy = TURN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match &busy {
+        Some(c) => {
+            c.fire();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        None => {
+            if let Some(log) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+                crate::session::settle(log);
+            }
+        }
+    }
+    app::restore(true);
+    std::process::exit(if busy.is_some() { 1 } else { 0 });
+}
+
+pub async fn run(mut agent: Agent, first: Option<String>, keys: keys::KeyMap, recover: Option<std::path::PathBuf>) -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("the interactive interface needs a terminal; use --print for scripts and pipes");
     }
-    tokio::spawn(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else { return };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
-        }
-        SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
+    tokio::spawn(on_stop());
     let (tx, rx) = std::sync::mpsc::channel();
     let (to_agent, mut from_ui) = tokio::sync::mpsc::unbounded_channel();
     let steer = Arc::new(Mutex::new(Vec::new()));
@@ -265,9 +296,14 @@ pub async fn run(mut agent: Agent, first: Option<String>, keys: keys::KeyMap) ->
         status: status(&agent),
         blocks: replay(&agent),
         steer: steer.clone(),
+        draft: agent.session.dir.as_ref().map(|d| d.join("draft.txt")),
     };
     let screen = std::thread::Builder::new().name("eviq-screen".into()).spawn(move || app::run(rx, to_agent, init))?;
     let mut io = command::Io { ui: Bridge { tx, steer }, ran: Vec::new() };
+    if let Some(log) = recover {
+        command::recover(&mut agent, &log, &mut io);
+        io.ui.send(ToUi::Status(status(&agent)));
+    }
     if let Some(p) = first.filter(|p| !p.trim().is_empty()) {
         io.ui.send(ToUi::Echo(p.clone()));
         let _ = command::handle(&mut agent, p, &mut io).await;

@@ -20,6 +20,7 @@ mod prompt;
 mod proof;
 mod provider;
 mod race;
+mod reaper;
 mod recall;
 mod redact;
 mod role;
@@ -197,6 +198,9 @@ fn main() {
     #[cfg(target_os = "linux")]
     if args.get(1).is_some_and(|a| a == "__sandbox") {
         sandbox::enter(&args[2..]);
+    }
+    if args.get(1).is_some_and(|a| a == "__reaper") {
+        reaper::run();
     }
     drop(args);
     ui::init_color();
@@ -412,7 +416,11 @@ async fn run(cli: Cli) -> Result<()> {
         println!("{system}");
         return Ok(());
     }
-    let session = if let Some(id) = &cli.resume {
+    // Look for an interrupted session before this run marks its own.
+    let screen = !cli.print && !matches!(cli.command, Some(Command::Prompt));
+    let recover =
+        if screen && cli.resume.is_none() && !cli.resume_last { session::interrupted(&sessions).into_iter().next() } else { None };
+    let mut session = if let Some(id) = &cli.resume {
         let by_id = sessions.join(format!("{id}.jsonl"));
         let path = match by_id.exists() {
             true => by_id,
@@ -428,6 +436,8 @@ async fn run(cli: Cli) -> Result<()> {
     } else {
         Session::create(&sessions, &root)?
     };
+    session.mark_live();
+    reaper::start();
     let store = Store::open(&root, &data)?;
     let settings = Settings {
         system,
@@ -498,7 +508,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         return result;
     }
-    tui::run(agent, cli.prompt, keys).await
+    tui::run(agent, cli.prompt, keys, recover).await
 }
 
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).

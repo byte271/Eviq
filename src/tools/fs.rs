@@ -479,7 +479,11 @@ impl Tool for Write {
                     .permissions(stdfs::Permissions::from_mode(0o666))
                     .tempfile_in(path.parent().context("missing parent directory")?)?;
                 f.write_all(a.content.as_bytes())?;
+                f.as_file().sync_all()?;
                 f.persist_noclobber(&path).with_context(|| format!("creating {rel}"))?;
+                if let Some(parent) = path.parent() {
+                    crate::snapshot::sync_dir(parent);
+                }
                 "Created"
             };
             cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
@@ -497,7 +501,7 @@ impl Tool for Write {
 
 fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let existing = stdfs::OpenOptions::new().write(true).open(path)?;
-    crate::snapshot::atomic_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
+    crate::snapshot::durable_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
 }
 
 pub fn line_delta(before: &str, after: &str) -> (usize, usize) {

@@ -1131,6 +1131,22 @@ impl Agent {
         Ok(())
     }
 
+    /// Continues in another session: its plan, notes and focus replace the ones in memory, and
+    /// what the brief tracked for the old task is forgotten.
+    pub fn switch_session(&mut self, mut s: Session) {
+        {
+            let mut st = self.ctx.state.lock().unwrap();
+            st.plan = s.plan.clone();
+            st.notes = s.notes.clone();
+            st.focus = s.focus.clone();
+            st.seen.clear();
+        }
+        *self.brief.lock().unwrap() = crate::brief::Brief::default();
+        self.undone.clear();
+        s.mark_live();
+        self.session = s;
+    }
+
     pub fn reset_focus(&mut self, paths: BTreeSet<String>) -> Result<()> {
         self.ctx.state.lock().unwrap().focus = paths;
         self.sync_state()

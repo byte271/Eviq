@@ -84,7 +84,8 @@ fn superseded(text: &str) -> String {
 
 /// What a tool call gets as its result when the log has none: the process stopped (a crash, a
 /// kill, a closed terminal) between recording the call and recording its result.
-const NOT_RUN: &str = "Not run: the session stopped before this call finished. Check the workspace before repeating it.";
+const NOT_RUN: &str = "Interrupted: Eviq stopped (a crash, a power cut or a closed terminal) after this call started and \
+before its result was saved. It may have run partly or fully. Check its effects in the workspace before repeating it.";
 
 /// Makes the conversation valid for every provider, whatever happened to the log. Same-role
 /// neighbours are merged, every tool call gets exactly one result in the next user message (a
@@ -322,7 +323,7 @@ mod tests {
         }
         let last = p.last().unwrap();
         assert!(
-            matches!(&last.blocks[0], Block::ToolResult { id, is_error: true, content } if id == "d" && content.starts_with("Not run"))
+            matches!(&last.blocks[0], Block::ToolResult { id, is_error: true, content } if id == "d" && content.starts_with("Interrupted"))
         );
         assert_eq!(project(&s), p, "the repair is the same every time");
     }

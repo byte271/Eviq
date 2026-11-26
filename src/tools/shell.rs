@@ -85,6 +85,8 @@ impl Tool for Shell {
                 ));
             }
             let mut child = command(cx, &a.command, Grant { network: a.network, git_write: a.git_write }).spawn()?;
+            crate::reaper::track(child.id());
+            let _untrack = Untrack(child.id());
             let pgid = child.id().map(|p| p as i32);
             let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
             let readers = [
@@ -133,6 +135,15 @@ impl Tool for Shell {
                 },
             })
         })
+    }
+}
+
+/// Tells the reaper a command's group is done when the call ends, however it ends.
+pub(super) struct Untrack(pub Option<u32>);
+
+impl Drop for Untrack {
+    fn drop(&mut self) {
+        crate::reaper::untrack(self.0);
     }
 }
 
