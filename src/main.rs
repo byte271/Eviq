@@ -28,6 +28,7 @@ mod snapshot;
 mod sse;
 mod subagent;
 mod tools;
+mod trust;
 mod ui;
 
 use std::io::{IsTerminal, Read};
@@ -115,6 +116,20 @@ enum Command {
         #[command(subcommand)]
         action: SkillAction,
     },
+    /// Trust a workspace to load its project skills and roles (.eviq/agents, .eviq/skills, ...).
+    Trust {
+        #[command(subcommand)]
+        action: Option<TrustAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustAction {
+    /// Trust a workspace (default: this one).
+    Add { path: Option<PathBuf> },
+    /// Stop trusting a workspace (default: this one).
+    #[command(alias = "remove")]
+    Rm { path: Option<PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -192,12 +207,38 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             SkillAction::List => {
-                for s in skill::with_guides(skill::discover(&skill::roots(&root, config::config_dir().as_deref()))) {
+                for s in skill::available(&root, config::config_dir().as_deref(), trust::is_trusted(&root)) {
                     let from = if s.builtin.is_some() { "built-in".to_string() } else { s.dir.display().to_string() };
                     println!("{}  {}  {}", s.name, s.description, ui::dim(&from));
                 }
             }
             SkillAction::Remove { name } => skill::remove(name, &dest)?,
+        }
+        return Ok(());
+    }
+    if let Some(Command::Trust { action }) = &cli.command {
+        let target = |p: &Option<PathBuf>| match p {
+            Some(p) => p.canonicalize().with_context(|| format!("workspace {}", p.display())),
+            None => Ok(root.clone()),
+        };
+        match action {
+            None => {
+                let here = if trust::is_trusted(&root) { "trusted" } else { "not trusted" };
+                println!("{} {}", root.display(), ui::dim(here));
+                for w in trust::list().iter().filter(|w| **w != root) {
+                    println!("{}", w.display());
+                }
+            }
+            Some(TrustAction::Add { path }) => {
+                let p = target(path)?;
+                let new = trust::add(&p)?;
+                println!("{} {}", if new { "trusted" } else { "already trusted:" }, p.display());
+            }
+            Some(TrustAction::Rm { path }) => {
+                let p = target(path)?;
+                let was = trust::remove(&p)?;
+                println!("{} {}", if was { "no longer trusted:" } else { "was not trusted:" }, p.display());
+            }
         }
         return Ok(());
     }
@@ -337,7 +378,9 @@ async fn run(cli: Cli) -> Result<()> {
         })
         .or(cfg.small_model)
         .unwrap_or_else(|| provider.is_local() || probe_context.is_some_and(|c| c <= 32_768));
-    let found = skill::with_guides(skill::discover(&skill::roots(&root, config::config_dir().as_deref())));
+    let interactive = !cli.print && cli.script.is_none() && !matches!(cli.command, Some(Command::Prompt));
+    let trusted = trust::decide(&root, interactive);
+    let found = skill::available(&root, config::config_dir().as_deref(), trusted);
     let custom = cfg.custom_prompt()?;
     let replace = cfg.system_prompt_replace.unwrap_or(false);
     let voice = match cfg.personality.as_deref() {
@@ -386,7 +429,7 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
-    agent.roles = role::discover(&role::roots(&root, config::config_dir().as_deref()));
+    agent.roles = role::available(&root, config::config_dir().as_deref(), trusted);
     if !found.is_empty() {
         agent.tools.add(skill::SkillTool(found));
     }

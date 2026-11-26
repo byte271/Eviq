@@ -236,6 +236,13 @@ impl Toolbox {
     }
 }
 
+/// Workspace files that carry instructions for the model, relative to the workspace root.
+/// Writing them asks first, because they steer every later session.
+pub fn is_agent_config(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or("");
+    matches!(first, ".eviq" | ".claude" | ".agents") || matches!(rel, "EVIQ.md" | "AGENTS.md" | "CLAUDE.md")
+}
+
 /// Keeps the head and tail of long output, which is where errors and summaries live.
 pub fn clip(text: &str, max: usize) -> String {
     if text.len() <= max {

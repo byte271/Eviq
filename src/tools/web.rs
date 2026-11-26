@@ -53,16 +53,14 @@ impl Tool for Fetch {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("only http and https URLs can be fetched");
             }
-            static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-                reqwest::Client::builder()
-                    .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .expect("http client")
-            });
+            let client = client_for(&url).await?;
             let get = async {
-                let resp = HTTP.get(url.clone()).send().await?;
+                let resp = client.get(url.clone()).send().await?;
                 let status = resp.status();
+                if status.is_redirection() {
+                    let to = resp.headers().get("location").and_then(|v| v.to_str().ok()).and_then(|l| url.join(l).ok());
+                    return anyhow::Ok((status, String::new(), to.map(|t| t.to_string()).unwrap_or_default().into_bytes()));
+                }
                 let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                 let mut body = Vec::new();
                 let mut stream = resp.bytes_stream();
@@ -78,6 +76,14 @@ impl Tool for Fetch {
                 r = get => r?,
                 _ = cx.cancel.fired() => bail!("cancelled"),
             };
+            if status.is_redirection() {
+                let to = String::from_utf8_lossy(&body).into_owned();
+                // Each hop is a separate call, so the policy approves every host it reaches.
+                return Ok(Outcome::ok(
+                    format!("[{status}] {url} redirects to {to}. Fetch that URL to follow it."),
+                    format!("fetch {url} → {} redirect", status.as_u16()),
+                ));
+            }
             if super::is_binary(&body) {
                 bail!("{url} returned binary content ({kind}, {} bytes)", body.len());
             }
@@ -92,6 +98,64 @@ impl Tool for Fetch {
                 image: None,
             })
         })
+    }
+}
+
+/// A client for one fetch that never follows redirects and refuses loopback, private, link-local
+/// and metadata addresses. Without a proxy the host is resolved here and the connection pinned to
+/// that address, so DNS cannot change the answer between the check and the request.
+async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        bail!("refusing to fetch {host}: it is this machine");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !public(ip) {
+            bail!("refusing to fetch {ip}: not a public address");
+        }
+    } else if !proxied() {
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await?.collect();
+        if let Some(bad) = addrs.iter().find(|a| !public(a.ip())) {
+            bail!("refusing to fetch {host}: it resolves to {}, not a public address", bad.ip());
+        }
+        if let Some(first) = addrs.first() {
+            builder = builder.resolve(&host, *first);
+        }
+    }
+    Ok(builder.build()?)
+}
+
+fn proxied() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].iter().any(|v| std::env::var_os(v).is_some())
+}
+
+/// Whether `ip` is reachable on the public internet rather than this machine or its networks.
+fn public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public(std::net::IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80)
+        }
     }
 }
 
@@ -162,6 +226,36 @@ fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_public_addresses_are_fetched() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["93.184.216.34", "2606:4700::1111", "8.8.8.8"] {
+            assert!(public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_hosts_are_refused_before_connecting() {
+        for url in ["http://localhost:8080/", "http://127.0.0.1/", "http://[::1]/", "http://169.254.169.254/latest/meta-data/"] {
+            let e = client_for(&reqwest::Url::parse(url).unwrap()).await.unwrap_err().to_string();
+            assert!(e.starts_with("refusing"), "{url}: {e}");
+        }
+    }
 
     #[test]
     fn html_becomes_readable_text() {

@@ -102,7 +102,13 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
         settings.max_steps *= 2;
     }
     settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
-    let mut agent = Agent::new(main.provider.clone(), store, Session::ephemeral(), Policy::new(Mode::Auto, []), settings);
+    let mut agent = Agent::new(
+        main.provider.clone(),
+        store,
+        Session::ephemeral(),
+        Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []),
+        settings,
+    );
     agent.tools = main.tools.for_worker(true);
     agent.roles = main.roles.clone();
     let mine = agent.arm();
@@ -142,8 +148,22 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
 
 /// Copies files selected by the same ignore-aware walker as the file index: build artifacts,
 /// dependency trees and `.git` never become part of a checkpoint, race or proof copy.
+/// Dependency directories a copy links to instead of copying, so its checks find installed
+/// packages. Only while the sandbox is on: a command in the copy can then read them but not write
+/// through the link into the real workspace.
+const SHARED_DEPENDENCIES: [&str; 3] = ["node_modules", ".venv", "venv"];
+
 pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     tokio::fs::create_dir_all(to).await?;
+    if crate::sandbox::active() {
+        for d in SHARED_DEPENDENCIES {
+            let src = from.join(d);
+            if src.is_dir() && !src.is_symlink() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&src, to.join(d))?;
+            }
+        }
+    }
     for rel in crate::snapshot::walk(from, from)? {
         let src = from.join(&rel);
         let dst = to.join(&rel);

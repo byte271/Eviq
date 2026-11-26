@@ -1,7 +1,8 @@
-//! Which shell commands only read. Commands this module approves run without asking in `guarded`
-//! mode, so it is deliberately conservative: a command is read-only only when every program in it is
-//! on a known list and none of its arguments is one that writes files or runs other programs.
-//! Anything it cannot parse or does not know counts as a possible write.
+//! Which shell commands only read the workspace. Commands this module approves run without asking in
+//! `guarded` mode, so it is deliberately conservative: a command qualifies only when every program
+//! in it is on a known list, none of its arguments writes files or runs other programs, and no
+//! argument names a path outside the workspace. Anything it cannot parse or does not know counts
+//! as a possible write.
 
 /// True when every part of `cmd` is a command known to only read.
 pub fn is_read_only(cmd: &str) -> bool {
@@ -172,31 +173,36 @@ fn segment_reads(words: &[Word]) -> bool {
         return false;
     }
     let args: Vec<&str> = rest.iter().map(|w| w.text.as_str()).collect();
-    let dynamic = rest.iter().any(|w| w.dynamic);
+    // Expansions can hide a flag, and absolute, home or parent paths leave the workspace; reads
+    // there ask like the `read` tool does.
+    let outside = |a: &str| {
+        let v = a.split_once('=').map_or(a, |(_, v)| v);
+        v.starts_with('/') || v.starts_with('~') || v == ".." || v.starts_with("../") || v.contains("/../") || v.ends_with("/..")
+    };
+    if rest.iter().any(|w| w.dynamic) || args.iter().any(|a| outside(a)) {
+        return false;
+    }
     match first.text.as_str() {
         "ls" | "pwd" | "wc" | "stat" | "du" | "df" | "which" | "basename" | "dirname" | "realpath" | "readlink" | "nl" | "tr"
         | "column" | "cut" | "true" | "false" | "uname" | "echo" | "printf" | "head" | "tail" | "cat" | "diff" | "cmp" | "comm"
         | "grep" | "egrep" | "fgrep" | "jq" | "id" | "whoami" | "test" | "[" | "ps" | "nproc" | "uptime" | "free" | "md5sum"
         | "sha1sum" | "sha256sum" | "shasum" | "od" | "hexdump" | "strings" | "cd" => true,
         "hostname" => args.is_empty(),
-        "file" => !dynamic && !args.iter().any(|a| short_has(a, 'C') || long_is(a, "--compile")),
-        "date" => !dynamic && !args.iter().any(|a| short_has(a, 's') || long_is(a, "--set")),
-        "sort" => !dynamic && !args.iter().any(|a| short_has(a, 'o') || long_is(a, "--output") || long_is(a, "--compress-program")),
+        "file" => !args.iter().any(|a| short_has(a, 'C') || long_is(a, "--compile")),
+        "date" => !args.iter().any(|a| short_has(a, 's') || long_is(a, "--set")),
+        "sort" => !args.iter().any(|a| short_has(a, 'o') || long_is(a, "--output") || long_is(a, "--compress-program")),
         // `uniq IN OUT` writes OUT.
-        "uniq" => !dynamic && args.iter().filter(|a| !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit())).count() <= 1,
-        "tree" => !dynamic && !args.iter().any(|a| short_has(a, 'o') || long_is(a, "--output")),
+        "uniq" => args.iter().filter(|a| !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit())).count() <= 1,
+        "tree" => !args.iter().any(|a| short_has(a, 'o') || long_is(a, "--output")),
         // `--pre CMD` runs CMD on every file searched.
-        "rg" => !dynamic && !args.iter().any(|a| long_is(a, "--pre") || a.starts_with("--pre=")),
+        "rg" => !args.iter().any(|a| long_is(a, "--pre") || a.starts_with("--pre=")),
         "fd" | "fdfind" => {
-            !dynamic && !args.iter().any(|a| short_has(a, 'x') || short_has(a, 'X') || long_is(a, "--exec") || long_is(a, "--exec-batch"))
+            !args.iter().any(|a| short_has(a, 'x') || short_has(a, 'X') || long_is(a, "--exec") || long_is(a, "--exec-batch"))
         }
-        "find" => {
-            !dynamic
-                && !args.iter().any(|a| {
-                    matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")
-                })
-        }
-        "git" => !dynamic && git_reads(&args),
+        "find" => !args
+            .iter()
+            .any(|a| matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
+        "git" => git_reads(&args),
         _ => false,
     }
 }
@@ -291,6 +297,13 @@ mod tests {
             "GIT_EXTERNAL_DIFF=evil git diff",
             "X=--pre=./x; rg $X foo",
             "rg $FLAGS foo",
+            "cat ~/.ssh/id_rsa",
+            "cat $HOME/.bashrc",
+            "ls /etc",
+            "cat ../secret.txt",
+            "grep -r token /home",
+            "grep --file=/etc/passwd x",
+            "cd .. && ls",
             "cat <(id)",
             "cat <<EOF\nx\nEOF",
             "echo 'unterminated",

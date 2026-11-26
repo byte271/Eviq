@@ -212,11 +212,19 @@ impl Agent {
         specs
     }
 
+    /// A tool's effect for this call. Reading outside the workspace and writing agent
+    /// configuration count as `exec`, so they ask in `guarded` mode like commands do.
     fn effect(&self, name: &str, input: &Value) -> Effect {
-        match self.tools.get(name) {
+        let effect = match self.tools.get(name) {
             Some(t) => t.effect(input),
             None if name == "task" && self.role(input).is_some_and(|r| r.writes) => Effect::Exec,
             None => Effect::Read,
+        };
+        let path = input.get("path").and_then(Value::as_str).map(|p| self.ctx.path(p));
+        match (effect, name, path) {
+            (Effect::Read, "read" | "find" | "grep" | "outline", Some(p)) if !p.starts_with(&self.ctx.root) => Effect::Exec,
+            (Effect::Write, "edit" | "write", Some(p)) if crate::tools::is_agent_config(&self.ctx.rel(&p)) => Effect::Exec,
+            _ => effect,
         }
     }
 
@@ -1610,6 +1618,19 @@ pub(crate) mod tests {
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[test]
+    fn outside_reads_and_agent_config_writes_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(dir.path(), vec![]);
+        assert_eq!(a.effect("read", &json!({"path": "a.txt"})), Effect::Read);
+        assert_eq!(a.effect("read", &json!({"path": "/etc/hostname"})), Effect::Exec);
+        assert_eq!(a.effect("grep", &json!({"pattern": "x", "path": "../.."})), Effect::Exec);
+        assert_eq!(a.effect("edit", &json!({"path": "src/lib.rs"})), Effect::Write);
+        for p in ["AGENTS.md", ".eviq/agents/review.md", ".claude/skills/x/SKILL.md"] {
+            assert_eq!(a.effect("write", &json!({"path": p})), Effect::Exec, "{p}");
+        }
     }
 
     #[tokio::test]

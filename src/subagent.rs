@@ -116,7 +116,7 @@ impl Agent {
         let mut sub = Agent {
             provider: self.provider.clone(),
             session: Session::ephemeral(),
-            policy: Policy::new(Mode::Auto, []),
+            policy: Policy::new(worker_mode(self.policy.mode, role.writes), []),
             settings: Settings {
                 system,
                 max_steps: self.settings.max_steps.min(if role.writes { 80 } else { 60 }),
@@ -222,7 +222,7 @@ struct Silent;
 impl Host for Silent {
     fn event(&mut self, _: Event) {}
     fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
-        Approval::Deny("subagents are read-only".into())
+        Approval::Deny("subagents cannot ask the user for approval; do without it or report what is needed".into())
     }
 }
 
@@ -234,12 +234,30 @@ impl Host for Confined {
     fn event(&mut self, _: Event) {}
     fn approve(&mut self, tool: &str, _: &str, input: &Value) -> Approval {
         let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-        if tool == "fetch" || tool == "computer" || input["network"] == true || crate::policy::installs(cmd) {
+        if !crate::sandbox::active() {
             return Approval::Deny(
-                "subagents cannot install software, use the network or control the computer; report what is needed instead".into(),
+                "the sandbox is off, so subagents may only run read-only commands; report what is needed instead".into(),
+            );
+        }
+        if tool == "fetch" || tool == "computer" || input["network"] == true || input["git_write"] == true || crate::policy::installs(cmd) {
+            return Approval::Deny(
+                "subagents cannot install software, use the network, write .git or control the computer; report what is needed instead"
+                    .into(),
             );
         }
         Approval::Once
+    }
+}
+
+/// The permission mode of a subagent or race attempt. Read-only roles keep the parent's mode, so
+/// they never gain a permission the parent lacks. Writing roles work in a private copy: there they
+/// run without asking, but only while the OS sandbox confines their commands; without it they
+/// fall back to `guarded`, where every command that is not read-only is refused.
+pub(crate) fn worker_mode(parent: Mode, writes: bool) -> Mode {
+    match (writes, crate::sandbox::active()) {
+        (false, _) => parent,
+        (true, true) => Mode::Auto,
+        (true, false) => Mode::Guarded,
     }
 }
 

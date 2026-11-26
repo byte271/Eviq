@@ -44,11 +44,22 @@ pub fn with_guides(mut found: Vec<Skill>) -> Vec<Skill> {
     found
 }
 
-/// Project skills first (they shadow user skills of the same name).
-pub fn roots(root: &Path, config: Option<&Path>) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = [".eviq/skills", ".agents/skills", ".claude/skills"].iter().map(|d| root.join(d)).collect();
-    v.extend(config.map(|c| c.join("skills")));
-    v
+/// Where project skills live inside a workspace; they load only when the workspace is trusted.
+pub const PROJECT_DIRS: [&str; 3] = [".eviq/skills", ".agents/skills", ".claude/skills"];
+
+/// Every skill available in `root`: the user's installed skills, the built-in guides they do not
+/// replace, then, in a trusted workspace, project skills under new names.
+pub fn available(root: &Path, config: Option<&Path>, trusted: bool) -> Vec<Skill> {
+    let mut out = with_guides(discover(config.map(|c| c.join("skills")).as_slice()));
+    if trusted {
+        let roots: Vec<PathBuf> = PROJECT_DIRS.iter().map(|d| root.join(d)).collect();
+        for s in discover(&roots) {
+            if !out.iter().any(|o| o.name == s.name) {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 pub fn discover(roots: &[PathBuf]) -> Vec<Skill> {
