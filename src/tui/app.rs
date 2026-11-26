@@ -967,6 +967,11 @@ impl App {
                     self.keys.label(Action::Panel), self.keys.label(Action::Think), self.keys.label(Action::Mode)));
                 self.push(Block::new(Body::Panel { title: "Commands".into(), body, mono: true }));
             }
+            "/tutorial" => {
+                let body = include_str!("../../docs/TUTORIAL.md").to_string();
+                self.push(Block::new(Body::Panel { title: "Tutorial".into(), body, mono: false }));
+                self.scroll = usize::MAX / 2;
+            }
             "/keys" => {
                 let body = self.keys.table();
                 self.push(Block::new(Body::Panel { title: "Keys".into(), body, mono: true }));
@@ -1994,6 +1999,7 @@ impl App {
         tips.extend(k("!", "shell"));
         tips.extend(k(&self.keys.label(Action::Think), "thinking"));
         tips.extend(k(&self.keys.label(Action::Mode), "mode"));
+        tips.extend(k("/tutorial", "tour"));
         lines.push(Line::from(tips).centered());
         lines.push(Line::default());
         let home = dirs::home_dir().map(|h| h.display().to_string()).unwrap_or_default();

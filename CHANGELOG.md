@@ -28,6 +28,7 @@
   as well as X11 and macOS, with `zoom`, `open` and `wait`; `eviq doctor` says what is missing.
 - **Thirteen built-in skills**, including `toolkit` for almost any task beyond code, with guides
   that load on demand; skills can now hold extra files loaded with `skill {name, file}`.
+- **Tutorial.** [Eviq in ten minutes](docs/TUTORIAL.md), also built in: `/tutorial` shows it offline.
 - **Install script.** `install.sh` verifies the release checksum, tries the binary, then installs
   it, changing nothing on failure; a release workflow publishes the archives it needs. Missing
   helpers come with the exact install command for your package manager.

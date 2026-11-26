@@ -20,6 +20,9 @@ under Apache-2.0 with no telemetry.
   caches, and `.git` is read-only. They get no network unless the call asks for it. Linux uses
   Landlock and macOS uses Seatbelt.
 
+New here? [Eviq in ten minutes](docs/TUTORIAL.md) covers everything, and `/tutorial` shows it inside
+Eviq.
+
 ## Install
 
 ```sh

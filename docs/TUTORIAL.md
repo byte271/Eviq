@@ -1,0 +1,114 @@
+# Eviq in ten minutes
+
+## 1. Start
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh
+export ANTHROPIC_API_KEY=sk-...     # or OPENAI_API_KEY; without one, Eviq walks you through setup
+cd your-project
+eviq
+```
+
+Pip the penguin says hello. Type what you want and press **Enter**. Run `eviq doctor` any time to see
+what works on your machine and what to fix.
+
+## 2. Your first task
+
+Ask about the project first. A question changes nothing, and it shows you how Eviq works:
+
+> how is this project organized?
+
+Then ask for a change:
+
+> the end date is missing from date ranges; fix it and run the tests
+
+While Eviq works you see one line per step. Searches and reads fold into a single "Explored" line,
+edits show their diff, and commands show their exit code. **Click a `▸` line**, or press
+**ctrl+o** and use ↑↓ and Enter, to open or close any of them. `a` opens all, `z` closes all,
+`y` copies one.
+
+When Eviq wants to run a command or edit in a mode that asks, a card shows exactly what will
+happen: **y** yes, **a** always (for this kind of action), **n** no, **e** no, and say what to do
+instead.
+
+## 3. Talk to it while it works
+
+- Type and press **Enter**: the message waits and is sent when the task finishes.
+- Press **ctrl+s** instead: Eviq reads it after its current step, so you can steer mid-task.
+- **Esc** stops the current step. **↑** on an empty line takes back the last waiting message.
+
+## 4. Nothing is lost
+
+Eviq snapshots your files before every prompt and after every step, shell commands included.
+
+| | |
+|---|---|
+| `/undo` | put files and conversation back to before your last message |
+| `/redo` | bring back what `/undo` or `/rewind` removed |
+| `/rewind` | list checkpoints; `/rewind 3` restores one, `code` or `chat` for one side |
+| `/diff` | what changed since your last message |
+
+If your computer crashes or loses power mid-task, the next `eviq` offers to resume where it stopped
+and tells you which step was interrupted. A message you were still typing comes back too.
+
+## 5. How hard it thinks, and how much it asks
+
+- **ctrl+t** (or `/think high`) cycles low → medium → high → xhigh → max. Deeper is slower and
+  better on hard problems; at xhigh and max, a fresh reviewer checks large changes before Eviq
+  reports them done.
+- **shift+tab** (or `/mode`) cycles plan (read-only) → ask → guarded → auto. `/mode full` turns off
+  approvals and the sandbox; every change is still rewindable.
+
+## 6. It checks its own work
+
+Eviq parses every file it edits and, unless you set your own check, runs your project's type checker
+after each change, telling the model only about errors it introduced. To make a command the bar
+every change must pass:
+
+```
+/check cargo test -q
+```
+
+For big tasks Eviq keeps a live checklist (**ctrl+b** shows the task panel). To try several
+approaches at once and keep the best: `/race 3 make the parser faster`.
+
+## 7. Files, commands and the web
+
+- `@src/main.rs` mentions a file (Tab completes names).
+- `!git status` runs a command; its output goes to Eviq with your next message. `!!` keeps it private.
+- Eviq reads web pages as clean Markdown and has its own Chrome for sites that need JavaScript or a
+  sign-in. Save a login with `/chrome` → *Add a saved login*: Eviq fills it in when you approve and
+  never sees the password.
+- `/computer on` lets Eviq see and use your desktop, asking before every action.
+
+## 8. Skills, memory and habits
+
+Eviq ships thirteen skills. `toolkit` covers documents, spreadsheets, data, media, scraping, scripts,
+servers and databases, so "turn this PDF into a spreadsheet" just works. Say "from now on, use pnpm"
+and Eviq remembers it (`/memory` to see or forget). With a `scout` model set, Eviq answers simple
+questions quickly and suggests habits it noticed. Nothing is saved until you press **y**.
+
+## 9. Sessions
+
+`eviq -c` continues the last session, `/name payments-fix` names this one, and
+`eviq --resume payments-fix` picks it up later. `/fork` branches the conversation, `/export` writes
+it as Markdown, `/new` starts fresh.
+
+## 10. Make it yours
+
+`~/.config/eviq/config.toml`:
+
+```toml
+model = "claude-opus-5-5"
+effort = "high"
+mode = "guarded"
+check = "cargo test -q"
+scout = "claude-haiku-5-5"
+
+[keys]
+send_now = "ctrl+s"
+newline = ["shift+enter", "alt+enter"]
+```
+
+`/keys` lists every key, `/help` every command. If your machine runs short of memory while Eviq
+works, it offers to pause (**ctrl+r** resumes).
