@@ -316,10 +316,13 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 if old.is_empty() {
                     bail!("`old` must not be empty; use an insert to add text");
                 }
-                if !new.is_empty() && old != new && new.contains(old.as_str()) && text.contains(new.as_str()) {
-                    bail!(
-                        "`new` text already exists in the file; this edit appears already applied. Inspect the current file before choosing a different exact edit."
-                    );
+                if !new.is_empty() && old != new && new.contains(old.as_str()) {
+                    let unindented = |s: &str| s.lines().map(str::trim_start).collect::<Vec<_>>().join("\n");
+                    if text.contains(new.as_str()) || unindented(text).contains(&unindented(new)) {
+                        bail!(
+                            "`new` text already exists in the file; this edit appears already applied. Inspect the current file before choosing a different exact edit."
+                        );
+                    }
                 }
                 let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
                 match (hits.len(), all) {
@@ -564,9 +567,9 @@ more text";
     #[test]
     fn exact_hit_at_indented_line_restores_continuation_indentation() {
         let before = "def f():\n    append(x)\n    step()\n";
-        let op = Op::Exact { old: "append(x)\n".into(), new: "append(x)\nstep()\n".into(), all: false };
+        let op = Op::Exact { old: "append(x)\n".into(), new: "append(x)\nextra()\n".into(), all: false };
         let out = apply(before, &[op]).unwrap();
-        assert!(out.text.contains("    append(x)\n    step()\n    step()"), "{}", out.text);
+        assert!(out.text.contains("    append(x)\n    extra()\n    step()"), "{}", out.text);
     }
 
     #[test]

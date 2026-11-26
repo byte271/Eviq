@@ -487,11 +487,16 @@ impl Agent {
                             "[Eviq] Your reply contains new code for {path}, but the file is unchanged. Apply it with edit or write, or state that it was only an example."
                         ),
                     ),
-                    None => (
-                        "The model described a step without taking it; asking it to act.".into(),
-                        "[Eviq] You described a next step but made no tool call. Make the call now, or state that the task is complete."
-                            .into(),
-                    ),
+                    None => {
+                        let ask = if self.settings.small_model && text.contains("Hypothesis:") {
+                            "[Eviq] Your hypothesis is already stated. Do not add tests or explain. Call `edit` on the implementation now."
+                                .into()
+                        } else {
+                            "[Eviq] You described a next step but made no tool call. Make the call now, or state that the task is complete."
+                                .into()
+                        };
+                        ("The model described a step without taking it; asking it to act.".into(), ask)
+                    }
                 };
                 host.event(Event::Notice { text: notice });
                 self.session.record(Record::Msg { m: Message::user_text(ask) })?;
@@ -1132,10 +1137,8 @@ fn completed_json_object(text: &str) -> Option<String> {
 
 fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let trimmed = text.trim();
-    if !trimmed.starts_with('{') {
-        return None;
-    }
-    let completed = completed_json_object(trimmed)?;
+    let start = trimmed.find('{')?;
+    let completed = completed_json_object(&trimmed[start..])?;
     let value: Value = serde_json::from_str(&completed).ok()?;
     let obj = value.as_object()?;
     let name = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str)?;
@@ -1796,6 +1799,14 @@ pub(crate) mod tests {
         a.settings.small_model = true;
         a.prompt("check it", &mut Recorder::default()).await.unwrap();
         assert_eq!(std::fs::read_to_string(a.root().join("check-ran.txt")).unwrap(), "checked\n");
+    }
+
+    #[test]
+    fn hypothesis_prefixed_json_text_tool_call_is_recovered() {
+        let text = "Hypothesis: the end date is excluded.\n\n{\"name\": \"edit\", \"arguments\": {\"path\": \"a.py\", \"edits\": [{\"old\": \"d < end\", \"new\": \"d <= end\"}]}}";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "d <= end");
     }
 
     #[test]
