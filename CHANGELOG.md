@@ -18,6 +18,8 @@
   commands, and the unsent message survives.
 - **Desktop control** turns on with `/computer` and now works on Wayland (grim, ydotool, wtype)
   as well as X11 and macOS, with `zoom`, `open` and `wait`; `eviq doctor` says what is missing.
+- **Thirteen built-in skills**, including `toolkit` for almost any task beyond code, with guides
+  that load on demand; skills can now hold extra files loaded with `skill {name, file}`.
 - **Performance guard.** When the machine runs out of memory or is badly overloaded, Eviq asks
   whether to pause; pausing freezes its commands until you resume.
 

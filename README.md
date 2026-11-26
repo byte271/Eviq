@@ -121,6 +121,17 @@ Testing when no Chrome is found.
 
 Local models get a compact six-tool protocol.
 
+## Skills
+
+Thirteen skills come built in, with nothing to install. `toolkit` covers almost any task beyond
+code: documents (PDF, Word, Excel, PowerPoint), data and charts, media, web research and scraping,
+scripts, system administration, databases, and the browser and desktop. Its guides load only when a
+task needs them. The others cover debugging, testing, refactoring, code review, security review,
+docs, version control, optimizing, frontend work, releasing, upgrading, and writing new skills.
+
+Add your own with `eviq skill add <folder or git URL>`; a skill with the same name replaces the
+built-in one. `eviq skill list` shows them all.
+
 ## Privacy
 
 Data leaves your machine only in three ways: requests to the model endpoint you configured, calls

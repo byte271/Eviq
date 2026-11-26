@@ -17,27 +17,41 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub dir: PathBuf,
-    /// The SKILL.md text of a guide compiled into Eviq; such skills have no directory.
-    pub builtin: Option<&'static str>,
+    /// The files of a skill compiled into Eviq, `SKILL.md` first; such skills have no directory.
+    pub builtin: Option<&'static [(&'static str, &'static str)]>,
 }
 
-/// Task guides shipped inside the binary. Installed or project skills with the same name win.
-const GUIDES: [&str; 6] = [
-    include_str!("../guides/debugging.md"),
-    include_str!("../guides/testing.md"),
-    include_str!("../guides/refactoring.md"),
-    include_str!("../guides/code-review.md"),
-    include_str!("../guides/writing-docs.md"),
-    include_str!("../guides/security-review.md"),
+macro_rules! skill {
+    ($name:literal: $($file:literal),*) => {
+        ($name, &[$(($file, include_str!(concat!("../skills/", $name, "/", $file)))),*])
+    };
+}
+
+/// Skills shipped inside the binary, available with nothing to install. Installed or project
+/// skills with the same name win.
+const BUILTIN: &[(&str, &[(&str, &str)])] = &[
+    skill!("toolkit": "SKILL.md", "documents.md", "data.md", "media.md", "web.md", "automation.md", "system.md", "databases.md", "desktop.md"),
+    skill!("debugging": "SKILL.md"),
+    skill!("testing": "SKILL.md"),
+    skill!("refactoring": "SKILL.md"),
+    skill!("code-review": "SKILL.md"),
+    skill!("security-review": "SKILL.md"),
+    skill!("writing-docs": "SKILL.md"),
+    skill!("version-control": "SKILL.md"),
+    skill!("optimizing": "SKILL.md"),
+    skill!("frontend": "SKILL.md"),
+    skill!("releasing": "SKILL.md"),
+    skill!("upgrading": "SKILL.md"),
+    skill!("writing-skills": "SKILL.md"),
 ];
 
-/// Adds the built-in guides that `found` does not already shadow.
-pub fn with_guides(mut found: Vec<Skill>) -> Vec<Skill> {
-    for text in GUIDES {
-        if let Some(mut s) = parse(text, "")
+/// Adds the built-in skills that `found` does not already shadow.
+pub fn with_builtin(mut found: Vec<Skill>) -> Vec<Skill> {
+    for (_, files) in BUILTIN {
+        if let Some(mut s) = parse(files[0].1, "")
             && !found.iter().any(|f| f.name == s.name)
         {
-            s.builtin = Some(text);
+            s.builtin = Some(files);
             found.push(s);
         }
     }
@@ -47,10 +61,10 @@ pub fn with_guides(mut found: Vec<Skill>) -> Vec<Skill> {
 /// Where project skills live inside a workspace; they load only when the workspace is trusted.
 pub const PROJECT_DIRS: [&str; 3] = [".eviq/skills", ".agents/skills", ".claude/skills"];
 
-/// Every skill available in `root`: the user's installed skills, the built-in guides they do not
+/// Every skill available in `root`: the user's installed skills, the built-in skills they do not
 /// replace, then, in a trusted workspace, project skills under new names.
 pub fn available(root: &Path, config: Option<&Path>, trusted: bool) -> Vec<Skill> {
-    let mut out = with_guides(discover(config.map(|c| c.join("skills")).as_slice()));
+    let mut out = with_builtin(discover(config.map(|c| c.join("skills")).as_slice()));
     if trusted {
         let roots: Vec<PathBuf> = PROJECT_DIRS.iter().map(|d| root.join(d)).collect();
         for s in discover(&roots) {
@@ -187,14 +201,42 @@ pub struct SkillTool(pub Vec<Skill>);
 #[derive(Deserialize)]
 struct SkillArgs {
     name: String,
+    #[serde(default)]
+    file: Option<String>,
+}
+
+/// The names of a skill's extra files, for the model to load by name.
+fn extra_files(s: &Skill) -> Vec<String> {
+    match s.builtin {
+        Some(files) => files.iter().skip(1).map(|f| f.0.to_string()).collect(),
+        None => {
+            let mut files: Vec<String> = ignore::WalkBuilder::new(&s.dir)
+                .max_depth(Some(3))
+                .build()
+                .flatten()
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.file_name() != "SKILL.md")
+                .filter_map(|e| e.path().strip_prefix(&s.dir).ok().map(|p| p.display().to_string()))
+                .collect();
+            files.sort();
+            files
+        }
+    }
 }
 
 impl Tool for SkillTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "skill",
-            "Load the full instructions of a skill listed under Skills in the system prompt.",
-            json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+            "Load the instructions of a skill listed under Skills in the system prompt. A skill may name extra \
+             files (guides, references); load one with `file`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "file": {"type": "string", "description": "One of the skill's extra files, e.g. `documents.md`"}
+                },
+                "required": ["name"]
+            }),
         )
     }
 
@@ -203,7 +245,10 @@ impl Tool for SkillTool {
     }
 
     fn title(&self, input: &Value) -> String {
-        format!("skill {}", crate::tools::str_arg(input, "name"))
+        match crate::tools::str_arg(input, "file") {
+            "" => format!("skill {}", crate::tools::str_arg(input, "name")),
+            f => format!("skill {} {f}", crate::tools::str_arg(input, "name")),
+        }
     }
 
     fn run<'a>(&'a self, input: Value, _: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
@@ -213,20 +258,35 @@ impl Tool for SkillTool {
                 let names: Vec<&str> = self.0.iter().map(|s| s.name.as_str()).collect();
                 bail!("unknown skill {:?}; available: {}", a.name, names.join(", "));
             };
-            if let Some(text) = s.builtin {
-                return Ok(Outcome::ok(split(text).1.trim(), format!("skill {} (built-in)", s.name)));
+            let extra = extra_files(s);
+            if let Some(file) = a.file.as_deref().map(str::trim).filter(|f| !f.is_empty() && *f != "SKILL.md") {
+                let text = match s.builtin {
+                    Some(files) => files.iter().find(|f| f.0 == file).map(|f| f.1.to_string()),
+                    None if extra.iter().any(|f| f == file) => std::fs::read_to_string(s.dir.join(file)).ok(),
+                    None => None,
+                };
+                let Some(text) = text else {
+                    bail!(
+                        "{} has no file {file:?}; its files are: {}",
+                        s.name,
+                        if extra.is_empty() { "none".into() } else { extra.join(", ") }
+                    );
+                };
+                return Ok(Outcome::ok(text.trim(), format!("skill {} {file}", s.name)));
             }
-            let text = std::fs::read_to_string(s.dir.join("SKILL.md"))?;
-            let mut files: Vec<String> = ignore::WalkBuilder::new(&s.dir)
-                .max_depth(Some(3))
-                .build()
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.file_name() != "SKILL.md")
-                .map(|e| e.path().display().to_string())
-                .collect();
-            files.sort();
-            let extra = if files.is_empty() { String::new() } else { format!("\n\nFiles in this skill:\n{}", files.join("\n")) };
-            Ok(Outcome::ok(format!("{}{extra}", split(&text).1.trim()), format!("skill {}", s.name)))
+            let body = match s.builtin {
+                Some(files) => split(files[0].1).1.trim().to_string(),
+                None => split(&std::fs::read_to_string(s.dir.join("SKILL.md"))?).1.trim().to_string(),
+            };
+            let mut out = body;
+            if !extra.is_empty() {
+                out.push_str(&format!("\n\nFiles in this skill (load with `file`): {}", extra.join(", ")));
+                if s.builtin.is_none() {
+                    out.push_str(&format!("\nScripts run from {}", s.dir.display()));
+                }
+            }
+            let from = if s.builtin.is_some() { " (built-in)" } else { "" };
+            Ok(Outcome::ok(out, format!("skill {}{from}", s.name)))
         })
     }
 }
@@ -236,14 +296,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guides_load_and_yield_to_installed_skills() {
-        let all = with_guides(Vec::new());
-        assert_eq!(all.len(), GUIDES.len());
+    fn builtin_skills_load_and_yield_to_installed_skills() {
+        let all = with_builtin(Vec::new());
+        assert_eq!(all.len(), BUILTIN.len());
         assert!(all.iter().all(|s| !s.description.is_empty() && s.builtin.is_some()));
+        for (name, _) in BUILTIN {
+            assert!(all.iter().any(|s| s.name == *name), "{name}: its SKILL.md must declare the same name");
+        }
         let mine = Skill { name: "debugging".into(), description: "mine".into(), dir: PathBuf::from("/x"), builtin: None };
-        let merged = with_guides(vec![mine]);
+        let merged = with_builtin(vec![mine]);
         assert_eq!(merged.iter().filter(|s| s.name == "debugging").count(), 1);
         assert_eq!(merged[0].description, "mine");
+    }
+
+    #[test]
+    fn every_file_under_skills_ships() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        for dir in std::fs::read_dir(&root).unwrap().flatten() {
+            let name = dir.file_name().to_string_lossy().to_string();
+            let listed = BUILTIN.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("skills/{name} is not in BUILTIN"));
+            for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
+                let file = f.file_name().to_string_lossy().to_string();
+                assert!(listed.1.iter().any(|(n, _)| *n == file), "skills/{name}/{file} is not in BUILTIN");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guides_load_on_demand() {
+        let tool = SkillTool(with_builtin(Vec::new()));
+        let cx = crate::tools::test_ctx(Path::new("/"));
+        let index = tool.run(json!({"name": "toolkit"}), &cx).await.unwrap();
+        assert!(index.content.contains("documents.md") && index.content.contains("Files in this skill"));
+        let guide = tool.run(json!({"name": "toolkit", "file": "media.md"}), &cx).await.unwrap();
+        assert!(guide.content.contains("ffmpeg"));
+        let missing = tool.run(json!({"name": "toolkit", "file": "../secrets"}), &cx).await.unwrap_err().to_string();
+        assert!(missing.contains("has no file"), "{missing}");
     }
 
     #[test]
