@@ -1953,8 +1953,7 @@ impl App {
         if s.computer {
             spans.push(Span::styled("  desktop on", p.fg(p.warn)));
         }
-        let name = s.name.clone().unwrap_or_else(|| s.session.chars().take(8).collect());
-        if !name.is_empty() {
+        if let Some(name) = &s.name {
             spans.push(Span::styled(format!("  {name}"), p.faint()));
         }
         let right = match &self.toast {
