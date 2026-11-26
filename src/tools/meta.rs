@@ -103,9 +103,10 @@ impl Tool for Plan {
     fn spec(&self) -> ToolSpec {
         spec(
             "plan",
-            "Set the task plan for work with three or more steps. Send the whole list every time; \
-             keep exactly one step `active` while working and mark steps `done` as soon as they are. \
-             The current plan is shown to you on every turn, so it survives long sessions.",
+            "Keep the task's checklist, for work with three or more steps. Send the whole list every \
+             time: short imperative steps, exactly one `active` while you work, each marked `done` as soon \
+             as it is, new steps added when you discover them and stale ones removed. The user sees the \
+             checklist live, and it is restated to you every turn, so it survives long sessions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -137,7 +138,18 @@ impl Tool for Plan {
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
-            let a: PlanArgs = args(input)?;
+            let mut a: PlanArgs = args(input)?;
+            a.steps.retain(|s| !s.text.trim().is_empty());
+            // One step is in progress at a time: keep the first `active`, the rest wait.
+            let mut seen_active = false;
+            for s in &mut a.steps {
+                if s.status == Status::Active {
+                    if seen_active {
+                        s.status = Status::Pending;
+                    }
+                    seen_active = true;
+                }
+            }
             let done = a.steps.iter().filter(|s| s.status == Status::Done).count();
             let total = a.steps.len();
             let text = render_plan(&a.steps);
