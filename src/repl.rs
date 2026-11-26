@@ -54,7 +54,10 @@ pub async fn run(mut agent: Agent, first: Option<String>) -> Result<()> {
         agent.provider.label(),
         mode_name(agent.policy.mode)
     );
-    let sub = dim(&format!("{} · /help for commands · nothing leaves this machine except your model requests", agent.root().display()));
+    let sub = dim(&format!(
+        "{} · /help for commands · only model requests and network calls you approve leave this machine",
+        agent.root().display()
+    ));
     if crate::ui::color() {
         for (i, row) in crate::mascot::still().iter().enumerate() {
             println!("{}  {}", row.trim_end(), [String::new(), head.clone(), sub.clone(), String::new()][i]);

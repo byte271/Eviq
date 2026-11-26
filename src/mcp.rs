@@ -1,5 +1,5 @@
 //! Model Context Protocol client over stdio: tools from servers the user configured, exposed to
-//! the model as `server__tool`. Servers are started only from the user's own config.
+//! the model as `mcp__server__tool`. Servers are started only from the user's own config.
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
@@ -159,10 +159,11 @@ impl Client {
     }
 }
 
-/// Provider tool names allow `[a-zA-Z0-9_-]{1,64}`.
+/// `mcp__<server>__<tool>`: the source is visible in the name, and no MCP tool can take the
+/// name of a built-in. Provider tool names allow `[a-zA-Z0-9_-]{1,64}`.
 fn tool_name(server: &str, tool: &str) -> String {
     let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>();
-    let mut name = format!("{}__{}", clean(server), clean(tool));
+    let mut name = format!("mcp__{}__{}", clean(server), clean(tool));
     name.truncate(64);
     name
 }
@@ -278,7 +279,7 @@ for line in sys.stdin:
         let (tools, errors) = connect(&servers, dir.path()).await;
         assert!(errors.is_empty(), "{errors:?}");
         let names: Vec<String> = tools.iter().map(|t| t.spec.name.clone()).collect();
-        assert_eq!(names, ["t_s__echo", "t_s__boom_now"]);
+        assert_eq!(names, ["mcp__t_s__echo", "mcp__t_s__boom_now"]);
         assert_eq!((tools[0].effect, tools[1].effect), (Effect::Read, Effect::Exec));
         let cx = test_ctx(dir.path());
         let o = tools[0].run(json!({"x": "hi"}), &cx).await.unwrap();

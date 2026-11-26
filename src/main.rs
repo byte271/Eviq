@@ -9,6 +9,7 @@ mod claim;
 mod completion;
 mod config;
 mod context;
+mod doctor;
 mod import;
 mod mascot;
 mod mcp;
@@ -49,7 +50,7 @@ use session::Session;
 use snapshot::Store;
 
 #[derive(Parser)]
-#[command(name = "eviq", version, about)]
+#[command(name = "eviq", version, about, after_help = "Eviq by Eusophic")]
 struct Cli {
     /// Prompt to start with. With --print, read from stdin when omitted.
     prompt: Option<String>,
@@ -95,11 +96,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List sessions for this workspace.
-    Sessions {
+    /// List or delete this workspace's sessions.
+    #[command(alias = "sessions")]
+    Session {
         #[command(subcommand)]
         action: Option<SessionAction>,
     },
+    /// Check configuration, model endpoint, sandbox and workspace, and say what to fix.
+    Doctor,
     /// Print the exact system prompt Eviq sends for this workspace.
     Prompt,
     /// Choose a model endpoint, key, model and permission mode.
@@ -138,6 +142,8 @@ enum TrustAction {
 
 #[derive(Subcommand)]
 enum SessionAction {
+    /// List sessions, newest first (the default).
+    List,
     /// Permanently delete a session (or every session of this workspace with `--all`) and the
     /// snapshots only it used. Nothing is kept.
     Rm {
@@ -149,6 +155,8 @@ enum SessionAction {
 
 #[derive(Subcommand)]
 enum MemoryAction {
+    /// List what Eviq remembers (the default).
+    List,
     /// Delete entry N as numbered by `eviq memory`.
     Rm { n: usize },
     /// Delete the whole memory file.
@@ -162,7 +170,8 @@ enum SkillAction {
     /// List skills available in this workspace.
     List,
     /// Remove an installed skill.
-    Remove { name: String },
+    #[command(alias = "remove")]
+    Rm { name: String },
 }
 
 /// Per-workspace data lives outside the workspace, keyed by its canonical path.
@@ -216,7 +225,7 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("{}  {}  {}", s.name, s.description, ui::dim(&from));
                 }
             }
-            SkillAction::Remove { name } => skill::remove(name, &dest)?,
+            SkillAction::Rm { name } => skill::remove(name, &dest)?,
         }
         return Ok(());
     }
@@ -249,8 +258,10 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Memory { action }) = &cli.command {
         let m = memory::Memory::new(&config::config_dir().context("no config directory")?);
         match action {
-            None if m.entries().is_empty() => println!("nothing remembered yet; {}", ui::dim(&m.path().display().to_string())),
-            None => println!("{}{}", m.render(), ui::dim(&m.path().display().to_string())),
+            None | Some(MemoryAction::List) if m.entries().is_empty() => {
+                println!("nothing remembered yet; {}", ui::dim(&m.path().display().to_string()))
+            }
+            None | Some(MemoryAction::List) => println!("{}{}", m.render(), ui::dim(&m.path().display().to_string())),
             Some(MemoryAction::Rm { n }) => {
                 let (k, n) = m.remove(*n)?;
                 println!("forgot [{k}] {n}");
@@ -295,7 +306,7 @@ async fn run(cli: Cli) -> Result<()> {
         println!("imported {n} messages from {app} as {}; continue with `eviq --resume {}`", s.id, s.id);
         return Ok(());
     }
-    if let Some(Command::Sessions { action: Some(SessionAction::Rm { id, all }) }) = &cli.command {
+    if let Some(Command::Session { action: Some(SessionAction::Rm { id, all }) }) = &cli.command {
         if *all {
             let n = session::list(&sessions).len();
             std::fs::remove_dir_all(&data).with_context(|| format!("deleting {}", data.display()))?;
@@ -322,7 +333,7 @@ async fn run(cli: Cli) -> Result<()> {
         );
         return Ok(());
     }
-    if let Some(Command::Sessions { .. }) = cli.command {
+    if let Some(Command::Session { .. }) = cli.command {
         for path in session::list(&sessions) {
             let s = Session::open(&path)?;
             println!("{}  {}  {}", s.id, ui::dim(&session::timestamp(s.created)), s.title().lines().next().unwrap_or(""));
@@ -332,6 +343,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Some(Command::Setup) => return setup::run().await,
+        Some(Command::Doctor) => return doctor::run(&root, &data).await,
         Some(Command::Login) => return setup::login().await,
         Some(Command::Logout) => {
             chatgpt::logout(&provider::http()).await?;

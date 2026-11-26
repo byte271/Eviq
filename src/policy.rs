@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(plan.check("shell", Effect::Exec, &json!({"command": "git log"})), Verdict::Allow);
         assert!(matches!(plan.check("edit", Effect::Write, &json!({})), Verdict::Deny(_)));
         let mut p = Policy::new(Mode::Guarded, []);
-        assert_eq!(p.check("gh__create_issue", Effect::Exec, &json!({})), Verdict::Ask, "non-shell exec never looks read-only");
+        assert_eq!(p.check("mcp__gh__create_issue", Effect::Exec, &json!({})), Verdict::Ask, "non-shell exec never looks read-only");
         let docs = json!({"url": "https://docs.rs/x"});
         assert_eq!(p.remember("fetch", Effect::Exec, &docs).as_deref(), Some("fetch docs.rs"));
         assert_eq!(p.check("fetch", Effect::Exec, &json!({"url": "https://docs.rs/y"})), Verdict::Allow);

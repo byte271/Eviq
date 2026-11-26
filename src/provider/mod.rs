@@ -220,6 +220,34 @@ impl Provider {
         }
     }
 
+    /// One cheap authenticated request (listing models) that shows whether the endpoint and the
+    /// key work, for `eviq doctor`.
+    pub async fn reach(&self) -> Result<String> {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build()?;
+        let models = |base: &str| format!("{}/models", base.trim_end_matches('/'));
+        let req = match self {
+            Provider::Anthropic(p) => client
+                .get(format!("{}/v1/models", p.base.trim_end_matches('/')))
+                .header("x-api-key", &p.key)
+                .header("anthropic-version", "2023-06-01"),
+            Provider::OpenAi(p) => match &p.key {
+                Some(k) => client.get(models(&p.base)).bearer_auth(k),
+                None => client.get(models(&p.base)),
+            },
+            Provider::Responses(p) => match &p.auth {
+                Auth::Key(k) => client.get(models(&p.base)).bearer_auth(k),
+                Auth::ChatGpt => client.get(models(&p.base)).bearer_auth(crate::chatgpt::access_token(&client).await?),
+            },
+            Provider::Script(_) => return Ok("scripted, no endpoint".into()),
+        };
+        let status = req.send().await?.status();
+        if status.is_success() {
+            Ok(format!("reachable, key accepted ({})", status.as_u16()))
+        } else {
+            anyhow::bail!("the endpoint answered {status}")
+        }
+    }
+
     /// A response budget that leaves room for reasoning on models that think before answering.
     pub fn default_max_tokens(&self) -> u32 {
         match self {
