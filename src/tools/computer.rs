@@ -144,6 +144,28 @@ impl Tool for Computer {
     }
 }
 
+/// The command that installs `packages` with this machine's package manager.
+fn install_command(packages: &[&str]) -> String {
+    let has = |p: &str| crate::doctor::on_path(p);
+    let list = packages.join(" ");
+    let (cmd, fix): (&str, fn(&str) -> String) = if has("brew") {
+        ("brew install", str::to_string)
+    } else if has("apt-get") {
+        ("sudo apt install", str::to_string)
+    } else if has("dnf") {
+        ("sudo dnf install", |l: &str| l.replace("imagemagick", "ImageMagick"))
+    } else if has("pacman") {
+        ("sudo pacman -S", str::to_string)
+    } else if has("zypper") {
+        ("sudo zypper install", |l: &str| l.replace("imagemagick", "ImageMagick"))
+    } else if has("apk") {
+        ("sudo apk add", str::to_string)
+    } else {
+        return format!("Install {list} with your package manager.");
+    };
+    format!("Install with: {cmd} {}", fix(&list))
+}
+
 /// One line saying whether this machine can be controlled, and what to install if not.
 pub fn readiness() -> String {
     let has = |p: &str| crate::doctor::on_path(p);
@@ -155,24 +177,23 @@ pub fn readiness() -> String {
                 missing.push("xdotool");
             }
             if !has("import") && !has("scrot") {
-                missing.push("imagemagick (or scrot)");
+                missing.push("imagemagick");
             }
-            if missing.is_empty() { "Ready on X11.".into() } else { format!("Install {} first.", missing.join(" and ")) }
+            if missing.is_empty() { "Ready on X11.".into() } else { install_command(&missing) }
         }
         Ok(Os::Wayland) => {
-            let mut missing = Vec::new();
-            for (tool, what) in [("grim", "grim"), ("ydotool", "ydotool (and run ydotoold)"), ("wtype", "wtype")] {
-                if !has(tool) {
-                    missing.push(what);
-                }
+            let missing: Vec<&str> = ["grim", "ydotool", "wtype"].into_iter().filter(|t| !has(t)).collect();
+            if missing.is_empty() {
+                "Ready on Wayland (ydotoold must be running).".into()
+            } else {
+                format!("{} Then start ydotoold.", install_command(&missing))
             }
-            if missing.is_empty() { "Ready on Wayland.".into() } else { format!("Install {} first.", missing.join(", ")) }
         }
         Ok(Os::Mac) => {
             if has("cliclick") {
                 "Ready on macOS; allow your terminal under Privacy & Security → Accessibility and Screen Recording.".into()
             } else {
-                "Mouse control needs `brew install cliclick`; allow your terminal under Privacy & Security → Accessibility.".into()
+                format!("{}, then allow your terminal under Privacy & Security → Accessibility.", install_command(&["cliclick"]))
             }
         }
     }

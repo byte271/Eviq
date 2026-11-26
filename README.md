@@ -23,8 +23,19 @@ under Apache-2.0 with no telemetry.
 ## Install
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh
+```
+
+The script downloads the release for your machine over HTTPS, checks its SHA-256, tries the binary
+before installing it into `~/.local/bin`, and changes nothing if any step fails. `--prefix DIR`
+installs elsewhere, `--version vX.Y.Z` picks a release, and `--from-source` builds with Cargo:
+
+```sh
 cargo install --git https://github.com/byte271/Eviq --locked
 ```
+
+Optional helpers are installed only when you need them, and Eviq says exactly how: `/chrome` can
+fetch Chrome for Testing, and `/computer` and `eviq doctor` name the packages desktop control needs.
 
 ## Start
 
