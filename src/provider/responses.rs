@@ -161,9 +161,6 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, limit: bool
         }
         flush(&mut input, m.role, &mut content);
     }
-    if let Some(live) = &req.live {
-        input.push(json!({"role": "user", "content": [{"type": "input_text", "text": live}]}));
-    }
     let tools: Vec<Value> = req
         .tools
         .iter()

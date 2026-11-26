@@ -165,9 +165,6 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: b
             }
         }
     }
-    if let Some(live) = &req.live {
-        messages.push(json!({"role": "user", "content": live}));
-    }
     let tools: Vec<Value> = req
         .tools
         .iter()

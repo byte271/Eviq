@@ -400,7 +400,7 @@ fn command(agent: &mut Agent, cmd: &str) -> Result<Flow> {
                 }
             };
             let was = agent.session.id.clone();
-            let prompt = agent.session.messages.get(upto).filter(|m| m.is_prompt()).map(|m| crate::agent::prompt_text(&m.text()));
+            let prompt = agent.session.messages.get(upto).filter(|m| m.is_prompt()).map(crate::message::Message::words);
             agent.session = agent.session.fork(agent.root(), upto)?;
             agent.undone.clear();
             agent.reset_focus(agent.session.focus.clone())?;

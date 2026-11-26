@@ -53,6 +53,14 @@ pub struct Step {
     pub status: Status,
 }
 
+/// Something the model wants kept in view for the rest of the task: a `fact` it established, a
+/// `decision` it made, or a `constraint` it must respect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub kind: String,
+    pub text: String,
+}
+
 /// Mutable state the tools share with the agent, persisted through the session log.
 #[derive(Default)]
 pub struct State {
@@ -60,6 +68,7 @@ pub struct State {
     pub focus: BTreeSet<String>,
     /// Content digest of each file as the model last saw it in full.
     pub seen: HashMap<PathBuf, Digest>,
+    pub notes: Vec<Note>,
 }
 
 pub struct Ctx {

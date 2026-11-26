@@ -79,6 +79,20 @@ impl Message {
         })
     }
 
+    /// What the person typed: text blocks Eviq did not add (`<eviq-…>` views), without the
+    /// `[Eviq]` notes appended to the prompt.
+    pub fn words(&self) -> String {
+        let typed: String = self
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } if !text.starts_with("<eviq-") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        typed.split("\n\n[Eviq] ").next().unwrap_or("").to_string()
+    }
+
     /// A user message that carries a human prompt rather than only tool results.
     pub fn is_prompt(&self) -> bool {
         self.role == Role::User
@@ -136,8 +150,6 @@ pub struct Request {
     pub temperature: Option<f32>,
     /// Require one tool call because the current evidence state means prose cannot finish the task.
     pub require_tool: bool,
-    /// Fresh view of the workspace appended after the cacheable history; never persisted.
-    pub live: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

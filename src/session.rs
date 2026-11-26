@@ -10,9 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::message::{Message, Usage};
+use crate::message::{Block, Message, Role, Usage};
 use crate::snapshot::Digest;
-use crate::tools::Step;
+use crate::tools::{Note, Step};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -74,6 +74,13 @@ pub enum Record {
         source: PathBuf,
         hash: String,
     },
+    /// Text Eviq adds to the latest user message (file views, the task brief).
+    Append {
+        text: String,
+    },
+    Notes {
+        notes: Vec<Note>,
+    },
 }
 
 #[derive(Default)]
@@ -88,10 +95,14 @@ pub struct Session {
     pub baseline: Option<Digest>,
     pub plan: Vec<Step>,
     pub focus: BTreeSet<String>,
+    pub notes: Vec<Note>,
     pub imported: Option<String>,
     pub name: Option<String>,
     pub fold: usize,
     pub drop: usize,
+    /// Conversation length at the last fold or drop. Reasoning blocks produced before it belong
+    /// to a history that has since changed.
+    pub epoch: usize,
     pub usage: Usage,
     /// Directory of the log, for starting sibling sessions.
     pub dir: Option<PathBuf>,
@@ -187,12 +198,24 @@ impl Session {
             Record::Baseline { snap } => self.baseline = Some(snap),
             Record::Plan { steps } => self.plan = steps,
             Record::Focus { paths } => self.focus = paths,
-            Record::Fold { at } => self.fold = at,
-            Record::Drop { at } => self.drop = at,
+            Record::Fold { at } => {
+                self.fold = at;
+                self.epoch = self.messages.len();
+            }
+            Record::Drop { at } => {
+                self.drop = at;
+                self.epoch = self.messages.len();
+            }
+            Record::Append { text } => match self.messages.last_mut() {
+                Some(m) if m.role == Role::User => m.blocks.push(Block::Text { text }),
+                _ => self.messages.push(Message::user_text(text)),
+            },
+            Record::Notes { notes } => self.notes = notes,
             Record::Truncate { len } => {
                 self.messages.truncate(len);
                 self.fold = self.fold.min(len);
                 self.drop = self.drop.min(len);
+                self.epoch = self.epoch.min(len);
             }
             Record::Usage { u } => self.usage.add(u),
             Record::Name { name } => self.name = Some(name),
@@ -209,7 +232,7 @@ impl Session {
 
     /// The session's name, or its first prompt, for listings.
     pub fn title(&self) -> String {
-        self.name.clone().unwrap_or_else(|| self.messages.iter().find(|m| m.is_prompt()).map(|m| m.text()).unwrap_or_default())
+        self.name.clone().unwrap_or_else(|| self.messages.iter().find(|m| m.is_prompt()).map(Message::words).unwrap_or_default())
     }
 
     /// A new session beside this one holding its first `upto` messages and the state that goes
@@ -231,6 +254,7 @@ impl Session {
         }
         s.record(Record::Plan { steps: self.plan.clone() })?;
         s.record(Record::Focus { paths: self.focus.clone() })?;
+        s.record(Record::Notes { notes: self.notes.clone() })?;
         s.record(Record::Fold { at: self.fold.min(upto) })?;
         s.record(Record::Drop { at: self.drop.min(upto) })?;
         Ok(s)

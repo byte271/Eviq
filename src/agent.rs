@@ -20,7 +20,7 @@ use crate::redact;
 use crate::role::{self, Role as AgentRole};
 use crate::session::{Record, Session};
 use crate::snapshot::{self, Change, ChangeKind, Digest, Store};
-use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, render_plan, spec};
+use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, spec};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -112,6 +112,8 @@ pub struct Agent {
     /// Provider tokens per estimated token, measured from each response's usage. Estimates
     /// count characters, which undercounts code and CJK text; this keeps the budget honest.
     pub(crate) scale: f64,
+    /// What the task brief restates: checks, declined calls, views already shown.
+    pub(crate) brief: Mutex<crate::brief::Brief>,
 }
 
 /// The workspace and conversation tail a rewind replaced.
@@ -121,11 +123,10 @@ pub(crate) struct Undone {
 }
 
 const LOOP_AT: usize = 3;
-const PIN_TASK_AFTER: usize = 8;
 
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
-        let state = State { plan: session.plan.clone(), focus: session.focus.clone(), ..State::default() };
+        let state = State { plan: session.plan.clone(), focus: session.focus.clone(), notes: session.notes.clone(), ..State::default() };
         let ctx = Ctx {
             root: store.root().to_path_buf(),
             state: Arc::new(Mutex::new(state)),
@@ -146,6 +147,7 @@ impl Agent {
             depth: 0,
             undone: Vec::new(),
             scale: 1.0,
+            brief: Mutex::default(),
         }
     }
 
@@ -251,6 +253,7 @@ impl Agent {
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
         self.undone.clear();
+        self.brief.lock().unwrap().start_task();
         let mut text = text.to_string();
         if let Some((snap, now)) = self.snapshot()? {
             if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
@@ -390,6 +393,9 @@ impl Agent {
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         let mut overflows = 0;
         for step in 0..self.settings.max_steps {
+            for text in self.context_update()? {
+                self.session.record(Record::Append { text })?;
+            }
             let budget = (self.settings.context as f64 / self.scale) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
@@ -404,7 +410,6 @@ impl Agent {
                 thinking_budget: self.settings.thinking,
                 temperature: self.settings.temperature,
                 require_tool: false,
-                live: self.live(),
             };
             let mut on = |d: Delta| match d {
                 Delta::Text(text) => host.event(Event::Text { text }),
@@ -430,7 +435,7 @@ impl Agent {
             };
             let measured = done.usage.input + done.usage.cache_read + done.usage.cache_write;
             let estimated = context::size(&req.messages)
-                + context::tokens(req.system.len() + req.live.as_ref().map_or(0, String::len))
+                + context::tokens(req.system.len())
                 + context::tokens(req.tools.iter().map(|t| t.description.len() + t.schema.to_string().len()).sum());
             if measured > 0 && estimated > 0 {
                 self.scale = (measured as f64 / estimated as f64).clamp(0.25, 4.0);
@@ -779,10 +784,14 @@ impl Agent {
                         }
                         Ok(())
                     }
-                    Approval::Deny(why) if why.trim().is_empty() => {
-                        Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                    Approval::Deny(why) => {
+                        self.brief.lock().unwrap().record_decline(&title, &why);
+                        if why.trim().is_empty() {
+                            Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                        } else {
+                            Err(Outcome::fail(format!("The user declined this call: {why}")))
+                        }
                     }
-                    Approval::Deny(why) => Err(Outcome::fail(format!("The user declined this call: {why}"))),
                 },
             };
             let allowed = if block_repeats && matches!(name.as_str(), "edit" | "write") {
@@ -800,6 +809,11 @@ impl Agent {
                     }
                     let cmd = input["command"].as_str().unwrap_or("");
                     let foreground = name == "shell" && input["background"] != true;
+                    if foreground && (self.settings.check.as_deref() == Some(cmd) || crate::brief::verifies(cmd)) {
+                        self.brief.lock().unwrap().record_check(cmd, !o.error, &o.content);
+                    } else if name == "diagnostics" {
+                        self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
+                    }
                     if let Some(check) = &self.settings.check {
                         if foreground && cmd == check {
                             *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
@@ -872,12 +886,15 @@ impl Agent {
     }
 
     fn sync_state(&mut self) -> Result<()> {
-        let (plan, focus) = {
+        let (plan, focus, notes) = {
             let st = self.ctx.state.lock().unwrap();
-            (st.plan.clone(), st.focus.clone())
+            (st.plan.clone(), st.focus.clone(), st.notes.clone())
         };
         if plan != self.session.plan {
             self.session.record(Record::Plan { steps: plan })?;
+        }
+        if notes != self.session.notes {
+            self.session.record(Record::Notes { notes })?;
         }
         if focus != self.session.focus {
             self.session.record(Record::Focus { paths: focus })?;
@@ -899,65 +916,9 @@ impl Agent {
         let titles: Vec<String> = changes.iter().take(3).map(|c| c.path.clone()).collect();
         let n = self.session.checkpoint(snap, format!("changed {}", titles.join(", ")), false)?;
         self.session.record(Record::Baseline { snap })?;
+        self.brief.lock().unwrap().changes += 1;
         host.event(Event::Checkpoint { n, changes });
         Ok(true)
-    }
-
-    /// The fresh working set appended after the cacheable history.
-    fn live(&self) -> Option<String> {
-        let msgs = &self.session.messages;
-        // Long turns push the request far from the end of the context, where models attend best.
-        let task = msgs
-            .iter()
-            .rposition(Message::is_prompt)
-            .filter(|&i| msgs.len() - i > PIN_TASK_AFTER)
-            .map(|i| msgs[i].text())
-            .filter(|t| !t.trim().is_empty());
-        let mut st = self.ctx.state.lock().unwrap();
-        if st.plan.is_empty() && st.focus.is_empty() && task.is_none() {
-            return None;
-        }
-        let mut out = String::from("<eviq-live>\nRegenerated from the workspace for this request; it supersedes earlier reads.\n");
-        if let Some(t) = task {
-            let _ = write!(out, "\n## Current request (the user's words)\n{}\n", t.trim());
-        }
-        if !st.plan.is_empty() {
-            let _ = write!(out, "\n## Plan\n{}", render_plan(&st.plan));
-        }
-        let focus: Vec<String> = st.focus.iter().cloned().collect();
-        let mut remaining = crate::tools::FOCUS_BUDGET;
-        for rel in focus {
-            let path = self.ctx.path(&rel);
-            match self.ctx.attachment(&rel, remaining).and_then(|bytes| {
-                if crate::tools::is_binary(&bytes) {
-                    bail!("binary file");
-                }
-                Ok(String::from_utf8(bytes)?)
-            }) {
-                Ok(raw) => {
-                    remaining -= raw.len() as u64;
-                    let text = redact::redact(&raw);
-                    if text == raw {
-                        st.seen.insert(path, Digest::of(raw.as_bytes()));
-                        if self.settings.small_model {
-                            let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), text);
-                        } else {
-                            let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), crate::anchor::render(1, text.lines()));
-                        }
-                    } else {
-                        st.seen.remove(&path);
-                        let _ = writeln!(out, "\n## {rel} (redacted; use targeted edits)\n{text}");
-                    }
-                }
-                Err(e) => {
-                    let _ = write!(out, "\n## {rel}\n(unreadable: {e}; dropped from focus)\n");
-                    st.focus.remove(&rel);
-                    st.seen.remove(&path);
-                }
-            }
-        }
-        out.push_str("</eviq-live>");
-        Some(out)
     }
 
     /// Restores code and/or conversation to checkpoint `n`. Returns the removed prompt, if any.
@@ -977,7 +938,7 @@ impl Agent {
         let removed = if convo && c.at_msg < self.session.messages.len() {
             undone.messages = self.session.messages[c.at_msg..].to_vec();
             self.session.record(Record::Truncate { len: c.at_msg })?;
-            undone.messages.first().filter(|m| m.is_prompt()).map(|m| prompt_text(&m.text()))
+            undone.messages.first().filter(|m| m.is_prompt()).map(Message::words)
         } else {
             None
         };
@@ -1037,7 +998,7 @@ impl Agent {
         for m in &self.session.messages {
             match m.role {
                 Role::User if m.is_prompt() => {
-                    let _ = write!(out, "\n## You\n\n{}\n", prompt_text(&m.text()));
+                    let _ = write!(out, "\n## You\n\n{}\n", m.words());
                 }
                 Role::User => {}
                 Role::Assistant => {
@@ -1070,7 +1031,6 @@ impl Agent {
             thinking_budget: None,
             temperature: None,
             require_tool: false,
-            live: self.live(),
         };
         let mut on = |d: Delta| {
             if let Delta::Text(text) = d {
@@ -1544,11 +1504,6 @@ fn announces_action(text: &str) -> bool {
     INTENT.is_match(last) && !last.ends_with('?') && !last.to_ascii_lowercase().starts_with("let me know")
 }
 
-/// A prompt as the user typed it, without the notes Eviq appended.
-pub(crate) fn prompt_text(text: &str) -> String {
-    text.split("\n\n[Eviq] ").next().unwrap_or("").to_string()
-}
-
 fn label(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let mut s: String = line.chars().take(60).collect();
@@ -1623,6 +1578,8 @@ pub(crate) mod tests {
         pub(crate) asked: usize,
         pub(crate) answers: Option<Vec<String>>,
         pub(crate) typed: Vec<String>,
+        /// Decline every approval with this reason.
+        pub(crate) deny: Option<String>,
     }
 
     impl Host for Recorder {
@@ -1631,7 +1588,10 @@ pub(crate) mod tests {
         }
         fn approve(&mut self, _: &str, _: &str, _: &Value) -> Approval {
             self.asked += 1;
-            Approval::Once
+            match &self.deny {
+                Some(why) => Approval::Deny(why.clone()),
+                None => Approval::Once,
+            }
         }
         fn ask(&mut self, _: &[Question]) -> Option<Vec<String>> {
             self.answers.clone()
@@ -1701,6 +1661,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn requests_only_ever_append_within_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "focus", json!({"add": ["a.txt"]}))],
+                vec![tool("2", "shell", json!({"command": "echo two >> a.txt"}))],
+                vec![tool("3", "plan", json!({"steps": [{"text": "check", "status": "active"}]}))],
+                vec![tool("4", "shell", json!({"command": "test -f missing.txt"}))],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.prompt("go", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        for w in seen.windows(2) {
+            assert!(w[1].messages.len() > w[0].messages.len());
+            assert_eq!(w[0].messages[..], w[1].messages[..w[0].messages.len()], "nothing already sent was rewritten");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_brief_keeps_checks_and_declined_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "shell", json!({"command": "test -f missing.txt"}))],
+                vec![tool("2", "shell", json!({"command": "git push"}))],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.policy.commands.insert("test".into());
+        let mut host = Recorder { deny: Some("not yet".into()), ..Default::default() };
+        a.prompt("ship it", &mut host).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let brief = seen[2].messages.last().unwrap().text();
+        assert!(brief.contains("<eviq-brief>"), "{brief}");
+        assert!(brief.contains("`test -f missing.txt` failed"), "{brief}");
+        assert!(brief.contains("Declined by the user") && brief.contains("git push") && brief.contains("not yet"), "{brief}");
+    }
+
+    #[tokio::test]
     async fn identical_commands_count_as_a_loop_only_while_nothing_changes() {
         for (cmd, expected) in [("exit 3", 1), ("echo x >> log", 0)] {
             let dir = tempfile::tempdir().unwrap();
@@ -1730,9 +1732,10 @@ pub(crate) mod tests {
         let mut a = agent(dir.path(), turns);
         a.prompt("rename every widget", &mut Recorder::default()).await.unwrap();
         let seen = script(&a).seen.lock().unwrap();
-        let pinned = |i: usize| seen[i].live.as_deref().is_some_and(|l| l.contains("rename every widget"));
-        assert!(!pinned(0));
-        assert!(pinned(6));
+        let pins =
+            |i: usize| seen[i].messages.iter().filter(|m| m.text().contains("Request (the user's words): rename every widget")).count();
+        assert_eq!(pins(0), 0, "a short turn needs no reminder");
+        assert_eq!(pins(6), 1, "a long turn restates the request once, not on every step");
     }
 
     #[tokio::test]
@@ -2016,7 +2019,7 @@ pub(crate) mod tests {
         a.session.focus.clear();
         a.prompt("Fix the bug in `a.txt`.", &mut Recorder::default()).await.unwrap();
         assert_eq!(a.session.focus.iter().collect::<Vec<_>>(), ["a.txt"], "a bare path is focused too");
-        assert!(script(&a).seen.lock().unwrap()[0].live.as_deref().unwrap().contains("|one"));
+        assert!(script(&a).seen.lock().unwrap()[0].messages.last().unwrap().text().contains("|one"));
     }
 
     #[tokio::test]
@@ -2038,7 +2041,7 @@ pub(crate) mod tests {
         std::fs::write(&file, "SERVICE_TOKEN=ExampleValue123456\nmode=local").unwrap();
         a.prompt("describe @config.txt", &mut Recorder::default()).await.unwrap();
         let requests = script(&a).seen.lock().unwrap();
-        let live = requests[0].live.as_deref().unwrap();
+        let live = requests[0].messages.last().unwrap().text();
         assert!(live.contains(redact::MARK) && live.contains("mode=local"));
         assert!(!live.contains("ExampleValue123456"));
         assert!(!a.ctx.state.lock().unwrap().seen.contains_key(&file));
@@ -2050,13 +2053,14 @@ pub(crate) mod tests {
         let a = agent(dir.path(), vec![]);
         let file = a.ctx.root.join("a.txt");
         a.ctx.state.lock().unwrap().focus.insert("a.txt".into());
-        assert!(a.live().unwrap().contains("|one"));
+        assert!(a.context_update().unwrap().concat().contains("|one"));
+        assert!(a.context_update().unwrap().is_empty(), "an unchanged file is not shown again");
         std::fs::write(&file, vec![b'x'; crate::tools::FOCUS_BUDGET as usize + 1]).unwrap();
-        assert!(a.live().unwrap().contains("dropped from focus"));
+        assert!(a.context_update().unwrap().concat().contains("dropped from focus"));
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(dir.path().join("nonexistent"), &file).unwrap();
         a.ctx.state.lock().unwrap().focus.insert("a.txt".into());
-        assert!(a.live().unwrap().contains("dropped from focus"));
+        assert!(a.context_update().unwrap().concat().contains("dropped from focus"));
         assert!(!a.ctx.state.lock().unwrap().seen.contains_key(&file));
     }
 
@@ -2084,8 +2088,9 @@ pub(crate) mod tests {
         );
         a.prompt("go", &mut Recorder::default()).await.unwrap();
         let seen = script(&a).seen.lock().unwrap();
-        assert!(seen[1].live.as_deref().unwrap().contains("|one"));
-        assert!(seen[2].live.as_deref().unwrap().contains("|fresh"));
+        assert!(seen[1].messages.last().unwrap().text().contains("|one"));
+        assert!(seen[2].messages.last().unwrap().text().contains("|fresh"), "a change on disk is shown again");
+        assert_eq!(seen[2].messages.iter().filter(|m| m.text().contains("<eviq-file")).count(), 2, "earlier views stay as they were sent");
         assert_eq!(a.session.focus.len(), 1);
     }
 

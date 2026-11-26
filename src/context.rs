@@ -25,9 +25,19 @@ pub fn tokens(chars: usize) -> usize {
 pub fn project(s: &Session) -> Vec<Message> {
     let msgs = &s.messages;
     let drop = s.drop.min(msgs.len());
+    // Reasoning blocks stay only where the history they were produced from is unchanged: in the
+    // current turn and after the latest fold epoch. Removing older ones is a leading run, which
+    // providers accept; the latest assistant message keeps its block either way.
+    let current = msgs.iter().rposition(Message::is_prompt).unwrap_or(0);
+    let last_assistant = msgs.iter().rposition(|m| m.role == Role::Assistant);
+    let strip_before = current.max(s.epoch).max(images_edited_before(msgs));
     let mut out: Vec<Message> = Vec::with_capacity(msgs.len() - drop + 1);
     for (i, m) in msgs.iter().enumerate().skip(drop) {
-        out.push(if i < s.fold { fold(m, s) } else { m.clone() });
+        let mut m = if i < s.fold { fold(m, s) } else { m.clone() };
+        if i < strip_before && Some(i) != last_assistant {
+            m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. }));
+        }
+        out.push(m);
     }
     if drop > 0 {
         let note = Block::Text { text: ledger(&msgs[..drop], s) };
@@ -36,10 +46,40 @@ pub fn project(s: &Session) -> Vec<Message> {
             _ => out.insert(0, Message { role: Role::User, blocks: vec![note] }),
         }
     }
-    strip_stale_thinking(&mut out);
     keep_recent_images(&mut out);
     repair(&mut out);
     out
+}
+
+/// Screenshots go stale as soon as the screen changes; only the newest few are worth their tokens.
+const KEEP_IMAGES: usize = 2;
+
+/// Once older images are omitted, the history before the newest image has changed.
+fn images_edited_before(msgs: &[Message]) -> usize {
+    let images: Vec<usize> =
+        msgs.iter().enumerate().flat_map(|(i, m)| m.blocks.iter().filter(|b| matches!(b, Block::Image { .. })).map(move |_| i)).collect();
+    if images.len() > KEEP_IMAGES { images.last().copied().unwrap_or(0) } else { 0 }
+}
+
+fn keep_recent_images(msgs: &mut [Message]) {
+    let mut seen = 0;
+    for b in msgs.iter_mut().rev().flat_map(|m| m.blocks.iter_mut().rev()) {
+        if let Block::Image { media_type, .. } = b {
+            seen += 1;
+            if seen > KEEP_IMAGES {
+                *b = Block::Text { text: format!("[older {media_type} image omitted]") };
+            }
+        }
+    }
+}
+
+/// An earlier file view or brief, superseded by later ones.
+fn superseded(text: &str) -> String {
+    let tag = text.lines().next().unwrap_or("");
+    match tag.split_once("path=\"").and_then(|(_, rest)| rest.split_once('"')) {
+        Some((path, _)) => format!("[earlier view of {path}, folded]"),
+        None => "[earlier Eviq brief, folded]".into(),
+    }
 }
 
 /// What a tool call gets as its result when the log has none: the process stopped (a crash, a
@@ -110,29 +150,6 @@ fn repair(msgs: &mut Vec<Message>) {
     *msgs = out;
 }
 
-/// Screenshots go stale as soon as the screen changes; only the newest few are worth their tokens.
-const KEEP_IMAGES: usize = 2;
-
-fn keep_recent_images(msgs: &mut [Message]) {
-    let mut seen = 0;
-    for b in msgs.iter_mut().rev().flat_map(|m| m.blocks.iter_mut().rev()) {
-        if let Block::Image { media_type, .. } = b {
-            seen += 1;
-            if seen > KEEP_IMAGES {
-                *b = Block::Text { text: format!("[older {media_type} image omitted]") };
-            }
-        }
-    }
-}
-
-/// Thinking is only required (and only useful) for the turn in progress.
-fn strip_stale_thinking(msgs: &mut [Message]) {
-    let current = msgs.iter().rposition(Message::is_prompt).unwrap_or(0);
-    for m in &mut msgs[..current] {
-        m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. }));
-    }
-}
-
 fn fold(m: &Message, s: &Session) -> Message {
     let blocks = m
         .blocks
@@ -141,6 +158,7 @@ fn fold(m: &Message, s: &Session) -> Message {
             Block::Thinking { .. } | Block::Reasoning { .. } => None,
             Block::Image { media_type, .. } => Some(Block::Text { text: format!("[folded {media_type} image]") }),
             Block::Text { text } if m.role == Role::Assistant => Some(Block::Text { text: truncate(text, FOLDED_TEXT) }),
+            Block::Text { text } if text.starts_with("<eviq-") => Some(Block::Text { text: superseded(text) }),
             Block::ToolUse { id, name, input } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: elide(input) }),
             Block::ToolResult { id, content, is_error } => Some(Block::ToolResult {
                 id: id.clone(),
@@ -179,7 +197,9 @@ fn ledger(msgs: &[Message], s: &Session) -> String {
         match m.role {
             Role::User => {
                 for b in &m.blocks {
-                    if let Block::Text { text } = b {
+                    if let Block::Text { text } = b
+                        && !text.starts_with("<eviq-")
+                    {
                         let _ = writeln!(out, "- User: {}", truncate(text, FOLDED_TEXT).replace('\n', "\n  "));
                     }
                 }
@@ -305,6 +325,19 @@ mod tests {
             matches!(&last.blocks[0], Block::ToolResult { id, is_error: true, content } if id == "d" && content.starts_with("Not run"))
         );
         assert_eq!(project(&s), p, "the repair is the same every time");
+    }
+
+    #[test]
+    fn earlier_views_fold_to_one_line_and_stay_out_of_the_ledger() {
+        let mut s = session(4, 10);
+        s.messages[0].blocks.push(Block::Text { text: "<eviq-file path=\"a.rs\" lines=\"2\">\n1:abc|x\n</eviq-file>".into() });
+        s.messages[0].blocks.push(Block::Text { text: "<eviq-brief>\nPlan:\n</eviq-brief>".into() });
+        s.fold = 4;
+        let all: String = project(&s)[0].blocks.iter().map(|b| format!("{b:?}")).collect();
+        assert!(all.contains("[earlier view of a.rs, folded]") && all.contains("[earlier Eviq brief, folded]"), "{all}");
+        assert!(!all.contains("1:abc|x"));
+        assert!(!ledger(&s.messages[..1], &s).contains("eviq-file"));
+        assert_eq!(s.messages[0].words(), "prompt 0", "the prompt is still the user's words");
     }
 
     #[test]

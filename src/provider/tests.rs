@@ -57,7 +57,6 @@ fn request() -> Request {
         thinking_budget: None,
         temperature: None,
         require_tool: false,
-        live: Some("<eviq-live>focus</eviq-live>".into()),
     }
 }
 
@@ -108,8 +107,7 @@ async fn anthropic_stream_with_tool_call_and_retry() {
     let body = &bodies[1];
     assert_eq!(body["stream"], true);
     let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
-    assert_eq!(last.last().unwrap()["text"], "<eviq-live>focus</eviq-live>", "live view goes after the cached history");
-    assert!(body.to_string().contains("cache_control"));
+    assert_eq!(last.last().unwrap()["cache_control"]["type"], "ephemeral", "the whole history, views included, is cached");
 }
 
 #[tokio::test]
@@ -276,7 +274,7 @@ async fn chatgpt_responses_stream_with_tool_call() {
     assert_eq!((body["store"].clone(), body["stream"].clone(), body["instructions"].clone()), (json!(false), json!(true), json!("sys")));
     let kinds: Vec<String> =
         body["input"].as_array().unwrap().iter().map(|i| i.get("type").unwrap_or(&i["role"]).as_str().unwrap().to_string()).collect();
-    assert_eq!(kinds, ["user", "assistant", "function_call", "function_call_output", "user"]);
+    assert_eq!(kinds, ["user", "assistant", "function_call", "function_call_output"]);
     assert_eq!(body["tools"][0]["name"], "read");
 }
 

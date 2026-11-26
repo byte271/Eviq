@@ -33,6 +33,17 @@ pub(crate) struct Receipt {
     pub proof: Proof,
 }
 
+/// The first failure in test output as one line (`name: detail`), for the task brief.
+pub(crate) fn failure_line(out: &str) -> Option<String> {
+    let text = first_failure(out)?;
+    let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(str::trim);
+    Some(match (field("First failing test: "), field("Failure: ")) {
+        (Some(name), Some(detail)) => format!("{name}: {detail}"),
+        (Some(name), None) => name.to_string(),
+        _ => text.lines().next().unwrap_or("").to_string(),
+    })
+}
+
 /// Machine-actionable failures in common test output, compacted for small models.
 fn first_failure(out: &str) -> Option<String> {
     let lines: Vec<&str> = out.lines().collect();
@@ -81,6 +92,7 @@ fn first_failure(out: &str) -> Option<String> {
 impl Agent {
     pub(crate) async fn check(&self, cmd: &str, evidence: &mut Evidence, host: &mut dyn Host) -> String {
         let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
+        self.brief.lock().unwrap().record_check(cmd, !o.error, &o.content);
         host.event(Event::Notice { text: format!("check: {}", o.summary) });
         *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
         let missing = o.summary.contains("→ exit 127 ") || o.summary.contains("→ exit 126 ");

@@ -1,0 +1,280 @@
+//! The task brief: what the model must not forget, restated by Eviq from the workspace and from
+//! what actually ran, never from the model's own account. Before each request Eviq appends to the
+//! conversation, and records in the log:
+//!
+//! - `<eviq-file>` views of focused files that changed since the model last saw them;
+//! - `<eviq-brief>` when its content changed, or when the last one has drifted far back: the user's
+//!   request in long turns, the plan, the model's notes, files changed in this task, the latest
+//!   verification results, reads that went stale, and actions the user declined.
+//!
+//! Nothing already sent is rewritten, so prompt caches keep hitting and provider reasoning stays
+//! valid. Older views are folded away like any other output once history grows.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+
+use crate::agent::Agent;
+use crate::message::Message;
+use crate::redact;
+use crate::snapshot::{self, ChangeKind, Digest};
+use crate::tools::render_plan;
+
+/// Messages since the prompt after which the brief repeats the user's request.
+pub(crate) const PIN_TASK_AFTER: usize = 8;
+/// Messages after which an unchanged brief is appended again, so it stays near the end.
+const REPEAT_AFTER: usize = 12;
+/// Most paths listed per section.
+const LIST: usize = 20;
+
+/// The last result of one verification command.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckRun {
+    pub cmd: String,
+    pub ok: bool,
+    /// One line: the first failure, or the end of the output.
+    pub detail: String,
+    /// The workspace change count when it ran; a later change makes the result stale.
+    pub at: u64,
+}
+
+/// Runtime state behind the brief. It describes the current task only, so a resumed session
+/// starts it fresh and the next brief restates what is known.
+#[derive(Default)]
+pub(crate) struct Brief {
+    pub checks: Vec<CheckRun>,
+    /// Calls the user declined, with the reason given.
+    pub declined: Vec<String>,
+    /// Checkpointed workspace changes so far.
+    pub changes: u64,
+    /// Digest of each focused file as last shown.
+    shown: HashMap<PathBuf, Digest>,
+    last: Option<Digest>,
+    last_at: usize,
+}
+
+impl Brief {
+    pub fn record_check(&mut self, cmd: &str, ok: bool, output: &str) {
+        let detail = crate::proof::failure_line(output).unwrap_or_else(|| {
+            let last = output.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("[exit")).unwrap_or("");
+            last.chars().take(160).collect()
+        });
+        self.checks.retain(|c| c.cmd != cmd);
+        self.checks.push(CheckRun { cmd: cmd.to_string(), ok, detail, at: self.changes });
+        if self.checks.len() > 4 {
+            self.checks.remove(0);
+        }
+    }
+
+    pub fn record_decline(&mut self, title: &str, why: &str) {
+        let line = if why.trim().is_empty() { format!("`{title}`") } else { format!("`{title}`: \"{}\"", why.trim()) };
+        if !self.declined.contains(&line) {
+            self.declined.push(line);
+        }
+    }
+
+    /// A new prompt starts a new task.
+    pub fn start_task(&mut self) {
+        self.checks.clear();
+        self.declined.clear();
+        self.last = None;
+    }
+}
+
+/// Whether a shell command verifies the work (tests, builds, type checks, linters).
+pub(crate) fn verifies(cmd: &str) -> bool {
+    const WORDS: [&str; 20] = [
+        "test",
+        "tests",
+        "check",
+        "build",
+        "lint",
+        "clippy",
+        "tsc",
+        "mypy",
+        "pyright",
+        "ruff",
+        "vet",
+        "unittest",
+        "pytest",
+        "jest",
+        "vitest",
+        "rspec",
+        "phpunit",
+        "ctest",
+        "nextest",
+        "typecheck",
+    ];
+    cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | ':'))
+        .map(|w| w.trim_start_matches('-'))
+        .any(|w| WORDS.contains(&w))
+}
+
+impl Agent {
+    /// Text blocks to append to the conversation before the next request.
+    pub(crate) fn context_update(&self) -> Result<Vec<String>> {
+        let mut out = self.file_views();
+        if let Some(brief) = self.render_brief()? {
+            let digest = Digest::of(brief.as_bytes());
+            let mut b = self.brief.lock().unwrap();
+            let len = self.session.messages.len();
+            if b.last != Some(digest) || len.saturating_sub(b.last_at) >= REPEAT_AFTER {
+                b.last = Some(digest);
+                b.last_at = len;
+                out.push(brief);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Focused files whose content differs from what the model last saw or wrote.
+    fn file_views(&self) -> Vec<String> {
+        let mut st = self.ctx.state.lock().unwrap();
+        let mut b = self.brief.lock().unwrap();
+        let mut out = Vec::new();
+        let mut remaining = crate::tools::FOCUS_BUDGET;
+        let focus: Vec<String> = st.focus.iter().cloned().collect();
+        for rel in focus {
+            let path = self.ctx.path(&rel);
+            let read = self.ctx.attachment(&rel, remaining).and_then(|bytes| {
+                if crate::tools::is_binary(&bytes) {
+                    bail!("binary file");
+                }
+                Ok(String::from_utf8(bytes)?)
+            });
+            let raw = match read {
+                Ok(raw) => raw,
+                Err(e) => {
+                    out.push(format!("<eviq-file path=\"{rel}\">\nUnreadable ({e}); dropped from focus.\n</eviq-file>"));
+                    st.focus.remove(&rel);
+                    st.seen.remove(&path);
+                    b.shown.remove(&path);
+                    continue;
+                }
+            };
+            remaining -= raw.len() as u64;
+            let digest = Digest::of(raw.as_bytes());
+            if st.seen.get(&path) == Some(&digest) || b.shown.get(&path) == Some(&digest) {
+                continue;
+            }
+            b.shown.insert(path.clone(), digest);
+            let text = redact::redact(&raw);
+            let lines = text.lines().count();
+            if text != raw {
+                st.seen.remove(&path);
+                out.push(format!("<eviq-file path=\"{rel}\" lines=\"{lines}\" redacted>\n{text}\n</eviq-file>"));
+                continue;
+            }
+            st.seen.insert(path, digest);
+            let body = if self.settings.small_model { text } else { crate::anchor::render(1, text.lines()) };
+            out.push(format!("<eviq-file path=\"{rel}\" lines=\"{lines}\">\n{}\n</eviq-file>", body.trim_end()));
+        }
+        out
+    }
+
+    fn render_brief(&self) -> Result<Option<String>> {
+        let mut s = String::new();
+        let msgs = &self.session.messages;
+        if let Some(i) = msgs.iter().rposition(Message::is_prompt)
+            && msgs.len() - i > PIN_TASK_AFTER
+        {
+            let _ = writeln!(s, "Request (the user's words): {}", msgs[i].words().trim());
+            let added: Vec<String> = msgs[i + 1..]
+                .iter()
+                .filter_map(|m| m.text().split_once("[Eviq] The user added while you worked: ").map(|(_, t)| t.trim().to_string()))
+                .collect();
+            if !added.is_empty() {
+                let _ = writeln!(s, "Added while you worked: {}", added.join(" / "));
+            }
+        }
+        let st = self.ctx.state.lock().unwrap();
+        if !st.plan.is_empty() {
+            let _ = write!(s, "Plan:\n{}", render_plan(&st.plan));
+        }
+        if !st.notes.is_empty() {
+            s.push_str("Notes:\n");
+            for (i, n) in st.notes.iter().enumerate() {
+                let _ = writeln!(s, "{}. [{}] {}", i + 1, n.kind, n.text);
+            }
+        }
+        let seen: Vec<(PathBuf, Digest)> =
+            st.seen.iter().filter(|(p, _)| !st.focus.contains(&self.ctx.rel(p))).map(|(p, d)| (p.clone(), *d)).collect();
+        drop(st);
+        if let (Some(store), Some(now)) = (&self.store, self.session.baseline) {
+            let manifest = store.manifest(now)?;
+            if let Some(start) = self.session.checkpoints.iter().rev().find(|c| c.prompt).map(|c| c.snap)
+                && start != now
+            {
+                let changes = snapshot::changes(&store.manifest(start)?, &manifest);
+                if !changes.is_empty() {
+                    let shown: Vec<String> = changes
+                        .iter()
+                        .take(LIST)
+                        .map(|c| {
+                            let mark = match c.kind {
+                                ChangeKind::Added => 'A',
+                                ChangeKind::Modified => 'M',
+                                ChangeKind::Deleted => 'D',
+                            };
+                            format!("{mark} {}", c.path)
+                        })
+                        .collect();
+                    let more = if changes.len() > LIST { format!(", and {} more", changes.len() - LIST) } else { String::new() };
+                    let _ = writeln!(s, "Changed in this task: {}{more}", shown.join(", "));
+                }
+            }
+            let mut stale: Vec<String> = seen
+                .iter()
+                .filter_map(|(p, d)| {
+                    let rel = self.ctx.rel(p);
+                    match manifest.get(&rel) {
+                        Some(e) if e.hash == *d => None,
+                        Some(_) => Some(rel),
+                        None => Some(format!("{rel} (deleted)")),
+                    }
+                })
+                .collect();
+            stale.sort();
+            stale.truncate(LIST);
+            if !stale.is_empty() {
+                let _ = writeln!(s, "Changed since you read them (re-read before editing): {}", stale.join(", "));
+            }
+        }
+        let b = self.brief.lock().unwrap();
+        if !b.checks.is_empty() {
+            s.push_str("Checks:\n");
+            for c in &b.checks {
+                let result = if c.ok { "passed" } else { "failed" };
+                let when = if c.at < b.changes { " (before the latest change)" } else { "" };
+                let detail = if c.ok || c.detail.is_empty() { String::new() } else { format!(": {}", c.detail) };
+                let _ = writeln!(s, "- `{}` {result}{when}{detail}", c.cmd);
+            }
+        }
+        if !b.declined.is_empty() {
+            let _ = writeln!(s, "Declined by the user (do not retry without asking): {}", b.declined.join("; "));
+        }
+        if s.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "<eviq-brief>\nEviq keeps this from the workspace and from what actually ran; trust it over your memory of earlier output.\n{s}</eviq-brief>"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_commands_are_recognized() {
+        for c in ["cargo test -q", "npm run build", "python3 -m unittest discover", "node --test", "cd web && pnpm lint", "go vet ./..."] {
+            assert!(verifies(c), "{c}");
+        }
+        for c in ["ls -la", "git status", "echo testing", "mkdir build-out"] {
+            assert!(!verifies(c), "{c}");
+        }
+    }
+}

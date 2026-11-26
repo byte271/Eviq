@@ -136,6 +136,7 @@ impl Agent {
             depth: self.depth + 1,
             undone: Vec::new(),
             scale: self.scale,
+            brief: Default::default(),
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {

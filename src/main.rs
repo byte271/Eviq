@@ -2,6 +2,7 @@
 
 mod agent;
 mod anchor;
+mod brief;
 mod cancel;
 mod chatgpt;
 mod completion;

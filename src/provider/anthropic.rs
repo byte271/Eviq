@@ -199,13 +199,8 @@ fn betas(generation: Generation, official: bool) -> Vec<&'static str> {
 pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool) -> Value {
     let generation = Generation::of(model);
     let mut messages: Vec<Value> = req.messages.iter().map(message).collect();
-    if let Some(last) = messages.last_mut() {
-        if let Some(block) = last["content"].as_array_mut().and_then(|c| c.last_mut()) {
-            block["cache_control"] = json!({"type": "ephemeral"});
-        }
-        if let (Some(live), true) = (&req.live, last["role"] == "user") {
-            last["content"].as_array_mut().unwrap().push(json!({"type": "text", "text": live}));
-        }
+    if let Some(block) = messages.last_mut().and_then(|last| last["content"].as_array_mut()).and_then(|c| c.last_mut()) {
+        block["cache_control"] = json!({"type": "ephemeral"});
     }
     let tools: Vec<Value> =
         req.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect();
@@ -299,7 +294,6 @@ mod tests {
             thinking_budget: Some(8_000),
             temperature: Some(0.2),
             require_tool: false,
-            live: None,
         };
         let b = body("claude-opus-5-5", &req, None, true);
         assert_eq!(b["thinking"]["type"], "adaptive");
