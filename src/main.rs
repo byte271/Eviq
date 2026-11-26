@@ -371,12 +371,13 @@ async fn run(cli: Cli) -> Result<()> {
         system,
         max_tokens: cfg.max_tokens.unwrap_or(if small_model { 768 } else { 4_096 }),
         thinking: cfg.thinking.filter(|&t| t > 0),
+        temperature: cfg.temperature.or(if small_model { Some(0.2) } else { None }),
         context: cfg.context.unwrap_or(if small_model {
             probe_context.map_or(16_000, |c| (c * 3 / 4).clamp(2_048, 16_000))
         } else {
             120_000
         }),
-        max_steps: cfg.max_steps.unwrap_or(200),
+        max_steps: cfg.max_steps.unwrap_or(if small_model { 60 } else { 200 }),
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),
         small_model,

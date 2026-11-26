@@ -53,7 +53,7 @@ def direct_tasks() -> list[str]:
 
 
 def commands(args):
-    eviq = ROOT / "target/release/eviq"
+    eviq = Path(os.environ.get("EVIQ_BIN", ROOT / "target/release/eviq"))
     aider = args.bench_root / "venv/bin/aider"
     opencode = args.bench_root / "tools/opencode"
 
@@ -133,7 +133,7 @@ def main():
     ap.add_argument("--discard-workspace", action="store_true", help="delete final workspaces after recording results")
     args = ap.parse_args()
 
-    out = Path(args.out)
+    out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "run-config.json").write_text(json.dumps({
         "agents": args.agents, "tasks": args.tasks, "model": args.model,
@@ -227,6 +227,7 @@ def main():
                 "task": task, "agent": agent, "exit": code, "wall_s": round(wall),
                 "passed": passed, "check_exit": check_code, "tests_touched": tests_touched,
                 "false_completion": code == 0 and not passed,
+                "clean_success": code == 0 and passed,
                 "run_dir": str(run_dir.relative_to(out)), "agent_log": str((run_dir / "agent.log").relative_to(out)),
                 "check_log": str((run_dir / "check.log").relative_to(out)),
             }
@@ -241,6 +242,24 @@ def main():
             )
             if args.discard_workspace:
                 shutil.rmtree(ws)
+
+    results = []
+    results_path = out / "results.jsonl"
+    if results_path.exists():
+        results = [json.loads(line) for line in results_path.read_text().splitlines() if line.strip()]
+    if results:
+        summary = {
+            "runs": len(results),
+            "passed": sum(bool(r.get("passed")) for r in results),
+            "clean_success": sum(bool(r.get("clean_success")) for r in results),
+            "false_completion": sum(bool(r.get("false_completion")) for r in results),
+            "tests_touched": sum(bool(r.get("tests_touched")) for r in results),
+            "wall_s": sum(int(r.get("wall_s", 0)) for r in results),
+        }
+        summary["pass_rate"] = round(summary["passed"] / len(results), 3)
+        summary["clean_success_rate"] = round(summary["clean_success"] / len(results), 3)
+        (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(f"summary: {summary['passed']}/{len(results)} passed, {summary['clean_success']}/{len(results)} clean", flush=True)
 
     return 0
 

@@ -100,7 +100,14 @@ impl Tool for Read {
             for (i, line) in lines[start - 1..end].iter().enumerate() {
                 let line = line.trim_end_matches('\r');
                 let tag = anchor::tag(line);
-                if line.len() > LINE_CHARS {
+                if cx.small {
+                    if line.len() > LINE_CHARS {
+                        let cut = (0..=LINE_CHARS).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
+                        let _ = writeln!(out, "{}… [+{} chars]", &line[..cut], line.len() - cut);
+                    } else {
+                        let _ = writeln!(out, "{line}");
+                    }
+                } else if line.len() > LINE_CHARS {
                     let cut = (0..=LINE_CHARS).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
                     let _ = writeln!(out, "{}:{tag}|{}… [+{} chars]", start + i, &line[..cut], line.len() - cut);
                 } else {
@@ -360,6 +367,9 @@ impl Tool for Edit {
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let mut a: EditArgs = args(input)?;
+            if cx.small && a.edits.len() > 1 {
+                a.edits.truncate(1);
+            }
             for op in &mut a.edits {
                 match op {
                     anchor::Op::Replace { text, .. } | anchor::Op::Insert { text, .. } => *text = anchor::strip_display_prefixes(text),
@@ -387,7 +397,8 @@ impl Tool for Edit {
             }
             drop(st);
             let (add, del) = line_delta(&before, &applied.text);
-            let echo = anchor::echo(&applied.text, &applied.touched);
+            let echo =
+                if cx.small { anchor::echo_plain(&applied.text, &applied.touched) } else { anchor::echo(&applied.text, &applied.touched) };
             let warn: String = applied.warnings.iter().map(|w| format!("\n{w}")).collect();
             Ok(Outcome {
                 content: format!("Edited {rel} (+{add} -{del}). Current lines around each change:\n{echo}{warn}"),
@@ -522,6 +533,16 @@ mod tests {
         assert!(e.content.contains("2:"), "{}", e.content);
         let stale = run(&Edit, &cx, json!({"path": "a.py", "edits": [{"range": [anchor2, anchor2], "text": "x"}]})).await;
         assert!(stale.error && stale.content.contains("stale"), "{}", stale.content);
+    }
+
+    #[tokio::test]
+    async fn small_read_returns_plain_file_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cx = test_ctx(dir.path());
+        cx.small = true;
+        stdfs::write(dir.path().join("a.py"), "def f():\n    return 1\n").unwrap();
+        let r = run(&Read, &cx, json!({"path": "a.py"})).await;
+        assert_eq!(r.content, "def f():\n    return 1\n");
     }
 
     #[tokio::test]

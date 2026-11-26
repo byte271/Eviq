@@ -131,6 +131,7 @@ impl Agent {
                 state: Arc::default(),
                 cancel: Cancel::default(),
                 jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
+                small: self.settings.small_model,
             },
             depth: self.depth + 1,
             undone: Vec::new(),

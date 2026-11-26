@@ -82,6 +82,7 @@ pub struct Settings {
     pub system: String,
     pub max_tokens: u32,
     pub thinking: Option<u32>,
+    pub temperature: Option<f32>,
     pub context: usize,
     pub max_steps: usize,
     /// Command run after every step that changed files, e.g. `cargo check -q`; failures are shown to the model.
@@ -122,8 +123,13 @@ const PIN_TASK_AFTER: usize = 8;
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
         let state = State { plan: session.plan.clone(), focus: session.focus.clone(), ..State::default() };
-        let ctx =
-            Ctx { root: store.root().to_path_buf(), state: Arc::new(Mutex::new(state)), cancel: Cancel::default(), jobs: Arc::default() };
+        let ctx = Ctx {
+            root: store.root().to_path_buf(),
+            state: Arc::new(Mutex::new(state)),
+            cancel: Cancel::default(),
+            jobs: Arc::default(),
+            small: settings.small_model,
+        };
         Self {
             provider,
             session,
@@ -321,6 +327,8 @@ impl Agent {
         let mut prompted = false;
         let mut proof_requested = false;
         let mut truncations = 0;
+        let mut check_retries = 0;
+        let mut empty_replies = 0;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for step in 0..self.settings.max_steps {
@@ -335,6 +343,8 @@ impl Agent {
                 tools: self.specs(),
                 max_tokens: self.settings.max_tokens,
                 thinking_budget: self.settings.thinking,
+                temperature: self.settings.temperature,
+                require_tool: self.settings.small_model && evidence != Evidence::Clear,
                 live: self.live(),
             };
             let mut on = |d: Delta| match d {
@@ -363,6 +373,16 @@ impl Agent {
             }
             let mut calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
+            let text = message.text();
+            if self.settings.small_model
+                && let Some((name, input)) = displayed_tool_call(&text)
+                && !calls.iter().any(|(_, n, i)| *n == name && *i == input)
+            {
+                host.event(Event::Notice { text: format!("The model wrote a {name} call as JSON text; running it as the first action.") });
+                let id = format!("eviq-text-{step}");
+                message.blocks.insert(0, Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() });
+                calls.insert(0, (id, name, input));
+            }
             if self.settings.small_model && calls.len() > 1 {
                 let keep = calls[0].0.clone();
                 let dropped = calls.len() - 1;
@@ -372,8 +392,15 @@ impl Agent {
                     text: format!("Small-model protocol: running only the first action; dropped {dropped} extra call(s)."),
                 });
             }
-            let text = message.text();
             if calls.is_empty() && text.trim().is_empty() {
+                if self.settings.small_model && empty_replies < 2 {
+                    empty_replies += 1;
+                    host.event(Event::Notice { text: "The provider returned an empty reply; asking for one concrete tool call.".into() });
+                    self.session.record(Record::Msg {
+                        m: Message::user_text("[Eviq] Empty reply. Call `read`, `edit` or `shell` now; no prose."),
+                    })?;
+                    continue;
+                }
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
             let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
@@ -383,6 +410,17 @@ impl Agent {
                 let name = if input.get("content").is_some() { "write" } else { "edit" };
                 message.blocks.push(Block::ToolUse { id: id.clone(), name: name.into(), input: input.clone() });
                 calls.push((id, name.into(), input.clone()));
+            }
+            if self.settings.small_model
+                && pasted.is_none()
+                && calls.is_empty()
+                && let Some(command) = displayed_shell_command(&text)
+            {
+                host.event(Event::Notice { text: "The model wrote a shell command instead of calling shell; running it once.".into() });
+                let id = format!("eviq-shell-{step}");
+                let input = json!({"command": command});
+                message.blocks.push(Block::ToolUse { id: id.clone(), name: "shell".into(), input: input.clone() });
+                calls.push((id, "shell".into(), input));
             }
             let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
@@ -435,9 +473,16 @@ impl Agent {
                         continue;
                     }
                 }
-                if !prompted && evidence != Evidence::Clear {
+                let retry_failed_check = self.settings.small_model && evidence == Evidence::CheckFailed && check_retries < 1;
+                if (!prompted || retry_failed_check) && evidence != Evidence::Clear {
+                    if prompted {
+                        check_retries += 1;
+                    }
                     prompted = true;
                     let note = match evidence {
+                        Evidence::CheckFailed if self.settings.small_model => {
+                            "The project check still fails. Do not explain or finish. Reply with exactly one tool call that inspects or edits the implementation."
+                        }
                         Evidence::CheckFailed => {
                             "The project check still fails. Use its output to fix the cause and verify again. If blocked, explain why."
                         }
@@ -509,6 +554,7 @@ impl Agent {
             let changed = self.execute(calls, note, &mut evidence, host).await?;
             if evidence != before {
                 prompted = false;
+                check_retries = 0;
                 proof_requested = false;
             }
             let moved = (changed || self.ctx.jobs.any_running()) && (self.checkpoint_step(host)? || self.store.is_none());
@@ -741,7 +787,11 @@ impl Agent {
                     let text = redact::redact(&raw);
                     if text == raw {
                         st.seen.insert(path, Digest::of(raw.as_bytes()));
-                        let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), crate::anchor::render(1, text.lines()));
+                        if self.settings.small_model {
+                            let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), text);
+                        } else {
+                            let _ = write!(out, "\n## {rel} ({} lines)\n{}", text.lines().count(), crate::anchor::render(1, text.lines()));
+                        }
                     } else {
                         st.seen.remove(&path);
                         let _ = writeln!(out, "\n## {rel} (redacted; use targeted edits)\n{text}");
@@ -866,6 +916,8 @@ impl Agent {
             tools: self.specs(),
             max_tokens: self.settings.max_tokens,
             thinking_budget: None,
+            temperature: None,
+            require_tool: false,
             live: self.live(),
         };
         let mut on = |d: Delta| {
@@ -887,11 +939,21 @@ impl Agent {
 
 /// Small-model tool schemas keep the machine-checkable shape but drop explanatory repetition.
 fn compact_spec(mut t: ToolSpec) -> ToolSpec {
+    if t.name == "edit"
+        && let Some(props) = t.schema.pointer_mut("/properties/edits/items/properties").and_then(Value::as_object_mut)
+    {
+        props.remove("range");
+        props.remove("after");
+        props.remove("text");
+        if let Some(edits) = t.schema.pointer_mut("/properties/edits").and_then(Value::as_object_mut) {
+            edits.insert("maxItems".into(), json!(1));
+        }
+    }
     t.description = match t.name.as_str() {
-        "read" => "Read a text file as anchored lines; optional offset/limit.",
+        "read" => "Read a text file exactly; optional offset/limit.",
         "find" => "Find workspace files by glob; respects ignore rules.",
         "grep" => "Search file contents with a regex; returns anchored lines.",
-        "edit" => "Atomically edit a file with small anchored ranges or exact old/new text.",
+        "edit" => "Atomically edit a file with exact old/new text.",
         "write" => "Create a file, or rewrite one only after reading it fully.",
         "shell" => "Run a shell command; use background only for long-running servers.",
         _ => t.description.as_str(),
@@ -957,7 +1019,10 @@ impl Agent {
     /// The focused or read file that a fenced block in a reply rewrites without the file having
     /// changed, with an `edit` input that splices the block in when it is one self-contained unit.
     fn pasted_into(&self, text: &str) -> Option<(String, Option<Value>)> {
-        let blocks: Vec<String> = text
+        if text.contains("<tool_response") || text.contains("</tool_response>") {
+            return None;
+        }
+        let mut blocks: Vec<String> = text
             .split("```")
             .skip(1)
             .step_by(2)
@@ -965,6 +1030,7 @@ impl Agent {
             .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
             .map(|(_, body)| crate::anchor::strip_display_prefixes(body.trim_end()))
             .collect();
+        blocks.extend(displayed_anchor_blocks(text));
         if blocks.is_empty() {
             return None;
         }
@@ -983,6 +1049,104 @@ impl Agent {
             Some((rel, edit))
         })
     }
+}
+
+/// A complete tool call a small model serialized as JSON text instead of using the tool-call
+/// channel. Only unambiguous core tool shapes are recovered.
+fn completed_json_object(text: &str) -> Option<String> {
+    let mut stack = Vec::new();
+    let mut string = false;
+    let mut escape = false;
+    for c in text.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if string {
+            if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => string = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' if stack.pop() != Some(c) => return None,
+            '}' | ']' => {}
+            _ => {}
+        }
+    }
+    if string || stack.len() > 8 {
+        return None;
+    }
+    let mut out = text.to_string();
+    out.extend(stack.iter().rev());
+    Some(out)
+}
+
+fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let completed = completed_json_object(trimmed)?;
+    let value: Value = serde_json::from_str(&completed).ok()?;
+    let obj = value.as_object()?;
+    let name = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str)?;
+    if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+        return None;
+    }
+    let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
+    input.as_object()?;
+    Some((name.to_string(), input.clone()))
+}
+
+/// The single shell block a small model emitted instead of a shell tool call. Multi-command or
+/// ambiguous output is left for the model rather than guessed.
+fn displayed_shell_command(text: &str) -> Option<String> {
+    let blocks: Vec<String> = text
+        .split("```")
+        .skip(1)
+        .step_by(2)
+        .filter_map(|b| b.split_once('\n'))
+        .filter(|(lang, _)| matches!(lang.trim(), "sh" | "bash" | "shell" | "console"))
+        .map(|(_, body)| body.trim().to_string())
+        .filter(|body| !body.is_empty())
+        .collect();
+    if blocks.len() != 1 {
+        return None;
+    }
+    let body = blocks[0].trim();
+    static PSEUDO: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)^(?:shell\s+)?command\s*:\s*["']([^"']+)["']\s*$"#).unwrap());
+    let command = PSEUDO.captures(body).map_or_else(|| body.to_string(), |c| c[1].to_string());
+    (!command.trim().is_empty() && !command.contains('\n')).then_some(command)
+}
+
+/// Small models often imitate the anchored file display outside a code fence. Recover only
+/// contiguous anchored runs long enough to be a deliberate file copy.
+fn displayed_anchor_blocks(text: &str) -> Vec<String> {
+    static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\s*\d+:[0-9a-fA-F]{3}\|").unwrap());
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut finish = |cur: &mut Vec<String>| {
+        if cur.len() >= 3 {
+            out.push(cur.join("\n"));
+        }
+        cur.clear();
+    };
+    for line in text.lines() {
+        if LINE.is_match(line) {
+            cur.push(LINE.replace(line, "").into_owned());
+        } else {
+            finish(&mut cur);
+        }
+    }
+    finish(&mut cur);
+    out
 }
 
 /// A fenced block is treated as a full-file rewrite only when it closely resembles the file:
@@ -1140,6 +1304,7 @@ pub(crate) mod tests {
             system: "sys".into(),
             max_tokens: 1000,
             thinking: None,
+            temperature: None,
             context: 100_000,
             max_steps: 20,
             check: None,
@@ -1542,6 +1707,8 @@ pub(crate) mod tests {
         for t in &specs {
             assert!(!serde_json::to_string(&t.schema).unwrap().contains("description"), "{}", t.name);
         }
+        let edit = serde_json::to_string(&specs.iter().find(|t| t.name == "edit").unwrap().schema).unwrap();
+        assert!(edit.contains("old") && edit.contains("new") && !edit.contains("range"), "{edit}");
     }
 
     #[tokio::test]
@@ -1563,10 +1730,81 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn pasted_full_rewrite_is_applied_after_anchor_stripping() {
+    async fn small_model_shell_fence_is_run_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "Let's run the check.\n\n```bash\necho checked > check-ran.txt\n```".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("check it", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("check-ran.txt")).unwrap(), "checked\n");
+    }
+
+    #[test]
+    fn incomplete_json_text_tool_call_is_completed_conservatively() {
+        let (name, input) =
+            displayed_tool_call(r#"{"name":"edit","arguments":{"path":"a.txt","edits":[{"old":"bad","new":"good"}]"#).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.txt");
+        assert!(displayed_tool_call("not json").is_none());
+    }
+
+    #[tokio::test]
+    async fn echoed_tool_response_is_not_applied_as_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "def add(a, b):\n    return a - b\n";
+        let echoed = "<tool_response>\n1:000|def add(a, b):\n2:000|    return a - b\n</tool_response>".to_string();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "read", json!({"path": "a.txt"}))],
+                vec![Block::Text { text: echoed }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        std::fs::write(a.root().join("a.txt"), original).unwrap();
+        a.prompt("fix addition", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("a.txt")).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn small_model_json_text_tool_call_is_recovered_before_other_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![
+                    Block::Text { text: r#"{"name":"edit","arguments":{"path":"a.txt","edits":[{"old":"bad","new":"good"}]}}"#.into() },
+                    tool("1", "shell", json!({"command": "echo wrong > a.txt"})),
+                ],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        std::fs::write(
+            a.root().join("a.txt"),
+            "bad
+",
+        )
+        .unwrap();
+        a.prompt("fix it", &mut Recorder::default()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.root().join("a.txt")).unwrap(),
+            "good
+"
+        );
+    }
+
+    #[tokio::test]
+    async fn pasted_unfenced_full_rewrite_is_applied_after_anchor_stripping() {
         let dir = tempfile::tempdir().unwrap();
         let original = "def add(a, b):\n    return a - b\n\ndef main():\n    print(add(2, 3))\n";
-        let pasted = "```python\n1:000|def add(a, b):\n2:000|    return a + b\n3:000|\n4:000|def main():\n5:000|    print(add(2, 3))\n```";
+        let pasted = "Here is the corrected file:\n\n1:000|def add(a, b):\n2:000|    return a + b\n3:000|\n4:000|def main():\n5:000|    print(add(2, 3))";
         let mut a = agent(
             dir.path(),
             vec![

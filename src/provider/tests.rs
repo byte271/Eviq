@@ -55,6 +55,8 @@ fn request() -> Request {
         tools: vec![crate::tools::spec("read", "Read a file.", json!({"type": "object"}))],
         max_tokens: 100,
         thinking_budget: None,
+        temperature: None,
+        require_tool: false,
         live: Some("<eviq-live>focus</eviq-live>".into()),
     }
 }

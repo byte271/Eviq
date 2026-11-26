@@ -170,6 +170,12 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>) -> Value {
         "stream_options": {"include_usage": true},
         "max_tokens": req.max_tokens,
     });
+    if let Some(t) = req.temperature {
+        body["temperature"] = json!(t);
+    }
+    if req.require_tool {
+        body["tool_choice"] = json!("required");
+    }
     if let Some(e) = effort {
         body["reasoning_effort"] = json!(e);
     }

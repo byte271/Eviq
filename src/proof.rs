@@ -76,8 +76,13 @@ impl Agent {
         let dir = tempfile::Builder::new().prefix("eviq-proof-").tempdir()?;
         crate::race::copy_tree(self.root(), dir.path()).await?;
         let copy = store.fork(dir.path());
-        let ctx =
-            Ctx { root: dir.path().to_path_buf(), state: Default::default(), cancel: self.ctx.cancel.clone(), jobs: Default::default() };
+        let ctx = Ctx {
+            root: dir.path().to_path_buf(),
+            state: Default::default(),
+            cancel: self.ctx.cancel.clone(),
+            jobs: Default::default(),
+            small: false,
+        };
         let shell = self.tools.get("shell").ok_or_else(|| anyhow::anyhow!("no shell tool"))?;
         let input = json!({"command": cmd, "timeout": 300});
         copy.restore_from(&now, &without)?;

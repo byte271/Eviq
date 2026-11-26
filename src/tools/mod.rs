@@ -66,6 +66,8 @@ pub struct Ctx {
     pub state: Arc<Mutex<State>>,
     pub cancel: Cancel,
     pub jobs: Arc<Jobs>,
+    /// Plain file output for small-model exact editing rather than anchored editing.
+    pub small: bool,
 }
 
 impl Ctx {
@@ -265,5 +267,5 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 pub(crate) fn test_ctx(root: &Path) -> Ctx {
-    Ctx { root: root.to_path_buf(), state: Arc::default(), cancel: Cancel::default(), jobs: Arc::default() }
+    Ctx { root: root.to_path_buf(), state: Arc::default(), cancel: Cancel::default(), jobs: Arc::default(), small: false }
 }

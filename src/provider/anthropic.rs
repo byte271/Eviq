@@ -134,6 +134,9 @@ pub(crate) fn body(model: &str, req: &Request) -> Value {
         "tools": tools,
         "stream": true,
     });
+    if let Some(t) = req.temperature {
+        body["temperature"] = json!(t);
+    }
     if let Some(budget) = req.thinking_budget {
         body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         body["max_tokens"] = json!(req.max_tokens.max(budget + 4096));

@@ -366,6 +366,14 @@ pub fn changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
     out
 }
 
+/// Generated dependency/build/cache directories are never part of Eviq snapshots. They are
+/// reproducible, often huge, and otherwise make proof restores conflict with their own output.
+fn generated_artifact(path: &Path) -> bool {
+    const DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".pytest_cache", ".venv", "venv"];
+    path.components().any(|c| matches!(c, Component::Normal(n) if DIRS.iter().any(|d| n == *d)))
+        || path.extension().is_some_and(|e| e == "pyc")
+}
+
 /// All non-ignored files below `dir`, as sorted paths relative to `root`.
 pub fn walk(root: &Path, dir: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -373,7 +381,7 @@ pub fn walk(root: &Path, dir: &Path) -> Result<Vec<String>> {
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(|e| e.file_name() != ".git" && !generated_artifact(e.path()))
         .build()
     {
         let e = entry?;
@@ -506,12 +514,21 @@ mod tests {
         fs::write(w.join("target/big.o"), "obj").unwrap();
         fs::create_dir_all(w.join(".git")).unwrap();
         fs::write(w.join(".git/HEAD"), "ref").unwrap();
+        fs::create_dir_all(w.join("__pycache__")).unwrap();
+        fs::write(w.join("__pycache__/x.pyc"), "pyc").unwrap();
+        fs::create_dir_all(w.join("node_modules/pkg")).unwrap();
+        fs::write(w.join("node_modules/pkg/index.js"), "js").unwrap();
         fs::write(w.join("kept.rs"), "").unwrap();
         let (_, m) = store.snapshot().unwrap();
         assert_eq!(m.keys().cloned().collect::<Vec<_>>(), vec![".gitignore", "kept.rs"]);
         fs::remove_file(w.join("kept.rs")).unwrap();
         store.restore(&m).unwrap();
-        assert!(w.join("target/big.o").exists() && w.join(".git/HEAD").exists());
+        assert!(
+            w.join("target/big.o").exists()
+                && w.join(".git/HEAD").exists()
+                && w.join("__pycache__/x.pyc").exists()
+                && w.join("node_modules/pkg/index.js").exists()
+        );
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub struct Config {
     pub computer: Option<bool>,
     /// `ask` (default) asks before each subagent starts; `auto` starts them without asking.
     pub subagents: Option<String>,
+    /// Sampling temperature; small-model mode defaults to 0.2 when unset.
+    pub temperature: Option<f32>,
     /// Force the compact small-model protocol on/off; by default it is on for local endpoints.
     pub small_model: Option<bool>,
     /// MCP servers by name, started over stdio.

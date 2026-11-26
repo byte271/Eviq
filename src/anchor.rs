@@ -105,6 +105,36 @@ fn normalize(text: &str, eol: &str) -> String {
     if eol == "\n" { lf } else { lf.replace('\n', eol) }
 }
 
+fn plain_context(text: &str, lines: &[Line], around: usize) -> String {
+    let lo = around.saturating_sub(4).max(1);
+    let hi = (around + 4).min(lines.len());
+    if lines.is_empty() || lo > hi {
+        return "(file is empty)\n".into();
+    }
+    let mut out = String::new();
+    for line in &lines[lo - 1..hi] {
+        out.push_str(&text[line.start..line.end]);
+        out.push('\n');
+    }
+    out
+}
+
+fn nearest_plain_context(text: &str, lines: &[Line], old: &str) -> String {
+    let needle = old.lines().map(str::trim).filter(|l| l.len() >= 3).max_by_key(|l| l.len()).unwrap_or_else(|| old.trim());
+    if needle.is_empty() {
+        return plain_context(text, lines, 1);
+    }
+    let mut best = (1, 0.0f32);
+    for (i, line) in lines.iter().enumerate() {
+        let current = &text[line.start..line.end];
+        let ratio = similar::TextDiff::from_chars(needle, current.trim()).ratio();
+        if ratio > best.1 {
+            best = (i + 1, ratio);
+        }
+    }
+    plain_context(text, lines, best.0)
+}
+
 fn context(text: &str, lines: &[Line], around: usize) -> String {
     let lo = around.saturating_sub(4).max(1);
     let hi = (around + 4).min(lines.len());
@@ -125,9 +155,113 @@ fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
     let line = &text[lines[n - 1].start..lines[n - 1].end];
     let have = tag(line);
     if have != want {
-        bail!("anchor {anchor} is stale: line {n} is now {n}:{have}. Current lines:\n{}", context(text, lines, n));
+        bail!(
+            "anchor {anchor} is stale: line {n} is now {n}:{have}. Prefer exact old/new text, or copy these fresh anchors exactly. Current lines:\n{}",
+            context(text, lines, n)
+        );
     }
     Ok(n)
+}
+
+fn indent_width(line: &str) -> usize {
+    line.as_bytes().iter().take_while(|b| matches!(b, b' ' | b'\t')).count()
+}
+
+fn split_lines_exact(text: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    lines
+}
+
+fn reindent_flexible_new(old: &str, new: &str, actual_first: &str) -> String {
+    let old_lines = split_lines_exact(old);
+    let Some(first) = old_lines.iter().find(|l| !l.trim().is_empty()) else { return new.to_string() };
+    let model = indent_width(first);
+    let actual = indent_width(actual_first);
+    if model == actual {
+        return new.to_string();
+    }
+    let model_prefix = &first[..model];
+    let actual_prefix = &actual_first[..actual];
+    let strip = model_prefix.starts_with(actual_prefix).then(|| &model_prefix[actual_prefix.len()..]).filter(|s| !s.is_empty());
+    let add = actual_prefix.starts_with(model_prefix).then(|| &actual_prefix[model_prefix.len()..]).filter(|s| !s.is_empty());
+    if strip.is_none() && add.is_none() {
+        return new.to_string();
+    }
+    if add.is_some() && new.lines().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with(actual_prefix)) {
+        return new.to_string();
+    }
+    let mut out = String::with_capacity(new.len());
+    for part in new.split_inclusive('\n') {
+        let (body, ending) = part.strip_suffix('\n').map_or((part, ""), |body| (body, "\n"));
+        let adjusted = if let Some(excess) = strip {
+            body.strip_prefix(excess).unwrap_or(body).to_string()
+        } else if let Some(missing) = add {
+            if body.trim().is_empty() { body.to_string() } else { format!("{missing}{body}") }
+        } else {
+            body.to_string()
+        };
+        out.push_str(&adjusted);
+        out.push_str(ending);
+    }
+    out
+}
+
+/// An exact hit can still be indentation-hostile when the model omitted the leading spaces
+/// of a whole line: replacing that byte range verbatim puts continuation lines at column zero.
+/// Detect that line-aligned case and rewrite the whole line with indentation restored.
+fn line_content_hit(text: &str, lines: &[Line], hit: usize, old: &str, new: &str) -> Option<Splice> {
+    let idx = lines.iter().position(|l| hit >= l.start && hit <= l.end)?;
+    let line = &lines[idx];
+    if !text[line.start..hit].chars().all(|c| matches!(c, ' ' | '\t')) {
+        return None;
+    }
+    let hit_end = hit + old.len();
+    let end = if hit_end == line.end {
+        line.end
+    } else if hit_end == line.next && old.ends_with('\n') {
+        line.next
+    } else {
+        return None;
+    };
+    let actual_first = &text[line.start..line.end];
+    Some(Splice { start: line.start, end, with: reindent_flexible_new(old, new, actual_first) })
+}
+
+/// Finds a unique line-aligned match when only indentation or trailing whitespace differs.
+/// Small models often copy the right text with two spaces too many; rejecting that forever
+/// teaches nothing, while a unique line-wise match is still unambiguous.
+fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option<(Splice, String)> {
+    let old_lines = split_lines_exact(old);
+    if old_lines.is_empty() || old_lines.len() > lines.len() || old_lines.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+    let width = old_lines.len();
+    let mut hits = Vec::new();
+    for start in 0..=lines.len() - width {
+        let matches = old_lines.iter().enumerate().all(|(off, want)| {
+            let line = &lines[start + off];
+            text[line.start..line.end].trim() == want.trim()
+        });
+        if matches {
+            hits.push(start);
+        }
+    }
+    if hits.len() != 1 {
+        return None;
+    }
+    let start_line = hits[0];
+    let first = &lines[start_line];
+    let last = &lines[start_line + width - 1];
+    let end = if old.ends_with('\n') { last.next } else { last.end };
+    let actual_first = &text[first.start..first.end];
+    let with = reindent_flexible_new(old, new, actual_first);
+    Some((
+        Splice { start: first.start, end, with },
+        "Note: matched `old` despite indentation/trailing-whitespace differences; check the exact replacement.".to_string(),
+    ))
 }
 
 /// Applies all operations atomically against the *original* text.
@@ -184,12 +318,24 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 }
                 let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
                 match (hits.len(), all) {
-                    (0, _) => bail!("`old` text not found; read the file again and use anchors"),
+                    (0, _) => {
+                        if let Some((splice, warning)) = flexible_line_hit(text, &lines, old, new) {
+                            warnings.push(warning);
+                            splices.push(splice);
+                        } else {
+                            bail!(
+                                "`old` text not found. Use exact text from the current file, not stale text. Closest current text:\n{}",
+                                nearest_plain_context(text, &lines, old)
+                            );
+                        }
+                    }
                     (n, false) if n > 1 => bail!(
                         "`old` text matches {n} places (lines {}); add context or use anchors",
                         hits.iter().map(|&i| (text[..i].matches('\n').count() + 1).to_string()).collect::<Vec<_>>().join(", ")
                     ),
-                    _ => splices.extend(hits.into_iter().map(|i| Splice { start: i, end: i + old.len(), with: new.clone() })),
+                    _ => splices.extend(hits.into_iter().map(|i| {
+                        line_content_hit(text, &lines, i, old, new).unwrap_or(Splice { start: i, end: i + old.len(), with: new.clone() })
+                    })),
                 }
             }
         }
@@ -218,6 +364,36 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
 }
 
 /// Anchored view of the touched regions of `text` with a little context, merged when close.
+pub fn echo_plain(text: &str, touched: &[(usize, usize)]) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    if all.is_empty() {
+        return "(file is now empty)\n".into();
+    }
+    let mut spans: Vec<(usize, usize)> = touched.iter().map(|&(a, b)| (a.saturating_sub(2).max(1), (b + 2).min(all.len()))).collect();
+    spans.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let mut out = String::new();
+    for (i, (a, b)) in merged.into_iter().enumerate() {
+        if a > b {
+            continue;
+        }
+        if i > 0 {
+            out.push_str("…\n");
+        }
+        for line in &all[a - 1..b] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub fn echo(text: &str, touched: &[(usize, usize)]) -> String {
     let all: Vec<&str> = text.lines().collect();
     if all.is_empty() {
@@ -369,5 +545,22 @@ export function f() {
 ordinary text
 more text";
         assert_eq!(strip_display_prefixes(data), data);
+    }
+
+    #[test]
+    fn flexible_exact_edit_repairs_unique_indentation() {
+        let before = "if (x) {\n    // do nothing\n}\n";
+        let op = Op::Exact { old: "      // do nothing".into(), new: "      run();".into(), all: false };
+        let out = apply(before, &[op]).unwrap();
+        assert!(out.text.contains("    run();"), "{}", out.text);
+        assert_eq!(out.warnings.len(), 1);
+    }
+
+    #[test]
+    fn exact_hit_at_indented_line_restores_continuation_indentation() {
+        let before = "def f():\n    append(x)\n    step()\n";
+        let op = Op::Exact { old: "append(x)\n".into(), new: "append(x)\nstep()\n".into(), all: false };
+        let out = apply(before, &[op]).unwrap();
+        assert!(out.text.contains("    append(x)\n    step()\n    step()"), "{}", out.text);
     }
 }

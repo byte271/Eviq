@@ -124,6 +124,9 @@ pub struct Request {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     pub thinking_budget: Option<u32>,
+    pub temperature: Option<f32>,
+    /// Require one tool call because the current evidence state means prose cannot finish the task.
+    pub require_tool: bool,
     /// Fresh view of the workspace appended after the cacheable history; never persisted.
     pub live: Option<String>,
 }
