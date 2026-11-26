@@ -41,7 +41,7 @@ impl Agent {
         let missing = o.summary.contains("→ exit 127 ") || o.summary.contains("→ exit 126 ");
         let status = match (o.error, missing) {
             (false, _) => "passed.".into(),
-            (true, false) => format!("failed:\n{}", clip(&o.content, 12_000)),
+            (true, false) => format!("failed:\n{}", clip(&o.content, if self.settings.small_model { 3_500 } else { 12_000 })),
             (true, true) => format!(
                 "could not run: the shell could not find or execute its command. This is the environment, not the code: \
                  do not edit code for it; tell the user what is missing.\n{}",
