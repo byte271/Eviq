@@ -325,14 +325,13 @@ impl Agent {
                 || name.contains(".test.")
                 || name.contains(".spec.")
                 || matches!(parent.as_str(), "test" | "tests" | "spec" | "specs");
-            let source = matches!(name.rsplit('.').next(), Some("py" | "js" | "ts" | "rs" | "go" | "java" | "c" | "cc" | "cpp"));
-            if is_test || source {
+            if is_test {
                 out.push(self.ctx.rel(path));
             }
         }
         out.sort();
         out.dedup();
-        out.truncate(5);
+        out.truncate(3);
         out
     }
 
@@ -1187,21 +1186,13 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let completed = completed_json_object(&trimmed[start..])?;
     let value: Value = serde_json::from_str(&completed).ok()?;
     let obj = value.as_object()?;
-    if let Some(name) = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str) {
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
-            return None;
-        }
-        let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
-        input.as_object()?;
-        return Some((name.to_string(), input.clone()));
+    let name = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str)?;
+    if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+        return None;
     }
-    if obj.contains_key("edits") && obj.contains_key("path") {
-        return Some(("edit".into(), value));
-    }
-    if obj.contains_key("command") {
-        return Some(("shell".into(), value));
-    }
-    None
+    let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
+    input.as_object()?;
+    Some((name.to_string(), input.clone()))
 }
 
 /// The single shell block a small model emitted instead of a shell tool call. Multi-command or
