@@ -242,6 +242,19 @@ impl Agent {
             self.session.checkpoint(snap, label(&text), true)?;
             self.session.record(Record::Baseline { snap })?;
         }
+        // The check's current state is the first evidence the model needs; without it, weak
+        // models guess at test commands (`pytest` where only `unittest` exists) before reading any.
+        let mut evidence = None;
+        if self.depth == 0
+            && self.session.dir.is_some()
+            && self.store.is_some()
+            && self.policy.mode != Mode::Plan
+            && let Some(cmd) = self.settings.check.clone()
+        {
+            let mut e = Evidence::NeedsCheck;
+            let _ = write!(text, "\n\n{}", self.check(&cmd, &mut e, host).await);
+            evidence = Some(e);
+        }
         let (images, mentioned): (Vec<String>, Vec<String>) = self.mentions(&text).into_iter().partition(|p| image_type(p).is_some());
         let mut message = Message::user_text(text);
         for rel in &images {
@@ -263,7 +276,7 @@ impl Agent {
             host.event(Event::Notice { text: format!("Focused {}", mentioned.join(", ")) });
         }
         self.session.record(Record::Msg { m: message })?;
-        self.run(host).await
+        self.run(host, evidence).await
     }
 
     /// Workspace files named as `@path` in a prompt; they join the focus set so the model sees them fresh.
@@ -283,14 +296,15 @@ impl Agent {
         out
     }
 
-    pub(crate) async fn run(&mut self, host: &mut dyn Host) -> Result<()> {
+    /// Works until the model finishes; `evidence` is the check state already known, if any.
+    pub(crate) async fn run(&mut self, host: &mut dyn Host, evidence: Option<Evidence>) -> Result<()> {
         let cancel = self.ctx.cancel.clone();
         let mut nudges = 0;
-        let mut evidence = if self.settings.check.is_some() && self.store.is_some() && self.policy.mode != Mode::Plan {
+        let mut evidence = evidence.unwrap_or(if self.settings.check.is_some() && self.store.is_some() && self.policy.mode != Mode::Plan {
             Evidence::NeedsCheck
         } else {
             Evidence::Clear
-        };
+        });
         let mut prompted = false;
         let mut proof_requested = false;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
@@ -1228,7 +1242,7 @@ pub(crate) mod tests {
         a.settings.check = Some("echo 'still broken'; exit 1".into());
         assert!(a.prompt("Repair it", &mut Recorder::default()).await.unwrap_err().to_string().contains("project check"));
         let requests = script(&a).seen.lock().unwrap();
-        assert!(requests[1].messages.last().unwrap().text().contains("still broken"));
+        assert!(requests[0].messages.last().unwrap().text().contains("still broken"), "the model starts from the failing check");
         assert_eq!(requests.len(), 2);
     }
 
@@ -1249,7 +1263,7 @@ pub(crate) mod tests {
         let mut host = Recorder::default();
         a.prompt("Fix total", &mut host).await.unwrap();
         assert!(std::fs::read_to_string(a.root().join("total.py")).unwrap().contains("a+b"));
-        assert_eq!(host.events.iter().filter(|e| matches!(e, Event::Notice { text } if text.starts_with("check:"))).count(), 2);
+        assert_eq!(host.events.iter().filter(|e| matches!(e, Event::Notice { text } if text.starts_with("check:"))).count(), 3);
         assert!(script(&a).seen.lock().unwrap()[3].messages.last().unwrap().text().contains("project check"));
     }
 
