@@ -9,6 +9,7 @@ mod outline;
 mod patch;
 mod readonly;
 mod repair;
+mod search;
 mod shell;
 mod web;
 
@@ -30,6 +31,7 @@ pub use diag::test_command;
 pub use fs::line_delta;
 pub use jobs::Jobs;
 pub use meta::{FOCUS_BUDGET, render_plan};
+pub(crate) use outline::pattern as outline_pattern;
 pub use patch::{patch_paths, patch_text};
 pub use readonly::is_read_only;
 pub use web::{WebSearch, host};
@@ -206,6 +208,7 @@ impl Toolbox {
             tools: vec![
                 Arc::new(fs::Read),
                 Arc::new(fs::Find),
+                Arc::new(search::Search),
                 Arc::new(fs::Grep),
                 Arc::new(outline::Outline),
                 Arc::new(diag::Diagnostics),
@@ -226,7 +229,7 @@ impl Toolbox {
     pub fn for_worker(&self, writes: bool) -> Self {
         let mut tb = self.clone();
         tb.tools.retain(|t| match t.spec().name.as_str() {
-            "read" | "find" | "grep" | "outline" | "focus" | "note" => true,
+            "read" | "find" | "grep" | "search" | "outline" | "focus" | "note" => true,
             "write" | "edit" | "apply_patch" | "shell" | "diagnostics" | "jobs" | "plan" => writes,
             _ => false,
         });

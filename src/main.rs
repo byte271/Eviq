@@ -10,6 +10,7 @@ mod config;
 mod context;
 mod doctor;
 mod import;
+mod index;
 mod mcp;
 mod memory;
 mod message;
@@ -443,6 +444,7 @@ async fn run(cli: Cli) -> Result<()> {
         small_model,
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+    index::warm(&root);
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
     agent.roles = role::available(&root, config::config_dir().as_deref(), trusted);
     if !found.is_empty() {

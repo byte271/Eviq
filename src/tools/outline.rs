@@ -21,7 +21,7 @@ const MAX_CHARS: usize = 30_000;
 const SHORT: usize = 150;
 
 /// Declaration patterns per language family, applied to single lines.
-fn pattern(ext: &str) -> Option<&'static Regex> {
+pub(crate) fn pattern(ext: &str) -> Option<&'static Regex> {
     macro_rules! re {
         ($name:ident, $src:expr) => {{
             static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($src).unwrap());
