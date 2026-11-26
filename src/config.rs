@@ -13,7 +13,7 @@ use crate::provider::{Anthropic, OpenAi, Provider, Script, http};
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// `anthropic` or `openai` (any OpenAI-compatible endpoint).
+    /// `anthropic`, `openai` (any OpenAI-compatible endpoint), or a name from `PRESETS`.
     pub provider: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -62,6 +62,26 @@ pub fn data_dir() -> Result<PathBuf> {
         .or_else(|| dirs::data_local_dir().map(|d| d.join("eviq")))
         .context("no data directory; set EVIQ_DATA_DIR")
 }
+
+/// OpenAI-compatible services selectable by name as `provider`: id, base URL, key variable.
+/// Each base URL was checked to answer `GET /models`.
+pub const PRESETS: [(&str, &str, &str); 15] = [
+    ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    ("mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    ("xai", "https://api.x.ai/v1", "XAI_API_KEY"),
+    ("together", "https://api.together.xyz/v1", "TOGETHER_API_KEY"),
+    ("fireworks", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY"),
+    ("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY"),
+    ("moonshot", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY"),
+    ("qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY"),
+    ("zai", "https://api.z.ai/api/paas/v4", "ZAI_API_KEY"),
+    ("minimax", "https://api.minimax.io/v1", "MINIMAX_API_KEY"),
+    ("nvidia", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY"),
+    ("huggingface", "https://router.huggingface.co/v1", "HF_TOKEN"),
+];
 
 /// Claude keys and Anthropic-protocol endpoints (Anthropic, and `/anthropic` routes offered by
 /// other vendors) are recognizable before any request is made.
@@ -124,7 +144,23 @@ impl Config {
                 model: model.unwrap_or_else(|| "gpt-5".into()),
                 reasoning_effort: self.reasoning_effort.clone(),
             })),
-            Some(other) => bail!("unknown provider `{other}`; use `anthropic` or `openai`"),
+            Some(id) => {
+                let Some(&(_, url, var)) = PRESETS.iter().find(|p| p.0 == id) else {
+                    let ids: Vec<&str> = PRESETS.iter().map(|p| p.0).collect();
+                    bail!("unknown provider `{id}`; use anthropic, openai or one of: {}", ids.join(", "))
+                };
+                Ok(Provider::OpenAi(OpenAi {
+                    http: http(),
+                    base: base.unwrap_or_else(|| url.into()),
+                    key: Some(
+                        key(var)
+                            .or_else(|| crate::setup::stored_key(id))
+                            .with_context(|| format!("no {id} key; run `eviq setup` or set {var}"))?,
+                    ),
+                    model: model.with_context(|| format!("set a model for {id}: `eviq setup`, EVIQ_MODEL, or `model` in config.toml"))?,
+                    reasoning_effort: self.reasoning_effort.clone(),
+                }))
+            }
             None => bail!(
                 "no model provider configured.\n  Run `eviq setup`, or set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for a local model:\n    EVIQ_PROVIDER=openai EVIQ_BASE_URL=http://localhost:11434/v1 EVIQ_MODEL=qwen3-coder eviq"
             ),

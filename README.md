@@ -80,12 +80,21 @@ export ANTHROPIC_API_KEY=...        # Anthropic
 export OPENAI_API_KEY=...           # or OpenAI
 # or any OpenAI-compatible endpoint, including local models:
 export EVIQ_PROVIDER=openai EVIQ_BASE_URL=http://localhost:11434/v1 EVIQ_MODEL=qwen3-coder
+# or a named service, with its usual key variable:
+export EVIQ_PROVIDER=openrouter OPENROUTER_API_KEY=... EVIQ_MODEL=qwen/qwen3-coder
 ```
+
+Named services: `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `xai`, `together`,
+`fireworks`, `cerebras`, `moonshot`, `qwen` (DashScope), `zai`, `minimax`, `nvidia`,
+`huggingface`. `eviq setup` lists them, finds Ollama, LM Studio and llama.cpp running locally,
+and checks a key by listing models before saving it.
+
+Claude Pro and Max plans cannot be used: Anthropic allows third-party tools only with API keys.
 
 Optional `~/.config/eviq/config.toml`:
 
 ```toml
-provider = "anthropic"          # or "openai"
+provider = "anthropic"          # "openai", or a named service above
 model = "claude-sonnet-4-5"
 mode = "guarded"                # plan | ask | guarded | auto | full
 allow = ["cargo test", "npm run"]  # command prefixes that never ask

@@ -42,16 +42,24 @@ pub async fn run() -> Result<()> {
             local.push((name, base, models));
         }
     }
+    let presets = crate::config::PRESETS;
     let mut options = vec!["Anthropic (Claude)".to_string(), "OpenAI".to_string()];
     options.extend(local.iter().map(|(n, b, m)| format!("{n} at {b} ({} models)", m.len())));
+    options.extend(presets.iter().map(|(id, url, _)| format!("{id:<12}{}", dim(url))));
     options.push("Other OpenAI- or Anthropic-compatible endpoint".into());
     let pick = choose("Model endpoint", &options, 0)?;
-    let (provider, base, key, found) = if pick < 2 {
+    let first_preset = 2 + local.len();
+    let (provider, base, key, found) = if (first_preset..first_preset + presets.len()).contains(&pick) {
+        let (id, url, _) = presets[pick - first_preset];
+        let key = secret(&format!("{id} API key"))?;
+        let found = models(&http, "openai", url, Some(&key)).await.context("the key was rejected")?;
+        (id, None, Some(key), found)
+    } else if pick < 2 {
         let (provider, base) = if pick == 0 { ("anthropic", "https://api.anthropic.com") } else { ("openai", "https://api.openai.com/v1") };
         let key = secret(&format!("{} API key", if pick == 0 { "Anthropic" } else { "OpenAI" }))?;
         let found = models(&http, provider, base, Some(&key)).await.context("the key was rejected")?;
         (provider, None, Some(key), found)
-    } else if pick < 2 + local.len() {
+    } else if pick < first_preset {
         let (_, base, found) = local.swap_remove(pick - 2);
         ("openai", Some(base.to_string()), None, found)
     } else {
