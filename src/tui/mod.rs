@@ -84,7 +84,6 @@ pub enum FromUi {
 pub struct Status {
     pub model: String,
     pub mode: String,
-    pub session: String,
     pub name: Option<String>,
     pub effort: Option<Effort>,
     pub context: (usize, usize),
@@ -202,7 +201,6 @@ pub fn status(agent: &Agent) -> Status {
     Status {
         model: agent.provider.label(),
         mode: command::mode_name(agent.policy.mode).into(),
-        session: s.id.clone(),
         name: s.name.clone(),
         effort: agent.provider.effort_level(),
         context: (crate::context::size(&crate::context::project(s)), agent.settings.context),
