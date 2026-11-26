@@ -9,6 +9,7 @@ mod claim;
 mod config;
 mod context;
 mod doctor;
+mod html;
 mod import;
 mod index;
 mod mcp;
