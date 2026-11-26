@@ -292,8 +292,10 @@ impl Store {
             if !current.contains_key(rel)
                 && let Ok(meta) = fs::symlink_metadata(&path)
             {
-                if !meta.is_dir() {
+                if !meta.is_dir() && !untracked_matches(&path, entry) {
                     bail!("restore would overwrite an untracked file: {rel}");
+                } else if !meta.is_dir() {
+                    continue;
                 }
                 let prefix = format!("{rel}/");
                 if target.range(prefix.clone()..).next().is_some_and(|(p, _)| p.starts_with(&prefix)) {
@@ -418,6 +420,30 @@ fn check_directory(root: &Path, dir: &Path, tracked: &Manifest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn untracked_matches(path: &Path, entry: &Entry) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    let kind = if meta.file_type().is_symlink() {
+        Kind::Link
+    } else if meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0 {
+        Kind::Exec
+    } else if meta.file_type().is_file() {
+        Kind::File
+    } else {
+        return false;
+    };
+    if kind != entry.kind || meta.len() != entry.size {
+        return false;
+    }
+    if let Some(mode) = entry.mode
+        && kind != Kind::Link
+        && meta.permissions().mode() & 0o777 != mode
+    {
+        return false;
+    }
+    let bytes = if kind == Kind::Link { fs::read_link(path).map(|p| p.into_os_string().into_encoded_bytes()) } else { fs::read(path) };
+    bytes.is_ok_and(|b| Digest::of(&b) == entry.hash)
 }
 
 pub fn reject_link_parents(root: &Path, path: &Path) -> Result<()> {

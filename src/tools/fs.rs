@@ -388,7 +388,9 @@ impl Tool for Edit {
                 bail!("the edited file would exceed the snapshot size limit");
             }
             if applied.text == before {
-                bail!("the edits leave {rel} unchanged");
+                bail!(
+                    "the edits leave {rel} unchanged; repeating this edit cannot help. Reconcile all test expectations or probe uncertain language semantics, then choose a different edit"
+                );
             }
             replace_file(&path, applied.text.as_bytes())?;
             let mut st = cx.state.lock().unwrap();

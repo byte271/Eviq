@@ -33,6 +33,51 @@ pub(crate) struct Receipt {
     pub proof: Proof,
 }
 
+/// Machine-actionable failures in common test output, compacted for small models.
+fn first_failure(out: &str) -> Option<String> {
+    let lines: Vec<&str> = out.lines().collect();
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let Some(raw_name) = t.strip_prefix("FAIL: ") else { continue };
+        let name = raw_name.split_whitespace().next().unwrap_or(raw_name).to_string();
+        let mut detail = String::new();
+        for l in lines.iter().skip(i + 1).take(16) {
+            let x = l.trim();
+            if x.starts_with("AssertionError") || x.starts_with("assertion") || x.starts_with("panicked") {
+                detail = x.chars().take(160).collect::<String>();
+                if let Some(rest) = x.strip_prefix("AssertionError:").and_then(|r| r.trim().split_once(" != ")) {
+                    detail = format!("observed (left): {}; expected (right): {}", rest.0.trim(), rest.1.trim());
+                }
+                break;
+            }
+        }
+        if detail.is_empty() {
+            detail = "no assertion detail captured".into();
+        }
+        blocks.push((name, detail));
+    }
+    if !blocks.is_empty() {
+        let names = blocks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        let (first, detail) = &blocks[0];
+        let mut out = format!("Failing tests: {names}\nFirst failing test: {first}\nFailure: {detail}");
+        if blocks.len() > 1 {
+            out.push_str("\nOther failing expectations:");
+            for (name, detail) in blocks.iter().skip(1).take(4) {
+                out.push_str(&format!("\n- {name}: {detail}"));
+            }
+        }
+        return Some(out);
+    }
+    for line in lines {
+        let t = line.trim();
+        if t.starts_with('✖') || t.starts_with("not ok") || (t.starts_with("test ") && t.ends_with("FAILED")) {
+            return Some(format!("First failing test: {}", t.chars().take(180).collect::<String>()));
+        }
+    }
+    None
+}
+
 impl Agent {
     pub(crate) async fn check(&self, cmd: &str, evidence: &mut Evidence, host: &mut dyn Host) -> String {
         let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
@@ -41,7 +86,13 @@ impl Agent {
         let missing = o.summary.contains("→ exit 127 ") || o.summary.contains("→ exit 126 ");
         let status = match (o.error, missing) {
             (false, _) => "passed.".into(),
-            (true, false) => format!("failed:\n{}", clip(&o.content, if self.settings.small_model { 3_500 } else { 12_000 })),
+            (true, false) => {
+                let body = clip(&o.content, if self.settings.small_model { 2_000 } else { 12_000 });
+                match (self.settings.small_model, first_failure(&o.content)) {
+                    (true, Some(first)) => format!("failed. {first}\nRaw output:\n{body}"),
+                    _ => format!("failed:\n{body}"),
+                }
+            }
             (true, true) => format!(
                 "could not run: the shell could not find or execute its command. This is the environment, not the code: \
                  do not edit code for it; tell the user what is missing.\n{}",
@@ -238,5 +289,12 @@ mod tests {
             .filter(|r| r.messages.last().unwrap().text().contains("passes even with your changes"))
             .count();
         assert_eq!(asks, 1, "the model is pushed toward a covering check exactly once");
+    }
+    #[test]
+    fn small_failure_summary_keeps_other_expectations() {
+        let out = "FAIL: test_one (t.T)\n----\nAssertionError: 'a' != 'b'\n\nFAIL: test_two (t.T)\n----\nAssertionError: 'c' != 'd'\n";
+        let got = super::first_failure(out).unwrap();
+        assert!(got.contains("First failing test: test_one"), "{got}");
+        assert!(got.contains("test_two: observed (left): 'c'; expected (right): 'd'"), "{got}");
     }
 }

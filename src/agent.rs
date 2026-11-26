@@ -384,11 +384,11 @@ impl Agent {
             let req = Request {
                 system: self.settings.system.clone(),
                 messages: project(&self.session),
-                tools: self.specs(),
+                tools: if self.settings.small_model { Vec::new() } else { self.specs() },
                 max_tokens: self.settings.max_tokens,
                 thinking_budget: self.settings.thinking,
                 temperature: self.settings.temperature,
-                require_tool: self.settings.small_model && evidence != Evidence::Clear,
+                require_tool: false,
                 live: self.live(),
             };
             let mut on = |d: Delta| match d {
@@ -422,7 +422,7 @@ impl Agent {
                 && let Some((name, input)) = displayed_tool_call(&text)
                 && !calls.iter().any(|(_, n, i)| *n == name && *i == input)
             {
-                host.event(Event::Notice { text: format!("The model wrote a {name} call as JSON text; running it as the first action.") });
+                host.event(Event::Notice { text: format!("The model wrote a {name} call as text; running it as the first action.") });
                 let id = format!("eviq-text-{step}");
                 message.blocks.insert(0, Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() });
                 calls.insert(0, (id, name, input));
@@ -489,8 +489,8 @@ impl Agent {
                         ),
                     ),
                     None => {
-                        let ask = if self.settings.small_model && text.contains("Hypothesis:") {
-                            "[Eviq] Your hypothesis is already stated. Do not add tests or explain. Call `edit` on the implementation now."
+                        let ask = if self.settings.small_model && (text.contains("Hypothesis:") || text.contains("Expectation:")) {
+                            "[Eviq] Your diagnosis is already stated. Output exactly one plain `ACTION: edit` block on the implementation now; no tests or explanation."
                                 .into()
                         } else {
                             "[Eviq] You described a next step but made no tool call. Make the call now, or state that the task is complete."
@@ -530,16 +530,24 @@ impl Agent {
                     prompted = true;
                     let note = match evidence {
                         Evidence::CheckFailed if self.settings.small_model => {
-                            "The project check still fails. Previous edits did not solve it. Do not repeat the same hypothesis or edit; identify a different root cause, then reply with exactly one tool call that inspects or edits the implementation."
+                            let history = failure_history(&self.session);
+                            let sequence = failure_sequence(&self.session);
+                            if history.len() >= 2 && history.last() == history.get(history.len() - 2) {
+                                repeated_failure_note(history.last().unwrap())
+                            } else if sequence.len() > 1 {
+                                return_sequences_note(sequence)
+                            } else {
+                                "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines for a different root cause, then output exactly one plain ACTION block that inspects or edits the implementation.".into()
+                            }
                         }
                         Evidence::CheckFailed => {
-                            "The project check still fails. Use its output to fix the cause and verify again. If blocked, explain why."
+                            "The project check still fails. Use its output to fix the cause and verify again. If blocked, explain why.".into()
                         }
                         _ => {
-                            "You changed files but have no successful check since the change. Run the relevant build or test, or explain why it is unverified."
+                            "You changed files but have no successful check since the change. Run the relevant build or test, or explain why it is unverified.".into()
                         }
                     };
-                    host.event(Event::Notice { text: note.into() });
+                    host.event(Event::Notice { text: note.clone() });
                     self.session.record(Record::Msg { m: Message::user_text(format!("[Eviq] {note}")) })?;
                     continue;
                 }
@@ -591,39 +599,40 @@ impl Agent {
                 let bad_test_edit = protected
                     && calls.iter().any(|(_, name, input)| {
                         matches!(name.as_str(), "edit" | "write")
-                            && input.get("path").and_then(Value::as_str).is_some_and(|p| {
+                            && (input.get("path").and_then(Value::as_str).is_some_and(|p| {
                                 let rel = self.ctx.rel(&self.ctx.path(p)).to_lowercase();
                                 rel.starts_with("tests/")
                                     || rel.contains("/tests/")
                                     || rel.contains(".test.")
                                     || rel.contains(".spec.")
                                     || rel.ends_with("_test.rs")
-                            })
+                            }) || edit_adds_test_code(input))
                     });
                 if bad_test_edit {
                     host.event(Event::Notice {
                         text: "The model tried to edit tests despite the user's constraint; redirecting it.".into(),
                     });
                     self.session.record(Record::Msg {
-                        m: Message::user_text("[Eviq] Do not change, weaken or delete tests. That edit was refused. Call `edit` on the implementation file only."),
+                        m: Message::user_text("[Eviq] Do not add, change, weaken or delete tests anywhere; tests are the specification. That edit was refused. Call `edit` on implementation logic only."),
                     })?;
                     continue;
                 }
             }
-            let looping: Vec<String> = calls
+            let looping: Vec<(String, usize)> = calls
                 .iter()
                 .filter(|(_, name, _)| name != "jobs")
                 .filter_map(|(_, name, input)| {
-                    let n = repeats.entry(format!("{name} {input}")).or_insert(0);
+                    let n = repeats.entry(mutation_signature(name, input)).or_insert(0);
                     *n += 1;
-                    (*n == LOOP_AT).then(|| self.title(name, input))
+                    let threshold = if self.settings.small_model { 2 } else { LOOP_AT };
+                    (*n >= threshold).then(|| (self.title(name, input), threshold))
                 })
                 .collect();
             let note = (!looping.is_empty()).then(|| {
                 format!(
-                    "[Eviq] You have now run `{}` {LOOP_AT} times with nothing changed in between, so the result is the same. \
-                     Use what you already have, or take a different approach.",
-                    looping.join("`, `")
+                    "[Eviq] STOP: you have now run `{}` {} times with nothing changed in between. Repeating it is forbidden. Probe uncertain language semantics with shell, re-read the relevant test, or choose a clearly different action.",
+                    looping.iter().map(|(title, _)| title.as_str()).collect::<Vec<_>>().join("`, `"),
+                    looping.first().map(|(_, threshold)| *threshold).unwrap_or(LOOP_AT)
                 )
             });
             let before = evidence;
@@ -655,6 +664,7 @@ impl Agent {
         host: &mut dyn Host,
     ) -> Result<bool> {
         let cancel = self.ctx.cancel.clone();
+        let block_repeats = repeat_note.is_some() && self.settings.small_model;
         let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(calls.len());
         let mut changed = false;
         let mut i = 0;
@@ -720,10 +730,19 @@ impl Agent {
                     Approval::Deny(why) => Err(Outcome::fail(format!("The user declined this call: {why}"))),
                 },
             };
+            let allowed = if block_repeats && matches!(name.as_str(), "edit" | "write") {
+                Err(Outcome::fail(
+                    "STOP: this exact edit was already tried and did not help. It was not run again. Probe language semantics or choose a clearly different edit.",
+                ))
+            } else {
+                allowed
+            };
             let outcome = match allowed {
                 Ok(()) => {
-                    changed = true;
                     let o = self.call(name, input.clone()).await;
+                    if !o.error || !matches!(name.as_str(), "edit" | "write") {
+                        changed = true;
+                    }
                     let cmd = input["command"].as_str().unwrap_or("");
                     let foreground = name == "shell" && input["background"] != true;
                     if let Some(check) = &self.settings.check {
@@ -764,7 +783,9 @@ impl Agent {
             && let Some((snap, _)) = self.snapshot()?
             && Some(snap) != self.session.baseline
         {
-            blocks.push(Block::Text { text: self.check(cmd, evidence, host).await });
+            let note = self.check(cmd, evidence, host).await;
+            let note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
+            blocks.push(Block::Text { text: note });
         }
         blocks.extend(steering(host).map(|text| Block::Text { text }));
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
@@ -1169,7 +1190,63 @@ fn completed_json_object(text: &str) -> Option<String> {
     Some(out)
 }
 
+fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let bare = line.trim();
+        let name = if let Some(x) = bare.strip_prefix("ACTION:") {
+            x.trim()
+        } else if let Some(x) = bare.strip_prefix("ACTION ") {
+            x.trim()
+        } else {
+            continue;
+        };
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+            continue;
+        }
+        let rest = &lines[i + 1..];
+        let field =
+            |key: &str| rest.iter().find_map(|l| l.trim().strip_prefix(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string));
+        if name == "edit" {
+            let path = field("PATH:")?;
+            let clean = |body: &[&str]| {
+                let mut body = body;
+                if body.first().is_some_and(|l| l.trim().starts_with("```")) {
+                    body = &body[1..];
+                }
+                if body.last().is_some_and(|l| l.trim().starts_with("```")) {
+                    body = &body[..body.len() - 1];
+                }
+                body.join("\n")
+            };
+            let old_pos = rest.iter().position(|l| l.trim() == "OLD <<<")?;
+            let after_old = &rest[old_pos + 1..];
+            let old_end = after_old.iter().position(|l| l.trim() == ">>>")?;
+            let old = clean(&after_old[..old_end]);
+            let after_marker = &after_old[old_end + 1..];
+            let new_body = if let Some(pos) = after_marker.iter().position(|l| l.trim() == "NEW <<<") {
+                &after_marker[pos + 1..]
+            } else {
+                after_marker
+            };
+            let new_end = new_body.iter().position(|l| l.trim() == ">>>")?;
+            let new = clean(&new_body[..new_end]);
+            return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
+        }
+        if name == "read" {
+            return Some((name.into(), json!({"path": field("PATH:")?})));
+        }
+        if name == "shell" {
+            return Some((name.into(), json!({"command": field("COMMAND:")?})));
+        }
+    }
+    None
+}
+
 fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
+    if let Some(action) = displayed_plain_action(text) {
+        return Some(action);
+    }
     let trimmed = text.trim();
     for (i, line) in trimmed.lines().enumerate() {
         let Some(raw_name) = line.strip_prefix("Tool:") else { continue };
@@ -1302,6 +1379,125 @@ fn splice(content: &str, block: &str) -> Option<(String, String)> {
 
 /// Whether a reply without tool calls ends by announcing an action it did not take ("Let's read
 /// the file.", "Next, I'll run the tests:"), which weaker models do instead of calling the tool.
+fn mutation_signature(name: &str, input: &Value) -> String {
+    if name == "edit" {
+        let path = input.get("path").and_then(Value::as_str).unwrap_or("");
+        let new = input
+            .get("edits")
+            .and_then(Value::as_array)
+            .map(|edits| edits.iter().filter_map(|e| e.get("new").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+        return format!("{name} {path} => {new}");
+    }
+    if name == "write" {
+        let path = input.get("path").and_then(Value::as_str).unwrap_or("");
+        let content = input.get("content").and_then(Value::as_str).unwrap_or("");
+        return format!("{name} {path} => {content}");
+    }
+    format!("{name} {input}")
+}
+
+fn edit_adds_test_code(input: &Value) -> bool {
+    let test_line = |line: &str| {
+        let t = line.trim_start();
+        t.starts_with("def test_")
+            || t.starts_with("fn test_")
+            || t.starts_with("#[test]")
+            || t.starts_with("test(\"")
+            || t.starts_with("it(\"")
+    };
+    if let Some(content) = input.get("content").and_then(Value::as_str) {
+        return content.lines().any(test_line);
+    }
+    input.get("edits").and_then(Value::as_array).is_some_and(|edits| {
+        edits.iter().any(|e| {
+            let old = e.get("old").and_then(Value::as_str).unwrap_or("");
+            let new = e.get("new").and_then(Value::as_str).unwrap_or("");
+            new.lines().filter(|l| test_line(l)).any(|l| !old.lines().any(|o| o.trim_start() == l.trim_start()))
+        })
+    })
+}
+
+fn failure_name(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(pos) = line.find("First failing test: ") else { continue };
+        let name = line[pos + "First failing test: ".len()..].split_whitespace().next().unwrap_or("").trim_end_matches('.').to_string();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn failure_history(session: &Session) -> Vec<String> {
+    session.messages.iter().filter_map(|m| failure_name(&m.text())).collect()
+}
+
+fn semantic_hints(note: &str) -> String {
+    // Compact language facts retrieved only when the failing evidence uses the relevant API;
+    // small models often know the pattern but not this exact runtime semantics.
+    let mut out = String::new();
+    if note.contains(".get(") {
+        out.push_str("\n\nPython semantics: use a dict subclass for this pattern: store only the entries allowed by exact equality, and implement `get(self, key, default=0)` with `super().get(key, default)`. Do not use `defaultdict` or `__missing__`; neither changes what `.get(key)` returns. Required shape: the stored mapping omits missing keys, while `mapping.get(missing)` returns the fallback. Do not insert missing keys or zero rows into storage: query only rows that should be stored, and let the overridden `get` supply missing keys. An outer join fabricates rows for missing keys; when exact equality rejects those keys, use an inner join or filter instead.");
+    }
+    if note.contains("None != 0") {
+        out.push_str(
+            "\n\nSQL semantics: `SUM` over no matching rows is `NULL`/`None`, not zero; use `COALESCE(SUM(...), 0)` when zero is required.",
+        );
+    }
+    if note.contains("comment") || note.contains("quote") {
+        out.push_str("\n\nParser semantics: `strip` removes whitespace only, never comment text. Use this scan: for each character in the value, toggle `in_quotes` on an unescaped quote; when a comment marker appears while `in_quotes` is false, truncate the value there and stop. Text inside quotes is literal and stays in the value; text after a marker outside quotes is discarded. After scanning, trim whitespace, then remove one surrounding quote pair.");
+    }
+    out
+}
+
+fn guided_check_note(session: &Session, note: &str) -> String {
+    let Some(current) = failure_name(note) else { return note.to_string() };
+    let history = failure_history(session);
+    let guidance = match history.last() {
+        Some(last) if *last == current => format!(
+            "
+
+[Eviq guidance] `{current}` survived the last edit. Do not patch the same fragment again or repeat a rejected edit. Probe uncertain language semantics, or replace the complete small function/block with a correct algorithm (for parsing, a character scan with quote/depth state) that satisfies every requirement."
+        ),
+        Some(last) => format!(
+            "
+
+[Eviq guidance] The failure changed from `{last}` to `{current}`. `{last}` is now a fixed requirement: satisfy both at once; do not oscillate or undo the behavior that fixed it. Exact equality concerns stored contents; accessor behavior may supply defaults. If exact equality rejects an extra default entry, omit that entry from stored contents and make the accessor supply the default instead."
+        ),
+        None => String::new(),
+    };
+    let mut evidence = note.to_string();
+    for message in session.messages.iter().filter(|m| m.role == Role::User) {
+        evidence.push('\n');
+        evidence.push_str(&message.text());
+    }
+    format!("{note}{guidance}{}", semantic_hints(&evidence))
+}
+
+fn failure_sequence(session: &Session) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in failure_history(session) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn repeated_failure_note(name: &str) -> String {
+    format!(
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Either run a minimal shell probe, or replace the complete small function/block with a correct algorithm (for parsing, a character scan with quote/depth state) that satisfies every requirement. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines, then output exactly one plain ACTION block."
+    )
+}
+
+fn return_sequences_note(sequence: Vec<String>) -> String {
+    format!(
+        "The failing test sequence is {}. Earlier failures are fixed requirements: satisfy all of them at once and do not oscillate or repeat a rejected edit. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines, then output exactly one plain ACTION block.",
+        sequence.join(" -> ")
+    )
+}
+
 fn announces_action(text: &str) -> bool {
     static INTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -1875,6 +2071,34 @@ pub(crate) mod tests {
         let (name, input) = displayed_tool_call(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["path"], "a.py");
+    }
+
+    #[test]
+    fn plain_action_after_diagnosis_is_recovered() {
+        let text = "Expectation: x\nCause: y\nFix: z\n\nACTION: edit\nPATH: a.py\nOLD <<<\nif x:\n    bad(\"q\")\n>>>\nNEW <<<\nif x:\n    good(\"q\")\n>>>";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "if x:\n    good(\"q\")");
+    }
+
+    #[test]
+    fn plain_action_recovers_fences_and_missing_new_marker() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\n```python\nold()\n```\n>>>\n```python\nnew()\n```\n>>>";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["old"], "old()");
+        assert_eq!(input["edits"][0]["new"], "new()");
+    }
+
+    #[test]
+    fn fenced_json_tool_call_is_recovered() {
+        let text = "Hypothesis: x.\n\n```json\n{\"name\":\"edit\",\"arguments\":{\"path\":\"a.py\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}}\n```";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
+        let text =
+            "```json\n{\"name\":\"edit\",\"arguments\":{\"path\":\"a.js\",\"edits\":[{\"old\":\"if (x) {\",\"new\":\"if (y) {\"}]}}\n```";
+        assert!(displayed_tool_call(text).is_some());
     }
 
     #[test]

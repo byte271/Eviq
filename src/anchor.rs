@@ -233,6 +233,60 @@ fn line_content_hit(text: &str, lines: &[Line], hit: usize, old: &str, new: &str
 /// Finds a unique line-aligned match when only indentation or trailing whitespace differs.
 /// Small models often copy the right text with two spaces too many; rejecting that forever
 /// teaches nothing, while a unique line-wise match is still unambiguous.
+fn definition_key(line: &str) -> Option<String> {
+    let t = line.trim();
+    let mut words = t.split_whitespace().peekable();
+    while matches!(words.peek(), Some(&"pub") | Some(&"pub(crate)") | Some(&"async") | Some(&"static")) {
+        words.next();
+    }
+    if matches!(words.peek(), Some(&"def") | Some(&"fn") | Some(&"class") | Some(&"function")) {
+        let mut key = words.take(3).collect::<Vec<_>>().join(" ");
+        if let Some(i) = key.find('(') {
+            key.truncate(i);
+        }
+        if let Some(i) = key.find(':') {
+            key.truncate(i);
+        }
+        return Some(key);
+    }
+    None
+}
+
+fn uncommented(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let body = t.strip_prefix('#').or_else(|| t.strip_prefix("//"))?;
+    Some(body.trim_start())
+}
+
+fn only_comments_out(old: &str, new: &str) -> bool {
+    let old_lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
+    let new_lines: Vec<&str> = new.lines().filter(|l| !l.trim().is_empty()).collect();
+    !old_lines.is_empty()
+        && old_lines.len() == new_lines.len()
+        && old_lines.iter().zip(new_lines).all(|(o, n)| uncommented(n) == Some(o.trim_start()))
+}
+
+/// Small models often "fix" a function by pasting a second copy beside the original. That is
+/// almost never intentional in an exact replacement; reject it before the file is corrupted.
+fn duplicate_definition(text: &str, hit: usize, old: &str, new: &str) -> Option<String> {
+    let count = |s: &str| {
+        let mut counts = std::collections::HashMap::new();
+        for key in s.lines().filter_map(definition_key) {
+            *counts.entry(key).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    let (old_counts, new_counts) = (count(old), count(new));
+    for (key, n) in &new_counts {
+        if *n > 1 && *n > old_counts.get(key).copied().unwrap_or(0) {
+            return Some(key.clone());
+        }
+    }
+    let outside = format!("{}{}", &text[..hit], &text[hit + old.len()..]);
+    let outside_counts = count(&outside);
+    new_counts.iter().find_map(|(key, _)| (!old_counts.contains_key(key) && outside_counts.contains_key(key)).then(|| key.clone()))
+}
+
 fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option<(Splice, String)> {
     let old_lines = split_lines_exact(old);
     if old_lines.is_empty() || old_lines.len() > lines.len() || old_lines.iter().all(|l| l.trim().is_empty()) {
@@ -325,6 +379,17 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                     }
                 }
                 let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
+                if only_comments_out(old, new) {
+                    bail!("this edit only comments out executable code. Fix the logic instead; do not disable code");
+                }
+                if hits.len() == 1
+                    && !all
+                    && let Some(key) = duplicate_definition(text, hits[0], old, new)
+                {
+                    bail!(
+                        "`new` would duplicate existing definition `{key}`. Replace that existing block instead of inserting another copy, or choose a narrower exact edit."
+                    );
+                }
                 match (hits.len(), all) {
                     (0, _) => {
                         if let Some((splice, warning)) = flexible_line_hit(text, &lines, old, new) {
@@ -586,5 +651,40 @@ more text";
             Err(e) => e.to_string(),
         };
         assert!(err.contains("already applied"), "{err}");
+    }
+    #[test]
+    fn duplicate_definition_insertion_is_rejected() {
+        let before = "def f():
+    return 1
+";
+        let op = Op::Exact {
+            old: before.into(),
+            new: "def f():
+    return 1
+
+def f():
+    return 2
+"
+            .into(),
+            all: false,
+        };
+        let err = match apply(before, &[op]) {
+            Ok(_) => panic!("edit unexpectedly applied"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("duplicate existing definition"), "{err}");
+    }
+
+    #[test]
+    fn commenting_out_code_is_rejected() {
+        let before = "def f():
+    run()
+";
+        let op = Op::Exact { old: "    run()".into(), new: "    # run()".into(), all: false };
+        let err = match apply(before, &[op]) {
+            Ok(_) => panic!("edit unexpectedly applied"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("only comments out"), "{err}");
     }
 }
