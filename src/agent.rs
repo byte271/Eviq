@@ -143,6 +143,10 @@ pub struct Agent {
     pub(crate) scale: f64,
     /// What the task brief restates: checks, declined calls, views already shown.
     pub(crate) brief: Mutex<crate::brief::Brief>,
+    /// A fast, cheap model for simple questions and habit suggestions (see `scout.rs`).
+    pub scout: Option<Arc<crate::provider::Provider>>,
+    /// Send simple questions to the scout.
+    pub route: bool,
 }
 
 /// The workspace and conversation tail a rewind replaced.
@@ -180,6 +184,8 @@ impl Agent {
             undone: Vec::new(),
             scale: 1.0,
             brief: Mutex::default(),
+            scout: None,
+            route: false,
         }
     }
 
@@ -1131,6 +1137,51 @@ impl Agent {
         self.session.record(Record::Usage { u: done.usage })?;
         host.event(Event::Usage { usage: done.usage });
         Ok(())
+    }
+
+    /// Asks the scout a simple question. Its answer streams to the screen and joins the conversation
+    /// as plain text only; `None` when it passes the question on, which shows nothing.
+    pub async fn quick(&mut self, question: &str, host: &mut dyn Host) -> Result<Option<String>> {
+        let scout = self.scout.clone().ok_or_else(|| anyhow!("no scout model is configured"))?;
+        let mut messages = project(&self.session);
+        let note = crate::scout::note(question);
+        match messages.last_mut() {
+            Some(m) if m.role == Role::User => m.blocks.push(Block::Text { text: note }),
+            _ => messages.push(Message::user_text(note)),
+        }
+        let req = Request {
+            system: self.settings.system.clone(),
+            messages,
+            tools: self.specs(),
+            max_tokens: self.settings.max_tokens.min(4096),
+            thinking_budget: None,
+            temperature: None,
+            require_tool: false,
+        };
+        // Hold text back while it could still be the start of ESCALATE.
+        let mut answer = String::new();
+        let mut shown = 0;
+        let mut on = |d: Delta| {
+            if let Delta::Text(text) = d {
+                answer.push_str(&text);
+                let t = answer.trim_start();
+                if crate::scout::ESCALATE.starts_with(t) || t.starts_with(crate::scout::ESCALATE) {
+                    return;
+                }
+                host.event(Event::Text { text: answer[shown..].to_string() });
+                shown = answer.len();
+            }
+        };
+        let done = scout.complete(&req, &mut on, &self.ctx.cancel.clone()).await?;
+        self.session.record(Record::Usage { u: done.usage })?;
+        host.event(Event::Usage { usage: done.usage });
+        if !crate::scout::usable(&answer) {
+            return Ok(None);
+        }
+        self.session.record(Record::Msg { m: Message::user_text(question) })?;
+        self.session
+            .record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![Block::Text { text: answer.trim().to_string() }] } })?;
+        Ok(Some(answer))
     }
 
     /// Continues in another session: its plan, notes and focus replace the ones in memory, and

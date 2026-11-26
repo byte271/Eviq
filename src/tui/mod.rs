@@ -53,6 +53,8 @@ pub enum ToUi {
     Echo(String),
     /// The whole conversation, after switching to another session.
     Replay(Vec<Block>),
+    /// A habit the scout noticed and verified, for the user to confirm or dismiss.
+    Habit(crate::scout::Habit),
     Diffs {
         title: String,
         files: Vec<(String, String, String)>,
@@ -99,6 +101,11 @@ pub struct Bridge {
 impl Bridge {
     pub fn send(&self, m: ToUi) {
         let _ = self.tx.send(m);
+    }
+
+    /// A sender for tasks that report later, such as habit suggestions.
+    pub fn sender(&self) -> Sender<ToUi> {
+        self.tx.clone()
     }
 
     pub fn note(&self, tone: Tone, text: impl Into<String>) {
@@ -299,7 +306,7 @@ pub async fn run(mut agent: Agent, first: Option<String>, keys: keys::KeyMap, re
         draft: agent.session.dir.as_ref().map(|d| d.join("draft.txt")),
     };
     let screen = std::thread::Builder::new().name("eviq-screen".into()).spawn(move || app::run(rx, to_agent, init))?;
-    let mut io = command::Io { ui: Bridge { tx, steer }, ran: Vec::new() };
+    let mut io = command::Io { ui: Bridge { tx, steer }, ran: Vec::new(), routed: None };
     if let Some(log) = recover {
         command::recover(&mut agent, &log, &mut io);
         io.ui.send(ToUi::Status(status(&agent)));

@@ -88,11 +88,33 @@ pub async fn run() -> Result<()> {
         "plan     read-only",
     ];
     let mode = modes[choose("Permission mode", &modes.map(String::from), 0)?].split_whitespace().next().unwrap().to_string();
+    let scout = scout(provider, &found)?;
 
     if let Some(key) = key {
         save_key(provider, &key)?;
     }
-    save(provider, &model, base, Some(mode))
+    save(provider, &model, base, Some(mode), scout)
+}
+
+/// Offers a fast, cheap model to answer simple questions and suggest habits; skipping is fine.
+fn scout(provider: &str, found: &[String]) -> Result<Option<String>> {
+    println!(
+        "\n{}",
+        dim(
+            "A scout is a fast, cheap model on the same endpoint. It answers simple questions and suggests habits for you\nto confirm; your main model still does the real work. It costs a little per question."
+        )
+    );
+    let cheap: Vec<String> =
+        found.iter().filter(|m| ["haiku", "mini", "flash", "small", "lite"].iter().any(|k| m.contains(k))).take(6).cloned().collect();
+    if cheap.is_empty() {
+        let default = if provider == "anthropic" { "claude-haiku-5-5" } else { "" };
+        let m = ask("Scout model (Enter for none)", default)?;
+        return Ok(Some(m).filter(|m| !m.trim().is_empty() && m.trim() != "none"));
+    }
+    let mut options = cheap.clone();
+    options.push("none".into());
+    let pick = choose("Scout model", &options, 0)?;
+    Ok(cheap.get(pick).cloned())
 }
 
 /// Signs in with ChatGPT, picks one of the account's models and makes it the default.
@@ -106,10 +128,10 @@ pub async fn login() -> Result<()> {
     }
     let shown: Vec<String> = found.into_iter().take(15).collect();
     let model = shown[choose("Model", &shown, 0)?].clone();
-    save("chatgpt", &model, None, None)
+    save("chatgpt", &model, None, None, None)
 }
 
-fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>) -> Result<()> {
+fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>, scout: Option<String>) -> Result<()> {
     let dir = config_dir().context("no config directory")?;
     fs::create_dir_all(&dir)?;
     let path = dir.join("config.toml");
@@ -119,6 +141,10 @@ fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>)
     if let Some(mode) = mode {
         table.insert("mode".into(), mode.into());
     }
+    match scout {
+        Some(s) => table.insert("scout".into(), s.into()),
+        None => table.remove("scout"),
+    };
     match base {
         Some(b) => table.insert("base_url".into(), b.into()),
         None => table.remove("base_url"),

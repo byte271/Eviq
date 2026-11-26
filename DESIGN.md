@@ -57,6 +57,13 @@ before the last boot, makes the next start offer to resume, and a call that was 
 as interrupted, never silently repeated. A small reaper process started with each session kills the
 commands of an Eviq that dies, even from SIGKILL. The unsent message is saved as you type.
 
+**Scout** (`scout.rs`, `index.rs`). Help from cheaper sources never enters the conversation as fact.
+Local search hints are paths and symbols that exist, labeled as hints. The cheap model answers only
+questions a deterministic check calls simple; its answer joins the history as plain text, without
+tool calls or reasoning blocks that the main model could not verify, and it can hand any question
+to the main model. A habit it suggests must quote the user's own words and is saved only after the
+user confirms it.
+
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
 reasoning items carried across turns) and Chat Completions for everything else.

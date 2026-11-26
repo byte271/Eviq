@@ -10,6 +10,9 @@
 - **Thinking levels.** `/think` or `ctrl+t` picks low to max, each with its own animation.
 - **Keys** are configurable under `[keys]`.
 - **`search`.** Ranked local code search in one call, from an index built in the background.
+- **Scout.** Related code appears under the input as you type and goes along as hints. An optional
+  cheap `scout` model answers simple questions, hands anything harder to the main model, and
+  suggests habits you confirm; `eviq setup` offers one.
 - **`fetch`** returns clean Markdown: structure, code blocks and tables kept, page clutter dropped.
 - **`browser`.** Eviq's own headless Chrome with numbered element refs for clicking and typing.
   `/chrome` saves logins that are filled without the model seeing them, clears site data, and

@@ -60,6 +60,8 @@ pub struct Hit {
     pub start: usize,
     pub end: usize,
     pub symbol: Option<String>,
+    /// Share of the query's terms the chunk contains.
+    pub coverage: f32,
 }
 
 pub struct Found {
@@ -69,6 +71,8 @@ pub struct Found {
     /// Paths whose name matches the query.
     pub files: Vec<String>,
     pub searched: usize,
+    /// Distinct query terms the index knows.
+    pub terms: usize,
 }
 
 static INDEXES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<Index>>>>> = LazyLock::new(Mutex::default);
@@ -616,7 +620,7 @@ impl Index {
             })
             .collect();
 
-        let mut scored: Vec<(f32, &str, &Chunk)> = Vec::new();
+        let mut scored: Vec<(f32, &str, &Chunk, f32)> = Vec::new();
         let mut searched = 0;
         for (path, f) in &self.files {
             if !scope(path) {
@@ -661,11 +665,12 @@ impl Index {
                     score *= 0.7;
                 }
                 if score > 0.0 {
-                    scored.push((score, path.as_str(), c));
+                    let coverage = if q.is_empty() { 0.0 } else { matched as f32 / q.len() as f32 };
+                    scored.push((score, path.as_str(), c, coverage));
                 }
             }
         }
-        let order = |a: &(f32, &str, &Chunk), b: &(f32, &str, &Chunk)| {
+        let order = |a: &(f32, &str, &Chunk, f32), b: &(f32, &str, &Chunk, f32)| {
             b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.start.cmp(&b.2.start))
         };
         let keep = limit * 40;
@@ -676,13 +681,13 @@ impl Index {
         scored.sort_by(order);
         let mut per_file: HashMap<&str, usize> = HashMap::new();
         let mut hits = Vec::new();
-        for (_, path, c) in scored {
+        for (_, path, c, coverage) in scored {
             let n = per_file.entry(path).or_default();
             if *n >= 3 {
                 continue;
             }
             *n += 1;
-            hits.push(Hit { path: path.to_string(), start: c.start as usize, end: c.end as usize, symbol: c.symbol.clone() });
+            hits.push(Hit { path: path.to_string(), start: c.start as usize, end: c.end as usize, symbol: c.symbol.clone(), coverage });
             if hits.len() >= limit {
                 break;
             }
@@ -717,8 +722,33 @@ impl Index {
             })
             .collect();
         files.sort();
-        Found { hits, definitions, files: files.into_iter().take(8).map(|x| x.1).collect(), searched }
+        Found { hits, definitions, files: files.into_iter().take(8).map(|x| x.1).collect(), searched, terms: q.len() }
     }
+}
+
+/// Where a request probably points: up to three places whose chunk holds every term of a request
+/// of two terms or more. `None` when nothing matches that well, or the index is busy being built.
+pub fn hint(root: &Path, request: &str) -> Option<Vec<String>> {
+    let index = shared(root);
+    let ix = index.try_lock().ok()?;
+    if ix.files.is_empty() {
+        return None;
+    }
+    let found = ix.search(request, 8, &|_| true);
+    if found.terms < 2 {
+        return None;
+    }
+    let strong: Vec<String> = found
+        .hits
+        .iter()
+        .filter(|h| h.coverage >= 0.999)
+        .take(3)
+        .map(|h| match &h.symbol {
+            Some(s) => format!("{}:{} ({s})", h.path, h.start + 1),
+            None => format!("{}:{}", h.path, h.start + 1),
+        })
+        .collect();
+    (!strong.is_empty()).then_some(strong)
 }
 
 /// Lines of a chunk worth showing for the query: those with the most query terms, with one line of

@@ -69,6 +69,12 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 | `ctrl+t`, `shift+tab`, `ctrl+b` | thinking level, permission mode, task panel |
 | `ctrl+r`, `/pause`, `/resume` | pause Eviq and freeze its commands, then continue |
 
+While you type, Eviq looks up related code in its local index and shows it under the input; when
+you send, the strongest matches go along as hints for the model to check. With a `scout` model set,
+simple questions ("what is a monad?") get a fast, cheap answer, and anything that needs files or
+commands goes to your main model; `/main` asks the main model instead. The scout also suggests
+habits it noticed, quoting your words, and saves one only when you confirm it.
+
 When your machine runs short of memory or is badly overloaded while Eviq works, Eviq offers to pause.
 If Eviq stops abruptly (a crash, a power cut, a closed terminal), the next start offers to resume.
 
@@ -84,6 +90,7 @@ Every setting is optional and lives in `~/.config/eviq/config.toml`:
 ```toml
 model = "claude-opus-5-5"
 effort = "high"                  # low | medium | high | xhigh | max
+scout = "claude-haiku-5-5"       # optional: a cheap model for simple questions and habit ideas
 mode = "guarded"
 check = "cargo test -q"          # run after every change; failures go back to the model
 allow = ["cargo test", "npm run"]

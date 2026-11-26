@@ -38,6 +38,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("export", "[FILE]  write the conversation as Markdown"),
     ("computer", "[on|off]  let Eviq see and control the desktop"),
     ("chrome", "Eviq's browser: saved logins, cookies and site data, profile"),
+    ("main", "ask the main model the question the scout just answered"),
     ("keys", "keybindings, and how to change them"),
     ("pause", "pause Eviq and freeze its commands (ctrl+r resumes)"),
     ("resume", "continue after a pause"),
@@ -54,6 +55,8 @@ pub struct Io {
     pub ui: Bridge,
     /// Output of `!` commands, shown to the model with the next prompt.
     pub ran: Vec<String>,
+    /// The last question the scout answered, and the conversation length before it, for /main.
+    pub routed: Option<(usize, String)>,
 }
 
 pub fn mode_name(m: Mode) -> &'static str {
@@ -101,6 +104,8 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
         race(agent, rest, true, io).await
     } else if let Some(rest) = arg(line, "/chrome") {
         chrome(agent, rest, io).await
+    } else if arg(line, "/main").is_some() {
+        main_model(agent, io).await
     } else if let Some(cmd) = line.strip_prefix('/') {
         match command(agent, cmd, io) {
             Ok(true) => return ControlFlow::Break(()),
@@ -119,11 +124,71 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
 
 async fn prompt(agent: &mut Agent, line: &str, io: &mut Io) -> Result<()> {
     let cancel = arm(agent, io);
-    let text = std::iter::once(line.to_string()).chain(io.ran.drain(..)).collect::<Vec<_>>().join("\n\n");
+    let ran: Vec<String> = io.ran.drain(..).collect();
+    // Simple questions go to the scout first; it passes on anything it cannot answer well.
+    if agent.route && agent.scout.is_some() && ran.is_empty() && crate::scout::simple(line) {
+        let before = agent.session.messages.len();
+        match agent.quick(line, &mut io.ui).await {
+            Ok(Some(_)) => {
+                io.routed = Some((before, line.to_string()));
+                let scout = agent.scout.as_ref().map(|s| s.label()).unwrap_or_default();
+                io.ui.send(ToUi::Ended { error: None, interrupted: false });
+                io.ui.note(Tone::Quiet, format!("answered quickly by {scout} · /main asks {}", agent.provider.label()));
+                habits(agent, io);
+                return Ok(());
+            }
+            Ok(None) => io.ui.note(Tone::Quiet, "the scout handed this to the main model"),
+            Err(_) if cancel.is_fired() => {
+                io.ui.send(ToUi::Ended { error: None, interrupted: true });
+                return Ok(());
+            }
+            Err(e) => io.ui.note(Tone::Warn, format!("the scout failed ({e:#}); asking the main model")),
+        }
+    }
+    io.routed = None;
+    let mut text = std::iter::once(line.to_string()).chain(ran).collect::<Vec<_>>().join("\n\n");
+    if let Some(places) = crate::index::hint(agent.root(), line) {
+        io.ui.note(Tone::Quiet, format!("↳ local search points to {}", places.join(", ")));
+        text.push_str(&format!("\n\n[Eviq] A local search of this message points to {}. Check before relying on it.", places.join(", ")));
+    }
     let result = agent.prompt(&text, &mut io.ui).await;
     let interrupted = cancel.is_fired();
     io.ui.send(ToUi::Ended { error: result.err().filter(|_| !interrupted).map(|e| format!("{e:#}")), interrupted });
+    habits(agent, io);
     Ok(())
+}
+
+/// Asks the main model the question the scout last answered, in place of that answer.
+async fn main_model(agent: &mut Agent, io: &mut Io) -> Result<()> {
+    let Some((before, question)) = io.routed.take() else {
+        bail!("/main asks the main model after the scout answered; there is nothing to ask again");
+    };
+    agent.session.record(crate::session::Record::Truncate { len: before })?;
+    let route = agent.route;
+    agent.route = false;
+    let r = Box::pin(prompt(agent, &question, io)).await;
+    agent.route = route;
+    r
+}
+
+/// Every fourth prompt, the scout looks for lasting preferences in what the user wrote. What it
+/// finds is checked against the user's own words and only saved if they confirm on screen.
+fn habits(agent: &Agent, io: &Io) {
+    let (Some(scout), Some(memory)) = (agent.scout.clone(), agent.memory.as_ref()) else { return };
+    let said: Vec<String> = agent.session.messages.iter().filter(|m| m.is_prompt()).map(crate::message::Message::words).collect();
+    if said.is_empty() || !said.len().is_multiple_of(4) {
+        return;
+    }
+    let recent = said[said.len().saturating_sub(8)..].to_vec();
+    let known = memory.render();
+    let tx = io.ui.sender();
+    tokio::spawn(async move {
+        if let Ok(found) = crate::scout::habits(&scout, &recent, &known).await {
+            for h in found {
+                let _ = tx.send(ToUi::Habit(h));
+            }
+        }
+    });
 }
 
 async fn aside(agent: &mut Agent, q: &str, io: &mut Io) -> Result<()> {

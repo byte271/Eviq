@@ -98,6 +98,8 @@ enum Card {
         fields: Vec<(String, String, bool)>,
         at: usize,
     },
+    /// A habit the scout noticed, to remember or dismiss.
+    Habit(crate::scout::Habit),
 }
 
 const CHROME_MENU: [&str; 6] = [
@@ -196,6 +198,11 @@ pub struct App {
     strained: u8,
     strain_quiet: Option<Instant>,
     strain_off: bool,
+    /// Code related to the message being typed, from the local index, found off the screen thread.
+    related: Vec<String>,
+    related_due: Option<Instant>,
+    related_ask: Option<std::sync::mpsc::Sender<String>>,
+    related_got: Option<Receiver<(String, Vec<String>)>>,
 }
 
 type Screen = Terminal<CrosstermBackend<std::io::Stdout>>;
@@ -378,7 +385,29 @@ impl App {
             strained: 0,
             strain_quiet: None,
             strain_off: false,
+            related: Vec::new(),
+            related_due: None,
+            related_ask: None,
+            related_got: None,
         };
+        let (ask, asked) = std::sync::mpsc::channel::<String>();
+        let (found, got) = std::sync::mpsc::channel();
+        let root = app.root.clone();
+        let spawned = std::thread::Builder::new().name("eviq-related".into()).spawn(move || {
+            while let Ok(mut draft) = asked.recv() {
+                while let Ok(newer) = asked.try_recv() {
+                    draft = newer;
+                }
+                let places = crate::index::hint(&root, &draft).unwrap_or_default();
+                if found.send((draft, places)).is_err() {
+                    break;
+                }
+            }
+        });
+        if spawned.is_ok() {
+            app.related_ask = Some(ask);
+            app.related_got = Some(got);
+        }
         if let Some(text) = app.draft.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| !t.trim().is_empty()) {
             app.input.set(&text);
             app.draft_saved = text;
@@ -408,6 +437,33 @@ impl App {
         }
         self.cards.push_back(Card::Strain { reason });
         true
+    }
+
+    /// Asks for code related to the draft once typing pauses, and takes the answer when it is
+    /// still about the current draft. Returns whether the shown list changed.
+    fn watch_related(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.related_got {
+            while let Ok((draft, places)) = rx.try_recv() {
+                if draft == self.input.text && places != self.related {
+                    self.related = places;
+                    changed = true;
+                }
+            }
+        }
+        if self.related_due.is_some_and(|t| Instant::now() >= t) {
+            self.related_due = None;
+            let t = self.input.text.trim();
+            if t.chars().count() >= 8 && !t.starts_with(['/', '!']) {
+                if let Some(tx) = &self.related_ask {
+                    let _ = tx.send(self.input.text.clone());
+                }
+            } else if !self.related.is_empty() {
+                self.related.clear();
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn toggle_pause(&mut self) {
@@ -519,7 +575,7 @@ impl App {
                 dirty = false;
             }
             self.save_draft(false);
-            if self.watch_strain() {
+            if self.watch_strain() || self.watch_related() {
                 dirty = true;
             }
             if event::poll(Duration::from_millis(if moving { 33 } else { 200 }))? {
@@ -644,6 +700,7 @@ impl App {
                 }
             }
             ToUi::Echo(t) => self.push(Block::new(Body::User(t))),
+            ToUi::Habit(h) => self.cards.push_back(Card::Habit(h)),
             ToUi::Replay(blocks) => {
                 self.blocks = blocks;
                 self.stream = None;
@@ -1244,6 +1301,7 @@ impl App {
         }
         self.dismissed = None;
         self.refresh_popup();
+        self.related_due = Some(Instant::now() + Duration::from_millis(350));
     }
 
     fn card_key(&mut self, k: KeyEvent, ctrl_c: bool) {
@@ -1401,6 +1459,20 @@ impl App {
                     _ => CardAct::Keep,
                 }
             }
+            Some(Card::Habit(h)) => match k.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let saved = crate::config::config_dir().map(|d| crate::memory::Memory::new(&d).add(&h.kind, &h.text));
+                    let note = match saved {
+                        Some(Ok(_)) => format!("Remembered: {}", h.text),
+                        Some(Err(e)) => format!("{e:#}"),
+                        None => "No config directory to remember it in".to_string(),
+                    };
+                    self.toast = Some((note, Instant::now()));
+                    CardAct::Answer(Answer::Confirm(true))
+                }
+                KeyCode::Char('n') | KeyCode::Esc => CardAct::Answer(Answer::Confirm(false)),
+                _ => CardAct::Keep,
+            },
             Some(Card::Strain { .. }) => match k.code {
                 KeyCode::Char('p') | KeyCode::Enter => {
                     crate::pressure::pause();
@@ -1541,6 +1613,7 @@ impl App {
                 Card::Pick { .. } => (" Choose ".to_string(), p.accent),
                 Card::Strain { .. } => (" Your device is running into performance problems ".to_string(), p.warn),
                 Card::Chrome { .. } => (" Eviq's browser ".to_string(), p.accent),
+                Card::Habit(_) => (" Pip noticed something ".to_string(), p.accent),
                 Card::Logins { .. } => (" Remove a saved login ".to_string(), p.warn),
                 Card::Form { title, .. } => (format!(" {title} "), p.accent),
             };
@@ -1607,6 +1680,10 @@ impl App {
         }
         if total > 3 {
             out.push(Line::from(Span::styled(format!("  … and {} more", total - 3), p.faint())));
+        }
+        if !self.related.is_empty() && !self.input.is_empty() && self.cards.is_empty() {
+            let list = truncate(&self.related.join("  "), w.saturating_sub(16));
+            out.push(Line::from(vec![Span::styled("  ↳ related  ", p.faint()), Span::styled(list, p.fg(p.read))]));
         }
         if crate::pressure::paused() && self.busy.is_none() {
             let hint = format!("  ⏸ Eviq is paused · {} or a new message resumes", self.keys.label(Action::Pause));
@@ -1749,6 +1826,17 @@ impl App {
                     &[],
                     &[],
                 ));
+            }
+            Card::Habit(h) => {
+                let what = match h.kind.as_str() {
+                    "like" => "You like",
+                    "dislike" => "You dislike",
+                    "fact" => "About you",
+                    _ => "Your habit",
+                };
+                out.extend(wrap(&[Span::styled(format!("{what}: {}", h.text), Style::new().add_modifier(Modifier::BOLD))], cols, &[], &[]));
+                out.extend(wrap(&[Span::styled(format!("Because you wrote “{}”", h.evidence), p.muted())], cols, &[], &[]));
+                out.push(Line::from(vec![key("y"), Span::raw(" remember it   "), key("n"), Span::raw(" no")]));
             }
             Card::Strain { reason } => {
                 let mut first = reason.clone();

@@ -27,6 +27,7 @@ mod recall;
 mod redact;
 mod role;
 mod sandbox;
+mod scout;
 mod session;
 mod setup;
 mod skill;
@@ -457,6 +458,12 @@ async fn run(cli: Cli) -> Result<()> {
         small_model,
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+    if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !m.is_empty() && !small_model) {
+        let mut p = cfg.provider(cli.script.as_deref())?;
+        p.set_model(model);
+        agent.scout = Some(Arc::new(p));
+        agent.route = cfg.route.unwrap_or(true);
+    }
     index::warm(&root);
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
     agent.roles = role::available(&root, config::config_dir().as_deref(), trusted);

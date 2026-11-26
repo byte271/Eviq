@@ -60,6 +60,11 @@ pub struct Config {
     /// MCP servers by name, started over stdio.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
+    /// A fast, cheap model on the same endpoint (e.g. `claude-haiku-5-5`) that answers simple
+    /// questions and suggests habits for you to confirm.
+    pub scout: Option<String>,
+    /// Send simple questions to the scout (default true when a scout is set).
+    pub route: Option<bool>,
     /// Keybindings by action, e.g. `send_now = "ctrl+s"`; `/keys` lists the actions.
     #[serde(default)]
     pub keys: std::collections::BTreeMap<String, Keys>,
