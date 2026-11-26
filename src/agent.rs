@@ -410,10 +410,12 @@ impl Agent {
                         host.event(Event::Notice { text: format!("Verification · changed: {}", receipt.changed.join(", ")) });
                     }
                     match receipt.proof {
-                        proof::Proof::Shown => {
-                            host.event(Event::Notice {
-                                text: "Fix proved: the project check fails with the new code reverted and passes with it.".into(),
-                            });
+                        proof::Proof::Shown(uncovered) => {
+                            let mut text = "Fix proved: the project check fails with the new code reverted and passes with it.".to_string();
+                            if !uncovered.is_empty() {
+                                text.push_str(&format!(" It also passes with each of these undone alone: {}.", uncovered.join(", ")));
+                            }
+                            host.event(Event::Notice { text });
                         }
                         proof::Proof::Skipped => {}
                         proof::Proof::NotShown(paths) => {

@@ -17,8 +17,9 @@ pub(crate) enum Evidence {
 }
 
 pub(crate) enum Proof {
-    /// The check fails without the task's code changes and passes with them.
-    Shown,
+    /// The check fails without the task's code changes and passes with them; the changed line
+    /// ranges it still passes without, each undone alone.
+    Shown(Vec<String>),
     /// The check passes even with the task's code changes reverted; the paths reverted.
     NotShown(Vec<String>),
     Skipped,
@@ -75,12 +76,54 @@ impl Agent {
             return Ok(Receipt { changed, proof: Proof::NotShown(code) });
         }
         copy.restore_from(&without, &now)?;
-        let proof = match shell.run(input, &ctx).await {
-            Ok(o) if !o.error => Proof::Shown,
-            _ => Proof::Skipped,
-        };
-        Ok(Receipt { changed, proof })
+        if !shell.run(input.clone(), &ctx).await.is_ok_and(|o| !o.error) {
+            return Ok(Receipt { changed, proof: Proof::Skipped });
+        }
+        let hunks = hunks(store, &base, &now, &code)?;
+        let mut uncovered = Vec::new();
+        if hunks.len() + code.len() > 2 {
+            for (path, label, undone, current) in hunks.into_iter().take(MAX_HUNKS) {
+                let file = dir.path().join(&path);
+                std::fs::write(&file, undone)?;
+                if shell.run(input.clone(), &ctx).await.is_ok_and(|o| !o.error) {
+                    uncovered.push(label);
+                }
+                std::fs::write(&file, current)?;
+            }
+        }
+        Ok(Receipt { changed, proof: Proof::Shown(uncovered) })
     }
+}
+
+/// Hunks probed one at a time; each costs one check run.
+const MAX_HUNKS: usize = 8;
+
+/// Each changed hunk of the modified text files in `code`: its path, a `path:lines` label, the
+/// file with only that hunk undone, and the file as it is now.
+fn hunks(store: &store::Store, base: &Manifest, now: &Manifest, code: &[String]) -> Result<Vec<(String, String, String, String)>> {
+    let mut out = Vec::new();
+    for p in code {
+        let (Some(b), Some(n)) = (base.get(p), now.get(p)) else { continue };
+        let (Ok(old), Ok(new)) = (String::from_utf8(store.get(b.hash)?), String::from_utf8(store.get(n.hash)?)) else { continue };
+        let diff = similar::TextDiff::from_lines(&old, &new);
+        let (was, is): (Vec<&str>, Vec<&str>) = (old.split_inclusive('\n').collect(), new.split_inclusive('\n').collect());
+        for group in diff.grouped_ops(0) {
+            let undone: String = diff
+                .ops()
+                .iter()
+                .flat_map(|op| if group.contains(op) { &was[op.old_range()] } else { &is[op.new_range()] })
+                .copied()
+                .collect();
+            let lines = group[0].new_range().start..group[group.len() - 1].new_range().end;
+            let label = match lines.len() {
+                0 => format!("{p}: lines removed after {}", lines.start),
+                1 => format!("{p}:{}", lines.end),
+                _ => format!("{p}:{}-{}", lines.start + 1, lines.end),
+            };
+            out.push((p.clone(), label, undone, new.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `path` holds tests rather than the code they exercise.
@@ -116,6 +159,28 @@ mod tests {
         let mut host = Recorder::default();
         a.prompt("create it", &mut host).await.unwrap();
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.starts_with("Fix proved"))));
+    }
+
+    #[tokio::test]
+    async fn hunks_the_check_passes_without_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool("1", "read", json!({"path": "f.txt"}))],
+                vec![crate::agent::tests::tool("2", "write", json!({"path": "f.txt", "content": "A\nb\nc\nd\nE\n"}))],
+                vec![say("done")],
+            ],
+        );
+        std::fs::write(a.root().join("f.txt"), "a\nb\nc\nd\ne\n").unwrap();
+        a.settings.check = Some("grep -q A f.txt".into());
+        let mut host = Recorder::default();
+        a.prompt("change it", &mut host).await.unwrap();
+        let proved = host.events.iter().find_map(|e| match e {
+            Event::Notice { text } if text.starts_with("Fix proved") => Some(text.clone()),
+            _ => None,
+        });
+        assert!(proved.as_deref().is_some_and(|t| t.contains("f.txt:5") && !t.contains("f.txt:1")), "{proved:?}");
     }
 
     #[tokio::test]
