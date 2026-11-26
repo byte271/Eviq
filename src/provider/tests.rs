@@ -186,6 +186,7 @@ fn gate_hides_text_tool_calls_and_streams_the_rest() {
     assert_eq!(run(&["Reading.\n{\"name\": \"re", "ad\", \"arguments\": {}}\n", "Done."]), "Reading.\nDone.");
     assert_eq!(run(&["See `x` and\n<b>bold</b>\n```python\nprint(1)\n```\n"]), "See `x` and\n<b>bold</b>\n```python\nprint(1)\n```\n");
     assert_eq!(run(&["ok\n```json\n{\"a\": 1}\n```"]), "ok\n```json\n{\"a\": 1}\n```", "JSON that is not a call is shown");
+    assert_eq!(run(&["Fix:\n```python\n{\"name\": \"read\", \"arguments\": {}}\n```\n"]), "Fix:\n", "a call under any fence tag");
     assert_eq!(run(&["<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"a\"}}</tool_call>"]), "");
 }
 

@@ -221,12 +221,12 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
 }
 
 /// Tool calls some local models write into their text instead of the tool-call channel:
-/// `<tool_call>{...}</tool_call>` or a fenced JSON object naming a known tool. Returns the calls
+/// `<tool_call>{...}</tool_call>` or a JSON object naming a known tool, fenced under any language tag. Returns the calls
 /// and the text with them removed.
 pub(crate) fn calls_in_text(text: &str, tools: &[crate::model::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>|```(?:json)?\s*(\{.*?\})\s*```").unwrap());
+        LazyLock::new(|| regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>|```[\w+-]*\s*(\{.*?\})\s*```").unwrap());
     let mut calls = Vec::new();
     let mut rest = String::new();
     let mut last = 0;
@@ -264,7 +264,7 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::model::ToolSpec]) -> (Ve
 }
 
 /// Holds back streamed text that may be a text-embedded tool call (a line starting with `{`,
-/// `<tool_call>`, or a bare/`json` code fence) until it is complete, then hides it if it was one.
+/// `<tool_call>`, or a code fence opening with `{`) until it is complete, then hides it if it was one.
 /// Everything else streams through immediately.
 pub(crate) struct Gate<'a> {
     tools: &'a [crate::model::ToolSpec],
@@ -330,8 +330,12 @@ impl<'a> Gate<'a> {
             }
             let rest = h.get(3..)?;
             let Some(nl) = rest.find('\n') else { return (rest.len() > 8).then_some(false) };
-            if !matches!(rest[..nl].trim(), "" | "json") {
-                return Some(false);
+            // Any fence may hold a call; one whose body does not open with `{` streams at once.
+            match rest[nl..].trim_start().chars().next() {
+                None => return None,
+                Some('{') => {}
+                Some(_) if rest[..nl].trim().is_empty() => {}
+                Some(_) => return Some(false),
             }
             return rest[nl..].contains("```").then_some(true);
         }

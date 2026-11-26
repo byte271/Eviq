@@ -295,7 +295,7 @@ impl Agent {
         let mut proof_requested = false;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for _ in 0..self.settings.max_steps {
+        for step in 0..self.settings.max_steps {
             while let Some(r) = context::rebalance(&self.session, self.settings.context) {
                 self.session.record(r)?;
                 let tokens = context::size(&project(&self.session));
@@ -334,19 +334,25 @@ impl Agent {
                     (*name, *input) = (n, v);
                 }
             }
-            let calls: Vec<(String, String, Value)> =
+            let mut calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
             let text = message.text();
             if calls.is_empty() && text.trim().is_empty() {
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
             let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
+            if let Some((path, Some(input))) = &pasted {
+                host.event(Event::Notice { text: format!("The model wrote code for {path} into its reply; applying it as an edit.") });
+                let id = format!("eviq-apply-{step}");
+                message.blocks.push(Block::ToolUse { id: id.clone(), name: "edit".into(), input: input.clone() });
+                calls.push((id, "edit".into(), input.clone()));
+            }
             let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
             if stalled && nudges < 2 {
                 nudges += 1;
                 let (notice, ask) = match &pasted {
-                    Some(path) => (
+                    Some((path, _)) => (
                         format!("The model wrote code for {path} into its reply instead of the file; asking it to apply it."),
                         format!(
                             "[Eviq] Your reply contains new code for {path}, but the file is unchanged. Apply it with edit or write, or state that it was only an example."
@@ -870,14 +876,16 @@ fn ask_user(input: &Value, host: &mut dyn Host) -> Outcome {
 impl Agent {
     /// A file the reply rewrites in a code block instead of editing: a block shares a distinctive
     /// line with a file the model read or the user mentioned, yet is not already in that file.
-    fn pasted_into(&self, text: &str) -> Option<String> {
+    /// The focused or read file that a fenced block in a reply rewrites without the file having
+    /// changed, with an `edit` input that splices the block in when it is one self-contained unit.
+    fn pasted_into(&self, text: &str) -> Option<(String, Option<Value>)> {
         let blocks: Vec<&str> = text
             .split("```")
             .skip(1)
             .step_by(2)
             .filter_map(|b| b.split_once('\n'))
             .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
-            .map(|(_, body)| body.trim())
+            .map(|(_, body)| body.trim_end())
             .collect();
         if blocks.is_empty() {
             return None;
@@ -888,12 +896,43 @@ impl Agent {
         files.into_iter().find_map(|path| {
             let content = std::fs::read_to_string(&path).ok()?;
             let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
-            blocks
-                .iter()
-                .any(|b| !content.contains(b) && b.lines().any(|l| lines.contains(l.trim())))
-                .then(|| path.strip_prefix(root).unwrap_or(&path).display().to_string())
+            let block = blocks.iter().find(|b| !content.contains(b.trim()) && b.lines().any(|l| lines.contains(l.trim())))?;
+            let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+            let edit = splice(&content, block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
+            Some((rel, edit))
         })
     }
+}
+
+/// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
+/// re-indented to sit where that unit is. `None` unless the opening line is unique in the file
+/// and `block` is a single unit, so a fragment cannot clobber unrelated code.
+fn splice(content: &str, block: &str) -> Option<(String, String)> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let closes = |l: &str| l.starts_with(['}', ')', ']']) || l == "end";
+    let body: Vec<&str> = block.lines().skip_while(|l| l.trim().is_empty()).collect();
+    let (head, rest) = body.split_first()?;
+    let (b0, n) = (indent(head), rest.len());
+    let single =
+        rest.iter().enumerate().all(|(k, l)| l.trim().is_empty() || indent(l) > b0 || (k + 1 == n && indent(l) == b0 && closes(l.trim())));
+    let file: Vec<&str> = content.lines().collect();
+    let mut at = file.iter().enumerate().filter(|(_, l)| l.trim() == head.trim()).map(|(i, _)| i);
+    let i = at.next()?;
+    if at.next().is_some() || !single || rest.is_empty() {
+        return None;
+    }
+    let f0 = indent(file[i]);
+    let mut end = file[i + 1..].iter().position(|l| !l.trim().is_empty() && indent(l) <= f0).map_or(file.len(), |k| i + 1 + k);
+    if end < file.len() && indent(file[end]) == f0 && closes(file[end].trim()) {
+        end += 1;
+    }
+    while end > i + 1 && file[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let pad = &file[i][..f0];
+    let new: Vec<String> =
+        body.iter().map(|l| if l.trim().is_empty() { String::new() } else { format!("{pad}{}", &l[b0.min(indent(l))..]) }).collect();
+    Some((file[i..end].join("\n"), new.join("\n")))
 }
 
 /// Whether a reply without tool calls ends by announcing an action it did not take ("Let's read
@@ -1255,12 +1294,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_pasted_function_is_spliced_into_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "Fixed:\n```python\ndef get(self, key):\n    return 2\n```".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        let file = a.root().join("cache.py");
+        std::fs::write(&file, "class LRUCache:\n    def get(self, key):\n        return 1\n\n    def put(self, k, v):\n        pass\n")
+            .unwrap();
+        a.prompt("fix @cache.py", &mut Recorder::default()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "class LRUCache:\n    def get(self, key):\n        return 2\n\n    def put(self, k, v):\n        pass\n"
+        );
+    }
+
+    #[tokio::test]
     async fn code_pasted_into_the_reply_is_sent_back_to_be_applied() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
             dir.path(),
             vec![
-                vec![Block::Text { text: "Fixed:\n```python\nclass LRUCache:\n    def get(self, key):\n        return 2\n```".into() }],
+                vec![Block::Text {
+                    text: "Fixed:\n```python\nclass LRUCache:\n    def get(self, key):\n        return 2\n\nCACHE = LRUCache()\n```".into(),
+                }],
                 vec![tool("1", "write", json!({"path": "cache.py", "content": "class LRUCache:\n    pass\n"}))],
                 vec![Block::Text { text: "Applied. Example:\n```python\nclass LRUCache:\n    pass\n```".into() }],
             ],
