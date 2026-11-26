@@ -235,7 +235,15 @@ fn setup() -> Result<bool> {
     use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode, supports_keyboard_enhancement};
     enable_raw_mode()?;
     let mut out = std::io::stdout();
-    crossterm::execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    // Start from a blank screen, so nothing typed before Eviq took over shows through.
+    crossterm::execute!(
+        out,
+        EnterAlternateScreen,
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+        crossterm::cursor::MoveTo(0, 0),
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let enhanced = supports_keyboard_enhancement().unwrap_or(false);
     if enhanced {
         crossterm::execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
@@ -565,7 +573,11 @@ impl App {
                 return Ok(());
             }
             if self.clear {
-                term.clear()?;
+                // Blank the screen and forget the last frame, so the next one is painted in full.
+                // (Terminal::clear would ask the terminal for the cursor position, which some
+                // terminals never answer.)
+                crossterm::execute!(std::io::stdout(), crossterm::terminal::Clear(crossterm::terminal::ClearType::All))?;
+                term.swap_buffers();
                 self.clear = false;
                 dirty = true;
             }
