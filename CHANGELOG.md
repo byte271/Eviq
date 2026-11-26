@@ -16,6 +16,8 @@
   installs Chrome for Testing.
 - **Crash safety.** Durable logs and writes, a resume offer after a crash or power cut, no orphaned
   commands, and the unsent message survives.
+- **Desktop control** turns on with `/computer` and now works on Wayland (grim, ydotool, wtype)
+  as well as X11 and macOS, with `zoom`, `open` and `wait`; `eviq doctor` says what is missing.
 - **Performance guard.** When the machine runs out of memory or is badly overloaded, Eviq asks
   whether to pause; pausing freezes its commands until you resume.
 

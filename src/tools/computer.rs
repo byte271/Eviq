@@ -3,6 +3,7 @@
 //! shell sandbox, because it acts on the user's real screen.
 //!
 //! Backends shell out to standard tools: X11 uses `xdotool` plus ImageMagick `import` or `scrot`;
+//! Wayland uses `grim`, `ydotool` (with `ydotoold` running) for the mouse and `wtype` for keys;
 //! macOS uses `screencapture`, `sips`, `osascript`, and `cliclick` for the mouse.
 
 use std::sync::Mutex;
@@ -47,6 +48,8 @@ struct Act {
     double: bool,
     direction: Option<String>,
     amount: Option<u32>,
+    target: Option<String>,
+    seconds: Option<f64>,
 }
 
 impl Tool for Computer {
@@ -55,13 +58,15 @@ impl Tool for Computer {
             "computer",
             "See and control the user's desktop. `screenshot` returns the screen as an image. `click` \
              (x, y, button left|right|middle, double), `move` (x, y), `drag` (x, y, to_x, to_y), `type` (text), \
-             `key` (keys like \"ctrl+s\", \"Return\", \"cmd+space\") and `scroll` (x, y, direction up|down|left|right, \
-             amount) act, then return a fresh screenshot. Coordinates are pixels in the latest screenshot. Prefer \
-             files, the shell and `fetch` when they can do the job; use this for apps that only have a GUI.",
+             `key` (keys like \"ctrl+s\", \"Return\", \"cmd+space\"), `scroll` (x, y, direction up|down|left|right, \
+             amount), `open` (target: an app name, file or URL) and `wait` (seconds) act, then return a fresh \
+             screenshot. `zoom` (x, y, to_x, to_y) returns that region at full resolution, to read small text. \
+             Coordinates are pixels in the latest full screenshot. Prefer files, the shell, `fetch` and `browser` \
+             when they can do the job; use this for apps that only have a GUI.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["screenshot", "click", "move", "drag", "type", "key", "scroll"]},
+                    "action": {"type": "string", "enum": ["screenshot", "click", "move", "drag", "type", "key", "scroll", "zoom", "open", "wait"]},
                     "x": {"type": "number"}, "y": {"type": "number"},
                     "to_x": {"type": "number"}, "to_y": {"type": "number"},
                     "text": {"type": "string"},
@@ -69,7 +74,9 @@ impl Tool for Computer {
                     "button": {"type": "string", "enum": ["left", "right", "middle"]},
                     "double": {"type": "boolean"},
                     "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                    "amount": {"type": "integer", "description": "Scroll steps, default 3"}
+                    "amount": {"type": "integer", "description": "Scroll steps, default 3"},
+                    "target": {"type": "string", "description": "With open: an app name, a file path or a URL"},
+                    "seconds": {"type": "number", "description": "With wait: how long, at most 10"}
                 },
                 "required": ["action"]
             }),
@@ -89,6 +96,7 @@ impl Tool for Computer {
         let what = match a {
             "type" => format!(" {:?}", crate::tools::clip(str_arg(input, "text"), 60)),
             "key" => format!(" {}", str_arg(input, "keys")),
+            "open" => format!(" {}", str_arg(input, "target")),
             _ => String::new(),
         };
         format!("computer {a}{at}{what}")
@@ -98,10 +106,31 @@ impl Tool for Computer {
         Box::pin(async move {
             let act: Act = args(input)?;
             let os = Os::detect()?;
-            if act.action != "screenshot" {
-                let scale = *self.scale.lock().unwrap();
-                os.act(&act, scale).await?;
-                tokio::time::sleep(Duration::from_millis(400)).await;
+            let scale = *self.scale.lock().unwrap();
+            if act.action == "zoom" {
+                let (png, w, h) = os.zoom(&act, scale).await?;
+                let data = base64::engine::general_purpose::STANDARD.encode(png);
+                return Ok(Outcome {
+                    image: Some(("image/png".into(), data)),
+                    ..Outcome::ok(
+                        format!(
+                            "Zoomed region attached ({w}x{h}). Its pixels are not screen coordinates; click using the full screenshot."
+                        ),
+                        format!("Zoomed {w}x{h}"),
+                    )
+                });
+            }
+            match act.action.as_str() {
+                "screenshot" => {}
+                "wait" => tokio::time::sleep(Duration::from_secs_f64(act.seconds.unwrap_or(1.0).clamp(0.1, 10.0))).await,
+                "open" => {
+                    os.open(act.target.as_deref().context("needs target")?).await?;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                _ => {
+                    os.act(&act, scale).await?;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
             }
             let (png, w, h, scale) = os.screenshot().await?;
             *self.scale.lock().unwrap() = scale;
@@ -130,6 +159,15 @@ pub fn readiness() -> String {
             }
             if missing.is_empty() { "Ready on X11.".into() } else { format!("Install {} first.", missing.join(" and ")) }
         }
+        Ok(Os::Wayland) => {
+            let mut missing = Vec::new();
+            for (tool, what) in [("grim", "grim"), ("ydotool", "ydotool (and run ydotoold)"), ("wtype", "wtype")] {
+                if !has(tool) {
+                    missing.push(what);
+                }
+            }
+            if missing.is_empty() { "Ready on Wayland.".into() } else { format!("Install {} first.", missing.join(", ")) }
+        }
         Ok(Os::Mac) => {
             if has("cliclick") {
                 "Ready on macOS; allow your terminal under Privacy & Security → Accessibility and Screen Recording.".into()
@@ -143,6 +181,7 @@ pub fn readiness() -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum Os {
     X11,
+    Wayland,
     Mac,
 }
 
@@ -151,10 +190,51 @@ impl Os {
         if cfg!(target_os = "macos") {
             return Ok(Os::Mac);
         }
-        if cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Ok(Os::Wayland);
+        }
+        if cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some() {
             return Ok(Os::X11);
         }
-        bail!("computer use supports X11 and macOS; this session has neither (Wayland and Windows are not supported yet)")
+        bail!("no desktop session here: desktop control needs X11, Wayland or macOS (Windows is not supported yet)")
+    }
+
+    async fn open(self, target: &str) -> Result<()> {
+        match self {
+            Os::Mac if !target.contains(['/', ':']) => run("open", &["-a", target]).await?,
+            Os::Mac => run("open", &[target]).await?,
+            _ if target.contains(['/', ':', '.']) => run("xdg-open", &[target]).await?,
+            // A bare name is a program to start; it keeps running after this call.
+            _ => {
+                Command::new(target)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .with_context(|| format!("cannot start `{target}`"))?;
+                String::new()
+            }
+        };
+        Ok(())
+    }
+
+    /// A region of the screen at full resolution, scaled down only to fit the image limit.
+    async fn zoom(self, a: &Act, scale: f64) -> Result<(Vec<u8>, u32, u32)> {
+        let need = |v: Option<f64>, n: &str| v.with_context(|| format!("zoom needs {n}"));
+        let (x0, y0, x1, y1) = (need(a.x, "x")?, need(a.y, "y")?, need(a.to_x, "to_x")?, need(a.to_y, "to_y")?);
+        let (x, y) = ((x0.min(x1) * scale).round() as i64, (y0.min(y1) * scale).round() as i64);
+        let (w, h) = (((x1 - x0).abs() * scale).round().max(1.0) as i64, ((y1 - y0).abs() * scale).round().max(1.0) as i64);
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("zoom.png");
+        let path = file.to_str().context("temporary path is not UTF-8")?;
+        match self {
+            Os::X11 => run("import", &["-window", "root", "-crop", &format!("{w}x{h}+{x}+{y}"), "+repage", path]).await.map(drop)?,
+            Os::Wayland => run("grim", &["-g", &format!("{x},{y} {w}x{h}"), path]).await.map(drop)?,
+            Os::Mac => run("screencapture", &["-x", "-R", &format!("{x},{y},{w},{h}"), "-t", "png", path]).await.map(drop)?,
+        }
+        let png = std::fs::read(&file)?;
+        let (pw, ph) = png_size(&png).context("the capture is not a PNG")?;
+        Ok((png, pw, ph))
     }
 
     /// PNG bytes, their size, and screen units per pixel.
@@ -172,6 +252,14 @@ impl Os {
                     run("scrot", &["-o", path]).await.map_err(|_| anyhow!("install ImageMagick (`import`) or `scrot` for screenshots"))?;
                 }
                 (w, h)
+            }
+            Os::Wayland => {
+                run("grim", &["-t", "png", path]).await.map_err(|_| anyhow!("screenshots on Wayland need `grim` (wlroots desktops)"))?;
+                let (w, h) = png_size(&std::fs::read(&file)?).context("the screenshot is not a PNG")?;
+                let fit = format!("{LONG_SIDE}x{LONG_SIDE}>");
+                // Without ImageMagick the model works in full-size screen pixels.
+                let _ = run("convert", &[path, "-resize", &fit, path]).await;
+                (f64::from(w), f64::from(h))
             }
             Os::Mac => {
                 run("screencapture", &["-x", "-t", "png", path]).await?;
@@ -261,6 +349,67 @@ impl Os {
                 let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
                 run("cliclick", &refs).await.map_err(|e| anyhow!("{e:#}; mouse control on macOS needs `brew install cliclick`"))?;
             }
+            (Os::Wayland, "click" | "move" | "drag") => {
+                let (x, y) = at(a.x, a.y)?;
+                let ydo = |args: Vec<String>| async move {
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run("ydotool", &refs)
+                        .await
+                        .map_err(|e| anyhow!("{e:#}; mouse control on Wayland needs `ydotool` with `ydotoold` running"))
+                };
+                ydo(vec!["mousemove".into(), "--absolute".into(), "-x".into(), x, "-y".into(), y]).await?;
+                match a.action.as_str() {
+                    "click" => {
+                        let code = match button {
+                            3 => "0xC1",
+                            2 => "0xC2",
+                            _ => "0xC0",
+                        };
+                        let repeat = if a.double { "2" } else { "1" };
+                        ydo(vec!["click".into(), "--repeat".into(), repeat.into(), code.into()]).await?;
+                    }
+                    "drag" => {
+                        let (tx, ty) = at(a.to_x, a.to_y)?;
+                        ydo(vec!["click".into(), "0x40".into()]).await?;
+                        ydo(vec!["mousemove".into(), "--absolute".into(), "-x".into(), tx, "-y".into(), ty]).await?;
+                        ydo(vec!["click".into(), "0x80".into()]).await?;
+                    }
+                    _ => {}
+                }
+            }
+            (Os::Wayland, "scroll") => {
+                let (x, y) = at(a.x, a.y)?;
+                run("ydotool", &["mousemove", "--absolute", "-x", &x, "-y", &y]).await?;
+                let n = i64::from(a.amount.unwrap_or(3).clamp(1, 50));
+                let (dx, dy) = match a.direction.as_deref().unwrap_or("down") {
+                    "up" => (0, -n),
+                    "down" => (0, n),
+                    "left" => (-n, 0),
+                    "right" => (n, 0),
+                    d => bail!("unknown direction `{d}`"),
+                };
+                run("ydotool", &["mousemove", "--wheel", "-x", &dx.to_string(), "-y", &dy.to_string()]).await?;
+            }
+            (Os::Wayland, "type") => {
+                run("wtype", &["--", a.text.as_deref().context("needs text")?])
+                    .await
+                    .map_err(|e| anyhow!("{e:#}; typing on Wayland needs `wtype`"))?;
+            }
+            (Os::Wayland, "key") => {
+                let keys = a.keys.as_deref().context("needs keys")?;
+                let mut parts: Vec<&str> = keys.split('+').map(str::trim).collect();
+                let key = parts.pop().context("needs a key")?;
+                let mut argv: Vec<String> = Vec::new();
+                for m in &parts {
+                    argv.extend(["-M".into(), wayland_mod(m)?]);
+                }
+                argv.extend(["-k".into(), key.into()]);
+                for m in parts.iter().rev() {
+                    argv.extend(["-m".into(), wayland_mod(m)?]);
+                }
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                run("wtype", &refs).await?;
+            }
             (_, other) => bail!("unknown action `{other}`"),
         }
         Ok(())
@@ -286,6 +435,17 @@ fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     }
     let n = |i: usize| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
     Some((n(16), n(20)))
+}
+
+fn wayland_mod(m: &str) -> Result<String> {
+    Ok(match m.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => "ctrl",
+        "shift" => "shift",
+        "alt" | "option" => "alt",
+        "super" | "cmd" | "meta" | "logo" => "logo",
+        other => bail!("unknown modifier `{other}`"),
+    }
+    .into())
 }
 
 fn applescript_string(s: &str) -> String {
@@ -343,5 +503,39 @@ mod tests {
         png.extend(800u32.to_be_bytes());
         assert_eq!(png_size(&png), Some((1280, 800)));
         assert_eq!(applescript_string("say \"hi\""), "\"say \\\"hi\\\"\"");
+    }
+}
+
+#[cfg(test)]
+mod desktop {
+    use super::*;
+
+    /// Needs an X display with xdotool and ImageMagick:
+    /// `Xvfb :99 & DISPLAY=:99 cargo test computer::desktop -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn drives_an_x11_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = super::super::test_ctx(dir.path());
+        let c = Computer::new();
+        let shot = c.run(json!({"action": "screenshot"}), &cx).await.unwrap();
+        assert!(shot.image.is_some(), "{}", shot.content);
+        println!("{}", shot.content);
+        let scale = *c.scale.lock().unwrap();
+        assert!((scale - 1.25).abs() < 0.01, "a 1600x1000 screen is shown at 1280x800: {scale}");
+        for input in [
+            json!({"action": "move", "x": 200, "y": 150}),
+            json!({"action": "click", "x": 10, "y": 10}),
+            json!({"action": "type", "text": "hello"}),
+            json!({"action": "key", "keys": "ctrl+a"}),
+            json!({"action": "wait", "seconds": 0.2}),
+            json!({"action": "scroll", "x": 50, "y": 50, "direction": "down", "amount": 2}),
+        ] {
+            let o = c.run(input.clone(), &cx).await.unwrap();
+            assert!(!o.error && o.image.is_some(), "{input}: {}", o.content);
+        }
+        let z = c.run(json!({"action": "zoom", "x": 0, "y": 0, "to_x": 100, "to_y": 50}), &cx).await.unwrap();
+        println!("{}", z.content);
+        assert!(z.image.is_some() && z.content.starts_with("Zoomed region attached (125x63)"), "{}", z.content);
     }
 }
