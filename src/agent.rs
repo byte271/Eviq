@@ -124,6 +124,9 @@ pub(crate) struct Undone {
 
 const LOOP_AT: usize = 3;
 
+/// Tools the agent itself answers rather than the toolbox; call repair leaves them alone.
+const AGENT_TOOLS: [&str; 5] = ["task", "ask", "remember", "changes", "revert"];
+
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
         let state = State { plan: session.plan.clone(), focus: session.focus.clone(), notes: session.notes.clone(), ..State::default() };
@@ -214,6 +217,7 @@ impl Agent {
                 }),
             ));
         }
+        specs.extend(self.workspace_specs());
         specs.extend(self.task_spec());
         specs
     }
@@ -224,6 +228,7 @@ impl Agent {
         let effect = match self.tools.get(name) {
             Some(t) => t.effect(input),
             None if name == "task" && self.role(input).is_some_and(|r| r.writes) => Effect::Exec,
+            None if name == "revert" => Effect::Write,
             None => Effect::Read,
         };
         let path = input.get("path").and_then(Value::as_str).map(|p| self.ctx.path(p));
@@ -392,6 +397,7 @@ impl Agent {
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         let mut overflows = 0;
+        let mut claims_checked = false;
         for step in 0..self.settings.max_steps {
             for text in self.context_update()? {
                 self.session.record(Record::Append { text })?;
@@ -453,8 +459,15 @@ impl Agent {
             }
             let mut message = done.message;
             for b in &mut message.blocks {
+                // `check` stands for the project's verification command; record what actually runs.
                 if let Block::ToolUse { name, input, .. } = b
-                    && name != "task"
+                    && name == "check"
+                    && let Some(shell) = self.expand_check(input)
+                {
+                    (*name, *input) = ("shell".into(), shell);
+                }
+                if let Block::ToolUse { name, input, .. } = b
+                    && !AGENT_TOOLS.contains(&name.as_str())
                 {
                     let (n, v, notes) = self.tools.repair(name, std::mem::take(input));
                     if !notes.is_empty() {
@@ -601,6 +614,17 @@ impl Agent {
                 }
                 if evidence == Evidence::CheckFailed {
                     bail!("Incomplete: the configured project check has not passed.");
+                }
+                if self.depth == 0
+                    && !claims_checked
+                    && let Some(note) = self.unbacked_claims(&text)
+                {
+                    claims_checked = true;
+                    host.event(Event::Notice {
+                        text: "The reply claims what Eviq did not observe; asking the model to correct it.".into(),
+                    });
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
                 }
                 if self.depth == 0 && self.session.dir.is_some() && evidence == Evidence::Clear {
                     let receipt = self.verify(self.settings.check.as_deref()).await?;
@@ -866,6 +890,11 @@ impl Agent {
         Box::pin(async move {
             if name == "task" && self.depth == 0 {
                 return self.task(input).await;
+            }
+            match name {
+                "changes" if self.store.is_some() => return self.changes_tool(&input),
+                "revert" if self.store.is_some() => return self.revert_tool(&input),
+                _ => {}
             }
             let Some(tool) = self.tools.get(name) else {
                 return Outcome::fail(format!("Unknown tool `{name}`."));
@@ -1543,6 +1572,36 @@ fn image_type(path: &str) -> Option<&'static str> {
     })
 }
 
+impl Agent {
+    /// The correction to send when a final reply claims what Eviq did not observe: passing tests
+    /// or builds with no passing verification since the last change, or changed files that do not
+    /// exist.
+    fn unbacked_claims(&self, text: &str) -> Option<String> {
+        let mut issues = Vec::new();
+        if crate::claim::claims_success(text) {
+            let b = self.brief.lock().unwrap();
+            if !b.checks.iter().any(|c| c.ok && c.at >= b.changes) {
+                let last = b.checks.last().map_or("no test or build has run".to_string(), |c| {
+                    format!("the last one, `{}`, {}", c.cmd, if c.ok { "ran before your latest change" } else { "failed" })
+                });
+                issues.push(format!(
+                    "your reply says tests or the build pass, but Eviq has not seen one pass since your latest change ({last})"
+                ));
+            }
+        }
+        let deleted: Vec<String> = self
+            .task_changes(None)
+            .map(|(.., changes)| changes.into_iter().filter(|c| c.kind == ChangeKind::Deleted).map(|c| c.path).collect())
+            .unwrap_or_default();
+        let missing = crate::claim::missing_paths(text, self.root(), &deleted);
+        if !missing.is_empty() {
+            issues.push(format!("your reply names files that do not exist: {}", missing.join(", ")));
+        }
+        (!issues.is_empty())
+            .then(|| format!("[Eviq] Before you finish: {}. Run what backs the claim, or correct the reply.", issues.join("; ")))
+    }
+}
+
 /// Whether a provider error says the request was larger than the model's context window.
 fn overflowed(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}").to_lowercase();
@@ -1700,6 +1759,63 @@ pub(crate) mod tests {
         assert!(brief.contains("<eviq-brief>"), "{brief}");
         assert!(brief.contains("`test -f missing.txt` failed"), "{brief}");
         assert!(brief.contains("Declined by the user") && brief.contains("git push") && brief.contains("not yet"), "{brief}");
+    }
+
+    #[tokio::test]
+    async fn changes_and_revert_work_from_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "shell", json!({"command": "echo two >> a.txt && echo new > b.txt"}))],
+                vec![tool("2", "changes", json!({}))],
+                vec![tool("3", "changes", json!({"path": "a.txt"}))],
+                vec![tool("4", "revert", json!({}))],
+                vec![Block::Text { text: "Gave up on that approach.".into() }],
+            ],
+        );
+        a.prompt("try something", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let result = |i: usize| {
+            seen[i]
+                .messages
+                .last()
+                .unwrap()
+                .blocks
+                .iter()
+                .find_map(|b| if let Block::ToolResult { content, .. } = b { Some(content.clone()) } else { None })
+                .unwrap()
+        };
+        assert!(result(2).contains("M a.txt (+1 -0)") && result(2).contains("A b.txt (+1 -0)"), "{}", result(2));
+        assert!(result(3).contains("+two"), "{}", result(3));
+        assert!(result(4).contains("Restored 2 file(s)"), "{}", result(4));
+        assert_eq!(std::fs::read_to_string(a.root().join("a.txt")).unwrap(), "one\n");
+        assert!(!a.root().join("b.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn check_runs_the_project_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![tool("1", "check", json!({"args": "--quiet"}))], vec![Block::Text { text: "ok".into() }]]);
+        a.settings.check = Some("echo checked".into());
+        a.policy.commands.insert("echo".into());
+        a.prompt("verify", &mut Recorder::default()).await.unwrap();
+        let call = a.session.messages.iter().find_map(|m| m.tool_uses().next().map(|(_, n, i)| (n.to_string(), i.clone()))).unwrap();
+        assert_eq!(call.0, "shell");
+        assert_eq!(call.1["command"], "echo checked --quiet");
+    }
+
+    #[tokio::test]
+    async fn unbacked_success_claims_go_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![vec![Block::Text { text: "All tests pass.".into() }], vec![Block::Text { text: "I have not run the tests.".into() }]],
+        );
+        a.prompt("are we good?", &mut Recorder::default()).await.unwrap();
+        let nudges = a.session.messages.iter().filter(|m| m.text().starts_with("[Eviq] Before you finish")).count();
+        assert_eq!(nudges, 1);
+        assert_eq!(a.session.messages.last().unwrap().text(), "I have not run the tests.");
     }
 
     #[tokio::test]

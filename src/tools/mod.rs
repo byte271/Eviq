@@ -25,6 +25,7 @@ use crate::cancel::Cancel;
 use crate::message::ToolSpec;
 use crate::snapshot::Digest;
 
+pub use diag::test_command;
 pub use fs::line_delta;
 pub use jobs::Jobs;
 pub use meta::{FOCUS_BUDGET, render_plan};
@@ -212,6 +213,7 @@ impl Toolbox {
                 Arc::new(jobs::JobsTool),
                 Arc::new(web::Fetch),
                 Arc::new(meta::Plan),
+                Arc::new(meta::NoteTool),
                 Arc::new(meta::Focus),
             ],
         }
@@ -221,7 +223,7 @@ impl Toolbox {
     pub fn for_worker(&self, writes: bool) -> Self {
         let mut tb = self.clone();
         tb.tools.retain(|t| match t.spec().name.as_str() {
-            "read" | "find" | "grep" | "outline" | "focus" => true,
+            "read" | "find" | "grep" | "outline" | "focus" | "note" => true,
             "write" | "edit" | "shell" | "diagnostics" | "jobs" | "plan" => writes,
             _ => false,
         });

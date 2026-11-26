@@ -5,6 +5,7 @@ mod anchor;
 mod brief;
 mod cancel;
 mod chatgpt;
+mod claim;
 mod completion;
 mod config;
 mod context;
@@ -31,6 +32,7 @@ mod subagent;
 mod tools;
 mod trust;
 mod ui;
+mod workspace;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};

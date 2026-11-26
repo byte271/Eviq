@@ -1,4 +1,4 @@
-//! Tools that shape the agent's own working memory: the plan and the focus set.
+//! Tools that shape the agent's own working memory: the plan, notes and the focus set.
 
 use std::fmt::Write as _;
 
@@ -7,8 +7,74 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Effect, Outcome, Status, Step, Tool, args, is_binary, spec};
+use super::{Ctx, Effect, Note, Outcome, Status, Step, Tool, args, is_binary, spec};
 use crate::message::ToolSpec;
+
+/// Notes kept per task; the oldest go first.
+const MAX_NOTES: usize = 20;
+const NOTE_CHARS: usize = 300;
+
+pub struct NoteTool;
+
+impl Tool for NoteTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "note",
+            "Keep something you will need later in this task: a `fact` you established (with where you saw \
+             it), a `decision` you made, or a `constraint` you must respect. Notes are restated in every \
+             <eviq-brief>, so they survive long sessions and folded history. Pass `forget` with a note's \
+             number to delete it. Keep notes short; do not copy code.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["fact", "decision", "constraint"]},
+                    "text": {"type": "string"},
+                    "forget": {"type": "integer", "minimum": 1}
+                }
+            }),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Read
+    }
+
+    fn title(&self, input: &Value) -> String {
+        match input.get("forget").and_then(Value::as_u64) {
+            Some(n) => format!("note: forget {n}"),
+            None => format!("note: {}", super::str_arg(input, "text").chars().take(60).collect::<String>()),
+        }
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let mut st = cx.state.lock().unwrap();
+            if let Some(n) = input.get("forget").and_then(Value::as_u64) {
+                let i = usize::try_from(n).unwrap_or(0).saturating_sub(1);
+                if i >= st.notes.len() {
+                    bail!("there is no note {n}; there are {}", st.notes.len());
+                }
+                let gone = st.notes.remove(i);
+                return Ok(Outcome::ok(format!("Forgot note {n}: {}", gone.text), format!("note: forgot {n}")));
+            }
+            let kind = super::str_arg(&input, "kind");
+            let kind = if matches!(kind, "fact" | "decision" | "constraint") { kind } else { "fact" };
+            let text: String = super::str_arg(&input, "text").trim().chars().take(NOTE_CHARS).collect();
+            if text.is_empty() {
+                bail!("`text` is empty");
+            }
+            if st.notes.iter().any(|n| n.text == text) {
+                return Ok(Outcome::ok("Already noted.", "note: already noted"));
+            }
+            st.notes.push(Note { kind: kind.into(), text });
+            if st.notes.len() > MAX_NOTES {
+                st.notes.remove(0);
+            }
+            let n = st.notes.len();
+            Ok(Outcome::ok(format!("Noted as {n}."), format!("note {n} ({kind})")))
+        })
+    }
+}
 
 /// Upper bound on focused file bytes, which are re-sent with every request.
 pub const FOCUS_BUDGET: u64 = 96 * 1024;

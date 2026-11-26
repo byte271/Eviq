@@ -27,6 +27,64 @@ fn checker(cx: &Ctx) -> Option<&'static str> {
     }
 }
 
+/// The project's own test command, found from its build files, for the `check` tool when no check
+/// is configured. `None` when nothing recognizable is there.
+pub fn test_command(root: &std::path::Path) -> Option<String> {
+    let has = |f: &str| root.join(f).exists();
+    let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
+    if has("Cargo.toml") {
+        return Some("cargo test".into());
+    }
+    if has("package.json") {
+        let pkg: serde_json::Value = serde_json::from_str(&read("package.json")).unwrap_or_default();
+        let script = pkg.pointer("/scripts/test").and_then(Value::as_str).unwrap_or("");
+        if !script.is_empty() && !script.contains("no test specified") {
+            let runner = if has("pnpm-lock.yaml") {
+                "pnpm"
+            } else if has("yarn.lock") {
+                "yarn"
+            } else if has("bun.lockb") || has("bun.lock") {
+                "bun run"
+            } else {
+                "npm"
+            };
+            return Some(format!("{runner} test"));
+        }
+    }
+    if has("go.mod") {
+        return Some("go test ./...".into());
+    }
+    let pytest = has("pytest.ini")
+        || has("conftest.py")
+        || read("pyproject.toml").contains("[tool.pytest")
+        || read("setup.cfg").contains("[tool:pytest]");
+    if pytest {
+        return Some("python3 -m pytest -q".into());
+    }
+    if has("pyproject.toml") || has("setup.py") || has("tests") {
+        let tests = std::fs::read_dir(root.join("tests"))
+            .is_ok_and(|mut e| e.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("test_"))));
+        if tests {
+            return Some("python3 -m unittest discover -s tests -q".into());
+        }
+    }
+    if read("Makefile").lines().any(|l| l.starts_with("test:")) {
+        return Some("make test".into());
+    }
+    for (file, cmd) in [
+        ("deno.json", "deno test"),
+        ("mix.exs", "mix test"),
+        ("gradlew", "./gradlew test"),
+        ("pom.xml", "mvn -q test"),
+        ("Package.swift", "swift test"),
+    ] {
+        if has(file) {
+            return Some(cmd.into());
+        }
+    }
+    None
+}
+
 /// Keeps lines that point at a source location, which is what the model acts on.
 fn located(out: &str) -> Vec<&str> {
     static LOC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[\w./-]+\.\w+[:(]\d+").unwrap());
