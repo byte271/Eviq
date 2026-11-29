@@ -96,6 +96,11 @@ impl Message {
             && self.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
             && !self.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }))
     }
+
+    /// A prompt typed by the person, not an internal control or recovery message.
+    pub fn is_human_prompt(&self) -> bool {
+        self.is_prompt() && !self.text().starts_with("[Eviq]")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

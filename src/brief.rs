@@ -151,7 +151,7 @@ impl Agent {
             return;
         }
         let msgs = &self.session.messages;
-        let request = msgs.iter().rposition(Message::is_prompt).map(|i| msgs[i].words()).unwrap_or_default();
+        let request = msgs.iter().rposition(Message::is_human_prompt).map(|i| msgs[i].words()).unwrap_or_default();
         let (plan, notes) = {
             let st = self.ctx.state.lock().unwrap();
             (st.plan.clone(), st.notes.clone())
@@ -238,7 +238,7 @@ impl Agent {
     fn render_brief(&self) -> Result<Option<String>> {
         let mut s = String::new();
         let msgs = &self.session.messages;
-        if let Some(i) = msgs.iter().rposition(Message::is_prompt)
+        if let Some(i) = msgs.iter().rposition(Message::is_human_prompt)
             && msgs.len() - i > PIN_TASK_AFTER
         {
             let _ = writeln!(s, "Request (the user's words): {}", msgs[i].words().trim());
