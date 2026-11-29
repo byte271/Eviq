@@ -1122,13 +1122,12 @@ impl Agent {
         {
             let prior_check = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).cloned();
             let prior_failures = prior_check.as_ref().and_then(|c| c.failures);
-            let prior_detail = prior_check.as_ref().map(|c| c.detail.clone());
             let note = self.check(cmd, evidence, host).await;
             let mut note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
-            let (current_failures, current_detail) = {
+            let current_failures = {
                 let brief = self.brief.lock().unwrap();
                 let check = brief.checks.iter().find(|c| c.cmd == *cmd);
-                (check.and_then(|c| c.failures), check.map(|c| c.detail.clone()))
+                check.and_then(|c| c.failures)
             };
             if self.settings.small_model
                 && *evidence == Evidence::CheckFailed
@@ -1144,15 +1143,8 @@ impl Agent {
                     brief.checks.push(prior);
                 }
                 note.push_str(
-                    "\n\n[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat it; choose a different implementation.",
+                    "\n\n[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat that edit. If you keep the same root-cause hypothesis, first probe the behavior or use a materially different transformation.",
                 );
-                if let (Some(bad), Some(good)) = (current_detail, prior_detail)
-                    && bad == good
-                {
-                    note.push_str(
-                        " The first failure and actual value were unchanged by that edit, so its root-cause hypothesis is disproved; do not use that hypothesis again.",
-                    );
-                }
             }
             blocks.push(Block::Text { text: note });
         } else if changed && !cancel.is_fired() {
