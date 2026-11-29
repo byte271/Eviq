@@ -311,6 +311,28 @@ impl Tool for Grep {
     }
 }
 
+fn comments_code_out(old: &str, new: &str) -> bool {
+    let old: Vec<&str> = old.lines().collect();
+    let new: Vec<&str> = new.lines().collect();
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut commented = 0;
+    for (before, after) in old.iter().zip(&new) {
+        if before == after || before.trim().is_empty() {
+            continue;
+        }
+        let code = before.trim_start();
+        let stripped = after.trim_start();
+        let commented_line = ["#", "//"].iter().any(|mark| stripped.strip_prefix(mark).is_some_and(|rest| rest.trim_start() == code));
+        if !commented_line {
+            return false;
+        }
+        commented += 1;
+    }
+    commented > 0
+}
+
 pub struct Edit;
 
 #[derive(Deserialize)]
@@ -383,6 +405,9 @@ impl Tool for Edit {
                 bail!("{rel} is binary");
             }
             let before = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
+            if a.edits.iter().any(|op| matches!(op, anchor::Op::Exact { old, new, .. } if comments_code_out(old, new))) {
+                bail!("the edit only comments out executable code; change the logic instead of disabling it");
+            }
             let applied = anchor::apply(&before, &a.edits)?;
             if applied.text.len() as u64 > MAX_FILE {
                 bail!("the edited file would exceed the snapshot size limit");
