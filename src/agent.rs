@@ -938,9 +938,20 @@ impl Agent {
                 host.event(Event::Notice {
                     text: "The local model is fixated on a rejected repair; resetting its working context.".into(),
                 });
+                let followups: Vec<String> = self.session.messages[prompt_len..]
+                    .iter()
+                    .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+                    .map(Message::text)
+                    .filter(|t| !t.trim().is_empty() && !t.starts_with("[Eviq]"))
+                    .collect();
                 self.session.record(Record::Truncate { len: prompt_len })?;
                 self.brief.lock().unwrap().invalidate_views();
                 repeats.clear();
+                for followup in followups {
+                    self.session.record(Record::Msg {
+                        m: Message::user_text(format!("[Eviq] User follow-up preserved across the reset:\n{followup}")),
+                    })?;
+                }
                 let reset = "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use a small state machine rather than blind split/replace. End with exactly one plain ACTION block.";
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
@@ -993,6 +1004,12 @@ impl Agent {
         let cancel = self.ctx.cancel.clone();
         let block_repeats = repeat_note.is_some() && self.settings.small_model;
         let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(calls.len());
+        let repair_candidate = calls.iter().any(|(_, name, input)| {
+            matches!(name.as_str(), "edit" | "write")
+                && input.get("path").and_then(Value::as_str).is_some_and(|p| {
+                    matches!(p.rsplit('.').next(), Some("py" | "js" | "ts" | "rs" | "go" | "java" | "c" | "cc" | "cpp" | "cs" | "rb"))
+                })
+        });
         let mut changed = false;
         let mut i = 0;
         while i < calls.len() {
@@ -1144,6 +1161,7 @@ impl Agent {
                 check.and_then(|c| c.failures)
             };
             if self.settings.small_model
+                && repair_candidate
                 && *evidence == Evidence::CheckFailed
                 && let (Some(now), Some(before)) = (current_failures, prior_failures)
                 && now >= before
