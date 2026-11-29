@@ -1209,15 +1209,15 @@ impl Agent {
                 && store.restore_from(&now_manifest, &target).is_ok()
             {
                 let restored = self.snapshot()?.map(|(snap, _)| snap).unwrap_or(snap);
+                self.session.checkpoint(restored, "after oracle rollback".into(), false)?;
                 self.session.record(Record::Baseline { snap: restored })?;
-                if let Some(prior) = prior_check {
-                    let mut brief = self.brief.lock().unwrap();
-                    brief.checks.retain(|c| c.cmd != *cmd);
-                    brief.checks.push(prior);
-                    brief.invalidate_views();
+                self.brief.lock().unwrap().invalidate_views();
+                note = self.check(cmd, evidence, host).await;
+                if self.settings.small_model {
+                    note = guided_check_note(&self.session, &note);
                 }
                 note.push_str(
-                    "\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it. Do not repeat that edit. Next reply contract: replace the complete small function or block containing the defect, not a one-line fragment, unless you first probe the behavior with shell.",
+                    "\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: replace the complete small function or block containing the defect, not a one-line fragment, unless you first probe the behavior with shell.",
                 );
             }
             blocks.push(Block::Text { text: note });
