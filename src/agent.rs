@@ -409,7 +409,7 @@ impl Agent {
             && self.session.dir.is_some()
             && self.store.is_some()
             && self.policy.mode != Mode::Plan
-            && let Some(cmd) = self.settings.check.clone().or_else(|| check_hint.clone())
+            && let Some(cmd) = self.settings.check.clone()
         {
             let mut e = Evidence::NeedsCheck;
             let _ = write!(text, "\n\n{}", self.check(&cmd, &mut e, host).await);
@@ -737,7 +737,7 @@ impl Agent {
                     continue;
                 }
                 if evidence == Evidence::NeedsCheck
-                    && let Some(cmd) = self.settings.check.as_deref().or(check_hint.as_deref()).map(str::to_string)
+                    && let Some(cmd) = &self.settings.check
                 {
                     let cmd = cmd.as_str();
                     let note = self.check(cmd, &mut evidence, host).await;
@@ -920,7 +920,7 @@ impl Agent {
                 .map(|(_, name, input)| mutation_signature(name, input))
                 .collect();
             let before = evidence;
-            let changed = self.execute(calls, note, &mut evidence, host).await?;
+            let changed = self.execute(calls, note, &mut evidence, verification_required, check_hint.as_deref(), host).await?;
             if changed && self.settings.small_model {
                 applied_mutations.extend(mutation_keys);
             }
@@ -948,6 +948,8 @@ impl Agent {
         calls: Vec<(String, String, Value)>,
         repeat_note: Option<String>,
         evidence: &mut Evidence,
+        verification_required: bool,
+        check_hint: Option<&str>,
         host: &mut dyn Host,
     ) -> Result<bool> {
         let cancel = self.ctx.cancel.clone();
@@ -1054,7 +1056,9 @@ impl Agent {
                     } else if !o.error {
                         if effect == Effect::Write && name != "task" {
                             *evidence = Evidence::NeedsCheck;
-                        } else if name == "diagnostics" || (foreground && !crate::tools::is_read_only(cmd)) {
+                        } else if !(verification_required && check_hint.is_some())
+                            && (name == "diagnostics" || (foreground && !crate::tools::is_read_only(cmd)))
+                        {
                             *evidence = Evidence::Clear;
                         }
                     }
@@ -1743,6 +1747,16 @@ impl Agent {
         let root = self.root();
         let mut files: Vec<std::path::PathBuf> = self.ctx.state.lock().unwrap().seen.keys().cloned().collect();
         files.extend(self.session.focus.iter().map(|f| root.join(f)));
+        let mut unique = std::collections::HashSet::new();
+        files.retain(|f| unique.insert(f.clone()));
+        let rank = |path: &std::path::Path| {
+            let rel = path.strip_prefix(root).unwrap_or(path).display().to_string();
+            let mentioned = text.contains(&rel) || path.file_name().is_some_and(|n| text.contains(n.to_string_lossy().as_ref()));
+            let test_like = rel.split('/').any(|part| part == "tests" || part == "test")
+                || rel.rsplit('/').next().is_some_and(|n| n.starts_with("test_") || n.ends_with("_test.rs"));
+            (!mentioned, test_like)
+        };
+        files.sort_by_key(|p: &std::path::PathBuf| rank(p));
         files.into_iter().find_map(|path| {
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             let content = std::fs::read_to_string(&path).ok()?;
@@ -2116,6 +2130,9 @@ fn return_sequences_note(sequence: Vec<String>) -> String {
 }
 
 fn requested_check(text: &str) -> Option<String> {
+    if let Some(c) = regex::Regex::new(r"(?i)check command:\s*`([^`]+)`").unwrap().captures(text) {
+        return Some(c[1].trim().to_string());
+    }
     static BACKTICK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"`([^`]+)`").unwrap());
     BACKTICK.captures_iter(text).map(|c| c[1].trim().to_string()).find(|cmd| {
         let words: Vec<&str> = cmd.split_whitespace().collect();
@@ -2160,7 +2177,9 @@ fn explains_missing_verification(text: &str) -> bool {
         || lower.contains("no build")
         || lower.contains("not available")
         || lower.contains("not installed")
-        || regex::Regex::new(r"missing required (environment|env|variable|dependency|tool|file|command)").unwrap().is_match(&lower);
+        || regex::Regex::new(r"missing required (environment|env|variable|dependency|tool|file|command|credentials?)")
+            .unwrap()
+            .is_match(&lower);
     admits_missing && gives_reason
 }
 
