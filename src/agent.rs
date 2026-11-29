@@ -719,7 +719,12 @@ impl Agent {
                         ),
                     ),
                     None => {
-                        let ask = if self.settings.small_model && (text.contains("Hypothesis:") || text.contains("Expectation:")) {
+                        let ask = if self.settings.small_model
+                            && (text.contains("Hypothesis:")
+                                || text.contains("Expectation:")
+                                || text.contains("Cause:")
+                                || text.contains("Fix:"))
+                        {
                             if self.settings.interface == crate::adaptive::Interface::PlainAction {
                                 "[Eviq] Your diagnosis is already stated. Output exactly one plain `ACTION: edit` block on the implementation now; no tests or explanation."
                                     .into()

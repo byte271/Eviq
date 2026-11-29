@@ -103,7 +103,7 @@ fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
         let line_no = t.split("line ").nth(1)?.split(',').next()?.trim().parse::<usize>().ok()?;
         let path = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
         if !path.starts_with(root) {
-            return None;
+            continue;
         }
         let text = std::fs::read_to_string(path).ok()?;
         let lines: Vec<&str> = text.lines().collect();
