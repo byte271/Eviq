@@ -405,8 +405,9 @@ Source type: {} ({})",
 }
 
 /// A client for one fetch that never follows redirects and refuses loopback, private, link-local
-/// and metadata addresses. Without a proxy the host is resolved here and the connection pinned to
-/// that address, so DNS cannot change the answer between the check and the request.
+/// and metadata addresses. The host is resolved here even when a proxy is configured: a result
+/// that bypasses the proxy must never become a route to loopback, private or link-local services.
+/// The connection is pinned to that address, so DNS cannot change the answer after the check.
 pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
     let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
     let mut builder = reqwest::Client::builder()
@@ -420,7 +421,7 @@ pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
         if !public(ip) {
             bail!("refusing to fetch {ip}: not a public address");
         }
-    } else if !proxied() {
+    } else {
         let port = url.port_or_known_default().unwrap_or(443);
         let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await?.collect();
         if let Some(bad) = addrs.iter().find(|a| !public(a.ip())) {
@@ -431,10 +432,6 @@ pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
         }
     }
     Ok(builder.build()?)
-}
-
-fn proxied() -> bool {
-    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
 /// Whether `ip` is reachable on the public internet rather than this machine or its networks.
