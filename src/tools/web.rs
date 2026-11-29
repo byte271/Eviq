@@ -53,7 +53,7 @@ impl Tool for Fetch {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("only http and https URLs can be fetched");
             }
-            let client = client_for_user(&url).await?;
+            let client = client_for(&url).await?;
             let get = async {
                 let resp = client.get(url.clone()).send().await?;
                 let status = resp.status();
@@ -405,21 +405,14 @@ Source type: {} ({})",
 }
 
 /// A client for one fetch that never follows redirects and refuses loopback, private, link-local
-/// and metadata addresses. Locally resolvable hosts are validated and pinned even when a proxy is
-/// configured. If only the proxy can resolve a public name, it is allowed to resolve it; any host
-/// that does resolve locally to a private address is still rejected.
+/// and metadata addresses. Hosts are resolved here and pinned even when a proxy is configured.
+/// Names that cannot be locally resolved fail closed: allowing a proxy to resolve them would make
+/// the destination's private/public status unverifiable.
 pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
-    client_for_mode(url, false).await
+    client_for_inner(url).await
 }
 
-/// A client for a URL the model explicitly asked to fetch and the user approved by host. Such a
-/// fetch may trust the configured proxy to resolve a name local DNS cannot resolve; automatic
-/// research fetches use `client_for` and never make that tradeoff.
-pub(crate) async fn client_for_user(url: &reqwest::Url) -> Result<reqwest::Client> {
-    client_for_mode(url, true).await
-}
-
-async fn client_for_mode(url: &reqwest::Url, user_approved: bool) -> Result<reqwest::Client> {
+async fn client_for_inner(url: &reqwest::Url) -> Result<reqwest::Client> {
     let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
@@ -444,19 +437,10 @@ async fn client_for_mode(url: &reqwest::Url, user_approved: bool) -> Result<reqw
                     builder = builder.resolve(&host, *first);
                 }
             }
-            Err(local) if user_approved && proxied() => {
-                let _ = local;
-                // The user approved this exact host. Some proxy deployments deliberately provide
-                // no local DNS, so the proxy must resolve the name instead.
-            }
             Err(local) => return Err(local).with_context(|| format!("resolving {host}")),
         }
     }
     Ok(builder.build()?)
-}
-
-fn proxied() -> bool {
-    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
 /// Whether `ip` is reachable on the public internet rather than this machine or its networks.
