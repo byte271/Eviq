@@ -1017,10 +1017,20 @@ impl Agent {
                 Some("py" | "js" | "jsx" | "ts" | "tsx" | "rs" | "go" | "java" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb")
             )
         };
-        let repair_candidate = calls.iter().any(|(_, name, input)| {
-            (matches!(name.as_str(), "edit" | "write") && input.get("path").and_then(Value::as_str).is_some_and(source_path))
-                || (name == "apply_patch" && crate::tools::patch_paths(crate::tools::patch_text(input)).iter().any(|p| source_path(p)))
-        });
+        let mut mutation_paths = BTreeSet::new();
+        for (_, name, input) in &calls {
+            if matches!(name.as_str(), "edit" | "write")
+                && let Some(path) = input.get("path").and_then(Value::as_str)
+            {
+                mutation_paths.insert(self.ctx.rel(&self.ctx.path(path)));
+            }
+            if name == "apply_patch" {
+                for path in crate::tools::patch_paths(crate::tools::patch_text(input)) {
+                    mutation_paths.insert(self.ctx.rel(&self.ctx.path(&path)));
+                }
+            }
+        }
+        let repair_candidate = mutation_paths.iter().any(|p| source_path(p));
         let mut changed = false;
         let mut i = 0;
         while i < calls.len() {
@@ -1159,7 +1169,7 @@ impl Agent {
         if (changed || self.ctx.jobs.any_running())
             && !cancel.is_fired()
             && let Some(cmd) = &self.settings.check
-            && let Some((snap, _)) = self.snapshot()?
+            && let Some((snap, now_manifest)) = self.snapshot()?
             && Some(snap) != self.session.baseline
         {
             let prior_check = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).cloned();
@@ -1171,8 +1181,19 @@ impl Agent {
                 let check = brief.checks.iter().find(|c| c.cmd == *cmd);
                 check.and_then(|c| c.failures)
             };
+            let confined_repair = match (&self.store, self.session.baseline) {
+                (Some(store), Some(base)) => store
+                    .manifest(base)
+                    .map(|before_manifest| {
+                        let touched = snapshot::changes(&before_manifest, &now_manifest);
+                        !touched.is_empty() && touched.iter().all(|c| mutation_paths.contains(&c.path))
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
             if self.settings.small_model
                 && repair_candidate
+                && confined_repair
                 && *evidence == Evidence::CheckFailed
                 && let (Some(now), Some(before)) = (current_failures, prior_failures)
                 && now >= before
