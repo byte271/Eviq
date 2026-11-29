@@ -590,7 +590,19 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
         "model" => {
             let m = args.first().ok_or_else(|| anyhow!("usage: /model NAME"))?;
             std::sync::Arc::get_mut(&mut agent.provider).ok_or_else(|| anyhow!("the model is busy; try again in a moment"))?.set_model(m);
-            ui.note(Tone::Info, format!("model: {}", agent.provider.label()));
+            // Rebuild the runtime contract for the new model. Server facts are unavailable in this
+            // synchronous command path, so unknown local capabilities deliberately choose the safest
+            // compact/plain contract instead of retaining schemas from the previous model.
+            let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, None);
+            let runtime = crate::adaptive::RuntimeProfile::build(&fingerprint, agent.provider.default_max_tokens(), None);
+            agent.settings.max_tokens = runtime.max_tokens;
+            agent.settings.temperature = runtime.temperature;
+            agent.settings.context = runtime.context;
+            agent.settings.max_steps = runtime.max_steps;
+            agent.settings.small_model = runtime.small_model;
+            agent.settings.interface = runtime.interface;
+            agent.ctx.small = runtime.small_model;
+            ui.note(Tone::Info, format!("model: {} ({})", agent.provider.label(), runtime.describe(&fingerprint)));
         }
         "think" => {
             if let Some(level) = args.first() {
