@@ -439,7 +439,8 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
         let json = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
         let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n)) else { continue };
-        let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
+        let mut args =
+            v.get("arguments").or_else(|| v.get("parameters")).or_else(|| v.get("input")).cloned().unwrap_or_else(|| serde_json::json!({}));
         if let Some(s) = args.as_str() {
             args = tool_input(s);
         }
@@ -454,7 +455,12 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim())
             && let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n))
         {
-            let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
+            let mut args = v
+                .get("arguments")
+                .or_else(|| v.get("parameters"))
+                .or_else(|| v.get("input"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
             if let Some(s) = args.as_str() {
                 args = tool_input(s);
             }
@@ -465,7 +471,12 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
         for line in text.lines() {
             match serde_json::from_str::<serde_json::Value>(line.trim()) {
                 Ok(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
-                    let args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
+                    let args = v
+                        .get("arguments")
+                        .or_else(|| v.get("parameters"))
+                        .or_else(|| v.get("input"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
                     calls.push((v["name"].as_str().unwrap().to_string(), args));
                 }
                 _ => kept.push(line),

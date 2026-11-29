@@ -191,6 +191,8 @@ fn multiline_whole_reply_tool_calls_are_recovered() {
     let (calls, rest) = super::calls_in_text(text, &tools);
     assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"hello.txt","content":"hello world"}))]);
     assert!(rest.is_empty());
+    let (calls, _) = super::calls_in_text(r#"{"input":{"path":"a.txt"},"name":"write"}"#, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
 }
 
 #[test]
