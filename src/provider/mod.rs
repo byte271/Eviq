@@ -438,51 +438,61 @@ fn parse_call_json(raw: &str) -> Option<serde_json::Value> {
     serde_json::from_str(fixed.as_ref()).ok()
 }
 
+fn malformed_name_end(slice: &str, pos: usize) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    if !slice.get(pos..)?.starts_with("\"name:") {
+        return None;
+    }
+    let mut i = pos + "\"name:".len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i] != b'"' {
+        i += 1;
+    }
+    (i < bytes.len()).then_some(i + 1)
+}
+
 fn object_end(text: &str, start: usize) -> Option<usize> {
     let slice = text.get(start..)?;
+    let bytes = slice.as_bytes();
     let mut depth = 0i32;
     let mut in_string = false;
     let mut escaped = false;
-    for (offset, ch) in slice.char_indices() {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_string && let Some(end) = malformed_name_end(slice, i) {
+            i = end;
+            continue;
+        }
+        let ch = bytes[i];
         if in_string {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if ch == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if ch == b'"' {
                 in_string = false;
             }
+            i += 1;
             continue;
         }
         match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(start + offset + 1);
+                    return Some(start + i + 1);
                 }
             }
             _ => {}
         }
-    }
-    // Small models sometimes mistype `"name":` as `"name:`, leaving the scanner inside a
-    // pseudo-string. For that specific shape, fall back to brace balance; quotes inside strings
-    // are unlikely in the tiny calls this recovery exists for.
-    if slice.contains("\"name:") {
-        let mut raw_depth = 0i32;
-        for (offset, ch) in slice.char_indices() {
-            match ch {
-                '{' => raw_depth += 1,
-                '}' => {
-                    raw_depth -= 1;
-                    if raw_depth == 0 {
-                        return Some(start + offset + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
+        i += 1;
     }
     None
 }
@@ -523,7 +533,14 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
         while scan < text.len() {
             let Some(rel) = text[scan..].find('{') else { break };
             let start = scan + rel;
-            if start != 0 && !text[..start].ends_with('\n') {
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            if !text[line_start..start].trim().is_empty() {
+                scan = start + 1;
+                continue;
+            }
+            let previous = text[..line_start].trim_end().as_bytes().last().copied();
+            let in_fence = text[..start].lines().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1;
+            if in_fence || matches!(previous, Some(b'[' | b',')) {
                 scan = start + 1;
                 continue;
             }

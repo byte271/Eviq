@@ -208,6 +208,15 @@ Done."#;
     let (calls, rest) = super::calls_in_text(trailing, &tools);
     assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"hello world","path":"hello.txt"}))]);
     assert_eq!(rest, "Done.");
+    let quoted_brace = r#"{"arguments": {"content": "}", "path": "hello.txt"}, "name: "write"}"#;
+    let (calls, _) = super::calls_in_text(quoted_brace, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"}","path":"hello.txt"}))]);
+    let indented = "  {\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}}";
+    let (calls, _) = super::calls_in_text(indented, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
+    let array_example = "Example:\n```json\n[\n{\n\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}}\n}\n]\n```";
+    let (calls, _) = super::calls_in_text(array_example, &tools);
+    assert!(calls.is_empty(), "objects inside JSON array examples are not calls");
 }
 
 #[test]
