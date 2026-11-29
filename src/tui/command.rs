@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use super::{Bridge, ShellOut, ToUi, Tone};
 use crate::agent::Agent;
 use crate::policy::Mode;
+use crate::prompt;
 use crate::session::timestamp;
 use crate::snapshot::{self, ChangeKind};
 use crate::tools::{is_binary, render_plan};
@@ -594,13 +595,21 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
             // synchronous command path, so unknown local capabilities deliberately choose the safest
             // compact/plain contract instead of retaining schemas from the previous model.
             let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, None);
-            let runtime = crate::adaptive::RuntimeProfile::build(&fingerprint, agent.provider.default_max_tokens(), None);
+            let runtime =
+                crate::adaptive::RuntimeProfile::build(&fingerprint, agent.provider.default_max_tokens(), agent.settings.forced_small);
             agent.settings.max_tokens = runtime.max_tokens;
             agent.settings.temperature = runtime.temperature;
             agent.settings.context = runtime.context;
             agent.settings.max_steps = runtime.max_steps;
             agent.settings.small_model = runtime.small_model;
             agent.settings.interface = runtime.interface;
+            agent.settings.system = prompt::system(
+                &agent.ctx.root,
+                crate::config::config_dir().as_deref(),
+                agent.settings.system_custom.as_deref(),
+                agent.settings.system_replace,
+                runtime.interface,
+            ) + &agent.settings.system_extra.clone();
             agent.ctx.small = runtime.small_model;
             ui.note(Tone::Info, format!("model: {} ({})", agent.provider.label(), runtime.describe(&fingerprint)));
         }

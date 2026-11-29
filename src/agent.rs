@@ -123,6 +123,11 @@ pub struct Settings {
     pub small_model: bool,
     /// The concrete tool/protocol contract selected by model fingerprinting.
     pub interface: crate::adaptive::Interface,
+    /// Inputs needed to rebuild the system prompt after `/model` changes the protocol dialect.
+    pub system_custom: Option<String>,
+    pub system_replace: bool,
+    pub system_extra: String,
+    pub forced_small: Option<bool>,
     /// The user's own commands at moments in a task (see `hook.rs`).
     pub hooks: Vec<crate::hook::Hook>,
 }
@@ -2188,6 +2193,10 @@ pub(crate) mod tests {
             ask_subagents: false,
             small_model: false,
             interface: crate::adaptive::Interface::NativeFull,
+            system_custom: None,
+            system_replace: false,
+            system_extra: String::new(),
+            forced_small: None,
             hooks: Vec::new(),
         };
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)

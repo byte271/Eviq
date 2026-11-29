@@ -535,9 +535,9 @@ async fn run(cli: Cli) -> Result<()> {
         None | Some("warm" | "plain") => "",
         Some(other) => bail!("personality must be `warm` or `plain`, not `{other}`"),
     };
-    let system = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface)
-        + voice
-        + &skill::prompt_section(&found);
+    let system_base = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface);
+    let system_extra = voice.to_string() + &skill::prompt_section(&found);
+    let system = system_base + &system_extra;
     if let Some(Command::Prompt) = cli.command {
         println!("{system}");
         return Ok(());
@@ -576,6 +576,10 @@ async fn run(cli: Cli) -> Result<()> {
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),
         small_model,
         interface: runtime.interface,
+        system_custom: custom.clone(),
+        system_replace: replace,
+        system_extra,
+        forced_small,
         hooks: cfg.hooks.clone(),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
