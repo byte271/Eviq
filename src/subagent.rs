@@ -138,7 +138,7 @@ impl Agent {
                 jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
                 small: self.settings.small_model,
                 home: home.map(Path::to_path_buf),
-                project: self.ctx.project.clone(),
+                project: None,
             },
             depth: self.depth + 1,
             undone: Vec::new(),

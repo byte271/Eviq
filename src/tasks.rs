@@ -211,8 +211,11 @@ impl crate::tools::Tool for TaskTool {
         )
     }
 
-    fn effect(&self, _: &serde_json::Value) -> crate::tools::Effect {
-        crate::tools::Effect::Read
+    fn effect(&self, input: &serde_json::Value) -> crate::tools::Effect {
+        match input.get("action").and_then(serde_json::Value::as_str).unwrap_or("list") {
+            "list" => crate::tools::Effect::Read,
+            _ => crate::tools::Effect::Write,
+        }
     }
 
     fn title(&self, input: &serde_json::Value) -> String {
