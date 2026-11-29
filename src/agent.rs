@@ -1149,6 +1149,7 @@ impl Agent {
             i += 1;
         }
         let mut blocks = Vec::with_capacity(results.len());
+        let mut rollback_snap = None;
         let mut images = Vec::new();
         for (id, title, o) in results {
             let text = if o.summary.starts_with(&title) { o.summary.clone() } else { format!("{title} → {}", o.summary) };
@@ -1211,13 +1212,9 @@ impl Agent {
                 && store.restore_from(&now_manifest, &target).is_ok()
             {
                 let restored = self.snapshot()?.map(|(snap, _)| snap).unwrap_or(snap);
-                self.session.checkpoint(restored, "after oracle rollback".into(), false)?;
-                self.session.record(Record::Baseline { snap: restored })?;
+                rollback_snap = Some(restored);
                 self.brief.lock().unwrap().invalidate_views();
                 note = self.check(cmd, evidence, host).await;
-                if self.settings.small_model {
-                    note = guided_check_note(&self.session, &note);
-                }
                 note.push_str(
                     &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: replace the complete small function or block containing the defect, not a one-line fragment, unless you first probe the behavior with shell. {SCAN_BEFORE_UNWRAP}"),
                 );
@@ -1228,6 +1225,10 @@ impl Agent {
         }
         blocks.extend(steering(host).map(|text| Block::Text { text }));
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
+        if let Some(snap) = rollback_snap {
+            self.session.checkpoint(snap, "after oracle rollback".into(), false)?;
+            self.session.record(Record::Baseline { snap })?;
+        }
         self.sync_state()?;
         Ok(changed)
     }
