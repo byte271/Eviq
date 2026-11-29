@@ -311,24 +311,44 @@ impl Tool for Grep {
     }
 }
 
-fn comments_code_out(old: &str, new: &str) -> bool {
-    let old: Vec<&str> = old.lines().collect();
-    let new: Vec<&str> = new.lines().collect();
-    if old.len() != new.len() {
+fn comment_marks(path: &std::path::Path) -> &'static [&'static str] {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "py" | "sh" | "bash" | "yaml" | "yml" | "toml" | "ini" | "rb" | "pl" => &["#"],
+        "rs" | "js" | "jsx" | "ts" | "tsx" | "go" | "c" | "cc" | "cpp" | "h" | "hpp" | "java" | "cs" => &["//"],
+        "md" | "markdown" | "txt" => &[],
+        _ => &["#", "//"],
+    }
+}
+
+fn uncommented<'a>(line: &'a str, marks: &[&str]) -> &'a str {
+    let line = line.trim_start();
+    for mark in marks {
+        if let Some(rest) = line.strip_prefix(mark) {
+            return rest.trim_start();
+        }
+    }
+    line
+}
+
+fn comments_code_out(path: &std::path::Path, old: &str, new: &str) -> bool {
+    let marks = comment_marks(path);
+    if marks.is_empty() {
+        return false;
+    }
+    let before: Vec<&str> = old.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let after: Vec<&str> = new.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if before.is_empty() || after.len() > before.len() {
         return false;
     }
     let mut commented = 0;
-    for (before, after) in old.iter().zip(&new) {
-        if before == after || before.trim().is_empty() {
-            continue;
-        }
-        let code = before.trim_start();
-        let stripped = after.trim_start();
-        let commented_line = ["#", "//"].iter().any(|mark| stripped.strip_prefix(mark).is_some_and(|rest| rest.trim_start() == code));
-        if !commented_line {
+    for line in &after {
+        let plain = uncommented(line, marks);
+        if !before.iter().any(|old| old.trim_start() == *line || old.trim_start() == plain) {
             return false;
         }
-        commented += 1;
+        if plain != *line {
+            commented += 1;
+        }
     }
     commented > 0
 }
@@ -405,7 +425,7 @@ impl Tool for Edit {
                 bail!("{rel} is binary");
             }
             let before = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
-            if a.edits.iter().any(|op| matches!(op, anchor::Op::Exact { old, new, .. } if comments_code_out(old, new))) {
+            if a.edits.iter().any(|op| matches!(op, anchor::Op::Exact { old, new, .. } if comments_code_out(&path, old, new))) {
                 bail!("the edit only comments out executable code; change the logic instead of disabling it");
             }
             let applied = anchor::apply(&before, &a.edits)?;
