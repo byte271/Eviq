@@ -428,6 +428,16 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
 /// Tool calls some local models write into their text instead of the tool-call channel:
 /// `<tool_call>{...}</tool_call>` or a JSON object naming a known tool, fenced under any language tag. Returns the calls
 /// and the text with them removed.
+fn parse_call_json(raw: &str) -> Option<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str(raw) {
+        return Some(v);
+    }
+    use std::sync::LazyLock;
+    static NAME_TYPOS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""name:\s*"([A-Za-z_][A-Za-z0-9_]*)""#).unwrap());
+    let fixed = NAME_TYPOS.replace_all(raw, r#""name": "$1""#);
+    serde_json::from_str(fixed.as_ref()).ok()
+}
+
 pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
@@ -437,7 +447,7 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
     let mut last = 0;
     for c in CALL.captures_iter(text) {
         let json = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
+        let Some(v) = parse_call_json(json) else { continue };
         let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n)) else { continue };
         let mut args =
             v.get("arguments").or_else(|| v.get("parameters")).or_else(|| v.get("input")).cloned().unwrap_or_else(|| serde_json::json!({}));
@@ -452,7 +462,7 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
     rest.push_str(&text[last..]);
     if calls.is_empty() {
         // A bare JSON object may be the whole reply, including pretty-printed arguments before the name.
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim())
+        if let Some(v) = parse_call_json(text.trim())
             && let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n))
         {
             let mut args = v
@@ -469,8 +479,8 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
         // Bare JSON objects, one per line.
         let mut kept = Vec::new();
         for line in text.lines() {
-            match serde_json::from_str::<serde_json::Value>(line.trim()) {
-                Ok(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
+            match parse_call_json(line.trim()) {
+                Some(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
                     let args = v
                         .get("arguments")
                         .or_else(|| v.get("parameters"))
@@ -567,7 +577,12 @@ impl<'a> Gate<'a> {
         }
         if h.starts_with('{') {
             let trimmed = h.trim_end();
-            if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+            let braces = trimmed.chars().fold(0i32, |depth, ch| match ch {
+                '{' => depth + 1,
+                '}' => depth - 1,
+                _ => depth,
+            });
+            if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() || (trimmed.ends_with('}') && braces == 0) {
                 return Some(true);
             }
             // A multiline object is undecided until its closing brace arrives; the length guard above
