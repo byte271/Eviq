@@ -1908,7 +1908,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             };
             let old_pos = rest.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"))?;
             let after_old = &rest[old_pos + 1..];
-            let old_end = after_old.iter().position(|l| matches!(control_line(l), ">>>" | "NEW" | "NEW <<<"))?;
+            let old_end = after_old.iter().position(|l| matches!(control_line(l), ">>>" | "<<<" | "NEW" | "NEW <<<"))?;
             let old = clean(&after_old[..old_end]);
             let marker = control_line(after_old[old_end]);
             let after_marker = &after_old[old_end + 1..];
@@ -1924,6 +1924,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             let new_end = new_body.iter().position(|l| {
                 let t = control_line(l);
                 t == ">>>"
+                    || t == "<<<"
                     || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
                     || t.starts_with("Expectation:")
                     || t.starts_with("Requirements:")
