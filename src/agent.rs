@@ -364,8 +364,9 @@ impl Agent {
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
         let lower_prompt = text.to_ascii_lowercase();
-        static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass)\b").unwrap());
+        static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass|pytest|unittest|typecheck|lint)\b").unwrap()
+        });
         let verification_required = self.settings.check.is_some() || VERIFY_WORDS.is_match(&lower_prompt);
         let added = if self.depth == 0 { self.prompt_hooks(text, host).await? } else { String::new() };
         self.undone.clear();
@@ -1698,6 +1699,9 @@ impl Agent {
                 continue;
             }
             let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            if crate::redact::redact(&content) != content {
+                return Some((rel, None));
+            }
             if content.contains(block.trim()) {
                 continue;
             }
@@ -1724,6 +1728,9 @@ impl Agent {
         files.extend(self.session.focus.iter().map(|f| root.join(f)));
         files.into_iter().find_map(|path| {
             let content = std::fs::read_to_string(&path).ok()?;
+            if crate::redact::redact(&content) != content {
+                return None;
+            }
             let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
             let block = blocks
                 .iter()
@@ -1950,7 +1957,13 @@ fn full_rewrite(content: &str, block: &str) -> bool {
         return false;
     }
     let common = before.intersection(&after).count();
-    common >= 3 && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3
+    let edge = |s: &str| {
+        let lines: Vec<String> = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+        (lines.first().cloned().unwrap_or_default(), lines.last().cloned().unwrap_or_default())
+    };
+    let (first, last) = edge(content);
+    let covers_edges = block.contains(&first) && block.contains(&last);
+    common >= 3 && covers_edges && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
@@ -2085,18 +2098,18 @@ fn return_sequences_note(sequence: Vec<String>) -> String {
 
 fn explains_missing_verification(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    (lower.contains("unverified")
+    let admits_missing = lower.contains("unverified")
         || lower.contains("not verified")
         || lower.contains("not run")
         || lower.contains("could not run")
         || lower.contains("cannot run")
-        || lower.contains("unable to run"))
-        && (lower.contains("because")
-            || lower.contains("no test")
-            || lower.contains("no build")
-            || lower.contains("not available")
-            || lower.contains("missing")
-            || lower.contains("not installed"))
+        || lower.contains("unable to run");
+    let gives_reason = lower.contains("because")
+        || lower.contains("no test")
+        || lower.contains("no build")
+        || lower.contains("not available")
+        || lower.contains("not installed");
+    admits_missing && gives_reason
 }
 
 fn announces_action(text: &str) -> bool {

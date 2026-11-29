@@ -510,8 +510,16 @@ fn call_parts(v: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Opti
 fn inside_array(text: &str, end: usize) -> bool {
     let mut depth = 0i32;
     let mut in_string = false;
+    let mut in_code = false;
     let mut escaped = false;
     for ch in text[..end].chars() {
+        if ch == '`' && !in_string {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
         if in_string {
             if escaped {
                 escaped = false;
