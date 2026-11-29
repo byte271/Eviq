@@ -1829,10 +1829,15 @@ fn completed_json_object(text: &str) -> Option<String> {
     Some(out)
 }
 
+fn control_line(line: &str) -> &str {
+    let line = line.trim();
+    line.strip_prefix('[').and_then(|x| x.strip_suffix(']')).map(str::trim).unwrap_or(line)
+}
+
 fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
     let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
-        let bare = line.trim().trim_start_matches('[');
+        let bare = control_line(line);
         let name = if let Some(x) = bare.strip_prefix("ACTION:") {
             x.trim()
         } else if let Some(x) = bare.strip_prefix("ACTION ") {
@@ -1848,8 +1853,9 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             continue;
         }
         let rest = &lines[i + 1..];
-        let field =
-            |key: &str| rest.iter().find_map(|l| l.trim().strip_prefix(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string));
+        let field = |key: &str| {
+            rest.iter().find_map(|l| control_line(l).strip_prefix(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+        };
         if name == "edit" {
             let path = field("PATH:")?;
             let clean = |body: &[&str]| {
@@ -1862,14 +1868,14 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 }
                 body.join("\n")
             };
-            let old_pos = rest.iter().position(|l| matches!(l.trim(), "OLD" | "OLD <<<"))?;
+            let old_pos = rest.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"))?;
             let after_old = &rest[old_pos + 1..];
-            let old_end = after_old.iter().position(|l| matches!(l.trim(), ">>>" | "NEW" | "NEW <<<"))?;
+            let old_end = after_old.iter().position(|l| matches!(control_line(l), ">>>" | "NEW" | "NEW <<<"))?;
             let old = clean(&after_old[..old_end]);
-            let marker = after_old[old_end].trim();
+            let marker = control_line(after_old[old_end]);
             let after_marker = &after_old[old_end + 1..];
             let new_body = if marker == ">>>" {
-                if let Some(pos) = after_marker.iter().position(|l| matches!(l.trim(), "NEW" | "NEW <<<")) {
+                if let Some(pos) = after_marker.iter().position(|l| matches!(control_line(l), "NEW" | "NEW <<<")) {
                     &after_marker[pos + 1..]
                 } else {
                     after_marker
@@ -1878,9 +1884,9 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 after_marker
             };
             let new_end = new_body.iter().position(|l| {
-                let t = l.trim();
+                let t = control_line(l);
                 t == ">>>"
-                    || matches!(t, "NEW" | "NEW <<<")
+                    || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
                     || t.starts_with("Expectation:")
                     || t.starts_with("Requirements:")
                     || t.starts_with("Cause:")
@@ -3080,6 +3086,15 @@ def get(self, key):
     #[test]
     fn unicode_before_action_marker_does_not_panic() {
         assert!(displayed_plain_action("héllo world").is_none());
+    }
+
+    #[test]
+    fn plain_action_recovers_bracketed_markers_without_new_label() {
+        let text = "[ Action: edit ]\n[ PATH: a.py ]\n[ OLD ]\nold()\n[ >>> ]\nnew()\n[ Cause ]\nwhy";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["old"], "old()");
+        assert_eq!(input["edits"][0]["new"], "new()");
     }
 
     #[test]
