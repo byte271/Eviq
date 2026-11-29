@@ -60,10 +60,21 @@ struct Cdp {
     waiting: Arc<Mutex<HashMap<u64, Sender<Value>>>>,
 }
 
+#[cfg(target_os = "linux")]
 fn pipe() -> Result<(i32, i32)> {
     let mut fds = [0i32; 2];
-    // SAFETY: pipe fills both descriptors. `pipe2` is Linux-only, so close-on-exec is set with
-    // fcntl for macOS; no child is spawned in between.
+    // SAFETY: pipe2 fills both descriptors and atomically marks them close-on-exec.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        bail!("pipe2: {}", std::io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pipe() -> Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe fills both descriptors. macOS has no atomic close-on-exec pipe creation API;
+    // the flag is applied before Chrome or any pipe user is started.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         bail!("pipe: {}", std::io::Error::last_os_error());
     }
