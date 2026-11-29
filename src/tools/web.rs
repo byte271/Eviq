@@ -53,7 +53,7 @@ impl Tool for Fetch {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("only http and https URLs can be fetched");
             }
-            let client = client_for(&url).await?;
+            let client = client_for_user(&url).await?;
             let get = async {
                 let resp = client.get(url.clone()).send().await?;
                 let status = resp.status();
@@ -409,6 +409,17 @@ Source type: {} ({})",
 /// configured. If only the proxy can resolve a public name, it is allowed to resolve it; any host
 /// that does resolve locally to a private address is still rejected.
 pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
+    client_for_mode(url, false).await
+}
+
+/// A client for a URL the model explicitly asked to fetch and the user approved by host. Such a
+/// fetch may trust the configured proxy to resolve a name local DNS cannot resolve; automatic
+/// research fetches use `client_for` and never make that tradeoff.
+pub(crate) async fn client_for_user(url: &reqwest::Url) -> Result<reqwest::Client> {
+    client_for_mode(url, true).await
+}
+
+async fn client_for_mode(url: &reqwest::Url, user_approved: bool) -> Result<reqwest::Client> {
     let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
@@ -433,55 +444,19 @@ pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
                     builder = builder.resolve(&host, *first);
                 }
             }
-            Err(local) => {
-                let addrs = doh_lookup(&host).await.with_context(|| format!("resolving {host}: local DNS failed ({local})"))?;
-                if let Some(bad) = addrs.iter().find(|ip| !public(**ip)) {
-                    bail!("refusing to fetch {host}: it resolves to {bad}, not a public address");
-                }
-                if let Some(first) = addrs.first() {
-                    builder = builder.resolve(&host, std::net::SocketAddr::new(*first, port));
-                }
+            Err(local) if user_approved && proxied() => {
+                let _ = local;
+                // The user approved this exact host. Some proxy deployments deliberately provide
+                // no local DNS, so the proxy must resolve the name instead.
             }
+            Err(local) => return Err(local).with_context(|| format!("resolving {host}")),
         }
     }
     Ok(builder.build()?)
 }
 
-/// Resolve a host with DNS-over-HTTPS when the machine's local resolver cannot. This is used only
-/// as a fallback and every answer is still validated before the fetch is pinned to it.
-async fn doh_lookup(host: &str) -> Result<Vec<std::net::IpAddr>> {
-    let bootstrap: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve("cloudflare-dns.com", bootstrap)
-        .build()?;
-    let mut out = Vec::new();
-    for query_type in ["A", "AAAA"] {
-        let mut url = reqwest::Url::parse("https://cloudflare-dns.com/dns-query").unwrap();
-        url.query_pairs_mut().append_pair("name", host).append_pair("type", query_type);
-        let answer: serde_json::Value =
-            client.get(url).header(reqwest::header::ACCEPT, "application/dns-json").send().await?.error_for_status()?.json().await?;
-        if answer.get("Status").and_then(serde_json::Value::as_i64) != Some(0) {
-            continue;
-        }
-        if let Some(rows) = answer.get("Answer").and_then(serde_json::Value::as_array) {
-            for row in rows {
-                let wanted = if query_type == "A" { 1 } else { 28 };
-                if row.get("type").and_then(serde_json::Value::as_i64) == Some(wanted)
-                    && let Some(data) = row.get("data").and_then(serde_json::Value::as_str)
-                    && let Ok(ip) = data.parse::<std::net::IpAddr>()
-                {
-                    out.push(ip);
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        anyhow::bail!("no public DNS answer for {host}");
-    }
-    Ok(out)
+fn proxied() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
 /// Whether `ip` is reachable on the public internet rather than this machine or its networks.
