@@ -343,10 +343,11 @@ fn comments_code_out(path: &std::path::Path, old: &str, new: &str) -> bool {
     let mut commented = 0;
     for line in &after {
         let plain = uncommented(line, marks);
-        if !before.iter().any(|old| old.trim_start() == *line || old.trim_start() == plain) {
+        let exact = before.iter().any(|old| old.trim_start() == *line);
+        if !exact && !before.iter().any(|old| old.trim_start() == plain) {
             return false;
         }
-        if plain != *line {
+        if !exact && plain != *line {
             commented += 1;
         }
     }

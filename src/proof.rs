@@ -47,7 +47,8 @@ pub(crate) fn failure_line(out: &str) -> Option<String> {
 /// Unsuccessful tests in framework output, when the format exposes them as explicit blocks.
 pub(crate) fn unsuccessful_count(out: &str) -> Option<usize> {
     use std::sync::LazyLock;
-    static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^(?:FAIL|ERROR): (?:\S+ \([^)]*\)|/[^\s]+)$").unwrap());
+    static HEADER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^(?:FAIL|ERROR): (?:\S+ \([^)]*\)(?: \([^)]*\))?|/[^\s]+)$").unwrap());
     let count = out.lines().map(str::trim_start).filter(|l| HEADER.is_match(l)).count();
     (count > 0).then_some(count)
 }
