@@ -673,10 +673,10 @@ impl Agent {
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
             let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
-            if malformed_action {
+            if malformed_action && !hit_limit {
                 if malformed_actions < 2 {
                     malformed_actions += 1;
-                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For a shell command use `ACTION: shell` then `COMMAND: command`. No other text.";
+                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command`. No other text.";
                     host.event(Event::Notice { text: "The model wrote a malformed ACTION block; asking for the exact protocol.".into() });
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
