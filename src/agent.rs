@@ -1848,17 +1848,34 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 }
                 body.join("\n")
             };
-            let old_pos = rest.iter().position(|l| l.trim() == "OLD <<<")?;
+            let old_pos = rest.iter().position(|l| matches!(l.trim(), "OLD" | "OLD <<<"))?;
             let after_old = &rest[old_pos + 1..];
-            let old_end = after_old.iter().position(|l| l.trim() == ">>>")?;
+            let old_end = after_old.iter().position(|l| matches!(l.trim(), ">>>" | "NEW" | "NEW <<<"))?;
             let old = clean(&after_old[..old_end]);
+            let marker = after_old[old_end].trim();
             let after_marker = &after_old[old_end + 1..];
-            let new_body = if let Some(pos) = after_marker.iter().position(|l| l.trim() == "NEW <<<") {
-                &after_marker[pos + 1..]
+            let new_body = if marker == ">>>" {
+                if let Some(pos) = after_marker.iter().position(|l| matches!(l.trim(), "NEW" | "NEW <<<")) {
+                    &after_marker[pos + 1..]
+                } else {
+                    after_marker
+                }
             } else {
                 after_marker
             };
-            let new_end = new_body.iter().position(|l| l.trim() == ">>>")?;
+            let new_end = new_body
+                .iter()
+                .position(|l| {
+                    let t = l.trim();
+                    t == ">>>"
+                        || matches!(t, "NEW" | "NEW <<<")
+                        || t.starts_with("Expectation:")
+                        || t.starts_with("Requirements:")
+                        || t.starts_with("Cause:")
+                        || t.starts_with("Trace:")
+                        || t.starts_with("Fix:")
+                })
+                .unwrap_or(new_body.len());
             let new = clean(&new_body[..new_end]);
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
         }
@@ -3037,6 +3054,15 @@ def get(self, key):
         let (name, input) = displayed_tool_call(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["path"], "a.py");
+    }
+
+    #[test]
+    fn plain_action_recovers_bare_old_new_markers() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD\nold()\nNEW\nnew()\nFix: explained";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["old"], "old()");
+        assert_eq!(input["edits"][0]["new"], "new()");
     }
 
     #[test]
