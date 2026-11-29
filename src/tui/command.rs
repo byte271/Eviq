@@ -597,10 +597,10 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
             let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, None);
             let runtime =
                 crate::adaptive::RuntimeProfile::build(&fingerprint, agent.provider.default_max_tokens(), agent.settings.forced_small);
-            agent.settings.max_tokens = runtime.max_tokens;
-            agent.settings.temperature = runtime.temperature;
-            agent.settings.context = runtime.context;
-            agent.settings.max_steps = runtime.max_steps;
+            agent.settings.max_tokens = agent.settings.configured_max_tokens.unwrap_or(runtime.max_tokens);
+            agent.settings.temperature = agent.settings.configured_temperature.or(runtime.temperature);
+            agent.settings.context = agent.settings.configured_context.unwrap_or(runtime.context);
+            agent.settings.max_steps = agent.settings.configured_max_steps.unwrap_or(runtime.max_steps);
             agent.settings.small_model = runtime.small_model;
             agent.settings.interface = runtime.interface;
             agent.settings.system = prompt::system(

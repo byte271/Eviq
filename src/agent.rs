@@ -128,6 +128,10 @@ pub struct Settings {
     pub system_replace: bool,
     pub system_extra: String,
     pub forced_small: Option<bool>,
+    pub configured_max_tokens: Option<u32>,
+    pub configured_temperature: Option<f32>,
+    pub configured_context: Option<usize>,
+    pub configured_max_steps: Option<usize>,
     /// The user's own commands at moments in a task (see `hook.rs`).
     pub hooks: Vec<crate::hook::Hook>,
 }
@@ -2197,6 +2201,10 @@ pub(crate) mod tests {
             system_replace: false,
             system_extra: String::new(),
             forced_small: None,
+            configured_max_tokens: None,
+            configured_temperature: None,
+            configured_context: None,
+            configured_max_steps: None,
             hooks: Vec::new(),
         };
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)

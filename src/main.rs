@@ -580,6 +580,10 @@ async fn run(cli: Cli) -> Result<()> {
         system_replace: replace,
         system_extra,
         forced_small,
+        configured_max_tokens: cfg.max_tokens,
+        configured_temperature: cfg.temperature,
+        configured_context: cfg.context,
+        configured_max_steps: cfg.max_steps,
         hooks: cfg.hooks.clone(),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
