@@ -1851,11 +1851,13 @@ impl Agent {
             if content.contains(block.trim()) {
                 continue;
             }
+            if let Some((old, new)) = splice(&content, &block) {
+                return Some((rel.clone(), Some(json!({"path": rel, "edits": [{"old": old, "new": new}]}))));
+            }
             if full_rewrite(&content, &block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
-            let edit = splice(&content, &block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
-            return Some((rel, edit));
+            return Some((rel, None));
         }
         let mut blocks: Vec<String> = text
             .split("```")
@@ -1887,17 +1889,22 @@ impl Agent {
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             let content = std::fs::read_to_string(&path).ok()?;
             let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
-            let block = blocks
-                .iter()
-                .find(|b| !content.contains(b.trim()) && !quotes(&content, b) && b.lines().any(|l| lines.contains(l.trim())))?;
+            let block = blocks.iter().find(|b| {
+                !content.contains(b.trim())
+                    && !quotes(&content, b)
+                    && (b.lines().any(|l| lines.contains(l.trim()))
+                        || b.lines().next().is_some_and(|head| content.lines().any(|line| line.trim() == head.trim())))
+            })?;
             if crate::redact::redact(&content) != content {
                 return Some((rel, None));
+            }
+            if let Some((old, new)) = splice(&content, block) {
+                return Some((rel.clone(), Some(json!({"path": rel, "edits": [{"old": old, "new": new}]}))));
             }
             if full_rewrite(&content, block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
-            let edit = splice(&content, block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
-            Some((rel, edit))
+            Some((rel, None))
         })
     }
 }
