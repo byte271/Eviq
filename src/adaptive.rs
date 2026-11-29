@@ -209,6 +209,9 @@ impl RuntimeProfile {
                 rationale.push("hosted model with native tools".into());
                 Interface::NativeFull
             }
+        } else if fp.family == Family::Hermes && fp.native_tools == Some(true) && fp.context.is_some_and(|c| c >= 65_536) && !weak_quant {
+            rationale.push("Hermes tool-use tuning with server-reported native tools and broad context".into());
+            Interface::HybridCompact
         } else if very_narrow_context || weak_quant || tiny_params {
             rationale.push("narrow context, low quantization, or very small parameter count".into());
             Interface::PlainAction
@@ -407,6 +410,23 @@ mod tests {
         assert_eq!(fp.parameter_b, Some(7.0));
         assert_eq!(runtime.interface, Interface::PlainAction);
         assert!(runtime.small_model);
+    }
+
+    #[test]
+    fn small_tool_tuned_hermes_uses_hybrid_tools() {
+        let p = openai("hermes3:3b", "http://localhost:11434/v1");
+        let capability = crate::provider::Capability {
+            context: Some(131_072),
+            native_tools: Some(true),
+            quantization: Some("Q4_K_M".into()),
+            family: Some("llama".into()),
+            parameter_size: Some("3B".into()),
+            template: Some("tools".into()),
+        };
+        let fp = Fingerprint::detect(&p, Some(&capability));
+        let runtime = RuntimeProfile::build(&fp, 4_096, None);
+        assert_eq!(fp.family, Family::Hermes);
+        assert_eq!(runtime.interface, Interface::HybridCompact);
     }
 
     #[test]

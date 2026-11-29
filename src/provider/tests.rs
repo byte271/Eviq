@@ -181,6 +181,26 @@ fn bare_json_tool_calls_are_recovered() {
 }
 
 #[test]
+fn bare_json_arguments_are_matched_to_one_tool_schema() {
+    let tools = vec![
+        crate::tools::spec(
+            "write",
+            "",
+            serde_json::json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+        ),
+        crate::tools::spec("read", "", serde_json::json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})),
+    ];
+    let (calls, _) = super::calls_in_text(
+        r#"Here is the call.
+{"content":"hello world","path":"hello.txt"}"#,
+        &tools,
+    );
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"hello world","path":"hello.txt"}))]);
+    let (calls, _) = super::calls_in_text(r#"{"path":"hello.txt"}"#, &tools);
+    assert_eq!(calls, [("read".to_string(), serde_json::json!({"path":"hello.txt"}))]);
+}
+
+#[test]
 fn gate_hides_text_tool_calls_and_streams_the_rest() {
     let tools = vec![crate::tools::spec("read", "", serde_json::json!({}))];
     let run = |chunks: &[&str]| {

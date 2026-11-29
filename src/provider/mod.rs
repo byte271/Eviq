@@ -424,6 +424,31 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
 /// Tool calls some local models write into their text instead of the tool-call channel:
 /// `<tool_call>{...}</tool_call>` or a JSON object naming a known tool, fenced under any language tag. Returns the calls
 /// and the text with them removed.
+fn schema_inference(value: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Option<(String, serde_json::Value)> {
+    let obj = value.as_object()?;
+    let mut matches = Vec::new();
+    for tool in tools {
+        let schema = &tool.schema;
+        let properties = schema.get("properties").and_then(serde_json::Value::as_object);
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let all_required = !required.is_empty() && required.iter().all(|k| obj.contains_key(*k));
+        let known_keys = properties.is_none_or(|props| obj.keys().all(|k| props.contains_key(k)));
+        if all_required && known_keys {
+            matches.push((tool.name.clone(), value.clone(), required.len() + obj.len()));
+        }
+    }
+    matches.sort_by_key(|(_, _, score)| *score);
+    matches.reverse();
+    (matches.len() == 1 || matches.first().map(|m| m.2) != matches.get(1).map(|m| m.2))
+        .then(|| matches.first().map(|(name, args, _)| (name.clone(), args.clone())))?
+}
+
 pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
@@ -453,6 +478,13 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
                 Ok(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
                     let args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
                     calls.push((v["name"].as_str().unwrap().to_string(), args));
+                }
+                Ok(v) if v.is_object() => {
+                    if let Some((name, args)) = schema_inference(&v, tools) {
+                        calls.push((name, args));
+                    } else {
+                        kept.push(line);
+                    }
                 }
                 _ => kept.push(line),
             }
