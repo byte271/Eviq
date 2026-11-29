@@ -481,12 +481,15 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
         for line in text.lines() {
             match parse_call_json(line.trim()) {
                 Some(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
-                    let args = v
+                    let mut args = v
                         .get("arguments")
                         .or_else(|| v.get("parameters"))
                         .or_else(|| v.get("input"))
                         .cloned()
                         .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(s) = args.as_str() {
+                        args = tool_input(s);
+                    }
                     calls.push((v["name"].as_str().unwrap().to_string(), args));
                 }
                 _ => kept.push(line),
