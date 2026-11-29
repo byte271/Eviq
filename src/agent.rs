@@ -520,6 +520,7 @@ impl Agent {
         let mut truncations = 0;
         let mut check_retries = 0;
         let mut empty_replies = 0;
+        let mut malformed_actions = 0;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
@@ -669,8 +670,19 @@ impl Agent {
                 message.blocks.push(Block::ToolUse { id: id.clone(), name: "shell".into(), input: input.clone() });
                 calls.push((id, "shell".into(), input));
             }
+            let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
             let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
+            if malformed_action {
+                if malformed_actions < 2 {
+                    malformed_actions += 1;
+                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For a shell command use `ACTION: shell` then `COMMAND: command`. No other text.";
+                    host.event(Event::Notice { text: "The model wrote a malformed ACTION block; asking for the exact protocol.".into() });
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
+                }
+                bail!("Incomplete: the model repeatedly wrote malformed ACTION blocks instead of completing the task.");
+            }
             if hit_limit && calls.is_empty() {
                 if self.settings.small_model && truncations < 2 {
                     truncations += 1;
@@ -1795,6 +1807,15 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
     None
 }
 
+fn has_plain_action_marker(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.strip_prefix("ACTION:")
+            .or_else(|| line.strip_prefix("ACTION "))
+            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find"))
+    })
+}
+
 fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     if let Some(action) = displayed_plain_action(text) {
         return Some(action);
@@ -2860,6 +2881,18 @@ pub(crate) mod tests {
         let (name, input) = displayed_tool_call(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["path"], "a.py");
+    }
+
+    #[test]
+    fn malformed_plain_action_is_detected() {
+        assert!(has_plain_action_marker(
+            "ACTION: edit
+PATH: a.py
+OLD
+---
+MMM"
+        ));
+        assert!(!has_plain_action_marker("The task is complete."));
     }
 
     #[test]
