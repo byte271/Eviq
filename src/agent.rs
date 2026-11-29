@@ -959,7 +959,7 @@ impl Agent {
                         m: Message::user_text(format!("[Eviq] User follow-up preserved across the reset:\n{followup}")),
                     })?;
                 }
-                let reset = "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use a small state machine rather than blind split/replace. End with exactly one plain ACTION block.";
+                let reset = "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, scan before unwrapping: track quote state while copying characters, stop at a delimiter only outside quotes, join and trim, then remove at most one outer wrapper pair; never split/replace blindly or strip wrappers before scanning. End with exactly one plain ACTION block.";
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
             }
@@ -2279,7 +2279,7 @@ fn failure_sequence(session: &Session) -> Vec<String> {
 
 fn repeated_failure_note(name: &str) -> String {
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use a small state machine rather than blind split/replace. End with exactly one plain ACTION block."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, scan before unwrapping: track quote state while copying characters, stop at a delimiter only outside quotes, join and trim, then remove at most one outer wrapper pair; never split/replace blindly or strip wrappers before scanning. End with exactly one plain ACTION block."
     )
 }
 
