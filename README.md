@@ -23,6 +23,13 @@ under Apache-2.0 with no telemetry.
   change, then deletes the comment. End it in `eviq?` and Eviq answers. Only comments you just
   wrote count: not ones already there, committed ones, or ones Eviq wrote.
 
+Eviq fingerprints the model you actually connected — provider, endpoint, server-reported context,
+native-tool support, architecture, parameter size and quantization — then builds a runtime profile
+for it: full native tools, cost-controlled native tools, hybrid native compact mode, or the plain
+one-action protocol. The choice and its evidence are printed at startup, and explicit config still
+wins. Hosted DeepSeek/Hermes/Qwen/Claude/GPT/Gemini-style models and local Ollama models do not all
+get the same prompt, budgets or recovery harness.
+
 New here? [Eviq in ten minutes](docs/TUTORIAL.md) covers everything, and `/tutorial` shows it inside
 Eviq.
 
@@ -151,9 +158,12 @@ The model gets:
   (`apply_patch` for GPT models), `write`, `shell`, `jobs`, `diagnostics`;
 - the task and its evidence: `check`, `changes`, `revert`, `note`, `plan`, `focus`;
 - the web: `fetch` (pages as Markdown), `browser` (Eviq's own headless Chrome), `web_search` (needs
-  `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SEARXNG_URL`);
+  `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SEARXNG_URL`). Search results are canonicalized, deduplicated,
+  classified by source type, and the strongest pages are fetched in parallel into short cited evidence
+  passages rather than dumping whole pages into context;
 - more: `recall` (earlier sessions in this workspace), `remember`, `ask`, `task` (subagents),
-  `skill`, and `computer` (desktop control, after `/computer on`);
+  `tasks` (the workspace's persistent cross-session queue), `skill`, and `computer` (desktop control,
+  after `/computer on`);
 - tools from MCP servers, named `mcp__<server>__<tool>`.
 
 `browser` runs a real Chrome in a profile of its own, over a pipe rather than a debugging port. Save
@@ -161,7 +171,15 @@ logins with `/chrome`: Eviq fills them into pages when you approve, and the mode
 password. `/chrome` also clears cookies and site data, resets the profile, or installs Chrome for
 Testing when no Chrome is found.
 
-Local models get a compact six-tool protocol.
+Model adaptation has four execution contracts: `native-full` for strong hosted models,
+`native-compact` for cost-sensitive hosted models, `hybrid-compact` for capable local models with
+server-reported native tools, and `plain-action` for small, quantized or narrow-context models.
+Writing subagents get a private workspace copy and a private HOME for shell commands; teams merge
+back only reviewed file changes.
+
+`eviq task` manages the durable local task queue (`add`, `status`, `attach`, `rm`), while the model
+can inspect and update it through the `tasks` tool. Tasks can point at the session and checkpoint
+where their work lives.
 
 ## Skills
 
@@ -172,7 +190,13 @@ task needs them. The others cover debugging, testing, refactoring, code review, 
 docs, version control, optimizing, frontend work, releasing, upgrading, and writing new skills.
 
 Add your own with `eviq skill add <folder or git URL>`; a skill with the same name replaces the
-built-in one. `eviq skill list` shows them all.
+built-in one. Before copying anything, Eviq statically audits the skill for executable code, network
+URLs/IPs, credential access, persistence changes, download-and-execute patterns, obfuscation and
+symlinks escaping the skill. Before a risky install, Eviq shows the static evidence, researches each
+network destination through RDAP, its public homepage and the configured search backend, and asks for
+confirmation; nothing is copied before that point. `--yes` is the non-interactive override. Use
+`eviq skill audit --research` to inspect without installing. The research is evidence, not proof of
+safety. `eviq skill list` shows installed skills.
 
 ## Privacy
 

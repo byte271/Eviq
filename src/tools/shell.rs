@@ -149,6 +149,12 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Comm
         .env("EVIQ", "1")
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(home) = &cx.home {
+        c.env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"));
+    }
     c
 }
 

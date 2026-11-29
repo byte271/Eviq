@@ -141,7 +141,7 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
 
 async fn prompt(agent: &mut Agent, line: &str, io: &mut Io) -> Result<()> {
     let cancel = arm(agent, io);
-    let ran: Vec<String> = io.ran.drain(..).collect();
+    let ran: Vec<String> = std::mem::take(&mut io.ran);
     // Simple questions go to the scout first; it passes on anything it cannot answer well.
     if agent.route && agent.scout.is_some() && ran.is_empty() && crate::scout::simple(line) {
         let before = agent.session.messages.len();

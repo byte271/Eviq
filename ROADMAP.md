@@ -39,8 +39,18 @@ Naming and setup
 Community
 - [x] CONTRIBUTING, CONTRIBUTORS, SECURITY, and issue and PR templates
 
-## 0.3.0: next
+## 0.3.0: adaptive agent platform (in progress)
 
+- [x] Model fingerprints from provider, endpoint, server metadata, parameter size, context and quantization
+- [x] Automatically generated execution profiles (`native-full`, `native-compact`, `hybrid-compact`, `plain-action`)
+- [x] Content-aware token estimation with provider-usage calibration
+- [x] Web search as an evidence pipeline: canonicalization, deduplication, source classification, parallel extraction and cited passages
+- [x] Static skill-install audit for network, credential, persistence, execution and symlink risks
+- [x] Persistent per-workspace task queue, exposed both as `eviq task` and the `tasks` tool
+- [x] Private HOME and workspace copies for writing subagents
+- [x] External reputation research for skill domains (RDAP ownership/registration, service evidence, search/community reports)
+- [ ] Isolated browser profiles and virtual desktops per long-lived agent
+- [ ] Model-written scripts that call tools (code mode)
 - Copy-on-write workspace forks that include dependency directories (overlayfs, reflink, APFS clones)
 - LSP diagnostics after edits, plus tree-sitter outlines and symbol edits
 - Constrained decoding for local models (JSON schema, GBNF)

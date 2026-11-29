@@ -26,6 +26,9 @@ pub struct Capability {
     pub context: Option<usize>,
     pub native_tools: Option<bool>,
     pub quantization: Option<String>,
+    pub family: Option<String>,
+    pub parameter_size: Option<String>,
+    pub template: Option<String>,
 }
 
 pub enum Provider {
@@ -244,7 +247,14 @@ impl Provider {
         let native_tools =
             v.get("capabilities").and_then(serde_json::Value::as_array).map(|caps| caps.iter().any(|c| c.as_str() == Some("tools")));
         let quantization = v.pointer("/details/quantization_level").and_then(serde_json::Value::as_str).map(str::to_string);
-        Some(Capability { context, native_tools, quantization })
+        let family = v
+            .pointer("/details/family")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| v.pointer("/model_info/general.architecture").and_then(serde_json::Value::as_str))
+            .map(str::to_string);
+        let parameter_size = v.pointer("/details/parameter_size").and_then(serde_json::Value::as_str).map(str::to_string);
+        let template = v.get("template").and_then(serde_json::Value::as_str).map(str::to_string);
+        Some(Capability { context, native_tools, quantization, family, parameter_size, template })
     }
 
     /// Streams one completion. If the endpoint rejects this protocol's route before anything was

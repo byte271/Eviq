@@ -145,6 +145,8 @@ impl Agent {
             cancel: self.ctx.cancel.clone(),
             jobs: Default::default(),
             small: false,
+            home: None,
+            project: None,
         };
         let shell = self.tools.get("shell").ok_or_else(|| anyhow::anyhow!("no shell tool"))?;
         let input = json!({"command": cmd, "timeout": 300});

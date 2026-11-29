@@ -134,6 +134,171 @@ impl WebSearch {
             Backend::Searxng(_) => "SearXNG",
         }
     }
+
+    /// Raw search results, shared by the model-facing tool and install-time reputation research.
+    pub(crate) async fn query(&self, query: &str, n: usize, cancel: &crate::cancel::Cancel) -> Result<Vec<SearchResult>> {
+        let http =
+            reqwest::Client::builder().user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).build()?;
+        let with = |base: &str, pairs: &[(&str, &str)]| -> Result<reqwest::Url> {
+            let mut u = reqwest::Url::parse(base)?;
+            u.query_pairs_mut().extend_pairs(pairs);
+            Ok(u)
+        };
+        let req = match &self.backend {
+            Backend::Brave(key) => http
+                .get(with("https://api.search.brave.com/res/v1/web/search", &[("q", query), ("count", &n.to_string())])?)
+                .header("X-Subscription-Token", key),
+            Backend::Tavily(key) => {
+                http.post("https://api.tavily.com/search").json(&json!({"api_key": key, "query": query, "max_results": n}))
+            }
+            Backend::Searxng(base) => http.get(with(&format!("{base}/search"), &[("q", query), ("format", "json")])?),
+        };
+        let resp = tokio::select! {
+            r = req.send() => r?,
+            _ = cancel.fired() => bail!("cancelled"),
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("{} answered {status}", self.service());
+        }
+        let v: Value = resp.json().await?;
+        let items = match &self.backend {
+            Backend::Brave(_) => v.pointer("/web/results"),
+            Backend::Tavily(_) | Backend::Searxng(_) => v.get("results"),
+        };
+        Ok(parse_results(items))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SearchResult {
+    pub(crate) title: String,
+    pub(crate) url: String,
+    pub(crate) snippet: String,
+}
+
+fn parse_results(items: Option<&Value>) -> Vec<SearchResult> {
+    items
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let field = |k: &[&str]| k.iter().find_map(|k| r.get(*k).and_then(Value::as_str)).unwrap_or("").trim().to_string();
+            let url = field(&["url"]);
+            (!url.is_empty()).then(|| SearchResult {
+                title: field(&["title"]),
+                url,
+                snippet: field(&["description", "content", "snippet"]),
+            })
+        })
+        .collect()
+}
+
+/// Stable enough for deduplication and citations: no fragments, no tracking parameters, no
+/// trailing slash. It deliberately keeps real query parameters such as documentation versions.
+fn canonical_url(raw: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(raw) else { return raw.trim().to_string() };
+    u.set_fragment(None);
+    let pairs: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| !k.starts_with("utm_") && !matches!(k.as_ref(), "fbclid" | "gclid" | "ref" | "source"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    u.set_query(None);
+    if !pairs.is_empty() {
+        u.query_pairs_mut().extend_pairs(pairs);
+    }
+    let mut out = u.to_string();
+    if out.ends_with('/') && u.path() != "/" {
+        out.pop();
+    }
+    out
+}
+
+fn host_kind(host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    if h.ends_with(".gov") || h.ends_with(".gov.uk") || h.ends_with(".gc.ca") {
+        "government source"
+    } else if h.ends_with(".edu") || h.ends_with(".ac.uk") {
+        "academic institution"
+    } else if h == "github.com" || h == "gitlab.com" {
+        "code repository host"
+    } else if h.contains("stackoverflow.com")
+        || h.contains("stackexchange.com")
+        || h.contains("reddit.com")
+        || h.contains("news.ycombinator.com")
+    {
+        "community forum"
+    } else if h.starts_with("docs.") || h.starts_with("doc.") || h.contains("developer.") || h.contains("learn.") {
+        "documentation service"
+    } else if h.contains("medium.com") || h.contains("substack.com") || h.contains("blog") {
+        "blog or opinion source"
+    } else {
+        "web source; owner not established by static evidence"
+    }
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(str::to_ascii_lowercase)
+        .filter(|w| {
+            w.chars().count() >= 3 && !matches!(w.as_str(), "the" | "and" | "for" | "with" | "how" | "what" | "why" | "use" | "using")
+        })
+        .collect()
+}
+
+/// Selects short evidence passages by query-term coverage, then position. This intentionally
+/// avoids an LLM summarization step: what the model receives is traceable page text.
+fn evidence_passages(markdown: &str, query: &str, max: usize) -> Vec<String> {
+    let terms = query_terms(query);
+    let mut passages: Vec<(usize, usize, String)> = Vec::new();
+    for (pos, part) in markdown.split("\n\n").enumerate() {
+        let clean = part.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+        if clean.len() < 40 || clean.starts_with('[') && clean.ends_with(')') {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        let hits = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        if hits > 0 {
+            passages.push((usize::MAX - hits, pos, clean.chars().take(700).collect()));
+        }
+    }
+    passages.sort();
+    passages.dedup_by(|a, b| a.2 == b.2);
+    passages.into_iter().take(max).map(|(_, _, p)| p).collect()
+}
+
+async fn fetch_evidence(url: &str, query: &str) -> Result<(usize, Vec<String>)> {
+    let url = reqwest::Url::parse(url)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("unsupported scheme");
+    }
+    let client = client_for(&url).await?;
+    let resp = client.get(url.clone()).send().await?;
+    if !resp.status().is_success() {
+        bail!("HTTP {}", resp.status());
+    }
+    let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        body.extend_from_slice(&chunk?);
+        if body.len() >= 1 << 20 {
+            break;
+        }
+    }
+    if super::is_binary(&body) {
+        bail!("binary content");
+    }
+    let raw = String::from_utf8_lossy(&body);
+    let html = kind.contains("html") || raw.trim_start().starts_with('<');
+    let text = if html { crate::html::to_markdown(&raw, Some(&url), false) } else { raw.into_owned() };
+    let passages = evidence_passages(&text, query, 3);
+    if passages.is_empty() {
+        bail!("no passage matched the query");
+    }
+    Ok((text.len(), passages))
 }
 
 #[derive(Deserialize)]
@@ -147,8 +312,10 @@ impl Tool for WebSearch {
     fn spec(&self) -> ToolSpec {
         spec(
             "web_search",
-            "Search the web and return titles, URLs and snippets. Use it for documentation, error messages and \
-             current facts you cannot find in the workspace; then `fetch` the pages worth reading.",
+            "Research the web and return an evidence digest: deduplicated sources classified by type, with short \
+             cited passages extracted from the strongest pages. Use it for documentation, error messages and current \
+             facts you cannot find in the workspace. Treat community/blog evidence as a lead; `fetch` a page only \
+             when the quoted passages lack needed surrounding context.",
             json!({
                 "type": "object",
                 "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
@@ -169,53 +336,69 @@ impl Tool for WebSearch {
         Box::pin(async move {
             let a: SearchArgs = args(input)?;
             let n = a.limit.unwrap_or(5).clamp(1, 10);
-            let http = reqwest::Client::builder()
-                .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(20))
-                .build()?;
-            let with = |base: &str, pairs: &[(&str, &str)]| -> Result<reqwest::Url> {
-                let mut u = reqwest::Url::parse(base)?;
-                u.query_pairs_mut().extend_pairs(pairs);
-                Ok(u)
-            };
-            let req = match &self.backend {
-                Backend::Brave(key) => http
-                    .get(with("https://api.search.brave.com/res/v1/web/search", &[("q", &a.query), ("count", &n.to_string())])?)
-                    .header("X-Subscription-Token", key),
-                Backend::Tavily(key) => {
-                    http.post("https://api.tavily.com/search").json(&json!({"api_key": key, "query": a.query, "max_results": n}))
-                }
-                Backend::Searxng(base) => http.get(with(&format!("{base}/search"), &[("q", &a.query), ("format", "json")])?),
-            };
-            let resp = tokio::select! {
-                r = req.send() => r?,
-                _ = cx.cancel.fired() => bail!("cancelled"),
-            };
-            let status = resp.status();
-            if !status.is_success() {
-                bail!("{} answered {status}", self.service());
+            let mut results = self.query(&a.query, n, &cx.cancel).await?;
+            let mut seen = std::collections::BTreeSet::new();
+            results.retain(|r| seen.insert(canonical_url(&r.url)));
+            results.truncate(n);
+            if results.is_empty() {
+                return Ok(Outcome::ok(format!("No results for {:?}.", a.query), format!("web_search {:?} → 0 results", a.query)));
             }
-            let v: Value = resp.json().await?;
-            let items = match &self.backend {
-                Backend::Brave(_) => v.pointer("/web/results"),
-                Backend::Tavily(_) | Backend::Searxng(_) => v.get("results"),
-            };
-            let mut out = String::new();
-            for (i, r) in items.and_then(Value::as_array).into_iter().flatten().take(n).enumerate() {
-                let field = |k: &[&str]| k.iter().find_map(|k| r.get(*k).and_then(Value::as_str)).unwrap_or("").trim();
+
+            // Fetch the strongest few pages in parallel and return evidence passages instead of
+            // whole pages. This costs a few small requests up front but usually saves the much
+            // larger token cost of the model opening irrelevant pages one by one.
+            let fetch_count = results.len().min(3);
+            let fetches = futures_util::future::join_all(results.iter().take(fetch_count).map(|r| {
+                let url = r.url.clone();
+                let query = a.query.clone();
+                async move { (url.clone(), fetch_evidence(&url, &query).await) }
+            }))
+            .await;
+            let mut evidence: std::collections::BTreeMap<String, Result<(usize, Vec<String>)>> = std::collections::BTreeMap::new();
+            for (url, result) in fetches {
+                evidence.insert(url, result);
+            }
+
+            let mut out = format!(
+                "# Evidence digest for {:?}
+",
+                a.query
+            );
+            out.push_str("Use the quoted passages as evidence; fetch a source only when you need surrounding context. Community and blog sources are leads, not authority.
+");
+            for (i, r) in results.iter().enumerate() {
+                let canonical = canonical_url(&r.url);
+                let host = host(&r.url);
+                let kind = host_kind(&host);
                 let _ = writeln!(
                     out,
-                    "{}. {} — {}\n   {}",
+                    "
+## [{}] {}
+{}
+Source type: {} ({})",
                     i + 1,
-                    field(&["title"]),
-                    field(&["url"]),
-                    field(&["description", "content", "snippet"])
+                    r.title,
+                    canonical,
+                    kind,
+                    host
                 );
+                if !r.snippet.is_empty() {
+                    let _ = writeln!(out, "Search snippet: {}", r.snippet.chars().take(350).collect::<String>());
+                }
+                match evidence.get(&r.url) {
+                    Some(Ok((bytes, passages))) => {
+                        let _ = writeln!(out, "Fetched evidence ({} bytes extracted):", bytes);
+                        for passage in passages {
+                            let _ = writeln!(out, "- {}", passage);
+                        }
+                    }
+                    Some(Err(e)) if i < fetch_count => {
+                        let _ = writeln!(out, "Fetch/evidence extraction unavailable: {e}");
+                    }
+                    _ => {}
+                }
             }
-            let count = out.lines().filter(|l| !l.starts_with(' ')).count();
-            if out.is_empty() {
-                out = format!("No results for {:?}.", a.query);
-            }
+            let count = results.len();
             Ok(Outcome::ok(out, format!("web_search {:?} → {count} results", a.query)))
         })
     }
@@ -224,7 +407,7 @@ impl Tool for WebSearch {
 /// A client for one fetch that never follows redirects and refuses loopback, private, link-local
 /// and metadata addresses. Without a proxy the host is resolved here and the connection pinned to
 /// that address, so DNS cannot change the answer between the check and the request.
-async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
+pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
     let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
@@ -303,7 +486,9 @@ mod tests {
         let search = WebSearch { backend: Backend::Searxng(base) };
         let dir = tempfile::tempdir().unwrap();
         let o = search.run(json!({"query": "rust lifetimes"}), &crate::tools::test_ctx(dir.path())).await.unwrap();
-        assert!(o.content.starts_with("1. Lifetimes — https://doc.rust-lang.org/book/ch10-03.html"), "{}", o.content);
+        assert!(o.content.starts_with("# Evidence digest for \"rust lifetimes\""), "{}", o.content);
+        assert!(o.content.contains("https://doc.rust-lang.org/book/ch10-03.html"));
+        assert!(o.content.contains("documentation service"));
         assert!(o.content.contains("Validating references"));
     }
 
@@ -345,5 +530,14 @@ mod tests {
                     <ul><li>one</li><li>two</li></ul><script>alert(1)</script></body></html>";
         let md = crate::html::to_markdown(html, Some(&base), false);
         assert_eq!(md, "# x\n\n## Install\n\nRun make & see the [API](https://docs.example.com/api).\n\n- one\n- two");
+    }
+    #[test]
+    fn canonicalization_dedupes_tracking_and_passages_rank_terms() {
+        assert_eq!(canonical_url("https://example.com/docs/?utm_source=x&page=2#top"), "https://example.com/docs/?page=2");
+        let md = "Intro filler text that is long enough to ignore.\n\nRust lifetimes validate references at compile time and prevent dangling pointers.\n\nUnrelated paragraph with enough text to be a candidate.";
+        let passages = evidence_passages(md, "rust lifetimes", 2);
+        assert_eq!(passages.len(), 1);
+        assert!(passages[0].contains("validate references"));
+        assert_eq!(host_kind("doc.rust-lang.org"), "documentation service");
     }
 }

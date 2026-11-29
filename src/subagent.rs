@@ -98,7 +98,7 @@ impl Agent {
                 .await
                 .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
         }
-        match self.member(role, self.root(), None, prompt).await {
+        match self.member(role, self.root(), None, None, prompt).await {
             Ok(report) => {
                 let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
                 Outcome::ok(clip(&report, TASK_LIMIT), format!("{what}: {first}"))
@@ -109,7 +109,7 @@ impl Agent {
 
     /// Runs one subagent in `root` and returns how it ended and its final message. `data` is the
     /// snapshot store for roles that write; read-only roles get none.
-    async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, brief: String) -> Result<String> {
+    async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, home: Option<&Path>, brief: String) -> Result<String> {
         let mut system = subagent_system(&self.settings.system, role);
         if root != self.root() {
             system = system.replace(&self.root().display().to_string(), &root.display().to_string());
@@ -137,6 +137,8 @@ impl Agent {
                 cancel: Cancel::default(),
                 jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
                 small: self.settings.small_model,
+                home: home.map(Path::to_path_buf),
+                project: self.ctx.project.clone(),
             },
             depth: self.depth + 1,
             undone: Vec::new(),
@@ -173,8 +175,9 @@ impl Agent {
     async fn team(&self, steps: &[&AgentRole], rounds: usize, prompt: String, what: &str) -> Result<Outcome> {
         let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
         let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
-        let (ws, data) = (dir.path().join("ws"), dir.path().join("data"));
+        let (ws, data, home) = (dir.path().join("ws"), dir.path().join("data"), dir.path().join("home"));
         std::fs::create_dir(&ws)?;
+        std::fs::create_dir(&home)?;
         crate::race::copy_tree(self.root(), &ws).await?;
         let source = Store::open(&ws, &data)?;
         let (_, before) = source.snapshot()?;
@@ -187,7 +190,7 @@ impl Agent {
                 } else {
                     format!("{prompt}\n\n# The team's work so far (its changes are in this workspace)\n{log}")
                 };
-                last = self.member(role, &ws, role.writes.then_some(data.as_path()), brief).await?;
+                last = self.member(role, &ws, role.writes.then_some(data.as_path()), Some(&home), brief).await?;
                 let _ = write!(log, "## {} (round {})\n{}\n\n", role.name, round + 1, clip(last.trim(), 6_000));
             }
             let verdict = last.trim().lines().next_back().unwrap_or("").trim();

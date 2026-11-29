@@ -47,9 +47,6 @@ pub enum Block {
     },
 }
 
-/// Budget charged for one image: providers bill roughly 1.5k tokens for a typical screenshot.
-pub const IMAGE_CHARS: usize = 6_000;
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -98,20 +95,6 @@ impl Message {
         self.role == Role::User
             && self.blocks.iter().any(|b| matches!(b, Block::Text { .. }))
             && !self.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }))
-    }
-
-    pub fn chars(&self) -> usize {
-        self.blocks
-            .iter()
-            .map(|b| match b {
-                Block::Text { text } => text.len(),
-                Block::Thinking { text, .. } => text.len(),
-                Block::Reasoning { summary, .. } => summary.iter().map(String::len).sum(),
-                Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
-                Block::ToolResult { content, .. } => content.len(),
-                Block::Image { .. } => IMAGE_CHARS,
-            })
-            .sum()
     }
 }
 

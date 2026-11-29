@@ -13,7 +13,7 @@ mod repair;
 mod search;
 mod shell;
 mod syntax;
-mod web;
+pub(crate) mod web;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -86,6 +86,10 @@ pub struct Ctx {
     pub jobs: Arc<Jobs>,
     /// Plain file output for small-model exact editing rather than anchored editing.
     pub small: bool,
+    /// A private HOME for subagent shells. Main-agent commands keep the user's real HOME.
+    pub home: Option<PathBuf>,
+    /// Per-workspace data directory for persistent tasks; absent in tests and ephemeral agents.
+    pub project: Option<PathBuf>,
 }
 
 impl Ctx {
@@ -225,6 +229,7 @@ impl Toolbox {
                 Arc::new(meta::Plan),
                 Arc::new(meta::NoteTool),
                 Arc::new(meta::Focus),
+                Arc::new(crate::tasks::TaskTool),
             ],
         }
     }
@@ -234,7 +239,7 @@ impl Toolbox {
         let mut tb = self.clone();
         tb.tools.retain(|t| match t.spec().name.as_str() {
             "read" | "find" | "grep" | "search" | "outline" | "focus" | "note" => true,
-            "write" | "edit" | "apply_patch" | "shell" | "diagnostics" | "jobs" | "plan" => writes,
+            "write" | "edit" | "apply_patch" | "shell" | "diagnostics" | "jobs" | "plan" | "tasks" => writes,
             _ => false,
         });
         tb
@@ -302,5 +307,13 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 pub(crate) fn test_ctx(root: &Path) -> Ctx {
-    Ctx { root: root.to_path_buf(), state: Arc::default(), cancel: Cancel::default(), jobs: Arc::default(), small: false }
+    Ctx {
+        root: root.to_path_buf(),
+        state: Arc::default(),
+        cancel: Cancel::default(),
+        jobs: Arc::default(),
+        small: false,
+        home: None,
+        project: None,
+    }
 }

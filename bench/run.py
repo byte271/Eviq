@@ -108,6 +108,7 @@ def usage_from_ndjson(log: Path) -> dict:
     notices = 0
     calls = 0
     errors = 0
+    repairs = 0
     try:
         lines = log.read_text(errors="replace").splitlines()
     except FileNotFoundError:
@@ -124,11 +125,13 @@ def usage_from_ndjson(log: Path) -> dict:
             context_events.append({k: ev.get(k, 0) for k in ("fold", "drop", "tokens")})
         elif ev.get("type") == "notice":
             notices += 1
+            if "Repaired a malformed tool call" in ev.get("text", ""):
+                repairs += 1
         elif ev.get("type") == "call":
             calls += 1
         elif ev.get("type") == "result" and ev.get("outcome", {}).get("error"):
             errors += 1
-    return {"usage": usage, "context_events": context_events, "notices": notices, "tool_calls": calls, "tool_errors": errors}
+    return {"usage": usage, "context_events": context_events, "notices": notices, "tool_calls": calls, "tool_errors": errors, "malformed_repairs": repairs}
 
 
 def main():
@@ -276,6 +279,28 @@ def main():
         }
         summary["pass_rate"] = round(summary["passed"] / len(results), 3)
         summary["clean_success_rate"] = round(summary["clean_success"] / len(results), 3)
+        by_agent = {}
+        for agent in sorted({r.get("agent", "") for r in results}):
+            rows = [r for r in results if r.get("agent") == agent]
+            usage = [r.get("eviq", {}).get("usage", {}) for r in rows]
+            input_tokens = sum(int(u.get("input", 0)) + int(u.get("cache_write", 0)) for u in usage)
+            output_tokens = sum(int(u.get("output", 0)) for u in usage)
+            cache_read = sum(int(u.get("cache_read", 0)) for u in usage)
+            passed = sum(bool(r.get("passed")) for r in rows)
+            wall = sum(int(r.get("wall_s", 0)) for r in rows)
+            by_agent[agent] = {
+                "runs": len(rows),
+                "pass_rate": round(passed / len(rows), 3),
+                "false_completion_rate": round(sum(bool(r.get("false_completion")) for r in rows) / len(rows), 3),
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read,
+                "tokens_per_pass": round((input_tokens + output_tokens) / passed, 1) if passed else None,
+                "wall_per_pass_s": round(wall / passed, 1) if passed else None,
+                "tool_errors": sum(int(r.get("eviq", {}).get("tool_errors", 0)) for r in rows),
+                "malformed_repairs": sum(int(r.get("eviq", {}).get("malformed_repairs", 0)) for r in rows),
+            }
+        summary["by_agent"] = by_agent
         (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(f"summary: {summary['passed']}/{len(results)} passed, {summary['clean_success']}/{len(results)} clean", flush=True)
 

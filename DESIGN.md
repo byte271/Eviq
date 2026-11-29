@@ -72,6 +72,26 @@ tool calls or reasoning blocks that the main model could not verify, and it can 
 to the main model. A habit it suggests must quote the user's own words and is saved only after the
 user confirms it.
 
+**Adaptive models** (`adaptive.rs`). The connected model is fingerprinted from facts first —
+provider, endpoint, server-reported context, native-tool capability, architecture, parameter size
+and quantization — and only then from conservative name markers. Eviq turns that fingerprint into
+one of four execution contracts (`native-full`, `native-compact`, `hybrid-compact`, `plain-action`)
+with concrete budgets, temperatures, step limits and tool protocols. Explicit user settings always
+override inference. Runtime token usage calibrates the content-aware estimator, so adaptation is
+measured rather than prompt decoration.
+
+**Evidence web research** (`tools/web.rs`). Search results are canonicalized, deduplicated and
+classified by source type. The strongest pages are fetched in parallel, but only short query-relevant
+passages enter the model context, with URLs beside them. Community and blog results are leads, not
+authority; the model can fetch surrounding context when evidence is insufficient.
+
+**Skills and tasks** (`skill.rs`, `tasks.rs`). Installing a skill is a security decision, not a copy
+operation. The installer scans executable content, network destinations, credential access,
+persistence changes, download execution, obfuscation and escaping symlinks, then researches network
+destinations through RDAP, their public homepages and the configured search backend before asking
+for confirmation. Persistent tasks live in one local JSON file per workspace and can reference the
+session/checkpoint where work is happening; `plan` remains the ephemeral checklist inside one task.
+
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
 reasoning items carried across turns) and Chat Completions for everything else.

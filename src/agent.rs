@@ -119,8 +119,10 @@ pub struct Settings {
     pub check: Option<String>,
     /// Ask before every subagent starts (config `subagents = "ask"`, the default).
     pub ask_subagents: bool,
-    /// Use the compact low-context protocol: fewer tools, one action per reply, short outputs.
+    /// Use compact recovery discipline: fewer tools, one action per reply, short outputs.
     pub small_model: bool,
+    /// The concrete tool/protocol contract selected by model fingerprinting.
+    pub interface: crate::adaptive::Interface,
     /// The user's own commands at moments in a task (see `hook.rs`).
     pub hooks: Vec<crate::hook::Hook>,
 }
@@ -203,6 +205,8 @@ impl Agent {
             cancel: Cancel::default(),
             jobs: Arc::default(),
             small: settings.small_model,
+            home: None,
+            project: None,
         };
         Self {
             provider,
@@ -532,7 +536,7 @@ impl Agent {
             let req = Request {
                 system: self.settings.system.clone(),
                 messages: project(&self.session),
-                tools: if self.settings.small_model { Vec::new() } else { self.specs() },
+                tools: if self.settings.interface == crate::adaptive::Interface::PlainAction { Vec::new() } else { self.specs() },
                 max_tokens: self.settings.max_tokens,
                 thinking_budget: self.settings.thinking,
                 temperature: self.settings.temperature,
@@ -562,8 +566,12 @@ impl Agent {
             };
             let measured = done.usage.input + done.usage.cache_read + done.usage.cache_write;
             let estimated = context::size(&req.messages)
-                + context::tokens(req.system.len())
-                + context::tokens(req.tools.iter().map(|t| t.description.len() + t.schema.to_string().len()).sum());
+                + context::text_tokens(&req.system)
+                + req
+                    .tools
+                    .iter()
+                    .map(|t| context::text_tokens(&t.description) + context::text_tokens(&t.schema.to_string()))
+                    .sum::<usize>();
             if measured > 0 && estimated > 0 {
                 self.scale = (measured as f64 / estimated as f64).clamp(0.25, 4.0);
             }
@@ -2179,6 +2187,7 @@ pub(crate) mod tests {
             check: None,
             ask_subagents: false,
             small_model: false,
+            interface: crate::adaptive::Interface::NativeFull,
             hooks: Vec::new(),
         };
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
@@ -2498,7 +2507,13 @@ pub(crate) mod tests {
         a.memory = Some(crate::memory::Memory::new(&dir.path().join("cfg")));
         a.prompt("from now on run tests; and I hate emoji", &mut Recorder::default()).await.unwrap();
         assert_eq!(a.memory.as_ref().unwrap().render(), "1. [dislike] emoji\n");
-        let prompt = crate::prompt::system(&dir.path().join("ws"), Some(&dir.path().join("cfg")), None, false, false);
+        let prompt = crate::prompt::system(
+            &dir.path().join("ws"),
+            Some(&dir.path().join("cfg")),
+            None,
+            false,
+            crate::adaptive::Interface::NativeFull,
+        );
         assert!(prompt.contains("# What you know about this user") && prompt.contains("[dislike] emoji"));
     }
 
