@@ -2206,7 +2206,7 @@ fn failure_sequence(session: &Session) -> Vec<String> {
 
 fn repeated_failure_note(name: &str) -> String {
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Either run a minimal shell probe, or replace the complete small function or block with a correct algorithm that satisfies every requirement. Write `Cause:` and `Fix:` lines, then output exactly one plain ACTION block."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. End with exactly one plain ACTION block."
     )
 }
 
