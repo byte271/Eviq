@@ -233,6 +233,11 @@ fn gate_hides_text_tool_calls_and_streams_the_rest() {
         "",
         "a bare multiline call is held until complete and hidden"
     );
+    assert_eq!(
+        run(&[r#"{"name": "read", "arguments": {"path": "}\n"}}"#, ".more"]),
+        ".more",
+        "a brace inside a quoted argument does not end the object"
+    );
 }
 
 #[test]

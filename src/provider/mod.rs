@@ -577,12 +577,35 @@ impl<'a> Gate<'a> {
         }
         if h.starts_with('{') {
             let trimmed = h.trim_end();
-            let braces = trimmed.chars().fold(0i32, |depth, ch| match ch {
-                '{' => depth + 1,
-                '}' => depth - 1,
-                _ => depth,
-            });
-            if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() || (trimmed.ends_with('}') && braces == 0) {
+            let mut depth = 0i32;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut complete = false;
+            for ch in trimmed.chars() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_string = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            complete = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if complete {
                 return Some(true);
             }
             // A multiline object is undecided until its closing brace arrives; the length guard above
