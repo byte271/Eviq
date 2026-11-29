@@ -533,6 +533,8 @@ impl Agent {
         let mut check_retries = 0;
         let mut empty_replies = 0;
         let mut malformed_actions = 0;
+        let prompt_len = self.session.messages.len();
+        let mut cognitive_resets = 0;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
@@ -930,6 +932,18 @@ impl Agent {
             if !looping.is_empty() && self.settings.small_model && self.settings.configured_temperature.is_none() {
                 let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
                 retry_temperature = Some((base + 0.2).min(0.8));
+            }
+            if !looping.is_empty() && self.settings.small_model && cognitive_resets < 2 {
+                cognitive_resets += 1;
+                host.event(Event::Notice {
+                    text: "The local model is fixated on a rejected repair; resetting its working context.".into(),
+                });
+                self.session.record(Record::Truncate { len: prompt_len })?;
+                self.brief.lock().unwrap().invalidate_views();
+                repeats.clear();
+                let reset = "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use a small state machine rather than blind split/replace. End with exactly one plain ACTION block.";
+                self.session.record(Record::Msg { m: Message::user_text(reset) })?;
+                continue;
             }
             let note = (!looping.is_empty()).then(|| {
                 format!(
