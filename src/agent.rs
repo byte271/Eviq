@@ -409,7 +409,7 @@ impl Agent {
             && self.session.dir.is_some()
             && self.store.is_some()
             && self.policy.mode != Mode::Plan
-            && let Some(cmd) = self.settings.check.clone()
+            && let Some(cmd) = self.settings.check.clone().or_else(|| check_hint.clone())
         {
             let mut e = Evidence::NeedsCheck;
             let _ = write!(text, "\n\n{}", self.check(&cmd, &mut e, host).await);
@@ -675,6 +675,7 @@ impl Agent {
                 && pasted.is_none()
                 && calls.is_empty()
                 && let Some(command) = displayed_shell_command(&text)
+                && self.settings.check.as_deref().or(check_hint.as_deref()) == Some(command.as_str())
             {
                 host.event(Event::Notice { text: "The model wrote a shell command instead of calling shell; running it once.".into() });
                 let id = format!("eviq-shell-{step}");
@@ -736,8 +737,9 @@ impl Agent {
                     continue;
                 }
                 if evidence == Evidence::NeedsCheck
-                    && let Some(cmd) = &self.settings.check
+                    && let Some(cmd) = self.settings.check.as_deref().or(check_hint.as_deref()).map(str::to_string)
                 {
+                    let cmd = cmd.as_str();
                     let note = self.check(cmd, &mut evidence, host).await;
                     self.checkpoint_step(host)?;
                     if cancel.is_fired() {
@@ -772,7 +774,14 @@ impl Agent {
                         }
                         _ => check_hint.as_deref().map_or_else(
                             || "You changed files but have no successful check since the change. Run the relevant build or test, or explain why it is unverified.".into(),
-                            |cmd| format!("You changed files but have no successful check since the change. Run exactly `{}` with the shell tool now, or explain why it is impossible.", crate::redact::redact(cmd)),
+                            |cmd| {
+                                let safe = crate::redact::redact(cmd);
+                                if safe == cmd {
+                                    format!("You changed files but have no successful check since the change. Run exactly `{safe}` with the shell tool now, or explain why it is impossible.")
+                                } else {
+                                    "You changed files but have no successful check since the change. Run the exact check command from the user's original message with the shell tool now; do not print or alter its credential arguments.".into()
+                                }
+                            },
                         )
                     };
                     host.event(Event::Notice { text: note.clone() });
@@ -1737,13 +1746,13 @@ impl Agent {
         files.into_iter().find_map(|path| {
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             let content = std::fs::read_to_string(&path).ok()?;
-            if crate::redact::redact(&content) != content {
-                return Some((rel, None));
-            }
             let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
             let block = blocks
                 .iter()
                 .find(|b| !content.contains(b.trim()) && !quotes(&content, b) && b.lines().any(|l| lines.contains(l.trim())))?;
+            if crate::redact::redact(&content) != content {
+                return Some((rel, None));
+            }
             if full_rewrite(&content, block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
@@ -1965,7 +1974,15 @@ fn full_rewrite(content: &str, block: &str) -> bool {
         return false;
     }
     let common = before.intersection(&after).count();
-    common >= 3 && common * 4 >= before.len() * 3 && common * 4 >= after.len() * 3
+    let edge = |s: &str| {
+        let lines: Vec<String> = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+        (lines.first().cloned().unwrap_or_default(), lines.last().cloned().unwrap_or_default())
+    };
+    let (first, last) = edge(content);
+    let covers_edges = block.contains(&first) && block.contains(&last);
+    let overlap = common >= 3 && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3;
+    let near_complete = common * 10 >= before.len() * 9 && common * 10 >= after.len() * 9;
+    (covers_edges && overlap) || near_complete
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
@@ -2099,8 +2116,35 @@ fn return_sequences_note(sequence: Vec<String>) -> String {
 }
 
 fn requested_check(text: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?i)check command:\s*`([^`]+)`").unwrap();
-    re.captures(text).map(|c| c[1].to_string())
+    static BACKTICK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"`([^`]+)`").unwrap());
+    BACKTICK.captures_iter(text).map(|c| c[1].trim().to_string()).find(|cmd| {
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        let Some(first) = words.first().copied() else { return false };
+        let second = words.get(1).copied().unwrap_or("");
+        matches!(
+            first,
+            "pytest"
+                | "unittest"
+                | "tox"
+                | "nox"
+                | "ctest"
+                | "cargo"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "node"
+                | "go"
+                | "make"
+                | "just"
+                | "mvn"
+                | "gradle"
+                | "python"
+                | "python3"
+                | "uv"
+        ) && (matches!(first, "pytest" | "unittest" | "tox" | "nox" | "ctest")
+            || matches!(second, "test" | "tests" | "pytest" | "unittest" | "check" | "--test" | "-m")
+            || words.iter().any(|w| matches!(*w, "test" | "tests" | "pytest" | "unittest")))
+    })
 }
 
 fn explains_missing_verification(text: &str) -> bool {
@@ -2116,7 +2160,7 @@ fn explains_missing_verification(text: &str) -> bool {
         || lower.contains("no build")
         || lower.contains("not available")
         || lower.contains("not installed")
-        || lower.contains("missing required");
+        || regex::Regex::new(r"missing required (environment|env|variable|dependency|tool|file|command)").unwrap().is_match(&lower);
     admits_missing && gives_reason
 }
 
@@ -2945,7 +2989,7 @@ def get(self, key):
     }
 
     #[tokio::test]
-    async fn small_model_shell_fence_is_run_once() {
+    async fn small_model_shell_examples_are_not_run_unless_requested() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
             dir.path(),
@@ -2955,8 +2999,8 @@ def get(self, key):
             ],
         );
         a.settings.small_model = true;
-        a.prompt("check it", &mut Recorder::default()).await.unwrap();
-        assert_eq!(std::fs::read_to_string(a.root().join("check-ran.txt")).unwrap(), "checked\n");
+        a.prompt("show me an example", &mut Recorder::default()).await.unwrap();
+        assert!(!a.root().join("check-ran.txt").exists());
     }
 
     #[test]
