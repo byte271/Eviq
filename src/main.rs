@@ -298,8 +298,7 @@ async fn run(cli: Cli) -> Result<()> {
                         bail!("skill not installed; review the audit and pass --yes only if you trust it");
                     }
                 }
-                drop(_tmp);
-                for (name, report) in skill::install(source, &dest, confirmed)? {
+                for (name, report) in skill::install_dir(&dir, &dest, confirmed)? {
                     println!("{}", report.markdown(&name));
                     println!("installed {name} ({} risk)", report.risk());
                 }
