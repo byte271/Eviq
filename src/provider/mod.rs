@@ -234,7 +234,8 @@ impl Provider {
         let root = p.base.trim_end_matches('/').trim_end_matches("/v1");
         let url = format!("{root}/api/show");
         let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
-        let v: serde_json::Value = client.post(url).json(&serde_json::json!({"model": p.model})).send().await.ok()?.json().await.ok()?;
+        let v: serde_json::Value =
+            client.post(url).json(&serde_json::json!({"model": p.model, "verbose": true})).send().await.ok()?.json().await.ok()?;
         let mut context = None;
         if let Some(info) = v.get("model_info").and_then(serde_json::Value::as_object) {
             for (k, value) in info {
