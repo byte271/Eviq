@@ -2132,8 +2132,8 @@ fn edit_adds_test_code(input: &Value) -> bool {
 }
 
 fn failure_count(text: &str) -> Option<usize> {
-    let line = text.lines().find(|l| l.starts_with("Failing tests: "))?;
-    let names = line.trim_start_matches("Failing tests: ").trim();
+    let pos = text.find("Failing tests: ")?;
+    let names = text[pos + "Failing tests: ".len()..].lines().next()?.trim();
     (!names.is_empty()).then(|| names.split(',').filter(|n| !n.trim().is_empty()).count())
 }
 
