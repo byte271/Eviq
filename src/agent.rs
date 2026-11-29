@@ -778,9 +778,9 @@ impl Agent {
                                 return_sequences_note(sequence)
                             } else {
                                 if self.settings.interface == crate::adaptive::Interface::PlainAction {
-                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines for a different root cause, then output exactly one plain ACTION block that inspects or edits the implementation.".into()
+                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Cause:` and `Fix:` lines for a different root cause, then output exactly one plain ACTION block that inspects or edits the implementation.".into()
                                 } else {
-                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines for a different root cause, then make exactly one native tool call that inspects or edits the implementation.".into()
+                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Cause:` and `Fix:` lines for a different root cause, then make exactly one native tool call that inspects or edits the implementation.".into()
                                 }
                             }
                         }
@@ -2129,13 +2129,12 @@ fn failure_history(session: &Session) -> Vec<String> {
         .iter()
         .filter_map(|m| {
             let text = m.text();
-            if !text.contains("project check") {
+            if !text.contains("project check") || !(text.contains("failed") || text.contains("could not run")) {
                 return None;
             }
-            Some(
-                failure_name(&text)
-                    .unwrap_or_else(|| text.lines().find(|l| !l.trim().is_empty()).unwrap_or("check failure").chars().take(100).collect()),
-            )
+            Some(failure_name(&text).unwrap_or_else(|| {
+                text.lines().skip(1).find(|l| !l.trim().is_empty()).unwrap_or("check failure").chars().take(160).collect()
+            }))
         })
         .collect()
 }
@@ -2172,13 +2171,13 @@ fn failure_sequence(session: &Session) -> Vec<String> {
 
 fn repeated_failure_note(name: &str) -> String {
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Either run a minimal shell probe, or replace the complete small function or block with a correct algorithm that satisfies every requirement. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines, then output exactly one plain ACTION block."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Either run a minimal shell probe, or replace the complete small function or block with a correct algorithm that satisfies every requirement. Write `Cause:` and `Fix:` lines, then output exactly one plain ACTION block."
     )
 }
 
 fn return_sequences_note(sequence: Vec<String>) -> String {
     format!(
-        "The failing test sequence is {}. Earlier failures are fixed requirements: satisfy all of them at once and do not oscillate or repeat a rejected edit. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines, then output exactly one plain ACTION block.",
+        "The failing test sequence is {}. Earlier failures are fixed requirements: satisfy all of them at once and do not oscillate or repeat a rejected edit. Write `Cause:` and `Fix:` lines, then output exactly one plain ACTION block.",
         sequence.join(" -> ")
     )
 }

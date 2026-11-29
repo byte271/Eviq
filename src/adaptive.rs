@@ -235,7 +235,7 @@ impl RuntimeProfile {
             fp.context.map_or(120_000, |c| (c * 3 / 4).clamp(32_000, 160_000))
         };
         let max_tokens = if compact {
-            768
+            512
         } else if interface == Interface::NativeCompact {
             provider_default_max_tokens.min(8_192)
         } else {

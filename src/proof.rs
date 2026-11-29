@@ -90,7 +90,10 @@ fn first_failure(out: &str) -> Option<String> {
 }
 
 fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
-    for line in out.lines() {
+    let lines: Vec<&str> = out.lines().collect();
+    let fail = lines.iter().position(|l| l.trim().starts_with("FAIL: "))?;
+    let end = lines.iter().skip(fail + 1).position(|l| l.trim().starts_with("FAIL: ")).map(|n| fail + 1 + n).unwrap_or(lines.len());
+    for line in &lines[fail..end] {
         let t = line.trim();
         if !t.starts_with("File \"") {
             continue;
@@ -99,6 +102,9 @@ fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
         let path = std::path::Path::new(&t[6..path_end]);
         let line_no = t.split("line ").nth(1)?.split(',').next()?.trim().parse::<usize>().ok()?;
         let path = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        if !path.starts_with(root) {
+            return None;
+        }
         let text = std::fs::read_to_string(path).ok()?;
         let lines: Vec<&str> = text.lines().collect();
         let start = line_no.saturating_sub(5).max(1);
@@ -106,7 +112,7 @@ fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
         let mut excerpt = String::from("Failing test source:");
         for n in start..=end {
             if let Some(src) = lines.get(n - 1) {
-                excerpt.push_str(&format!("\n{n}: {src}"));
+                excerpt.push_str(&format!("\n{n}: {}", crate::redact::redact(src)));
             }
         }
         return Some(excerpt);
