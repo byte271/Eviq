@@ -1735,15 +1735,15 @@ impl Agent {
         let mut files: Vec<std::path::PathBuf> = self.ctx.state.lock().unwrap().seen.keys().cloned().collect();
         files.extend(self.session.focus.iter().map(|f| root.join(f)));
         files.into_iter().find_map(|path| {
+            let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             let content = std::fs::read_to_string(&path).ok()?;
             if crate::redact::redact(&content) != content {
-                return None;
+                return Some((rel, None));
             }
             let lines: std::collections::HashSet<&str> = content.lines().map(str::trim).filter(|l| l.len() >= 12).collect();
             let block = blocks
                 .iter()
                 .find(|b| !content.contains(b.trim()) && !quotes(&content, b) && b.lines().any(|l| lines.contains(l.trim())))?;
-            let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             if full_rewrite(&content, block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
@@ -1965,13 +1965,7 @@ fn full_rewrite(content: &str, block: &str) -> bool {
         return false;
     }
     let common = before.intersection(&after).count();
-    let edge = |s: &str| {
-        let lines: Vec<String> = s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-        (lines.first().cloned().unwrap_or_default(), lines.last().cloned().unwrap_or_default())
-    };
-    let (first, last) = edge(content);
-    let covers_edges = block.contains(&first) && block.contains(&last);
-    common >= 3 && covers_edges && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3
+    common >= 3 && common * 5 >= before.len() * 4 && common * 5 >= after.len() * 4
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
