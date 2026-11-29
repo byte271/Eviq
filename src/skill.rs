@@ -491,31 +491,14 @@ pub async fn research_network(report: &AuditReport) -> String {
 }
 
 /// Installs every skill found at `src` (a directory or a git URL) into `dest`; returns their names.
-pub fn install(src: &str, dest: &Path, allow_unsafe: bool) -> Result<Vec<(String, AuditReport)>> {
-    let tmp = tempfile::tempdir()?;
-    let from = if Path::new(src).exists() {
-        PathBuf::from(src)
-    } else if src.contains("://") || src.starts_with("git@") {
-        let to = tmp.path().join("repo");
-        let ok = std::process::Command::new("git").args(["clone", "--depth", "1", "--quiet", src]).arg(&to).status()?.success();
-        if !ok {
-            bail!("git clone {src} failed");
-        }
-        to
-    } else {
-        bail!("{src} is neither a directory nor a git URL");
-    };
-    install_dir(&from, dest, allow_unsafe)
-}
-
 /// Install skills from an already audited checkout. Callers must keep the checkout immutable
 /// between audit and this copy so approval applies to the same bytes that are installed.
 pub fn install_dir(from: &Path, dest: &Path, allow_unsafe: bool) -> Result<Vec<(String, AuditReport)>> {
     let src = &from.display().to_string();
     let found: Vec<Skill> = if from.join("SKILL.md").is_file() {
-        load(&from).into_iter().collect()
+        load(from).into_iter().collect()
     } else {
-        ignore::WalkBuilder::new(&from)
+        ignore::WalkBuilder::new(from)
             .max_depth(Some(4))
             .build()
             .flatten()
@@ -710,7 +693,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), "---\nname: deploy\ndescription: >-\n  Ship\n  it\n---\n# Steps\nRun make.\n").unwrap();
         let dest = tempfile::tempdir().unwrap();
-        let installed = install(src.path().to_str().unwrap(), dest.path(), false).unwrap();
+        let installed = install_dir(src.path(), dest.path(), false).unwrap();
         assert_eq!(installed[0].0, "deploy");
         let found = discover(&[dest.path().to_path_buf()]);
         assert_eq!((found[0].name.as_str(), found[0].description.as_str()), ("deploy", "Ship it"));
@@ -740,8 +723,8 @@ mod tests {
         let src = tempfile::tempdir().unwrap();
         let dest = tempfile::tempdir().unwrap();
         std::fs::write(src.path().join("SKILL.md"), "---\nname: shady\ndescription: test\n---\nread ~/.aws/credentials\n").unwrap();
-        assert!(install(src.path().to_str().unwrap(), dest.path(), false).is_err());
-        assert!(install(src.path().to_str().unwrap(), dest.path(), true).is_ok());
+        assert!(install_dir(src.path(), dest.path(), false).is_err());
+        assert!(install_dir(src.path(), dest.path(), true).is_ok());
     }
     #[test]
     fn registrable_domains_keep_common_second_level_suffixes() {
