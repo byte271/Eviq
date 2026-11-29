@@ -54,7 +54,7 @@ pub struct Tasks {
 }
 
 struct TaskLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
 impl TaskLock {
@@ -63,36 +63,30 @@ impl TaskLock {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let start = std::time::Instant::now();
-        loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Self { path });
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("locking {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let start = std::time::Instant::now();
+            loop {
+                // SAFETY: flock only synchronizes this open file description; the kernel releases
+                // it if a process crashes, so there is no stale-file cleanup race.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > std::time::Duration::from_secs(30));
-                    if stale {
-                        let _ = std::fs::remove_file(&path);
-                    } else if start.elapsed() > std::time::Duration::from_secs(5) {
-                        bail!("another Eviq process is updating {}", path.display());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                if start.elapsed() > std::time::Duration::from_secs(5) {
+                    bail!("another Eviq process is updating {}", path.display());
                 }
-                Err(e) => return Err(e).with_context(|| format!("locking {}", path.display())),
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
-    }
-}
-
-impl Drop for TaskLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        Ok(Self { _file: file })
     }
 }
 
