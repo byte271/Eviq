@@ -433,8 +433,13 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Session { action: Some(SessionAction::Rm { id, all }) }) = &cli.command {
         if *all {
             let n = session::list(&sessions).len();
+            let tasks = std::fs::read(data.join("tasks.json")).ok();
             std::fs::remove_dir_all(&data).with_context(|| format!("deleting {}", data.display()))?;
-            println!("deleted {n} sessions and every snapshot for {}", root.display());
+            if let Some(bytes) = tasks {
+                std::fs::create_dir_all(&data)?;
+                std::fs::write(data.join("tasks.json"), bytes)?;
+            }
+            println!("deleted {n} sessions and every snapshot for {}; persistent tasks were kept", root.display());
             return Ok(());
         }
         let id = id.as_deref().context("give a session id, or --all")?;

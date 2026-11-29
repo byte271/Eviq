@@ -50,17 +50,62 @@ pub struct Task {
 pub struct Tasks {
     path: PathBuf,
     pub list: Vec<Task>,
+    _lock: TaskLock,
+}
+
+struct TaskLock {
+    path: PathBuf,
+}
+
+impl TaskLock {
+    fn acquire(project: &Path) -> Result<Self> {
+        let path = project.join("tasks.lock");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let start = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(30));
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                    } else if start.elapsed() > std::time::Duration::from_secs(5) {
+                        bail!("another Eviq process is updating {}", path.display());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e).with_context(|| format!("locking {}", path.display())),
+            }
+        }
+    }
+}
+
+impl Drop for TaskLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 impl Tasks {
     pub fn open(project: &Path) -> Result<Self> {
+        let _lock = TaskLock::acquire(project)?;
         let path = project.join("tasks.json");
         let list = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path, list })
+        Ok(Self { path, list, _lock })
     }
 
     fn save(&self) -> Result<()> {
@@ -111,6 +156,7 @@ impl Tasks {
             .iter()
             .filter(|t| {
                 t.status == Status::Blocked
+                    && !t.blocked_by.is_empty()
                     && t.blocked_by.iter().all(|dep| self.list.iter().any(|d| d.id == *dep && d.status == Status::Done))
             })
             .map(|t| t.id)
@@ -139,7 +185,12 @@ impl Tasks {
             bail!("no task {id}");
         }
         for t in &mut self.list {
+            let depended = t.blocked_by.contains(&id);
             t.blocked_by.retain(|d| *d != id);
+            if depended && t.blocked_by.is_empty() && t.status == Status::Blocked {
+                t.status = Status::Queued;
+                t.updated = crate::session::now();
+            }
         }
         self.save()
     }
@@ -264,7 +315,38 @@ mod tests {
         let b = tasks.add("second", vec![a]).unwrap();
         assert_eq!(tasks.list[1].status, Status::Blocked);
         tasks.set_status(a, Status::Done).unwrap();
-        let tasks = Tasks::open(dir.path()).unwrap();
         assert_eq!(tasks.list.iter().find(|t| t.id == b).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn explicit_block_without_dependencies_stays_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let a = tasks.add("first", vec![]).unwrap();
+        tasks.set_status(a, Status::Blocked).unwrap();
+        assert_eq!(tasks.list[0].status, Status::Blocked);
+    }
+
+    #[test]
+    fn removing_last_blocker_unblocks_dependent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let a = tasks.add("first", vec![]).unwrap();
+        let b = tasks.add("second", vec![a]).unwrap();
+        tasks.remove(a).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == b).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn opens_are_serialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Tasks::open(dir.path()).unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let started = std::thread::spawn(move || Tasks::open(&dir_path).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!started.is_finished());
+        drop(first);
+        let second = started.join().unwrap();
+        drop(second);
     }
 }
