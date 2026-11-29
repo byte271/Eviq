@@ -200,6 +200,14 @@ fn multiline_whole_reply_tool_calls_are_recovered() {
 {"name":"write","arguments":"{\"path\":\"a.txt\"}"}"#;
     let (calls, _) = super::calls_in_text(with_prose, &tools);
     assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
+    let trailing = r#"{"arguments": {
+  "content": "hello world",
+  "path": "hello.txt"
+}, "name: "write"}
+Done."#;
+    let (calls, rest) = super::calls_in_text(trailing, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"hello world","path":"hello.txt"}))]);
+    assert_eq!(rest, "Done.");
 }
 
 #[test]
@@ -241,6 +249,11 @@ fn gate_hides_text_tool_calls_and_streams_the_rest() {
         run(&[r#"{"name": "read", "arguments": {"path": "}\n"}}"#, ".more"]),
         ".more",
         "a brace inside a quoted argument does not end the object"
+    );
+    assert_eq!(
+        run(&["{\"arguments\": {\"path\": \"a\"}, \"name: \"read\"}\n", "Done."]),
+        "Done.",
+        "a malformed multiline call is hidden without buffering trailing prose"
     );
 }
 

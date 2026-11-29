@@ -438,6 +438,65 @@ fn parse_call_json(raw: &str) -> Option<serde_json::Value> {
     serde_json::from_str(fixed.as_ref()).ok()
 }
 
+fn object_end(text: &str, start: usize) -> Option<usize> {
+    let slice = text.get(start..)?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in slice.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Small models sometimes mistype `"name":` as `"name:`, leaving the scanner inside a
+    // pseudo-string. For that specific shape, fall back to brace balance; quotes inside strings
+    // are unlikely in the tiny calls this recovery exists for.
+    if slice.contains("\"name:") {
+        let mut raw_depth = 0i32;
+        for (offset, ch) in slice.char_indices() {
+            match ch {
+                '{' => raw_depth += 1,
+                '}' => {
+                    raw_depth -= 1;
+                    if raw_depth == 0 {
+                        return Some(start + offset + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn call_parts(v: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Option<(String, serde_json::Value)> {
+    let name = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n))?;
+    let mut args =
+        v.get("arguments").or_else(|| v.get("parameters")).or_else(|| v.get("input")).cloned().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(s) = args.as_str() {
+        args = tool_input(s);
+    }
+    Some((name.to_string(), args))
+}
+
 pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
@@ -448,55 +507,45 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
     for c in CALL.captures_iter(text) {
         let json = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
         let Some(v) = parse_call_json(json) else { continue };
-        let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n)) else { continue };
-        let mut args =
-            v.get("arguments").or_else(|| v.get("parameters")).or_else(|| v.get("input")).cloned().unwrap_or_else(|| serde_json::json!({}));
-        if let Some(s) = args.as_str() {
-            args = tool_input(s);
-        }
+        let Some((name, args)) = call_parts(&v, tools) else { continue };
         let m = c.get(0).unwrap();
         rest.push_str(&text[last..m.start()]);
         last = m.end();
-        calls.push((name.to_string(), args));
+        calls.push((name, args));
     }
     rest.push_str(&text[last..]);
     if calls.is_empty() {
-        // A bare JSON object may be the whole reply, including pretty-printed arguments before the name.
-        if let Some(v) = parse_call_json(text.trim())
-            && let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n))
-        {
-            let mut args = v
-                .get("arguments")
-                .or_else(|| v.get("parameters"))
-                .or_else(|| v.get("input"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(s) = args.as_str() {
-                args = tool_input(s);
+        // Bare JSON objects, including multiline objects embedded in prose. Extraction is balanced,
+        // so a trailing explanation cannot make the call unrecoverable.
+        let mut kept = String::new();
+        let mut copied = 0;
+        let mut scan = 0;
+        while scan < text.len() {
+            let Some(rel) = text[scan..].find('{') else { break };
+            let start = scan + rel;
+            if start != 0 && !text[..start].ends_with('\n') {
+                scan = start + 1;
+                continue;
             }
-            return (vec![(name.to_string(), args)], String::new());
-        }
-        // Bare JSON objects, one per line.
-        let mut kept = Vec::new();
-        for line in text.lines() {
-            match parse_call_json(line.trim()) {
-                Some(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
-                    let mut args = v
-                        .get("arguments")
-                        .or_else(|| v.get("parameters"))
-                        .or_else(|| v.get("input"))
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({}));
-                    if let Some(s) = args.as_str() {
-                        args = tool_input(s);
-                    }
-                    calls.push((v["name"].as_str().unwrap().to_string(), args));
-                }
-                _ => kept.push(line),
+            let Some(end) = object_end(text, start) else {
+                scan = start + 1;
+                continue;
+            };
+            let parsed = parse_call_json(text[start..end].trim()).ok_or(()).ok();
+            if let Some(v) = parsed
+                && let Some((name, args)) = call_parts(&v, tools)
+            {
+                kept.push_str(&text[copied..start]);
+                copied = end;
+                calls.push((name, args));
+                scan = end;
+                continue;
             }
+            scan = start + 1;
         }
         if !calls.is_empty() {
-            rest = kept.join("\n");
+            kept.push_str(&text[copied..]);
+            rest = kept;
         }
     }
     (calls, rest.trim().to_string())
@@ -579,41 +628,7 @@ impl<'a> Gate<'a> {
             return rest[nl..].contains("```").then_some(true);
         }
         if h.starts_with('{') {
-            let trimmed = h.trim_end();
-            let mut depth = 0i32;
-            let mut in_string = false;
-            let mut escaped = false;
-            let mut complete = false;
-            for ch in trimmed.chars() {
-                if in_string {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        in_string = false;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' => in_string = true,
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            complete = true;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if complete {
-                return Some(true);
-            }
-            // A multiline object is undecided until its closing brace arrives; the length guard above
-            // eventually releases malformed or non-tool JSON rather than hiding the reply forever.
-            return None;
+            return object_end(h, 0).map(|_| true).or(None);
         }
         h.ends_with('\n').then_some(true)
     }
