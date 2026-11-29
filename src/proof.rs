@@ -44,6 +44,12 @@ pub(crate) fn failure_line(out: &str) -> Option<String> {
     })
 }
 
+/// Unsuccessful tests in framework output, when the format exposes them as explicit blocks.
+pub(crate) fn unsuccessful_count(out: &str) -> Option<usize> {
+    let count = out.lines().filter(|l| l.trim_start().starts_with("FAIL: ") || l.trim_start().starts_with("ERROR: ")).count();
+    (count > 0).then_some(count)
+}
+
 /// Machine-actionable failures in common test output, compacted for small models.
 fn first_failure(out: &str) -> Option<String> {
     let lines: Vec<&str> = out.lines().collect();

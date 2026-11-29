@@ -36,6 +36,8 @@ pub(crate) struct CheckRun {
     pub ok: bool,
     /// One line: the first failure, or the end of the output.
     pub detail: String,
+    /// Explicitly reported unsuccessful tests, when the framework format exposes them.
+    pub failures: Option<usize>,
     /// The workspace change count when it ran; a later change makes the result stale.
     pub at: u64,
 }
@@ -82,7 +84,13 @@ impl Brief {
             last.chars().take(160).collect()
         });
         self.checks.retain(|c| c.cmd != cmd);
-        self.checks.push(CheckRun { cmd: cmd.to_string(), ok, detail, at: self.changes });
+        self.checks.push(CheckRun {
+            cmd: cmd.to_string(),
+            ok,
+            detail,
+            failures: crate::proof::unsuccessful_count(output),
+            at: self.changes,
+        });
         if self.checks.len() > 4 {
             self.checks.remove(0);
         }

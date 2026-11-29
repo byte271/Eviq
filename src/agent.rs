@@ -1116,20 +1116,26 @@ impl Agent {
             && let Some((snap, _)) = self.snapshot()?
             && Some(snap) != self.session.baseline
         {
+            let prior_check = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).cloned();
+            let prior_failures = prior_check.as_ref().and_then(|c| c.failures);
             let note = self.check(cmd, evidence, host).await;
             let mut note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
+            let current_failures = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).and_then(|c| c.failures);
             if self.settings.small_model
                 && *evidence == Evidence::CheckFailed
-                && let (Some(now), Some(before)) = (failure_count(&note), previous_failure_count(&self.session))
+                && let (Some(now), Some(before)) = (current_failures, prior_failures)
                 && now > before
                 && let (Some(store), Some(base)) = (&self.store, self.session.baseline)
                 && store.restore(&store.manifest(base)?).is_ok()
             {
                 self.session.record(Record::Baseline { snap: base })?;
+                if let Some(prior) = prior_check {
+                    let mut brief = self.brief.lock().unwrap();
+                    brief.checks.retain(|c| c.cmd != *cmd);
+                    brief.checks.push(prior);
+                }
                 note.push_str(
-                    "
-
-[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat it; choose a different implementation.",
+                    "\n\n[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat it; choose a different implementation.",
                 );
             }
             blocks.push(Block::Text { text: note });
@@ -2129,16 +2135,6 @@ fn edit_adds_test_code(input: &Value) -> bool {
             new.lines().filter(|l| test_line(l)).any(|l| !old.lines().any(|o| o.trim_start() == l.trim_start()))
         })
     })
-}
-
-fn failure_count(text: &str) -> Option<usize> {
-    let pos = text.find("Failing tests: ")?;
-    let names = text[pos + "Failing tests: ".len()..].lines().next()?.trim();
-    (!names.is_empty()).then(|| names.split(',').filter(|n| !n.trim().is_empty()).count())
-}
-
-fn previous_failure_count(session: &Session) -> Option<usize> {
-    session.messages.iter().rev().find_map(|m| failure_count(&m.text()))
 }
 
 fn failure_name(text: &str) -> Option<String> {
