@@ -768,6 +768,8 @@ impl Agent {
                             let history = failure_history(&self.session);
                             let sequence = failure_sequence(&self.session);
                             if history.len() >= 2 && history.last() == history.get(history.len() - 2) {
+                                let base = self.settings.temperature.unwrap_or(0.1);
+                                self.settings.temperature = Some((base + 0.2).min(0.8));
                                 repeated_failure_note(history.last().unwrap())
                             } else if sequence.len() > 1 {
                                 return_sequences_note(sequence)
