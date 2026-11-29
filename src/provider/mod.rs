@@ -565,6 +565,15 @@ impl<'a> Gate<'a> {
             }
             return rest[nl..].contains("```").then_some(true);
         }
+        if h.starts_with('{') {
+            let trimmed = h.trim_end();
+            if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+                return Some(true);
+            }
+            // A multiline object is undecided until its closing brace arrives; the length guard above
+            // eventually releases malformed or non-tool JSON rather than hiding the reply forever.
+            return None;
+        }
         h.ends_with('\n').then_some(true)
     }
 
