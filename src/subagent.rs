@@ -157,7 +157,7 @@ impl Agent {
             sub.prompt(&brief, &mut Confined).await
         } else {
             sub.session.messages.push(Message::user_text(brief));
-            sub.run(&mut Silent, None).await
+            sub.run(&mut Silent, None, false).await
         };
         relay.abort();
         result?;

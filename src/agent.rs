@@ -363,6 +363,12 @@ impl Agent {
 
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
+        let lower_prompt = text.to_ascii_lowercase();
+        let verification_required = self.settings.check.is_some()
+            || lower_prompt.contains("test")
+            || lower_prompt.contains("check")
+            || lower_prompt.contains("build")
+            || lower_prompt.contains("pass");
         let added = if self.depth == 0 { self.prompt_hooks(text, host).await? } else { String::new() };
         self.undone.clear();
         self.brief.lock().unwrap().start_task();
@@ -438,7 +444,7 @@ impl Agent {
             host.event(Event::Notice { text: format!("Focused {}", focused.join(", ")) });
         }
         self.session.record(Record::Msg { m: message })?;
-        let result = self.run(host, evidence).await;
+        let result = self.run(host, evidence, verification_required).await;
         if let Err(e) = &result
             && self.depth == 0
             && !self.ctx.cancel.is_fired()
@@ -507,7 +513,7 @@ impl Agent {
     }
 
     /// Works until the model finishes; `evidence` is the check state already known, if any.
-    pub(crate) async fn run(&mut self, host: &mut dyn Host, evidence: Option<Evidence>) -> Result<()> {
+    pub(crate) async fn run(&mut self, host: &mut dyn Host, evidence: Option<Evidence>, verification_required: bool) -> Result<()> {
         let cancel = self.ctx.cancel.clone();
         let mut nudges = 0;
         let mut evidence = evidence.unwrap_or(if self.settings.check.is_some() && self.store.is_some() && self.policy.mode != Mode::Plan {
@@ -768,6 +774,9 @@ impl Agent {
                 }
                 if evidence == Evidence::CheckFailed {
                     bail!("Incomplete: the configured project check has not passed.");
+                }
+                if evidence == Evidence::NeedsCheck && prompted && verification_required && !explains_missing_verification(&text) {
+                    bail!("Incomplete: files changed, but the model neither verified them nor explained why verification was impossible.");
                 }
                 if self.depth == 0
                     && !claims_checked
@@ -2057,6 +2066,20 @@ fn return_sequences_note(sequence: Vec<String>) -> String {
     )
 }
 
+fn explains_missing_verification(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("unverified")
+        || lower.contains("not verified")
+        || lower.contains("could not run")
+        || lower.contains("cannot run")
+        || lower.contains("unable to run"))
+        && (lower.contains("because")
+            || lower.contains("no test")
+            || lower.contains("no build")
+            || lower.contains("not available")
+            || lower.contains("missing"))
+}
+
 fn announces_action(text: &str) -> bool {
     static INTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -2474,6 +2497,13 @@ pub(crate) mod tests {
         assert!(seen[4].messages.last().unwrap().text().contains("not done yet") && seen.len() == 5);
         drop(seen);
         assert_eq!(a.session.messages.last().unwrap().text(), "Done, with notes.");
+    }
+
+    #[test]
+    fn missing_verification_explanations_are_strict() {
+        assert!(explains_missing_verification("I could not run the tests because pytest is not installed."));
+        assert!(!explains_missing_verification("If you run this command, you can see whether it passes."));
+        assert!(!explains_missing_verification("Done."));
     }
 
     #[tokio::test]
