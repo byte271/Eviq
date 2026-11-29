@@ -44,6 +44,27 @@ pub(crate) fn failure_line(out: &str) -> Option<String> {
     })
 }
 
+fn unrepr(s: &str) -> &str {
+    let q = s.chars().next().unwrap_or('\0');
+    if matches!(q, '\'' | '"') && s.len() >= 2 && s.ends_with(q) { &s[1..s.len() - 1] } else { s }
+}
+
+fn semantic_delta(actual: &str, required: &str) -> Option<&'static str> {
+    let (a, r) = (unrepr(actual), unrepr(required));
+    if a == format!("\"{r}\"") || a == format!("'{r}'") {
+        return Some(
+            "actual is exactly the required value still wrapped in quote characters; remove that wrapper only after quote-aware scanning",
+        );
+    }
+    if a.len() > r.len() && a.starts_with(r) {
+        return Some("actual is the required value plus extra trailing text; stop or trim at the correct boundary");
+    }
+    if a.trim() == r.trim() && a != r {
+        return Some("actual differs only in outer whitespace; preserve or trim whitespace exactly as required");
+    }
+    None
+}
+
 /// Unsuccessful tests in framework output, when the format exposes them as explicit blocks.
 pub(crate) fn unsuccessful_count(out: &str) -> Option<usize> {
     use std::sync::LazyLock;
@@ -67,7 +88,8 @@ fn first_failure(out: &str) -> Option<String> {
             if x.starts_with("AssertionError") || x.starts_with("assertion") || x.starts_with("panicked") {
                 detail = x.chars().take(160).collect::<String>();
                 if let Some(rest) = x.strip_prefix("AssertionError:").and_then(|r| r.trim().split_once(" != ")) {
-                    detail = format!("actual value produced: {}; value required by test: {}", rest.0.trim(), rest.1.trim());
+                    let delta = semantic_delta(rest.0.trim(), rest.1.trim()).map(|d| format!("; semantic delta: {d}")).unwrap_or_default();
+                    detail = format!("actual value produced: {}; value required by test: {}{delta}", rest.0.trim(), rest.1.trim());
                 }
                 break;
             }
