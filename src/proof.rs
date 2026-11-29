@@ -51,16 +51,13 @@ fn unrepr(s: &str) -> &str {
 
 fn semantic_delta(actual: &str, required: &str) -> Option<&'static str> {
     let (a, r) = (unrepr(actual), unrepr(required));
-    if a == format!("\"{r}\"") || a == format!("'{r}'") {
+    let quoted = |s: &str| s.len() >= 2 && (s.starts_with('\'') && s.ends_with('\'') || s.starts_with('"') && s.ends_with('"'));
+    if (quoted(actual) || quoted(required))
+        && (a == format!("\"{r}\"") || a == format!("'{r}'") || r == format!("\"{a}\"") || r == format!("'{a}'"))
+    {
         return Some(
-            "actual is exactly the required value still wrapped in quote characters; remove that wrapper only after quote-aware scanning",
+            "one operand is exactly the other still wrapped in quote characters; use the test source to identify the produced value, and remove wrappers only after quote-aware scanning",
         );
-    }
-    if a.len() > r.len() && a.starts_with(r) {
-        return Some("actual is the required value plus extra trailing text; stop or trim at the correct boundary");
-    }
-    if a.trim() == r.trim() && a != r {
-        return Some("actual differs only in outer whitespace; preserve or trim whitespace exactly as required");
     }
     None
 }
