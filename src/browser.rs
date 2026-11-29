@@ -62,9 +62,20 @@ struct Cdp {
 
 fn pipe() -> Result<(i32, i32)> {
     let mut fds = [0i32; 2];
-    // SAFETY: pipe2 fills both descriptors; close-on-exec keeps them out of other children.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    // SAFETY: pipe fills both descriptors. `pipe2` is Linux-only, so close-on-exec is set with
+    // fcntl for macOS; no child is spawned in between.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         bail!("pipe: {}", std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            bail!("pipe close-on-exec: {e}");
+        }
     }
     Ok((fds[0], fds[1]))
 }
