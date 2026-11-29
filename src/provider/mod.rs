@@ -479,7 +479,20 @@ pub(crate) fn calls_in_text(
     }
     rest.push_str(&text[last..]);
     if calls.is_empty() {
-        // Bare JSON objects, one per line or the whole reply.
+        // A bare JSON object may be the whole reply, including pretty-printed arguments before the name.
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+            if let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n)) {
+                let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
+                if let Some(s) = args.as_str() {
+                    args = tool_input(s);
+                }
+                return (vec![(name.to_string(), args)], String::new());
+            }
+            if schema_inference && let Some((name, args)) = infer_schema_call(&v, tools) {
+                return (vec![(name, args)], String::new());
+            }
+        }
+        // Bare JSON objects, one per line.
         let mut kept = Vec::new();
         for line in text.lines() {
             match serde_json::from_str::<serde_json::Value>(line.trim()) {

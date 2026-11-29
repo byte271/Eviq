@@ -181,6 +181,19 @@ fn bare_json_tool_calls_are_recovered() {
 }
 
 #[test]
+fn multiline_whole_reply_tool_calls_are_recovered() {
+    let tools = vec![crate::tools::spec("write", "", serde_json::json!({}))];
+    let text = r#"{"arguments": {
+  "path": "hello.txt",
+  "content": "hello world"
+},
+ "name": "write"}"#;
+    let (calls, rest) = super::calls_in_text(text, &tools, false);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"hello.txt","content":"hello world"}))]);
+    assert!(rest.is_empty());
+}
+
+#[test]
 fn bare_json_arguments_are_matched_to_one_tool_schema() {
     let tools = vec![
         crate::tools::spec(
