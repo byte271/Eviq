@@ -364,11 +364,9 @@ impl Agent {
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
         let lower_prompt = text.to_ascii_lowercase();
-        let verification_required = self.settings.check.is_some()
-            || lower_prompt.contains("test")
-            || lower_prompt.contains("check")
-            || lower_prompt.contains("build")
-            || lower_prompt.contains("pass");
+        static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass)\b").unwrap());
+        let verification_required = self.settings.check.is_some() || VERIFY_WORDS.is_match(&lower_prompt);
         let added = if self.depth == 0 { self.prompt_hooks(text, host).await? } else { String::new() };
         self.undone.clear();
         self.brief.lock().unwrap().start_task();
@@ -1036,7 +1034,7 @@ impl Agent {
                             *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
                         }
                     } else if !o.error {
-                        if effect == Effect::Write {
+                        if effect == Effect::Write && name != "task" {
                             *evidence = Evidence::NeedsCheck;
                         } else if name == "diagnostics" || (foreground && !crate::tools::is_read_only(cmd)) {
                             *evidence = Evidence::Clear;
@@ -1690,6 +1688,25 @@ impl Agent {
         if text.contains("<tool_response") || text.contains("</tool_response>") {
             return None;
         }
+        static EVIQ_FILE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r#"(?s)<eviq-file\s+path=\"([^\"]+)\"[^>]*>\n?(.*?)\n?</eviq-file>"#).unwrap());
+        for c in EVIQ_FILE.captures_iter(text) {
+            let rel = c[1].to_string();
+            let block = crate::anchor::strip_display_prefixes(c[2].trim_end());
+            let path = self.ctx.path(&rel);
+            if !path.starts_with(self.root()) {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            if content.contains(block.trim()) {
+                continue;
+            }
+            if full_rewrite(&content, &block) {
+                return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
+            }
+            let edit = splice(&content, &block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
+            return Some((rel, edit));
+        }
         let mut blocks: Vec<String> = text
             .split("```")
             .skip(1)
@@ -2070,6 +2087,7 @@ fn explains_missing_verification(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     (lower.contains("unverified")
         || lower.contains("not verified")
+        || lower.contains("not run")
         || lower.contains("could not run")
         || lower.contains("cannot run")
         || lower.contains("unable to run"))
@@ -2077,7 +2095,8 @@ fn explains_missing_verification(text: &str) -> bool {
             || lower.contains("no test")
             || lower.contains("no build")
             || lower.contains("not available")
-            || lower.contains("missing"))
+            || lower.contains("missing")
+            || lower.contains("not installed"))
 }
 
 fn announces_action(text: &str) -> bool {
@@ -2502,6 +2521,7 @@ pub(crate) mod tests {
     #[test]
     fn missing_verification_explanations_are_strict() {
         assert!(explains_missing_verification("I could not run the tests because pytest is not installed."));
+        assert!(explains_missing_verification("Tests were not run: pytest is not installed."));
         assert!(!explains_missing_verification("If you run this command, you can see whether it passes."));
         assert!(!explains_missing_verification("Done."));
     }
@@ -2724,6 +2744,27 @@ pub(crate) mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "class LRUCache:\n    def get(self, key):\n        return 2\n\n    def put(self, k, v):\n        pass\n"
         );
+    }
+
+    #[tokio::test]
+    async fn eviq_file_views_in_replies_are_applied_as_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pasted = r#"<eviq-file path="cache.py" lines="3">
+def get(self, key):
+    return 2
+</eviq-file>"#;
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: pasted.into() }], vec![Block::Text { text: "Done.".into() }]]);
+        std::fs::write(
+            a.root().join("cache.py"),
+            "class LRUCache:
+    def get(self, key):
+        return 1
+",
+        )
+        .unwrap();
+        a.settings.small_model = true;
+        a.prompt("fix cache.py", &mut Recorder::default()).await.unwrap();
+        assert!(std::fs::read_to_string(a.root().join("cache.py")).unwrap().contains("return 2"));
     }
 
     #[tokio::test]

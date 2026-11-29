@@ -507,6 +507,31 @@ fn call_parts(v: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Opti
     Some((name.to_string(), args))
 }
 
+fn inside_array(text: &str, end: usize) -> bool {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text[..end].chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
 pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
@@ -538,9 +563,8 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
                 scan = start + 1;
                 continue;
             }
-            let previous = text[..line_start].trim_end().as_bytes().last().copied();
             let in_fence = text[..start].lines().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1;
-            if in_fence || matches!(previous, Some(b'[' | b',')) {
+            if in_fence || inside_array(text, start) {
                 scan = start + 1;
                 continue;
             }

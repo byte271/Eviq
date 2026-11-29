@@ -217,6 +217,9 @@ Done."#;
     let array_example = "Example:\n```json\n[\n{\n\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}}\n}\n]\n```";
     let (calls, _) = super::calls_in_text(array_example, &tools);
     assert!(calls.is_empty(), "objects inside JSON array examples are not calls");
+    let after_comma_prose = "First, inspect it.\n{\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}}";
+    let (calls, _) = super::calls_in_text(after_comma_prose, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
 }
 
 #[test]
