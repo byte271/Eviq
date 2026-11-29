@@ -1837,9 +1837,9 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             x.trim()
         } else if let Some(x) = bare.strip_prefix("ACTION ") {
             x.trim()
-        } else if bare.len() > 7 && bare[..7].eq_ignore_ascii_case("action:") {
+        } else if bare.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("action:")) {
             bare[7..].trim()
-        } else if bare.len() > 6 && bare[..6].eq_ignore_ascii_case("action ") {
+        } else if bare.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("action ")) {
             bare[6..].trim()
         } else {
             continue;
@@ -3075,6 +3075,11 @@ def get(self, key):
         assert_eq!(name, "edit");
         assert_eq!(input["edits"][0]["old"], "old()");
         assert_eq!(input["edits"][0]["new"], "new()");
+    }
+
+    #[test]
+    fn unicode_before_action_marker_does_not_panic() {
+        assert!(displayed_plain_action("héllo world").is_none());
     }
 
     #[test]
