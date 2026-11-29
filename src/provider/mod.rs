@@ -31,6 +31,12 @@ pub struct Capability {
     pub template: Option<String>,
 }
 
+pub(crate) fn local_endpoint(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+}
+
 pub enum Provider {
     Anthropic(Anthropic),
     OpenAi(OpenAi),
@@ -210,9 +216,7 @@ impl Provider {
     /// Whether this endpoint is on the same machine, where small local models are the common case.
     pub fn is_local(&self) -> bool {
         let Provider::OpenAi(p) = self else { return false };
-        let Ok(url) = reqwest::Url::parse(&p.base) else { return false };
-        let Some(host) = url.host_str() else { return false };
-        host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+        local_endpoint(&p.base)
     }
 
     pub fn model_name(&self) -> Option<&str> {
@@ -424,7 +428,7 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
 /// Tool calls some local models write into their text instead of the tool-call channel:
 /// `<tool_call>{...}</tool_call>` or a JSON object naming a known tool, fenced under any language tag. Returns the calls
 /// and the text with them removed.
-fn schema_inference(value: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Option<(String, serde_json::Value)> {
+fn infer_schema_call(value: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Option<(String, serde_json::Value)> {
     let obj = value.as_object()?;
     let mut matches = Vec::new();
     for tool in tools {
@@ -449,7 +453,11 @@ fn schema_inference(value: &serde_json::Value, tools: &[crate::message::ToolSpec
         .then(|| matches.first().map(|(name, args, _)| (name.clone(), args.clone())))?
 }
 
-pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
+pub(crate) fn calls_in_text(
+    text: &str,
+    tools: &[crate::message::ToolSpec],
+    schema_inference: bool,
+) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>|```[\w+-]*\s*(\{.*?\})\s*```").unwrap());
@@ -480,7 +488,7 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
                     calls.push((v["name"].as_str().unwrap().to_string(), args));
                 }
                 Ok(v) if v.is_object() => {
-                    if let Some((name, args)) = schema_inference(&v, tools) {
+                    if schema_inference && let Some((name, args)) = infer_schema_call(&v, tools) {
                         calls.push((name, args));
                     } else {
                         kept.push(line);
@@ -501,6 +509,7 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
 /// Everything else streams through immediately.
 pub(crate) struct Gate<'a> {
     tools: &'a [crate::message::ToolSpec],
+    schema_inference: bool,
     held: String,
     line_start: bool,
     /// Drop the newline that ended a hidden call, so it leaves no blank line.
@@ -508,8 +517,8 @@ pub(crate) struct Gate<'a> {
 }
 
 impl<'a> Gate<'a> {
-    pub fn new(tools: &'a [crate::message::ToolSpec]) -> Self {
-        Self { tools, held: String::new(), line_start: true, swallow_newline: false }
+    pub fn new(tools: &'a [crate::message::ToolSpec], schema_inference: bool) -> Self {
+        Self { tools, schema_inference, held: String::new(), line_start: true, swallow_newline: false }
     }
 
     pub fn push(&mut self, s: &str) -> String {
@@ -577,7 +586,7 @@ impl<'a> Gate<'a> {
 
     fn release(&mut self) -> String {
         let held = std::mem::take(&mut self.held);
-        let (calls, rest) = calls_in_text(&held, self.tools);
+        let (calls, rest) = calls_in_text(&held, self.tools, self.schema_inference);
         let hidden = !calls.is_empty();
         let out = if hidden { rest } else { held };
         self.line_start = out.is_empty() || out.ends_with('\n');

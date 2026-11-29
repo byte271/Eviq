@@ -167,7 +167,7 @@ fn tool_calls_written_as_text_are_recovered() {
     let tools = vec![crate::tools::spec("read", "", serde_json::json!({}))];
     let text = "Reading it.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"a.py\"}}\n</tool_call>\n\
                 ```json\n{\"name\": \"nope\", \"arguments\": {}}\n```";
-    let (calls, rest) = super::calls_in_text(text, &tools);
+    let (calls, rest) = super::calls_in_text(text, &tools, false);
     assert_eq!(calls, [("read".to_string(), serde_json::json!({"path": "a.py"}))]);
     assert!(rest.starts_with("Reading it.") && rest.contains("nope"), "{rest}");
 }
@@ -175,7 +175,7 @@ fn tool_calls_written_as_text_are_recovered() {
 #[test]
 fn bare_json_tool_calls_are_recovered() {
     let tools = vec![crate::tools::spec("find", "", serde_json::json!({}))];
-    let (calls, rest) = super::calls_in_text("{\"name\": \"find\", \"arguments\": {\"pattern\": \"calc.py\"}}", &tools);
+    let (calls, rest) = super::calls_in_text("{\"name\": \"find\", \"arguments\": {\"pattern\": \"calc.py\"}}", &tools, false);
     assert_eq!(calls, [("find".to_string(), serde_json::json!({"pattern": "calc.py"}))]);
     assert!(rest.is_empty());
 }
@@ -194,9 +194,17 @@ fn bare_json_arguments_are_matched_to_one_tool_schema() {
         r#"Here is the call.
 {"content":"hello world","path":"hello.txt"}"#,
         &tools,
+        true,
     );
     assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"hello world","path":"hello.txt"}))]);
-    let (calls, _) = super::calls_in_text(r#"{"path":"hello.txt"}"#, &tools);
+    let (calls, _) = super::calls_in_text(
+        r#"Here is an example.
+{"content":"hello world","path":"hello.txt"}"#,
+        &tools,
+        false,
+    );
+    assert!(calls.is_empty(), "schema-shaped JSON examples are not calls on hosted providers");
+    let (calls, _) = super::calls_in_text(r#"{"path":"hello.txt"}"#, &tools, true);
     assert_eq!(calls, [("read".to_string(), serde_json::json!({"path":"hello.txt"}))]);
 }
 
@@ -204,7 +212,7 @@ fn bare_json_arguments_are_matched_to_one_tool_schema() {
 fn gate_hides_text_tool_calls_and_streams_the_rest() {
     let tools = vec![crate::tools::spec("read", "", serde_json::json!({}))];
     let run = |chunks: &[&str]| {
-        let mut g = super::Gate::new(&tools);
+        let mut g = super::Gate::new(&tools, true);
         let mut out: String = chunks.iter().map(|c| g.push(c)).collect();
         out.push_str(&g.finish());
         out
@@ -220,7 +228,7 @@ fn gate_hides_text_tool_calls_and_streams_the_rest() {
 fn text_calls_with_nested_arguments_are_recovered() {
     let tools = vec![crate::tools::spec("edit", "", serde_json::json!({}))];
     let text = "Fixing.\n```json\n{\"name\": \"edit\", \"arguments\": {\"path\": \"a\", \"edits\": [{\"replace\": \"1:abc\", \"with\": \"x\"}]}}\n```\nDone.";
-    let (calls, rest) = super::calls_in_text(text, &tools);
+    let (calls, rest) = super::calls_in_text(text, &tools, false);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1["edits"][0]["with"], "x");
     assert!(!rest.contains("edits"), "{rest}");
