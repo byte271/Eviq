@@ -368,6 +368,7 @@ impl Agent {
             regex::Regex::new(r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass|pytest|unittest|typecheck|lint)\b").unwrap()
         });
         let verification_required = self.settings.check.is_some() || VERIFY_WORDS.is_match(&lower_prompt);
+        let check_hint = requested_check(text);
         let added = if self.depth == 0 { self.prompt_hooks(text, host).await? } else { String::new() };
         self.undone.clear();
         self.brief.lock().unwrap().start_task();
@@ -443,7 +444,7 @@ impl Agent {
             host.event(Event::Notice { text: format!("Focused {}", focused.join(", ")) });
         }
         self.session.record(Record::Msg { m: message })?;
-        let result = self.run(host, evidence, verification_required).await;
+        let result = self.run(host, evidence, verification_required, check_hint).await;
         if let Err(e) = &result
             && self.depth == 0
             && !self.ctx.cancel.is_fired()
@@ -512,7 +513,13 @@ impl Agent {
     }
 
     /// Works until the model finishes; `evidence` is the check state already known, if any.
-    pub(crate) async fn run(&mut self, host: &mut dyn Host, evidence: Option<Evidence>, verification_required: bool) -> Result<()> {
+    pub(crate) async fn run(
+        &mut self,
+        host: &mut dyn Host,
+        evidence: Option<Evidence>,
+        verification_required: bool,
+        check_hint: Option<String>,
+    ) -> Result<()> {
         let cancel = self.ctx.cancel.clone();
         let mut nudges = 0;
         let mut evidence = evidence.unwrap_or(if self.settings.check.is_some() && self.store.is_some() && self.policy.mode != Mode::Plan {
@@ -763,9 +770,10 @@ impl Agent {
                         Evidence::CheckFailed => {
                             "The project check still fails. Use its output to fix the cause and verify again. If blocked, explain why.".into()
                         }
-                        _ => {
-                            "You changed files but have no successful check since the change. Run the relevant build or test, or explain why it is unverified.".into()
-                        }
+                        _ => check_hint.as_deref().map_or_else(
+                            || "You changed files but have no successful check since the change. Run the relevant build or test, or explain why it is unverified.".into(),
+                            |cmd| format!("You changed files but have no successful check since the change. Run exactly `{cmd}` with the shell tool now, or explain why it is impossible."),
+                        )
                     };
                     host.event(Event::Notice { text: note.clone() });
                     self.session.record(Record::Msg { m: Message::user_text(format!("[Eviq] {note}")) })?;
@@ -2094,6 +2102,11 @@ fn return_sequences_note(sequence: Vec<String>) -> String {
         "The failing test sequence is {}. Earlier failures are fixed requirements: satisfy all of them at once and do not oscillate or repeat a rejected edit. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines, then output exactly one plain ACTION block.",
         sequence.join(" -> ")
     )
+}
+
+fn requested_check(text: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)(?:check command|tests?|build)[: ]+`([^`]+)`").unwrap();
+    re.captures(text).map(|c| c[1].to_string())
 }
 
 fn explains_missing_verification(text: &str) -> bool {
