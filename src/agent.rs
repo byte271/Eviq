@@ -1912,7 +1912,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             let old = clean(&after_old[..old_end]);
             let marker = control_line(after_old[old_end]);
             let after_marker = &after_old[old_end + 1..];
-            let new_body = if marker == ">>>" {
+            let new_body = if matches!(marker, ">>>" | "<<<") {
                 if let Some(pos) = after_marker.iter().position(|l| matches!(control_line(l), "NEW" | "NEW <<<")) {
                     &after_marker[pos + 1..]
                 } else {
