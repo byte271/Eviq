@@ -111,7 +111,7 @@ pub fn command(root: &Path, cmd: &str, grant: Grant) -> tokio::process::Command 
         #[cfg(target_os = "macos")]
         {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(seatbelt(root, net, grant.git_write)).args(["bash", "-c", cmd]);
+            c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect)).args(["bash", "-c", cmd]);
             return c;
         }
     }
@@ -126,10 +126,14 @@ fn protected(root: &Path, git_write: bool) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn seatbelt(root: &Path, net: bool, git_write: bool) -> String {
+fn seatbelt(root: &Path, net: bool, git_write: bool, protect: bool) -> String {
     let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let keep: String = protected(&root, git_write).iter().map(|p| format!(" (require-not (subpath \"{}\"))", esc(p))).collect();
+    let keep: String = if protect {
+        protected(&root, git_write).iter().map(|p| format!(" (require-not (subpath \"{}\"))", esc(p))).collect()
+    } else {
+        String::new()
+    };
     let mut other: Vec<String> = writable(&root)
         .iter()
         .filter(|p| **p != root)
