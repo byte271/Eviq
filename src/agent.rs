@@ -543,6 +543,7 @@ impl Agent {
         let mut reviewed = false;
         let mut sent_back = 0;
         let mut retry_temperature = None;
+        let mut repair_output_budget = None;
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
@@ -562,7 +563,7 @@ impl Agent {
                 system: self.settings.system.clone(),
                 messages: project(&self.session),
                 tools: if self.settings.interface == crate::adaptive::Interface::PlainAction { Vec::new() } else { self.specs() },
-                max_tokens: self.settings.max_tokens,
+                max_tokens: repair_output_budget.unwrap_or(self.settings.max_tokens),
                 thinking_budget: self.settings.thinking,
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
@@ -780,6 +781,9 @@ impl Agent {
                                     let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
                                     retry_temperature = Some((base + 0.2).min(0.8));
                                 }
+                                if self.settings.configured_max_tokens.is_none() {
+                                    repair_output_budget = Some(1_536);
+                                }
                                 repeated_failure_note(history.last().unwrap())
                             } else if sequence.len() > 1 {
                                 return_sequences_note(sequence)
@@ -944,6 +948,9 @@ impl Agent {
                     .map(Message::text)
                     .filter(|t| !t.trim().is_empty() && !t.starts_with("[Eviq]"))
                     .collect();
+                if self.settings.configured_max_tokens.is_none() {
+                    repair_output_budget = Some(1_536);
+                }
                 self.session.record(Record::Truncate { len: prompt_len })?;
                 self.brief.lock().unwrap().invalidate_views();
                 repeats.clear();
@@ -1004,11 +1011,15 @@ impl Agent {
         let cancel = self.ctx.cancel.clone();
         let block_repeats = repeat_note.is_some() && self.settings.small_model;
         let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(calls.len());
+        let source_path = |p: &str| {
+            matches!(
+                p.rsplit('.').next(),
+                Some("py" | "js" | "jsx" | "ts" | "tsx" | "rs" | "go" | "java" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb")
+            )
+        };
         let repair_candidate = calls.iter().any(|(_, name, input)| {
-            matches!(name.as_str(), "edit" | "write")
-                && input.get("path").and_then(Value::as_str).is_some_and(|p| {
-                    matches!(p.rsplit('.').next(), Some("py" | "js" | "ts" | "rs" | "go" | "java" | "c" | "cc" | "cpp" | "cs" | "rb"))
-                })
+            (matches!(name.as_str(), "edit" | "write") && input.get("path").and_then(Value::as_str).is_some_and(source_path))
+                || (name == "apply_patch" && crate::tools::patch_paths(crate::tools::patch_text(input)).iter().any(|p| source_path(p)))
         });
         let mut changed = false;
         let mut i = 0;
