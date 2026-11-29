@@ -1117,7 +1117,21 @@ impl Agent {
             && Some(snap) != self.session.baseline
         {
             let note = self.check(cmd, evidence, host).await;
-            let note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
+            let mut note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
+            if self.settings.small_model
+                && *evidence == Evidence::CheckFailed
+                && let (Some(now), Some(before)) = (failure_count(&note), previous_failure_count(&self.session))
+                && now > before
+                && let (Some(store), Some(base)) = (&self.store, self.session.baseline)
+                && store.restore(&store.manifest(base)?).is_ok()
+            {
+                self.session.record(Record::Baseline { snap: base })?;
+                note.push_str(
+                    "
+
+[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat it; choose a different implementation.",
+                );
+            }
             blocks.push(Block::Text { text: note });
         } else if changed && !cancel.is_fired() {
             self.kick_typecheck();
@@ -2115,6 +2129,16 @@ fn edit_adds_test_code(input: &Value) -> bool {
             new.lines().filter(|l| test_line(l)).any(|l| !old.lines().any(|o| o.trim_start() == l.trim_start()))
         })
     })
+}
+
+fn failure_count(text: &str) -> Option<usize> {
+    let line = text.lines().find(|l| l.starts_with("Failing tests: "))?;
+    let names = line.trim_start_matches("Failing tests: ").trim();
+    (!names.is_empty()).then(|| names.split(',').filter(|n| !n.trim().is_empty()).count())
+}
+
+fn previous_failure_count(session: &Session) -> Option<usize> {
+    session.messages.iter().rev().find_map(|m| failure_count(&m.text()))
 }
 
 fn failure_name(text: &str) -> Option<String> {
