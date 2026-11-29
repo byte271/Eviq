@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
@@ -433,19 +433,55 @@ pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
                     builder = builder.resolve(&host, *first);
                 }
             }
-            Err(e) if proxied() => {
-                let _ = e;
-                // Some proxy deployments intentionally have no local DNS for public names. The
-                // proxy resolves the name instead; names that do resolve locally were checked above.
+            Err(local) => {
+                let addrs = doh_lookup(&host).await.with_context(|| format!("resolving {host}: local DNS failed ({local})"))?;
+                if let Some(bad) = addrs.iter().find(|ip| !public(**ip)) {
+                    bail!("refusing to fetch {host}: it resolves to {bad}, not a public address");
+                }
+                if let Some(first) = addrs.first() {
+                    builder = builder.resolve(&host, std::net::SocketAddr::new(*first, port));
+                }
             }
-            Err(e) => return Err(e.into()),
         }
     }
     Ok(builder.build()?)
 }
 
-fn proxied() -> bool {
-    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].iter().any(|v| std::env::var_os(v).is_some())
+/// Resolve a host with DNS-over-HTTPS when the machine's local resolver cannot. This is used only
+/// as a fallback and every answer is still validated before the fetch is pinned to it.
+async fn doh_lookup(host: &str) -> Result<Vec<std::net::IpAddr>> {
+    let bootstrap: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve("cloudflare-dns.com", bootstrap)
+        .build()?;
+    let mut out = Vec::new();
+    for query_type in ["A", "AAAA"] {
+        let mut url = reqwest::Url::parse("https://cloudflare-dns.com/dns-query").unwrap();
+        url.query_pairs_mut().append_pair("name", host).append_pair("type", query_type);
+        let answer: serde_json::Value =
+            client.get(url).header(reqwest::header::ACCEPT, "application/dns-json").send().await?.error_for_status()?.json().await?;
+        if answer.get("Status").and_then(serde_json::Value::as_i64) != Some(0) {
+            continue;
+        }
+        if let Some(rows) = answer.get("Answer").and_then(serde_json::Value::as_array) {
+            for row in rows {
+                let wanted = if query_type == "A" { 1 } else { 28 };
+                if row.get("type").and_then(serde_json::Value::as_i64) == Some(wanted)
+                    && let Some(data) = row.get("data").and_then(serde_json::Value::as_str)
+                    && let Ok(ip) = data.parse::<std::net::IpAddr>()
+                {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        anyhow::bail!("no public DNS answer for {host}");
+    }
+    Ok(out)
 }
 
 /// Whether `ip` is reachable on the public internet rather than this machine or its networks.
