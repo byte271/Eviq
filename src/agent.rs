@@ -1851,13 +1851,11 @@ impl Agent {
             if content.contains(block.trim()) {
                 continue;
             }
-            if let Some((old, new)) = splice(&content, &block) {
-                return Some((rel.clone(), Some(json!({"path": rel, "edits": [{"old": old, "new": new}]}))));
-            }
             if full_rewrite(&content, &block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
-            return Some((rel, None));
+            let edit = splice(&content, &block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
+            return Some((rel, edit));
         }
         let mut blocks: Vec<String> = text
             .split("```")
@@ -1898,13 +1896,11 @@ impl Agent {
             if crate::redact::redact(&content) != content {
                 return Some((rel, None));
             }
-            if let Some((old, new)) = splice(&content, block) {
-                return Some((rel.clone(), Some(json!({"path": rel, "edits": [{"old": old, "new": new}]}))));
-            }
             if full_rewrite(&content, block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
-            Some((rel, None))
+            let edit = splice(&content, block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
+            Some((rel, edit))
         })
     }
 }
@@ -2154,8 +2150,7 @@ fn full_rewrite(content: &str, block: &str) -> bool {
     let (first, last) = edge(content);
     let covers_edges = block.contains(&first) && block.contains(&last);
     let overlap = common >= 3 && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3;
-    let near_complete = common * 10 >= before.len() * 9 && common * 10 >= after.len() * 9;
-    (covers_edges && overlap) || near_complete
+    covers_edges && overlap
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
