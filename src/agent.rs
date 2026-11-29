@@ -927,6 +927,10 @@ impl Agent {
                     (*n >= threshold || repeated_successful_mutation).then(|| (self.title(name, input), threshold))
                 })
                 .collect();
+            if !looping.is_empty() && self.settings.small_model && self.settings.configured_temperature.is_none() {
+                let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
+                retry_temperature = Some((base + 0.2).min(0.8));
+            }
             let note = (!looping.is_empty()).then(|| {
                 format!(
                     "[Eviq] STOP: you have now run `{}` {} times with nothing changed in between. Repeating it is forbidden. Probe uncertain language semantics with shell, re-read the relevant test, or choose a clearly different action.",
@@ -1118,9 +1122,14 @@ impl Agent {
         {
             let prior_check = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).cloned();
             let prior_failures = prior_check.as_ref().and_then(|c| c.failures);
+            let prior_detail = prior_check.as_ref().map(|c| c.detail.clone());
             let note = self.check(cmd, evidence, host).await;
             let mut note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
-            let current_failures = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).and_then(|c| c.failures);
+            let (current_failures, current_detail) = {
+                let brief = self.brief.lock().unwrap();
+                let check = brief.checks.iter().find(|c| c.cmd == *cmd);
+                (check.and_then(|c| c.failures), check.map(|c| c.detail.clone()))
+            };
             if self.settings.small_model
                 && *evidence == Evidence::CheckFailed
                 && let (Some(now), Some(before)) = (current_failures, prior_failures)
@@ -1137,6 +1146,13 @@ impl Agent {
                 note.push_str(
                     "\n\n[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat it; choose a different implementation.",
                 );
+                if let (Some(bad), Some(good)) = (current_detail, prior_detail)
+                    && bad == good
+                {
+                    note.push_str(
+                        " The first failure and actual value were unchanged by that edit, so its root-cause hypothesis is disproved; do not use that hypothesis again.",
+                    );
+                }
             }
             blocks.push(Block::Text { text: note });
         } else if changed && !cancel.is_fired() {
