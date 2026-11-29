@@ -246,10 +246,11 @@ pub fn audit(dir: &Path) -> Result<AuditReport> {
     ];
     for entry in ignore::WalkBuilder::new(dir)
         .hidden(false)
-        .max_depth(Some(7))
-        .filter_entry(|e| {
-            !matches!(e.file_name().to_string_lossy().as_ref(), ".git" | "node_modules" | "target" | "vendor" | "__pycache__" | ".venv")
-        })
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .filter_entry(|e| e.file_name() != ".git")
         .build()
         .flatten()
     {
@@ -504,6 +505,13 @@ pub fn install(src: &str, dest: &Path, allow_unsafe: bool) -> Result<Vec<(String
     } else {
         bail!("{src} is neither a directory nor a git URL");
     };
+    install_dir(&from, dest, allow_unsafe)
+}
+
+/// Install skills from an already audited checkout. Callers must keep the checkout immutable
+/// between audit and this copy so approval applies to the same bytes that are installed.
+pub fn install_dir(from: &Path, dest: &Path, allow_unsafe: bool) -> Result<Vec<(String, AuditReport)>> {
+    let src = &from.display().to_string();
     let found: Vec<Skill> = if from.join("SKILL.md").is_file() {
         load(&from).into_iter().collect()
     } else {
