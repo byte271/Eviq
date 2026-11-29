@@ -1049,7 +1049,7 @@ impl Agent {
                     } else if name == "diagnostics" {
                         self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
                     }
-                    if let Some(check) = &self.settings.check {
+                    if let Some(check) = self.settings.check.as_deref().or(check_hint) {
                         if foreground && cmd == check {
                             *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
                         }
@@ -1751,10 +1751,11 @@ impl Agent {
         files.retain(|f| unique.insert(f.clone()));
         let rank = |path: &std::path::Path| {
             let rel = path.strip_prefix(root).unwrap_or(path).display().to_string();
-            let mentioned = text.contains(&rel) || path.file_name().is_some_and(|n| text.contains(n.to_string_lossy().as_ref()));
+            let exact = text.contains(&rel);
+            let basename = path.file_name().is_some_and(|n| text.contains(n.to_string_lossy().as_ref()));
             let test_like = rel.split('/').any(|part| part == "tests" || part == "test")
                 || rel.rsplit('/').next().is_some_and(|n| n.starts_with("test_") || n.ends_with("_test.rs"));
-            (!mentioned, test_like)
+            (!exact, !basename, test_like)
         };
         files.sort_by_key(|p: &std::path::PathBuf| rank(p));
         files.into_iter().find_map(|path| {
