@@ -428,36 +428,7 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
 /// Tool calls some local models write into their text instead of the tool-call channel:
 /// `<tool_call>{...}</tool_call>` or a JSON object naming a known tool, fenced under any language tag. Returns the calls
 /// and the text with them removed.
-fn infer_schema_call(value: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Option<(String, serde_json::Value)> {
-    let obj = value.as_object()?;
-    let mut matches = Vec::new();
-    for tool in tools {
-        let schema = &tool.schema;
-        let properties = schema.get("properties").and_then(serde_json::Value::as_object);
-        let required: Vec<&str> = schema
-            .get("required")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .collect();
-        let all_required = !required.is_empty() && required.iter().all(|k| obj.contains_key(*k));
-        let known_keys = properties.is_none_or(|props| obj.keys().all(|k| props.contains_key(k)));
-        if all_required && known_keys {
-            matches.push((tool.name.clone(), value.clone(), required.len() + obj.len()));
-        }
-    }
-    matches.sort_by_key(|(_, _, score)| *score);
-    matches.reverse();
-    (matches.len() == 1 || matches.first().map(|m| m.2) != matches.get(1).map(|m| m.2))
-        .then(|| matches.first().map(|(name, args, _)| (name.clone(), args.clone())))?
-}
-
-pub(crate) fn calls_in_text(
-    text: &str,
-    tools: &[crate::message::ToolSpec],
-    schema_inference: bool,
-) -> (Vec<(String, serde_json::Value)>, String) {
+pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>|```[\w+-]*\s*(\{.*?\})\s*```").unwrap());
@@ -480,17 +451,14 @@ pub(crate) fn calls_in_text(
     rest.push_str(&text[last..]);
     if calls.is_empty() {
         // A bare JSON object may be the whole reply, including pretty-printed arguments before the name.
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-            if let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n)) {
-                let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
-                if let Some(s) = args.as_str() {
-                    args = tool_input(s);
-                }
-                return (vec![(name.to_string(), args)], String::new());
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim())
+            && let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n))
+        {
+            let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
+            if let Some(s) = args.as_str() {
+                args = tool_input(s);
             }
-            if schema_inference && let Some((name, args)) = infer_schema_call(&v, tools) {
-                return (vec![(name, args)], String::new());
-            }
+            return (vec![(name.to_string(), args)], String::new());
         }
         // Bare JSON objects, one per line.
         let mut kept = Vec::new();
@@ -499,13 +467,6 @@ pub(crate) fn calls_in_text(
                 Ok(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
                     let args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
                     calls.push((v["name"].as_str().unwrap().to_string(), args));
-                }
-                Ok(v) if v.is_object() => {
-                    if schema_inference && let Some((name, args)) = infer_schema_call(&v, tools) {
-                        calls.push((name, args));
-                    } else {
-                        kept.push(line);
-                    }
                 }
                 _ => kept.push(line),
             }
@@ -522,7 +483,6 @@ pub(crate) fn calls_in_text(
 /// Everything else streams through immediately.
 pub(crate) struct Gate<'a> {
     tools: &'a [crate::message::ToolSpec],
-    schema_inference: bool,
     held: String,
     line_start: bool,
     /// Drop the newline that ended a hidden call, so it leaves no blank line.
@@ -530,8 +490,8 @@ pub(crate) struct Gate<'a> {
 }
 
 impl<'a> Gate<'a> {
-    pub fn new(tools: &'a [crate::message::ToolSpec], schema_inference: bool) -> Self {
-        Self { tools, schema_inference, held: String::new(), line_start: true, swallow_newline: false }
+    pub fn new(tools: &'a [crate::message::ToolSpec]) -> Self {
+        Self { tools, held: String::new(), line_start: true, swallow_newline: false }
     }
 
     pub fn push(&mut self, s: &str) -> String {
@@ -599,7 +559,7 @@ impl<'a> Gate<'a> {
 
     fn release(&mut self) -> String {
         let held = std::mem::take(&mut self.held);
-        let (calls, rest) = calls_in_text(&held, self.tools, self.schema_inference);
+        let (calls, rest) = calls_in_text(&held, self.tools);
         let hidden = !calls.is_empty();
         let out = if hidden { rest } else { held };
         self.line_start = out.is_empty() || out.ends_with('\n');

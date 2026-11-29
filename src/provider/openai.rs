@@ -36,8 +36,7 @@ impl OpenAi {
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
         let mut finished = false;
-        let schema_inference = super::local_endpoint(&self.base);
-        let mut gate = super::Gate::new(&req.tools, schema_inference);
+        let mut gate = super::Gate::new(&req.tools);
         events(resp, cancel, |ev| {
             if ev.data.trim() == "[DONE]" {
                 finished = true;
@@ -104,7 +103,7 @@ impl OpenAi {
         }
 
         if tools.is_empty() {
-            let (calls, rest) = super::calls_in_text(&text, &req.tools, schema_inference);
+            let (calls, rest) = super::calls_in_text(&text, &req.tools);
             if !calls.is_empty() {
                 text = rest;
                 tools = calls.into_iter().map(|(name, args)| (String::new(), name, args.to_string())).collect();
