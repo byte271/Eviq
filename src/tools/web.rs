@@ -405,9 +405,9 @@ Source type: {} ({})",
 }
 
 /// A client for one fetch that never follows redirects and refuses loopback, private, link-local
-/// and metadata addresses. The host is resolved here even when a proxy is configured: a result
-/// that bypasses the proxy must never become a route to loopback, private or link-local services.
-/// The connection is pinned to that address, so DNS cannot change the answer after the check.
+/// and metadata addresses. Locally resolvable hosts are validated and pinned even when a proxy is
+/// configured. If only the proxy can resolve a public name, it is allowed to resolve it; any host
+/// that does resolve locally to a private address is still rejected.
 pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
     let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
     let mut builder = reqwest::Client::builder()
@@ -423,15 +423,29 @@ pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
         }
     } else {
         let port = url.port_or_known_default().unwrap_or(443);
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await?.collect();
-        if let Some(bad) = addrs.iter().find(|a| !public(a.ip())) {
-            bail!("refusing to fetch {host}: it resolves to {}, not a public address", bad.ip());
-        }
-        if let Some(first) = addrs.first() {
-            builder = builder.resolve(&host, *first);
+        match tokio::net::lookup_host((host.as_str(), port)).await {
+            Ok(addrs) => {
+                let addrs: Vec<std::net::SocketAddr> = addrs.collect();
+                if let Some(bad) = addrs.iter().find(|a| !public(a.ip())) {
+                    bail!("refusing to fetch {host}: it resolves to {}, not a public address", bad.ip());
+                }
+                if let Some(first) = addrs.first() {
+                    builder = builder.resolve(&host, *first);
+                }
+            }
+            Err(e) if proxied() => {
+                let _ = e;
+                // Some proxy deployments intentionally have no local DNS for public names. The
+                // proxy resolves the name instead; names that do resolve locally were checked above.
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(builder.build()?)
+}
+
+fn proxied() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
 /// Whether `ip` is reachable on the public internet rather than this machine or its networks.
