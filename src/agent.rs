@@ -1832,11 +1832,15 @@ fn completed_json_object(text: &str) -> Option<String> {
 fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
     let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
-        let bare = line.trim();
+        let bare = line.trim().trim_start_matches('[');
         let name = if let Some(x) = bare.strip_prefix("ACTION:") {
             x.trim()
         } else if let Some(x) = bare.strip_prefix("ACTION ") {
             x.trim()
+        } else if bare.len() > 7 && bare[..7].eq_ignore_ascii_case("action:") {
+            bare[7..].trim()
+        } else if bare.len() > 6 && bare[..6].eq_ignore_ascii_case("action ") {
+            bare[6..].trim()
         } else {
             continue;
         };
@@ -1881,6 +1885,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                     || t.starts_with("Requirements:")
                     || t.starts_with("Cause:")
                     || t.starts_with("Trace:")
+                    || t == "Fix"
                     || t.starts_with("Fix:")
             })?;
             let new = clean(&new_body[..new_end]);
