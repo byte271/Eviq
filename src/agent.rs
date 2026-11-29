@@ -1132,7 +1132,7 @@ impl Agent {
             if self.settings.small_model
                 && *evidence == Evidence::CheckFailed
                 && let (Some(now), Some(before)) = (current_failures, prior_failures)
-                && now > before
+                && now >= before
                 && let (Some(store), Some(base)) = (&self.store, self.session.baseline)
                 && store.restore(&store.manifest(base)?).is_ok()
             {
@@ -1144,7 +1144,7 @@ impl Agent {
                     brief.invalidate_views();
                 }
                 note.push_str(
-                    "\n\n[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat that edit. Next reply contract: replace the complete small function or block containing the defect, not a one-line fragment, unless you first probe the behavior with shell.",
+                    "\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it. Do not repeat that edit. Next reply contract: replace the complete small function or block containing the defect, not a one-line fragment, unless you first probe the behavior with shell.",
                 );
             }
             blocks.push(Block::Text { text: note });
@@ -2206,7 +2206,7 @@ fn failure_sequence(session: &Session) -> Vec<String> {
 
 fn repeated_failure_note(name: &str) -> String {
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. End with exactly one plain ACTION block."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: write at most four short bullets mapping each failing input to its exact required transformation and what must be preserved; then replace the complete small function or block with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use a small state machine rather than blind split/replace. End with exactly one plain ACTION block."
     )
 }
 
