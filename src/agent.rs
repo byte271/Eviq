@@ -1965,7 +1965,7 @@ fn full_rewrite(content: &str, block: &str) -> bool {
         return false;
     }
     let common = before.intersection(&after).count();
-    common >= 3 && common * 5 >= before.len() * 4 && common * 5 >= after.len() * 4
+    common >= 3 && common * 4 >= before.len() * 3 && common * 4 >= after.len() * 3
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
