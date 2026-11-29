@@ -1181,26 +1181,35 @@ impl Agent {
                 let check = brief.checks.iter().find(|c| c.cmd == *cmd);
                 check.and_then(|c| c.failures)
             };
-            let confined_repair = match (&self.store, self.session.baseline) {
-                (Some(store), Some(base)) => store
-                    .manifest(base)
-                    .map(|before_manifest| {
-                        let touched = snapshot::changes(&before_manifest, &now_manifest);
-                        !touched.is_empty() && touched.iter().all(|c| mutation_paths.contains(&c.path))
-                    })
-                    .unwrap_or(false),
-                _ => false,
+            let rollback_target = match (&self.store, self.session.baseline) {
+                (Some(store), Some(base)) => store.manifest(base).ok().and_then(|before_manifest| {
+                    let mut target = now_manifest.clone();
+                    let mut any = false;
+                    for path in &mutation_paths {
+                        let before = before_manifest.get(path).copied();
+                        if before != now_manifest.get(path).copied() {
+                            any = true;
+                            if let Some(entry) = before {
+                                target.insert(path.clone(), entry);
+                            } else {
+                                target.remove(path);
+                            }
+                        }
+                    }
+                    any.then_some(target)
+                }),
+                _ => None,
             };
             if self.settings.small_model
                 && repair_candidate
-                && confined_repair
                 && *evidence == Evidence::CheckFailed
                 && let (Some(now), Some(before)) = (current_failures, prior_failures)
                 && now >= before
-                && let (Some(store), Some(base)) = (&self.store, self.session.baseline)
-                && store.restore(&store.manifest(base)?).is_ok()
+                && let (Some(store), Some(target)) = (&self.store, rollback_target)
+                && store.restore_from(&now_manifest, &target).is_ok()
             {
-                self.session.record(Record::Baseline { snap: base })?;
+                let restored = self.snapshot()?.map(|(snap, _)| snap).unwrap_or(snap);
+                self.session.record(Record::Baseline { snap: restored })?;
                 if let Some(prior) = prior_check {
                     let mut brief = self.brief.lock().unwrap();
                     brief.checks.retain(|c| c.cmd != *cmd);
