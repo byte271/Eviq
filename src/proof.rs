@@ -58,7 +58,7 @@ fn first_failure(out: &str) -> Option<String> {
             if x.starts_with("AssertionError") || x.starts_with("assertion") || x.starts_with("panicked") {
                 detail = x.chars().take(160).collect::<String>();
                 if let Some(rest) = x.strip_prefix("AssertionError:").and_then(|r| r.trim().split_once(" != ")) {
-                    detail = format!("observed (left): {}; expected (right): {}", rest.0.trim(), rest.1.trim());
+                    detail = format!("actual value produced: {}; value required by test: {}", rest.0.trim(), rest.1.trim());
                 }
                 break;
             }
@@ -89,6 +89,31 @@ fn first_failure(out: &str) -> Option<String> {
     None
 }
 
+fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
+    for line in out.lines() {
+        let t = line.trim();
+        if !t.starts_with("File \"") {
+            continue;
+        }
+        let path_end = t[6..].find('"')? + 6;
+        let path = std::path::Path::new(&t[6..path_end]);
+        let line_no = t.split("line ").nth(1)?.split(',').next()?.trim().parse::<usize>().ok()?;
+        let path = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        let text = std::fs::read_to_string(path).ok()?;
+        let lines: Vec<&str> = text.lines().collect();
+        let start = line_no.saturating_sub(5).max(1);
+        let end = (line_no + 3).min(lines.len());
+        let mut excerpt = String::from("Failing test source:");
+        for n in start..=end {
+            if let Some(src) = lines.get(n - 1) {
+                excerpt.push_str(&format!("\n{n}: {src}"));
+            }
+        }
+        return Some(excerpt);
+    }
+    None
+}
+
 impl Agent {
     pub(crate) async fn check(&self, cmd: &str, evidence: &mut Evidence, host: &mut dyn Host) -> String {
         let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
@@ -101,7 +126,10 @@ impl Agent {
             (true, false) => {
                 let body = clip(&o.content, if self.settings.small_model { 2_000 } else { 12_000 });
                 match (self.settings.small_model, first_failure(&o.content)) {
-                    (true, Some(first)) if first.contains("observed") => format!("failed. {first}"),
+                    (true, Some(first)) if first.contains("actual value produced") => {
+                        let source = failure_source(&o.content, self.root()).map(|s| format!("\n{s}")).unwrap_or_default();
+                        format!("failed. {first}{source}")
+                    }
                     (true, Some(first)) => format!(
                         "failed. {first}
 Raw output:
@@ -314,6 +342,6 @@ mod tests {
         let out = "FAIL: test_one (t.T)\n----\nAssertionError: 'a' != 'b'\n\nFAIL: test_two (t.T)\n----\nAssertionError: 'c' != 'd'\n";
         let got = super::first_failure(out).unwrap();
         assert!(got.contains("First failing test: test_one"), "{got}");
-        assert!(got.contains("test_two: observed (left): 'c'; expected (right): 'd'"), "{got}");
+        assert!(got.contains("test_two: actual value produced: 'c'; value required by test: 'd'"), "{got}");
     }
 }

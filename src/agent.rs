@@ -540,6 +540,7 @@ impl Agent {
         let mut claims_checked = false;
         let mut reviewed = false;
         let mut sent_back = 0;
+        let mut retry_temperature = None;
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
@@ -561,7 +562,7 @@ impl Agent {
                 tools: if self.settings.interface == crate::adaptive::Interface::PlainAction { Vec::new() } else { self.specs() },
                 max_tokens: self.settings.max_tokens,
                 thinking_budget: self.settings.thinking,
-                temperature: self.settings.temperature,
+                temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
             };
             let mut on = |d: Delta| match d {
@@ -768,8 +769,10 @@ impl Agent {
                             let history = failure_history(&self.session);
                             let sequence = failure_sequence(&self.session);
                             if history.len() >= 2 && history.last() == history.get(history.len() - 2) {
-                                let base = self.settings.temperature.unwrap_or(0.1);
-                                self.settings.temperature = Some((base + 0.2).min(0.8));
+                                if self.settings.configured_temperature.is_none() {
+                                    let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
+                                    retry_temperature = Some((base + 0.2).min(0.8));
+                                }
                                 repeated_failure_note(history.last().unwrap())
                             } else if sequence.len() > 1 {
                                 return_sequences_note(sequence)
@@ -2121,7 +2124,20 @@ fn failure_name(text: &str) -> Option<String> {
 }
 
 fn failure_history(session: &Session) -> Vec<String> {
-    session.messages.iter().filter_map(|m| failure_name(&m.text())).collect()
+    session
+        .messages
+        .iter()
+        .filter_map(|m| {
+            let text = m.text();
+            if !text.contains("project check") {
+                return None;
+            }
+            Some(
+                failure_name(&text)
+                    .unwrap_or_else(|| text.lines().find(|l| !l.trim().is_empty()).unwrap_or("check failure").chars().take(100).collect()),
+            )
+        })
+        .collect()
 }
 
 /// Repair guidance for small models after a check run. It is about the failure sequence only:
