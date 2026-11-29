@@ -772,7 +772,7 @@ impl Agent {
                         }
                         _ => check_hint.as_deref().map_or_else(
                             || "You changed files but have no successful check since the change. Run the relevant build or test, or explain why it is unverified.".into(),
-                            |cmd| format!("You changed files but have no successful check since the change. Run exactly `{cmd}` with the shell tool now, or explain why it is impossible."),
+                            |cmd| format!("You changed files but have no successful check since the change. Run exactly `{}` with the shell tool now, or explain why it is impossible.", crate::redact::redact(cmd)),
                         )
                     };
                     host.event(Event::Notice { text: note.clone() });
@@ -1909,7 +1909,7 @@ fn displayed_shell_command(text: &str) -> Option<String> {
         .skip(1)
         .step_by(2)
         .filter_map(|b| b.split_once('\n'))
-        .filter(|(lang, _)| matches!(lang.trim(), "sh" | "bash" | "shell" | "console"))
+        .filter(|(lang, _)| matches!(lang.trim(), "" | "sh" | "bash" | "shell" | "console"))
         .map(|(_, body)| body.trim().to_string())
         .filter(|body| !body.is_empty())
         .collect();
@@ -2105,7 +2105,7 @@ fn return_sequences_note(sequence: Vec<String>) -> String {
 }
 
 fn requested_check(text: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?i)(?:check command|tests?|build)[: ]+`([^`]+)`").unwrap();
+    let re = regex::Regex::new(r"(?i)check command:\s*`([^`]+)`").unwrap();
     re.captures(text).map(|c| c[1].to_string())
 }
 
@@ -2121,7 +2121,8 @@ fn explains_missing_verification(text: &str) -> bool {
         || lower.contains("no test")
         || lower.contains("no build")
         || lower.contains("not available")
-        || lower.contains("not installed");
+        || lower.contains("not installed")
+        || lower.contains("missing required");
     admits_missing && gives_reason
 }
 
