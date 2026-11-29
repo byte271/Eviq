@@ -96,6 +96,10 @@ impl Brief {
         }
     }
 
+    pub fn invalidate_views(&mut self) {
+        self.shown.clear();
+    }
+
     pub fn record_decline(&mut self, title: &str, why: &str) {
         let line = if why.trim().is_empty() { format!("`{title}`") } else { format!("`{title}`: \"{}\"", why.trim()) };
         if !self.declined.contains(&line) {

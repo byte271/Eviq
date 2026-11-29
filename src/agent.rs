@@ -1141,6 +1141,7 @@ impl Agent {
                     let mut brief = self.brief.lock().unwrap();
                     brief.checks.retain(|c| c.cmd != *cmd);
                     brief.checks.push(prior);
+                    brief.invalidate_views();
                 }
                 note.push_str(
                     "\n\n[Eviq] That edit increased the number of failing tests, so Eviq reverted it. Do not repeat that edit. Next reply contract: replace the complete small function or block containing the defect, not a one-line fragment, unless you first probe the behavior with shell.",
