@@ -101,7 +101,7 @@ impl Agent {
             (true, false) => {
                 let body = clip(&o.content, if self.settings.small_model { 2_000 } else { 12_000 });
                 match (self.settings.small_model, first_failure(&o.content)) {
-                    (true, Some(first)) => format!("failed. {first}\nRaw output:\n{body}"),
+                    (true, Some(first)) => format!("failed. {first}"),
                     _ => format!("failed:\n{body}"),
                 }
             }
