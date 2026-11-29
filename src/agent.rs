@@ -631,6 +631,7 @@ impl Agent {
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
             let text = message.text();
             if self.settings.small_model
+                && !hit_limit
                 && let Some((name, input)) = displayed_tool_call(&text)
                 && !calls.iter().any(|(_, n, i)| *n == name && *i == input)
             {
@@ -718,8 +719,13 @@ impl Agent {
                     ),
                     None => {
                         let ask = if self.settings.small_model && (text.contains("Hypothesis:") || text.contains("Expectation:")) {
-                            "[Eviq] Your diagnosis is already stated. Output exactly one plain `ACTION: edit` block on the implementation now; no tests or explanation."
-                                .into()
+                            if self.settings.interface == crate::adaptive::Interface::PlainAction {
+                                "[Eviq] Your diagnosis is already stated. Output exactly one plain `ACTION: edit` block on the implementation now; no tests or explanation."
+                                    .into()
+                            } else {
+                                "[Eviq] Your diagnosis is already stated. Make exactly one native `edit` tool call on the implementation now; no tests or explanation."
+                                    .into()
+                            }
                         } else {
                             "[Eviq] You described a next step but made no tool call. Make the call now, or state that the task is complete."
                                 .into()
@@ -766,7 +772,11 @@ impl Agent {
                             } else if sequence.len() > 1 {
                                 return_sequences_note(sequence)
                             } else {
-                                "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines for a different root cause, then output exactly one plain ACTION block that inspects or edits the implementation.".into()
+                                if self.settings.interface == crate::adaptive::Interface::PlainAction {
+                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines for a different root cause, then output exactly one plain ACTION block that inspects or edits the implementation.".into()
+                                } else {
+                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Expectation:`, `Requirements:`, `Cause:`, `Trace:` and `Fix:` lines for a different root cause, then make exactly one native tool call that inspects or edits the implementation.".into()
+                                }
                             }
                         }
                         Evidence::CheckFailed => {
@@ -1863,19 +1873,16 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             } else {
                 after_marker
             };
-            let new_end = new_body
-                .iter()
-                .position(|l| {
-                    let t = l.trim();
-                    t == ">>>"
-                        || matches!(t, "NEW" | "NEW <<<")
-                        || t.starts_with("Expectation:")
-                        || t.starts_with("Requirements:")
-                        || t.starts_with("Cause:")
-                        || t.starts_with("Trace:")
-                        || t.starts_with("Fix:")
-                })
-                .unwrap_or(new_body.len());
+            let new_end = new_body.iter().position(|l| {
+                let t = l.trim();
+                t == ">>>"
+                    || matches!(t, "NEW" | "NEW <<<")
+                    || t.starts_with("Expectation:")
+                    || t.starts_with("Requirements:")
+                    || t.starts_with("Cause:")
+                    || t.starts_with("Trace:")
+                    || t.starts_with("Fix:")
+            })?;
             let new = clean(&new_body[..new_end]);
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
         }
