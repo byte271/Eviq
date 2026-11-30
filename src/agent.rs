@@ -664,7 +664,8 @@ impl Agent {
                 }
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
-            let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
+            let scan_violation = (calls.is_empty() && scan_guidance_active(&self.session)).then(|| scan_pattern_violation(&text)).flatten();
+            let pasted = (scan_violation.is_none() && calls.is_empty()).then(|| self.pasted_into(&text)).flatten();
             // Only small models paste code instead of calling a tool; from a model that calls tools,
             // code in prose is an illustration, and it is never written without a call.
             if self.settings.small_model
@@ -691,6 +692,16 @@ impl Agent {
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
             let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
+            if let Some(violation) = scan_violation {
+                let note = format!(
+                    "[Eviq] The pasted repair was not installed because {violation}. Return one complete corrected function that initializes the scanner state, scans only the extracted value before unwrapping, and does not use blind splitting or scanner state as the unwrapping condition."
+                );
+                host.event(Event::Notice {
+                    text: "The pasted repair violated the scan-before-unwrapping contract; rejecting it before execution.".into(),
+                });
+                self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                continue;
+            }
             if malformed_action && !hit_limit {
                 if malformed_actions < 2 {
                     malformed_actions += 1;
@@ -2298,6 +2309,37 @@ fn failure_sequence(session: &Session) -> Vec<String> {
         }
     }
     out
+}
+
+fn scan_guidance_active(session: &Session) -> bool {
+    session.messages.iter().rev().take(6).any(|m| m.role == Role::User && m.text().contains("quote = None\nkept = []"))
+}
+
+fn scan_pattern_violation(text: &str) -> Option<&'static str> {
+    let pythonish = text.contains("```python") || text.contains("def ");
+    if !pythonish {
+        return None;
+    }
+    if text.contains("kept") && !text.contains("kept =") {
+        return Some("it uses `kept` without initializing it");
+    }
+    if text.contains("quote") && !text.contains("quote =") {
+        return Some("it uses `quote` without initializing it");
+    }
+    if !text.contains("for ch in") || !text.contains("kept") || !text.contains("quote") {
+        return Some("it omits the required quote-aware scanning state machine");
+    }
+    if text.contains("for ch in line") || text.contains("for ch in text") {
+        return Some("it scans the line or document instead of the extracted value");
+    }
+    if text.contains(".split(") {
+        return Some("it still uses blind split-based trimming");
+    }
+    let scanner_state_unwrap = regex::Regex::new(r"if\s+quote\s+is\s+not\s+None\s*:\s*\n\s*value\s*=\s*value\[1:-1\]").unwrap();
+    if scanner_state_unwrap.is_match(text) {
+        return Some("it uses scanner state as the unwrapping condition");
+    }
+    None
 }
 
 fn scan_before_unwrap(delims: Option<&str>) -> String {
