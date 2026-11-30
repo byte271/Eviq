@@ -2262,6 +2262,9 @@ impl Agent {
                 });
                 continue;
             };
+            host.event(Event::Notice {
+                text: format!("Oracle repair: candidate {} proposed `{}`: {}", attempt + 1, rel, oracle_input_snippet(&input)),
+            });
             if scan_active && pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py"))).is_some() {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} violated the scan-before-unwrapping contract.", attempt + 1),
@@ -2285,7 +2288,13 @@ impl Agent {
                     "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different algorithm that satisfies the original repair contract; return exactly one fenced code block.",
                     attempt + 1
                 ));
-                host.event(Event::Notice { text: format!("Oracle repair: candidate {} failed the isolated project check.", attempt + 1) });
+                host.event(Event::Notice {
+                    text: format!(
+                        "Oracle repair: candidate {} failed the isolated project check. Evidence: {}",
+                        attempt + 1,
+                        crate::tools::clip(&detail, 240).trim()
+                    ),
+                });
                 continue;
             }
             host.event(Event::Notice {
@@ -3031,6 +3040,24 @@ fn oracle_candidate_text(text: &str) -> String {
             code.trim_end()
         )
     }
+}
+
+fn oracle_input_snippet(input: &Value) -> String {
+    let code = input
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            input.get("edits").and_then(Value::as_array).map(|edits| {
+                edits.iter().filter_map(|edit| edit.get("new").and_then(Value::as_str)).collect::<Vec<_>>().join(
+                    "
+",
+                )
+            })
+        })
+        .unwrap_or_default();
+    let compact = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::tools::clip(&redact::redact(&compact), 360).trim().to_string()
 }
 
 fn pasted_scan_payload(input: &Value) -> Option<String> {
