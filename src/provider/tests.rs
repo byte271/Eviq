@@ -58,6 +58,7 @@ fn request() -> Request {
         temperature: None,
         require_tool: false,
         stop_at_fence: false,
+        context_window: None,
     }
 }
 
@@ -286,7 +287,7 @@ fn images_serialize_for_both_wire_formats() {
     req.messages[0].blocks.push(Block::Image { media_type: "image/png".into(), data: "AAAA".into() });
     let a = anthropic::body("m", &req, None, false);
     assert_eq!(a["messages"][0]["content"][1]["source"]["data"], "AAAA");
-    let o = openai::body("m", &req, None, false);
+    let o = openai::body("m", &req, None, false, false);
     let parts = &o["messages"][1]["content"];
     assert_eq!(parts[0]["text"], "hi");
     assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
@@ -429,4 +430,14 @@ async fn openai_fence_contract_ends_stream_without_waiting_for_trailing_text() {
     assert_eq!(done.stop, Stop::EndTurn);
     assert_eq!(done.message.text(), "```python\ndef value():\n    return 1\n```\n");
     assert!(!done.message.text().contains("EXTRA"));
+}
+
+#[test]
+fn local_openai_requests_carry_the_budgeted_context_window() {
+    let mut req = request();
+    req.context_window = Some(12_000);
+    let local = openai::body("m", &req, None, false, true);
+    assert_eq!(local["options"]["num_ctx"], 12_000);
+    let hosted = openai::body("m", &req, None, false, false);
+    assert!(hosted.get("options").is_none());
 }

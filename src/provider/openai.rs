@@ -18,6 +18,7 @@ pub struct OpenAi {
 impl OpenAi {
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         let official = reqwest::Url::parse(&self.base).is_ok_and(|u| u.host_str() == Some("api.openai.com"));
+        let local = super::local_endpoint(&self.base);
         let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
             &self.model,
             req,
@@ -25,6 +26,7 @@ impl OpenAi {
             // applies there only when the config already sends one.
             super::effort().filter(|_| official || self.effort.is_some()).map(super::Effort::openai).or(self.effort.as_deref()),
             official,
+            local,
         ));
         if let Some(key) = &self.key {
             builder = builder.bearer_auth(key);
@@ -139,7 +141,7 @@ impl OpenAi {
 
 /// `official` is OpenAI's own endpoint, whose reasoning models take `max_completion_tokens` and
 /// reject `max_tokens`; compatible servers expect `max_tokens`.
-pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool) -> Value {
+pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool, local: bool) -> Value {
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
         match m.role {
@@ -193,6 +195,9 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: b
         "stream_options": {"include_usage": true},
     });
     body[if official { "max_completion_tokens" } else { "max_tokens" }] = json!(req.max_tokens);
+    if local && let Some(context) = req.context_window {
+        body["options"] = json!({"num_ctx": context});
+    }
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
     }

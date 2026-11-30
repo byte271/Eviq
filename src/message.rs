@@ -146,6 +146,8 @@ pub struct Request {
     pub require_tool: bool,
     /// End the stream as soon as one complete fenced code block has arrived.
     pub stop_at_fence: bool,
+    /// Total model context window the runtime budgeted for this request, when known.
+    pub context_window: Option<usize>,
 }
 
 /// Byte end of the first complete fenced code block, if one has closed.

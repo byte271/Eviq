@@ -236,6 +236,7 @@ pub async fn habits(scout: &Provider, said: &[String], known: &str) -> Result<Ve
         temperature: None,
         require_tool: false,
         stop_at_fence: false,
+        context_window: None,
     };
     let done = scout.complete(&req, &mut |_| {}, &Cancel::default()).await?;
     let text: String =

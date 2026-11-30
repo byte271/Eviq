@@ -317,6 +317,7 @@ mod tests {
             temperature: Some(0.2),
             require_tool: false,
             stop_at_fence: false,
+            context_window: None,
         };
         let b = body("claude-opus-5-5", &req, None, true);
         assert_eq!(b["thinking"]["type"], "adaptive");

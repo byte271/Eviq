@@ -569,6 +569,7 @@ impl Agent {
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
                 stop_at_fence: false,
+                context_window: Some(self.settings.context),
             };
             // Hooks may inspect workspace state in an ordering an isolated preview cannot reproduce;
             // conservative fallback keeps their semantics authoritative.
@@ -1679,6 +1680,7 @@ impl Agent {
             temperature: None,
             require_tool: false,
             stop_at_fence: false,
+            context_window: Some(self.settings.context),
         };
         let mut on = |d: Delta| {
             if let Delta::Text(text) = d {
@@ -1869,6 +1871,7 @@ impl Agent {
             temperature: None,
             require_tool: false,
             stop_at_fence: false,
+            context_window: Some(self.settings.context),
         };
         // Hold text back while it could still be the start of ESCALATE.
         let mut answer = String::new();
