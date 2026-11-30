@@ -352,6 +352,7 @@ def main():
             eviq_bin = cmddefs[[a for a in agents if a.startswith("eviq")][0]][1]
             warm_env = {
                 **os.environ,
+                "PATH": path,
                 "EVIQ_PROVIDER": "openai",
                 "EVIQ_BASE_URL": "http://localhost:11434/v1",
                 "EVIQ_MODEL": args.model,
