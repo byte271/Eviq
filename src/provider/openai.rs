@@ -17,6 +17,15 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
+    /// Ask Ollama to unload this model after a client-side deadline. Merely dropping the HTTP
+    /// stream can leave llama.cpp generating on CPU in the background.
+    pub(super) async fn stop_ollama_model(&self) {
+        let root = self.base.trim_end_matches('/').trim_end_matches("/v1");
+        let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build() else { return };
+        let _ =
+            client.post(format!("{root}/api/generate")).json(&json!({"model": self.model, "keep_alive": 0, "stream": false})).send().await;
+    }
+
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         if super::is_ollama_endpoint(&self.base) {
             return self.complete_ollama(req, on, cancel).await;

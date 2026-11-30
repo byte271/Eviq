@@ -264,6 +264,16 @@ impl Provider {
         }
     }
 
+    /// Best-effort cancellation of server-side local generation after a client deadline.
+    /// This is meaningful for Ollama, where closing the response stream does not necessarily
+    /// stop llama.cpp from continuing to consume CPU.
+    pub async fn stop_local_model(&self) {
+        let Provider::OpenAi(p) = self else { return };
+        if self.is_local() && is_ollama_endpoint(&p.base) {
+            p.stop_ollama_model().await;
+        }
+    }
+
     pub fn model_name(&self) -> Option<&str> {
         match self {
             Provider::Anthropic(p) => Some(&p.model),
