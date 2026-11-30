@@ -4,6 +4,7 @@
 //! conservative name-based inference. The profile it produces is deliberately small: each field
 //! changes real behavior, so adaptation stays measurable instead of becoming prompt decoration.
 
+use crate::message::{Delta, Message, Request, ToolSpec};
 use crate::provider::{Capability, Provider};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +73,8 @@ pub struct Fingerprint {
     pub local: bool,
     pub context: Option<usize>,
     pub native_tools: Option<bool>,
+    /// Whether a live behavioral probe produced exactly one clean native tool call.
+    pub behavioral_native_tools: Option<bool>,
     pub quantization: Option<String>,
     pub parameter_b: Option<f64>,
     pub reasoning: bool,
@@ -159,6 +162,7 @@ impl Fingerprint {
                 .and_then(|c| c.native_tools)
                 .or(if template.contains("tool") { Some(true) } else { None })
                 .or(if local { None } else { Some(true) }),
+            behavioral_native_tools: None,
             quantization: capability.and_then(|c| c.quantization.clone()),
             parameter_b,
             reasoning,
@@ -167,6 +171,102 @@ impl Fingerprint {
             evidence,
         }
     }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct BehaviorProbe {
+    tool_call: bool,
+    clean: bool,
+    output_tokens: u64,
+    latency_ms: u64,
+    unix: u64,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn behavior_path(config_dir: Option<&std::path::Path>, provider: &Provider, capability: Option<&Capability>) -> Option<std::path::PathBuf> {
+    let dir = config_dir?;
+    let model = provider.model_name()?;
+    let mut key = format!("v3\0{}\0{}\0{}", provider.endpoint(), provider.label(), model);
+    if let Some(c) = capability {
+        key.push_str(&format!(
+            "\0{}\0{}\0{}",
+            c.quantization.as_deref().unwrap_or(""),
+            c.parameter_size.as_deref().unwrap_or(""),
+            c.template.as_deref().unwrap_or("")
+        ));
+    }
+    let hash = blake3::hash(key.as_bytes()).to_hex().to_string();
+    Some(dir.join("behavior").join(format!("{hash}.json")))
+}
+
+fn read_behavior(path: &std::path::Path) -> Option<BehaviorProbe> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let probe: BehaviorProbe = serde_json::from_str(&text).ok()?;
+    (now_unix().saturating_sub(probe.unix) < 7 * 24 * 60 * 60).then_some(probe)
+}
+
+/// Runs one cached canary repair to distinguish server-advertised tools from behavior the model
+/// actually produces in a coding-repair context. Only completed probes are cached: a cold-model
+/// timeout is infrastructure state, not evidence about the model.
+pub async fn probe_native_tool_behavior(
+    provider: &Provider,
+    capability: Option<&Capability>,
+    config_dir: Option<&std::path::Path>,
+) -> Option<bool> {
+    if !provider.is_local() || capability.and_then(|c| c.native_tools) != Some(true) {
+        return None;
+    }
+    let path = behavior_path(config_dir, provider, capability);
+    if let Some(probe) = path.as_deref().and_then(read_behavior) {
+        return Some(probe.tool_call && probe.clean);
+    }
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "old": {"type": "string"},
+            "new": {"type": "string"},
+            "all": {"type": "boolean"}
+        },
+        "required": ["path", "old", "new"]
+    });
+    let tools = vec![ToolSpec { name: "edit".into(), description: "Atomically edit a file with exact old/new text.".into(), schema }];
+    let req = Request {
+        system: "You are being fingerprinted for coding-agent tool behavior. Use exactly one native tool call and no prose.".into(),
+        messages: vec![Message::user_text(
+            "The project check fails. Repair the implementation now: in `src/calc.py`, replace `return left - right` with `return left + right`. Use the edit tool exactly once; do not explain.",
+        )],
+        tools,
+        max_tokens: 192,
+        thinking_budget: None,
+        temperature: Some(0.0),
+        require_tool: false,
+        stop_at_fence: false,
+        context_window: capability.and_then(|c| c.context).map(|c| c.min(16_000)),
+    };
+    let started = std::time::Instant::now();
+    let cancel = crate::cancel::Cancel::default();
+    let mut sink = |_: Delta| {};
+    let done = tokio::time::timeout(std::time::Duration::from_secs(45), provider.complete(&req, &mut sink, &cancel)).await.ok()?.ok()?;
+    let text = done.message.text();
+    let probe = BehaviorProbe {
+        tool_call: done.message.tool_uses().next().is_some(),
+        clean: text.trim().is_empty(),
+        output_tokens: done.usage.output,
+        latency_ms: started.elapsed().as_millis() as u64,
+        unix: now_unix(),
+    };
+    if let Some(path) = path
+        && let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Ok(json) = serde_json::to_string(&probe)
+    {
+        let _ = std::fs::write(path, json);
+    }
+    Some(probe.tool_call && probe.clean)
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +292,7 @@ impl RuntimeProfile {
         let narrow_context = fp.context.is_some_and(|c| c <= 32_768);
         let very_narrow_context = fp.context.is_some_and(|c| c <= 16_384);
         let weak_quant = quant_bits.is_some_and(|b| b <= 3.5);
+        let tools_behaviorally_rejected = fp.behavioral_native_tools == Some(false);
         let mut rationale = Vec::new();
 
         let interface = if let Some(small) = forced_small {
@@ -211,6 +312,7 @@ impl RuntimeProfile {
             }
         } else if fp.family == Family::Hermes
             && fp.native_tools == Some(true)
+            && !tools_behaviorally_rejected
             && fp.context.is_some_and(|c| c >= 65_536)
             && !weak_quant
             && !tiny_params
@@ -223,7 +325,8 @@ impl RuntimeProfile {
         } else if narrow_context || small_params || fp.native_tools == Some(false) {
             rationale.push("small local model or unreliable/absent native tools".into());
             Interface::PlainAction
-        } else if fp.native_tools == Some(true) && fp.context.is_some_and(|c| c >= 65_536) && !small_params {
+        } else if fp.native_tools == Some(true) && !tools_behaviorally_rejected && fp.context.is_some_and(|c| c >= 65_536) && !small_params
+        {
             rationale.push("large local coding model with server-reported native tools".into());
             Interface::HybridCompact
         } else {
@@ -368,6 +471,7 @@ mod tests {
             local: false,
             context: Some(200_000),
             native_tools: Some(true),
+            behavioral_native_tools: None,
             quantization: None,
             parameter_b: None,
             reasoning: false,

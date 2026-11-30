@@ -520,7 +520,12 @@ async fn run(cli: Cli) -> Result<()> {
             _ => None,
         })
         .or(cfg.small_model);
-    let fingerprint = adaptive::Fingerprint::detect(&provider, capability.as_ref());
+    let mut fingerprint = adaptive::Fingerprint::detect(&provider, capability.as_ref());
+    fingerprint.behavioral_native_tools =
+        adaptive::probe_native_tool_behavior(&provider, capability.as_ref(), config::config_dir().as_deref()).await;
+    if let Some(clean) = fingerprint.behavioral_native_tools {
+        fingerprint.evidence.push(format!("behavioral native-tool probe {}", if clean { "clean" } else { "not clean" }));
+    }
     let runtime = adaptive::RuntimeProfile::build(&fingerprint, provider.default_max_tokens(), forced_small);
     let small_model = runtime.small_model;
     eprintln!("eviq: adaptive runtime: {}", runtime.describe(&fingerprint));

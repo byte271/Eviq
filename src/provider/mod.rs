@@ -227,6 +227,11 @@ impl Provider {
         }
     }
 
+    /// Stable endpoint identity used by local behavioral caches.
+    pub fn endpoint(&self) -> String {
+        self.base().trim_end_matches('/').to_string()
+    }
+
     /// Whether this endpoint is on the same machine, where small local models are the common case.
     pub fn is_local(&self) -> bool {
         let Provider::OpenAi(p) = self else { return false };

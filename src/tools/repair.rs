@@ -54,6 +54,16 @@ impl Toolbox {
         let Some(props) = schema.get("properties").and_then(Value::as_object) else { return (name, input, notes) };
         let Value::Object(args) = &mut input else { return (name, input, notes) };
 
+        if name == "edit" && !args.contains_key("edits") && args.contains_key("old") && args.contains_key("new") {
+            let mut op = Map::new();
+            op.insert("old".into(), args.remove("old").unwrap());
+            op.insert("new".into(), args.remove("new").unwrap());
+            if let Some(all) = args.remove("all") {
+                op.insert("all".into(), all);
+            }
+            args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
+            notes.push("flat exact edit → edit operation".into());
+        }
         for (canon, aliases) in KEYS {
             if !props.contains_key(*canon) || args.contains_key(*canon) {
                 continue;
@@ -150,6 +160,9 @@ mod tests {
         assert_eq!(v, json!({"path": "a.rs", "offset": 10}));
         assert_eq!(notes.len(), 3);
         assert_eq!(tb.repair("functions.Bash", json!({"cmd": "ls"})).0, "shell");
+        let (_, flat, _) = tb.repair("edit", json!({"path": "a.py", "old": "bad", "new": "good"}));
+        assert_eq!(flat["edits"][0]["old"], "bad");
+        assert_eq!(flat["edits"][0]["new"], "good");
         assert_eq!(tb.repair("grpe", json!({})).0, "grep");
         assert_eq!(tb.repair("shell", json!("{\"command\":\"ls\"}")).1, json!({"command": "ls"}));
         let (_, v, _) = tb.repair("grep", json!({"query": "x", "ignore_case": "true"}));

@@ -1923,14 +1923,18 @@ impl Agent {
 
 /// Small-model tool schemas keep the machine-checkable shape but drop explanatory repetition.
 fn compact_spec(mut t: ToolSpec) -> ToolSpec {
-    if t.name == "edit"
-        && let Some(props) = t.schema.pointer_mut("/properties/edits/items/properties").and_then(Value::as_object_mut)
-    {
-        props.remove("range");
-        props.remove("after");
-        props.remove("text");
-        if let Some(edits) = t.schema.pointer_mut("/properties/edits").and_then(Value::as_object_mut) {
-            edits.insert("maxItems".into(), json!(1));
+    if t.name == "edit" {
+        // Nested arrays of operation objects are reliably hard for small local models even when
+        // they can use tools. The compact contract is one flat exact replacement; the normalizer
+        // wraps it back into the internal edit operation before execution.
+        if let Some(props) = t.schema.pointer_mut("/properties").and_then(Value::as_object_mut) {
+            props.remove("edits");
+            props.insert("old".into(), json!({"type": "string"}));
+            props.insert("new".into(), json!({"type": "string"}));
+            props.insert("all".into(), json!({"type": "boolean"}));
+        }
+        if let Some(required) = t.schema.pointer_mut("/required").and_then(Value::as_array_mut) {
+            *required = vec!["path".into(), "old".into(), "new".into()];
         }
     }
     t.description = match t.name.as_str() {
