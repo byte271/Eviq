@@ -564,7 +564,6 @@ impl Agent {
         let mut repair_output_budget = None;
         let mut oracle_rounds = 0;
         let mut oracle_feedback: Option<String> = None;
-        let mut repair_evidence_seen = evidence != Evidence::Clear;
         let fast_oracle_provider = if self.settings.small_model && evidence == Evidence::CheckFailed {
             fast_local_oracle_provider(&self.provider).await
         } else {
@@ -635,10 +634,6 @@ impl Agent {
                 let tokens = context::size(&project(&self.session));
                 host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
             }
-            repair_evidence_seen |= evidence != Evidence::Clear;
-            let user_task = self.session.messages.first().map(Message::text).unwrap_or_default().to_ascii_lowercase();
-            let repair_requested =
-                ["fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify"].iter().any(|w| user_task.contains(w));
             let req = Request {
                 system: self.settings.system.clone(),
                 messages: project(&self.session),
@@ -726,22 +721,6 @@ impl Agent {
                         continue;
                     }
                 }
-            } else if self.settings.small_model
-                && repair_evidence_seen
-                && evidence == Evidence::Clear
-                && self.settings.check.is_some()
-                && repair_requested
-            {
-                // A verified repair needs no extra model sample merely to announce completion.
-                // The fact is already grounded in the check evidence, so synthesizing it avoids
-                // both latency and a possible hallucinated summary.
-                let text = "Done — the project check passes.";
-                host.event(Event::Text { text: text.into() });
-                Ok(crate::message::Completion {
-                    message: Message { role: Role::Assistant, blocks: vec![Block::Text { text: text.into() }] },
-                    stop: crate::message::Stop::EndTurn,
-                    usage: Usage::default(),
-                })
             } else {
                 let mut on = |d: Delta| match d {
                     Delta::Text(text) => host.event(Event::Text { text }),
