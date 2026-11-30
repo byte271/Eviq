@@ -951,7 +951,9 @@ impl Agent {
                 if self.settings.configured_max_tokens.is_none() {
                     repair_output_budget = Some(1_536);
                 }
-                let delimiter_hint = delimiter_hint(&self.session)
+                let delimiters = delimiter_hint(&self.session);
+                let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
+                let delimiter_hint = delimiters
                     .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
                     .unwrap_or_default();
                 self.session.record(Record::Truncate { len: prompt_len })?;
@@ -963,7 +965,7 @@ impl Agent {
                     })?;
                 }
                 let reset = format!(
-                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
                 );
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
@@ -1206,7 +1208,9 @@ impl Agent {
                 }),
                 _ => None,
             };
-            let rollback_delimiter_hint = delimiter_hint(&self.session)
+            let rollback_delimiters = delimiter_hint(&self.session);
+            let scan_before_unwrap = scan_before_unwrap(rollback_delimiters.as_deref());
+            let rollback_delimiter_hint = rollback_delimiters
                 .map(|d| format!(" Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
                 .unwrap_or_default();
             if self.settings.small_model
@@ -1230,7 +1234,7 @@ impl Agent {
                 self.brief.lock().unwrap().invalidate_views();
                 note = self.check(cmd, evidence, host).await;
                 note.push_str(
-                    &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation. {SCAN_BEFORE_UNWRAP}{rollback_delimiter_hint}"),
+                    &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation. {scan_before_unwrap}{rollback_delimiter_hint}"),
                 );
             }
             blocks.push(Block::Text { text: note });
@@ -2296,7 +2300,37 @@ fn failure_sequence(session: &Session) -> Vec<String> {
     out
 }
 
-const SCAN_BEFORE_UNWRAP: &str = "For quote/nesting-sensitive text, scan the extracted value before unwrapping it, never the whole line or document. Delete or reorder any existing pre-scan unwrapping. Use this state-machine shape exactly:\n```\nquote = None\nkept = []\nfor ch in value:\n    if quote is not None:\n        kept.append(ch)\n        if ch == quote:\n            quote = None\n    elif ch is a quote character:\n        quote = ch\n        kept.append(ch)\n    elif ch is an outside delimiter:\n        break\n    else:\n        kept.append(ch)\nvalue = join(kept).trim\n```\nOnly after scanning, if the value has a matching outer wrapper pair, remove at most one outer pair; never use the scanner state as that condition. Never split/replace blindly.";
+fn scan_before_unwrap(delims: Option<&str>) -> String {
+    let delimiter_step = delims.map_or_else(
+        || "    elif ch is an outside delimiter:\n        break".to_string(),
+        |d| {
+            let escaped = d.chars().flat_map(|c| c.escape_default()).collect::<String>();
+            format!("    elif ch in \"{escaped}\":\n        break")
+        },
+    );
+    format!(
+        r#"For quote/nesting-sensitive text, scan only the extracted `value` before unwrapping it. Never scan the whole line or document. Delete or reorder any existing pre-scan unwrapping. In Python, use this executable shape exactly (translate only the syntax for another language):
+```
+quote = None
+kept = []
+for ch in value:
+    if quote is not None:
+        kept.append(ch)
+        if ch == quote:
+            quote = None
+    elif ch in "\"'":
+        quote = ch
+        kept.append(ch)
+{delimiter_step}
+    else:
+        kept.append(ch)
+value = "".join(kept).strip()
+if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+    value = value[1:-1]
+```
+Do not use the scanner variable `quote` in the unwrapping condition. Never split/replace blindly."#
+    )
+}
 
 fn delimiter_hint(session: &Session) -> Option<String> {
     fn strip(s: &str) -> &str {
@@ -2324,11 +2358,13 @@ fn delimiter_hint(session: &Session) -> Option<String> {
 }
 
 fn repeated_failure_note(name: &str, session: &Session) -> String {
-    let delimiter_hint = delimiter_hint(session)
+    let delimiters = delimiter_hint(session);
+    let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
+    let delimiter_hint = delimiters
         .map(|d| format!(" Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
         .unwrap_or_default();
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
     )
 }
 
