@@ -569,10 +569,17 @@ impl Agent {
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
             };
-            let oracle_allowed =
-                self.settings.check.as_ref().is_some_and(|cmd| {
+            // Hooks may inspect workspace state in an ordering an isolated preview cannot reproduce;
+            // conservative fallback keeps their semantics authoritative.
+            let oracle_hooks = self.settings.hooks.iter().any(|h| {
+                h.on == crate::hook::When::BeforeTool
+                    && (h.tools.is_empty() || h.tools.iter().any(|t| matches!(t.as_str(), "edit" | "write" | "shell")))
+            });
+            let oracle_allowed = !oracle_hooks
+                && self.settings.check.as_ref().is_some_and(|cmd| {
                     self.policy.check("shell", Effect::Exec, &json!({"command": cmd, "timeout": 300})) == Verdict::Allow
-                }) && (self.policy.check("write", Effect::Write, &json!({"path": ".eviq-oracle-probe", "content": ""})) == Verdict::Allow
+                })
+                && (self.policy.check("write", Effect::Write, &json!({"path": ".eviq-oracle-probe", "content": ""})) == Verdict::Allow
                     || self.policy.check("edit", Effect::Write, &json!({"path": ".eviq-oracle-probe", "edits": []})) == Verdict::Allow);
             let oracle_repair = self.settings.small_model
                 && self.depth == 0
@@ -1999,7 +2006,7 @@ impl Agent {
                 continue;
             }
             host.event(Event::Notice { text: format!("Oracle repair: evaluating candidate {} in a private workspace copy.", attempt + 1) });
-            if !self.candidate_passes(&input, &cmd, host).await {
+            if !self.candidate_passes(&input, &cmd).await {
                 continue;
             }
             host.event(Event::Notice {
@@ -2013,15 +2020,12 @@ impl Agent {
     }
 
     /// Whether an internally generated edit passes the configured check in an isolated copy.
-    async fn candidate_passes(&self, input: &Value, cmd: &str, host: &mut dyn Host) -> bool {
+    async fn candidate_passes(&self, input: &Value, cmd: &str) -> bool {
         let tool = if input.get("content").is_some() { "write" } else { "edit" };
         let shell_input = json!({"command": cmd, "timeout": 300});
         if self.policy.check(tool, Effect::Write, input) != Verdict::Allow
             || self.policy.check("shell", Effect::Exec, &shell_input) != Verdict::Allow
         {
-            return false;
-        }
-        if self.guard(tool, input, host).await.is_some() || self.guard("shell", &shell_input, host).await.is_some() {
             return false;
         }
         let Ok(dir) = tempfile::Builder::new().prefix("eviq-oracle-").tempdir() else { return false };
@@ -3765,7 +3769,9 @@ MMM"
         )
         .unwrap();
         let mut host = Recorder::default();
-        a.prompt("fix x.py so tests pass", &mut host).await.unwrap();
+        if let Err(e) = a.prompt("fix x.py so tests pass", &mut host).await {
+            panic!("{e:#}; events: {:?}", host.events);
+        }
         assert_eq!(std::fs::read_to_string(a.root().join("x.py")).unwrap(), fixed);
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("Oracle repair: candidate 1 passed"))));
     }
