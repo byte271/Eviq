@@ -2425,12 +2425,13 @@ fn scan_pattern_violation(text: &str, python: bool) -> Option<&'static str> {
         return Some("it scans the line or document instead of the extracted value");
     }
     use std::sync::LazyLock;
-    static SPLIT_LITERAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"\.split\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
-    let blind_split = SPLIT_LITERAL
+    static DIRECT_DELIMITER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"\.(?:split|index|find|partition)\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
+    let blind_split = DIRECT_DELIMITER
         .captures(text)
         .is_some_and(|c| c[1].chars().any(|ch| ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_' && ch != '=')));
     if blind_split {
-        return Some("it keeps split-based delimiter trimming even though the scanner already handles delimiters");
+        return Some("it keeps direct delimiter trimming even though the scanner already handles delimiters");
     }
     let scanner_state_unwrap = regex::Regex::new(r"if\s+quote\s+is\s+not\s+None\s*:\s*\n\s*value\s*=\s*value\[1:-1\]").unwrap();
     if scanner_state_unwrap.is_match(text) {
