@@ -2186,6 +2186,18 @@ impl Agent {
         } else {
             base_req.max_tokens.min(oracle_output_cap)
         };
+        if self.provider.is_local() {
+            // KV cache allocation and prompt processing should fit the actual compact oracle
+            // request, not the interactive session's maximum window.
+            let estimated = ((context::size(&base_req.messages) + context::text_tokens(&base_req.system)) as f64 * self.scale) as usize
+                + oracle_output_cap as usize
+                + 256;
+            let mut oracle_context = 2_048usize;
+            while oracle_context < estimated {
+                oracle_context *= 2;
+            }
+            base_req.context_window = Some(self.settings.context.min(oracle_context));
+        }
         // Disconnecting from Ollama at the closing fence does not reliably stop server-side
         // generation, which creates hidden CPU concurrency. Local oracle output is bounded by
         // num_predict instead; hosted APIs can safely use the early fence cutoff.
