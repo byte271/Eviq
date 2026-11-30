@@ -156,7 +156,7 @@ fn partial_candidates(text: &str, lines: &[Line], anchor: &str) -> Option<Vec<us
     let mut matches = Vec::new();
     match tag_matches.as_slice() {
         [n] => {
-            if shown.is_empty() || text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown {
+            if !shown.is_empty() && text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown {
                 matches.push(*n);
             }
         }
@@ -397,11 +397,20 @@ pub(crate) fn canonical_exact_old<'a>(text: &str, old: &'a str) -> std::borrow::
     if stripped != old { std::borrow::Cow::Owned(stripped) } else { std::borrow::Cow::Borrowed(old) }
 }
 
+fn resolve_range(text: &str, lines: &[Line], range: &[String; 2]) -> Result<(usize, usize)> {
+    let [from, to] = range;
+    match (resolve(text, lines, from), resolve(text, lines, to)) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Ok(a), Err(berr)) => Ok((a, resolve_range_bound(text, lines, to, a, false, berr)?)),
+        (Err(aerr), Ok(b)) => Ok((resolve_range_bound(text, lines, from, b, true, aerr)?, b)),
+        (Err(aerr), Err(_)) => Err(aerr),
+    }
+}
+
 /// The exact inclusive text addressed by an anchored range, using the same freshness checks as edit.
 pub(crate) fn range_text(text: &str, range: &[String; 2]) -> Result<String> {
     let lines = index(text);
-    let a = resolve(text, &lines, &range[0])?;
-    let b = resolve(text, &lines, &range[1])?;
+    let (a, b) = resolve_range(text, &lines, range)?;
     if b < a {
         anyhow::bail!("range {}..{} is reversed", range[0], range[1]);
     }
@@ -417,12 +426,7 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
     for op in ops {
         match op {
             Op::Replace { range: [from, to], text: with } => {
-                let (a, b) = match (resolve(text, &lines, from), resolve(text, &lines, to)) {
-                    (Ok(a), Ok(b)) => (a, b),
-                    (Ok(a), Err(berr)) => (a, resolve_range_bound(text, &lines, to, a, false, berr)?),
-                    (Err(aerr), Ok(b)) => (resolve_range_bound(text, &lines, from, b, true, aerr)?, b),
-                    (Err(aerr), Err(_)) => return Err(aerr),
-                };
+                let (a, b) = resolve_range(text, &lines, &[from.clone(), to.clone()])?;
                 if b < a {
                     bail!("range {from}..{to} is reversed");
                 }

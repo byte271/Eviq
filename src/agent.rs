@@ -796,10 +796,15 @@ impl Agent {
             }
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
             let task_text = self.session.messages.first().map(Message::text).unwrap_or_default().to_ascii_lowercase();
+            let informational = task_text.starts_with("how ")
+                || task_text.starts_with("what ")
+                || task_text.starts_with("why ")
+                || task_text.trim_end().ends_with('?');
             let repair_intent = evidence == Evidence::CheckFailed
-                || ["fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify"]
-                    .iter()
-                    .any(|w| task_text.contains(w));
+                || (!informational
+                    && ["fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify"]
+                        .iter()
+                        .any(|w| task_text.contains(w)));
             let unmatched_fence = self.settings.small_model && repair_intent && crate::message::closed_fence_end(&text).is_some();
             let stalled = calls.is_empty() && (pasted.is_some() || unmatched_fence || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
