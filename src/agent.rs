@@ -703,7 +703,7 @@ impl Agent {
             self.session.record(Record::Msg { m: message })?;
             if let Some(violation) = scan_violation {
                 let note = format!(
-                    "[Eviq] The pasted repair was not installed because {violation}. Return one complete corrected function that initializes the scanner state, scans only the extracted value before unwrapping, and does not use blind splitting or scanner state as the unwrapping condition."
+                    "[Eviq] The pasted repair was not installed because {violation}. Return one complete corrected function that initializes the scanner state, scans only the extracted value before unwrapping, and does not use any pre-scan outer-quote condition, post-scan delimiter splitting, or scanner state as the unwrapping condition."
                 );
                 host.event(Event::Notice {
                     text: "The pasted repair violated the scan-before-unwrapping contract; rejecting it before execution.".into(),
@@ -2354,7 +2354,11 @@ fn scan_pattern_violation(text: &str) -> Option<&'static str> {
         .captures(text)
         .is_some_and(|c| c[1].chars().any(|ch| ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_' && ch != '=')));
     if blind_split {
-        return Some("it still uses blind split-based delimiter trimming");
+        return Some("it keeps split-based delimiter trimming even though the scanner already handles delimiters");
+    }
+    let nested_scan = regex::Regex::new(r"(?m)^\s*if\s+value[^\n]*startswith[^\n]*:\n\s+(quote\s*=\s*None|kept\s*=\s*\[\])").unwrap();
+    if nested_scan.is_match(text) {
+        return Some("it nests the scan inside a pre-scan outer-quote condition");
     }
     let scanner_state_unwrap = regex::Regex::new(r"if\s+quote\s+is\s+not\s+None\s*:\s*\n\s*value\s*=\s*value\[1:-1\]").unwrap();
     if scanner_state_unwrap.is_match(text) {
