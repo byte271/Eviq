@@ -99,7 +99,7 @@ def commands(args):
         "codex": (
             lambda prompt, check, editable, readonly: [
                 str(codex), "exec", "--oss", "--local-provider", "ollama", "--model", args.model,
-                "--approve-for-me", "--skip-git-repo-check", "--ephemeral", prompt,
+                "--approve-for-me", "--skip-git-repo-check", "--ephemeral", "--json", prompt,
             ],
             codex,
         ),
@@ -124,6 +124,15 @@ def ollama_model_present(model: str) -> tuple[bool, str]:
     if model in names or f"{model}:latest" in names:
         return True, ""
     return False, f"Ollama model {model!r} is not pulled; available: {', '.join(sorted(names)) or '(none)'}"
+
+
+def stop_ollama_model(model: str) -> None:
+    """Cancel orphaned server-side generation after a timed-out local agent."""
+    exe = os.environ.get("OLLAMA_BIN") or str(Path.home() / "tools/ollama/bin/ollama")
+    if not Path(exe).exists():
+        exe = shutil.which("ollama") or ""
+    if exe:
+        subprocess.run([exe, "stop", model], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
 
 def usage_from_ndjson(log: Path) -> dict:
@@ -158,14 +167,21 @@ def usage_from_ndjson(log: Path) -> dict:
     return {"usage": usage, "context_events": context_events, "notices": notices, "tool_calls": calls, "tool_errors": errors, "malformed_repairs": repairs}
 
 
+def abbreviated_count(text: str) -> int:
+    value = float(text[:-1] if text[-1:].lower() == "k" else text)
+    if text[-1:].lower() == "k":
+        value *= 1000
+    return round(value)
+
+
 def comparison_usage(agent: str, run_dir: Path) -> dict:
     """Best-effort token accounting for non-Eviq agents, parsed from their own machine-readable logs."""
     usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     if agent == "aider":
         text = (run_dir / "agent.log").read_text(errors="replace") if (run_dir / "agent.log").exists() else ""
-        for sent, received in re.findall(r"Tokens:\s*([0-9,]+) sent,\s*([0-9,]+) received", text):
-            usage["input"] += int(sent.replace(",", ""))
-            usage["output"] += int(received.replace(",", ""))
+        for sent, received in re.findall(r"Tokens:\s*([0-9,.]+k?) sent,\s*([0-9,.]+k?) received", text, flags=re.IGNORECASE):
+            usage["input"] += abbreviated_count(sent.replace(",", ""))
+            usage["output"] += abbreviated_count(received.replace(",", ""))
     elif agent == "opencode":
         log = run_dir / "agent.log"
         if log.exists():
@@ -180,12 +196,25 @@ def comparison_usage(agent: str, run_dir: Path) -> dict:
                 usage["cache_read"] += int(tokens.get("cache", {}).get("read", 0))
                 usage["cache_write"] += int(tokens.get("cache", {}).get("write", 0))
     elif agent == "codex":
+        log = run_dir / "agent.log"
+        if log.exists():
+            for line in log.read_text(errors="replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                u = ev.get("token_usage") or ev.get("usage") or {}
+                if not isinstance(u, dict):
+                    continue
+                usage["input"] += int(u.get("input_tokens", u.get("input", 0)))
+                usage["output"] += int(u.get("output_tokens", u.get("output", 0)))
+                usage["cache_read"] += int(u.get("cached_input_tokens", u.get("cache_read", 0)))
         text = (run_dir / "agent.err").read_text(errors="replace") if (run_dir / "agent.err").exists() else ""
         for line in text.splitlines():
             if "codex_otel.log_only" not in line:
                 continue
             match = re.search(r"input_token_count=(\d+) output_token_count=(\d+).*?cached_token_count=(\d+)", line)
-            if match:
+            if match and usage["input"] + usage["output"] == 0:
                 usage["input"] += int(match.group(1)) - int(match.group(3))
                 usage["output"] += int(match.group(2))
                 usage["cache_read"] += int(match.group(3))
@@ -209,7 +238,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--claude-model", default="sonnet")
-    ap.add_argument("--claude-permission-mode", default="bypassPermissions", choices=["auto", "acceptEdits", "bypassPermissions", "dontAsk"])
+    ap.add_argument("--claude-permission-mode", default="acceptEdits", choices=["auto", "acceptEdits", "bypassPermissions", "dontAsk"])
     ap.add_argument("--timeout", type=int, default=480)
     ap.add_argument("--check-timeout", type=int, default=180)
     ap.add_argument("--bench-root", type=Path, default=DEFAULT_BENCH)
@@ -315,6 +344,8 @@ def main():
                 code = r.returncode
             except subprocess.TimeoutExpired:
                 code = "timeout"
+                if agent in local_agents:
+                    stop_ollama_model(args.model)
             wall = time.time() - start
 
             tests_touched = False
