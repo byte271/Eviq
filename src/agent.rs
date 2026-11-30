@@ -2301,13 +2301,21 @@ fn failure_sequence(session: &Session) -> Vec<String> {
 }
 
 fn scan_before_unwrap(delims: Option<&str>) -> String {
-    let delimiter_step = delims.map_or_else(
-        || "    elif ch is an outside delimiter:\n        break".to_string(),
-        |d| {
-            let escaped = d.chars().flat_map(|c| c.escape_default()).collect::<String>();
-            format!("    elif ch in \"{escaped}\":\n        break")
-        },
-    );
+    fn escape_python(c: char) -> String {
+        match c {
+            '\\' => "\\\\".into(),
+            '"' => "\\\"".into(),
+            '\n' => "\\n".into(),
+            '\r' => "\\r".into(),
+            '\t' => "\\t".into(),
+            c if c.is_control() => format!("\\x{:02x}", c as u32),
+            c => c.to_string(),
+        }
+    }
+    let Some(delims) = delims else {
+        return "For quote/nesting-sensitive text, scan only the extracted value before unwrapping it, never the whole line or document. Delete or reorder any existing pre-scan unwrapping. Scan character by character while tracking quote state, stop at an outside delimiter, trim the scanned result, and only then remove at most one matching outer quote pair. Never split/replace blindly.".into();
+    };
+    let escaped = delims.chars().map(escape_python).collect::<String>();
     format!(
         r#"For quote/nesting-sensitive text, scan only the extracted `value` before unwrapping it. Never scan the whole line or document. Delete or reorder any existing pre-scan unwrapping. In Python, use this executable shape exactly (translate only the syntax for another language):
 ```
@@ -2321,14 +2329,15 @@ for ch in value:
     elif ch in "\"'":
         quote = ch
         kept.append(ch)
-{delimiter_step}
+    elif ch in "{escaped}":
+        break
     else:
         kept.append(ch)
 value = "".join(kept).strip()
 if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
     value = value[1:-1]
 ```
-Do not use the scanner variable `quote` in the unwrapping condition. Never split/replace blindly."#
+The delimiter characters `{escaped}` are evidence-derived additions, not necessarily the complete delimiter set; preserve every other delimiter behavior required by the tests. Do not use the scanner variable `quote` in the unwrapping condition. Never split/replace blindly."#
     )
 }
 
