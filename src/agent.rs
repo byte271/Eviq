@@ -424,7 +424,7 @@ impl Agent {
                             "Your next reply must be exactly one plain ACTION block; no prose or Markdown fence. If the failing evidence already identifies the fix, make that edit now."
                         }
                         crate::adaptive::Interface::HybridCompact => {
-                            "Your next reply must be either exactly one native tool call (`read`, `grep` or `edit`) or, only when the whole small algorithm must be replaced, exactly one fenced complete corrected function. No prose or explanation. If a small exact edit is enough, call `edit` now."
+                            "Your next reply must be either exactly one native tool call (`read` or `edit`) or, only when the whole small algorithm must be replaced, exactly one fenced complete corrected function. No prose or explanation. If a small exact edit is enough, call `edit` now."
                         }
                         _ => "Use the failing check evidence as the current source of truth and act on it directly.",
                     }
@@ -580,8 +580,12 @@ impl Agent {
                 && cognitive_resets == 0
                 && !deep_repair_active(&self.session, prompt_len)
                 && self.session.messages.iter().rev().take(3).any(|m| {
-                    m.blocks.iter().any(|b| {
-                        matches!(b, Block::ToolResult { content, is_error: true, .. } if content.contains("partial anchor") || content.contains("anchor ") && content.contains("stale"))
+                    m.blocks.iter().any(|b| match b {
+                        Block::ToolResult { content, is_error: true, .. } => {
+                            content.contains("partial anchor") || content.contains("anchor ") && content.contains("stale")
+                        }
+                        Block::Text { text } => text.contains("Do not add, change, weaken or delete tests"),
+                        _ => false,
                     })
                 });
             if anchor_protocol_failure {
@@ -590,13 +594,7 @@ impl Agent {
                     text: "The local model cannot reliably copy compact anchors in this context; switching to verified whole-unit repair."
                         .into(),
                 });
-                let followups: Vec<String> = self.session.messages[prompt_len..]
-                    .iter()
-                    .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
-                    .filter(|m| m.is_user_direction())
-                    .map(Message::text)
-                    .filter(|t| !t.trim().is_empty())
-                    .collect();
+                let followups = preserved_followups(&self.session, prompt_len);
                 if self.settings.configured_max_tokens.is_none() {
                     repair_output_budget = Some(1_536);
                 }
@@ -606,7 +604,7 @@ impl Agent {
                     .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
                     .unwrap_or_default();
                 self.session.record(Record::Truncate { len: prompt_len })?;
-                self.brief.lock().unwrap().invalidate_views();
+                self.invalidate_file_views();
                 repeats.clear();
                 for followup in followups {
                     self.session.record(Record::Msg {
@@ -880,13 +878,7 @@ impl Agent {
                     host.event(Event::Notice {
                         text: "The local model repeated an unapplied repair; resetting its working context.".into(),
                     });
-                    let followups: Vec<String> = self.session.messages[prompt_len..]
-                        .iter()
-                        .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
-                        .filter(|m| m.is_user_direction())
-                        .map(Message::text)
-                        .filter(|t| !t.trim().is_empty())
-                        .collect();
+                    let followups = preserved_followups(&self.session, prompt_len);
                     if self.settings.configured_max_tokens.is_none() {
                         repair_output_budget = Some(1_536);
                     }
@@ -900,7 +892,7 @@ impl Agent {
                         .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
                         .unwrap_or_default();
                     self.session.record(Record::Truncate { len: prompt_len })?;
-                    self.brief.lock().unwrap().invalidate_views();
+                    self.invalidate_file_views();
                     repeats.clear();
                     for followup in followups {
                         self.session.record(Record::Msg {
@@ -1175,13 +1167,7 @@ impl Agent {
                 host.event(Event::Notice {
                     text: "The local model is fixated on a rejected repair; resetting its working context.".into(),
                 });
-                let followups: Vec<String> = self.session.messages[prompt_len..]
-                    .iter()
-                    .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
-                    .filter(|m| m.is_user_direction())
-                    .map(Message::text)
-                    .filter(|t| !t.trim().is_empty())
-                    .collect();
+                let followups = preserved_followups(&self.session, prompt_len);
                 if self.settings.configured_max_tokens.is_none() {
                     repair_output_budget = Some(1_536);
                 }
@@ -1191,7 +1177,7 @@ impl Agent {
                     .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
                     .unwrap_or_default();
                 self.session.record(Record::Truncate { len: prompt_len })?;
-                self.brief.lock().unwrap().invalidate_views();
+                self.invalidate_file_views();
                 repeats.clear();
                 for followup in followups {
                     self.session.record(Record::Msg {
@@ -1476,7 +1462,7 @@ impl Agent {
                         state.seen.remove(&self.ctx.path(rel));
                     }
                 }
-                self.brief.lock().unwrap().invalidate_views();
+                self.invalidate_file_views();
                 note = self.check(cmd, evidence, host).await;
                 note.push_str(
                     &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation. {scan_before_unwrap}{rollback_delimiter_hint}"),
@@ -2826,6 +2812,31 @@ fn oracle_constraint_sections(system: &str) -> String {
         if normative {
             let end = marks.get(i + 1).map(|(p, _)| *p).unwrap_or(system.len());
             out.push_str(&system[*pos..end]);
+        }
+    }
+    out
+}
+
+fn preserved_followups(session: &Session, prompt_len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in session.messages.get(prompt_len..).unwrap_or(&[]) {
+        if m.role != Role::User {
+            continue;
+        }
+        let has_tool_result = m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+        if !has_tool_result && m.is_user_direction() {
+            let text = m.text();
+            if !text.trim().is_empty() {
+                out.push(text);
+            }
+            continue;
+        }
+        for b in &m.blocks {
+            if let Block::Text { text } = b
+                && text.starts_with("[Eviq] The user added while you worked")
+            {
+                out.push(text.clone());
+            }
         }
     }
     out

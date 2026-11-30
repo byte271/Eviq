@@ -145,6 +145,11 @@ pub(crate) fn verifies(cmd: &str) -> bool {
 }
 
 impl Agent {
+    pub(crate) fn invalidate_file_views(&self) {
+        self.ctx.state.lock().unwrap().seen.clear();
+        self.brief.lock().unwrap().invalidate_views();
+    }
+
     /// Sends the current task state to the interface (main agent only).
     pub(crate) fn emit_state(&self, host: &mut dyn crate::agent::Host) {
         if self.depth > 0 {
