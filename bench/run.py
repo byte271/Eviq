@@ -285,7 +285,17 @@ def main():
             raise SystemExit(why + " (use --no-preflight for offline/scripted experiments)")
 
     node_bin = str(args.node_bin) if args.node_bin and args.node_bin.exists() else ""
-    path = os.environ["PATH"] if not node_bin else f"{node_bin}:{os.environ['PATH']}"
+    if not node_bin:
+        detected_node = Path.home() / ".nvm/versions/node"
+        if detected_node.exists():
+            versions = sorted(detected_node.iterdir(), key=lambda p: p.name, reverse=True)
+            if versions and (versions[0] / "bin/node").exists():
+                node_bin = str(versions[0] / "bin")
+    parts = os.environ["PATH"].split(":")
+    for extra in [node_bin, str(Path.home() / ".pyenv/shims"), str(Path.home() / ".pyenv/bin")]:
+        if extra and Path(extra).is_dir() and extra not in parts:
+            parts.insert(0, extra)
+    path = ":".join(parts)
 
     for task in tasks:
         fixture = tasks_dir / task
@@ -323,7 +333,7 @@ def main():
             }
             (run_dir / "environment.json").write_text(json.dumps({
                 "model": args.model, "eviq_provider": "openai", "eviq_base_url": "http://localhost:11434/v1",
-                "workspace": str(ws), "node_bin": node_bin or None,
+                "workspace": str(ws), "node_bin": node_bin or None, "path": path,
             }, indent=2) + "\n")
 
             test_rels = {str(rel) for rel in test_files(fixture)}
