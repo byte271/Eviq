@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 
 use crate::agent::Agent;
-use crate::message::Message;
+use crate::message::{Block, Message};
 use crate::redact;
 use crate::snapshot::{self, ChangeKind, Digest};
 use crate::tools::render_plan;
@@ -244,7 +244,14 @@ impl Agent {
             let _ = writeln!(s, "Request (the user's words): {}", msgs[i].words().trim());
             let added: Vec<String> = msgs[i + 1..]
                 .iter()
-                .filter_map(|m| m.words().split_once("[Eviq] The user added while you worked: ").map(|(_, t)| t.trim().to_string()))
+                .flat_map(|m| {
+                    m.blocks.iter().filter_map(|b| match b {
+                        Block::Text { text } => {
+                            text.strip_prefix("[Eviq] The user added while you worked: ").map(str::trim).map(str::to_string)
+                        }
+                        _ => None,
+                    })
+                })
                 .collect();
             if !added.is_empty() {
                 let _ = writeln!(s, "Added while you worked: {}", added.join(" / "));
