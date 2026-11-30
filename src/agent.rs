@@ -569,10 +569,15 @@ impl Agent {
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
             };
+            let oracle_allowed =
+                self.settings.check.as_ref().is_some_and(|cmd| {
+                    self.policy.check("shell", Effect::Exec, &json!({"command": cmd, "timeout": 300})) == Verdict::Allow
+                }) && self.policy.check("write", Effect::Write, &json!({"path": ".eviq-oracle-probe", "content": ""})) == Verdict::Allow
+                    && self.policy.check("edit", Effect::Write, &json!({"path": ".eviq-oracle-probe", "edits": []})) == Verdict::Allow;
             let oracle_repair = self.settings.small_model
                 && self.depth == 0
                 && evidence == Evidence::CheckFailed
-                && self.settings.check.is_some()
+                && oracle_allowed
                 && deep_repair_active(&self.session, prompt_len);
             let mut oracle_call = None;
             let mut oracle_samples = 1;
