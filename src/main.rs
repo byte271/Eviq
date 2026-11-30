@@ -522,7 +522,13 @@ async fn run(cli: Cli) -> Result<()> {
         .or(cfg.small_model);
     let mut fingerprint = adaptive::Fingerprint::detect(&provider, capability.as_ref());
     fingerprint.behavioral_native_tools =
-        adaptive::probe_native_tool_behavior(&provider, capability.as_ref(), config::config_dir().as_deref()).await;
+        adaptive::cached_native_tool_behavior(&provider, capability.as_ref(), config::config_dir().as_deref());
+    if fingerprint.behavioral_native_tools.is_none()
+        && std::env::var("EVIQ_BEHAVIOR_PROBE").is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+    {
+        fingerprint.behavioral_native_tools =
+            adaptive::probe_native_tool_behavior(&provider, capability.as_ref(), config::config_dir().as_deref()).await;
+    }
     if let Some(clean) = fingerprint.behavioral_native_tools {
         fingerprint.evidence.push(format!("behavioral native-tool probe {}", if clean { "clean" } else { "not clean" }));
     }

@@ -208,6 +208,17 @@ fn read_behavior(path: &std::path::Path) -> Option<BehaviorProbe> {
     (now_unix().saturating_sub(probe.unix) < 7 * 24 * 60 * 60).then_some(probe)
 }
 
+/// Reads a previously completed behavioral probe without paying startup latency.
+pub fn cached_native_tool_behavior(
+    provider: &Provider,
+    capability: Option<&Capability>,
+    config_dir: Option<&std::path::Path>,
+) -> Option<bool> {
+    let path = behavior_path(config_dir, provider, capability)?;
+    let probe = read_behavior(&path)?;
+    Some(probe.tool_call && probe.clean)
+}
+
 /// Runs one cached canary repair to distinguish server-advertised tools from behavior the model
 /// actually produces in a coding-repair context. Only completed probes are cached: a cold-model
 /// timeout is infrastructure state, not evidence about the model.
