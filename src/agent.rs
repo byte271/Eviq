@@ -2244,6 +2244,10 @@ impl Agent {
                         host.event(Event::Notice {
                             text: format!("Oracle repair: candidate {} exceeded the local generation deadline.", attempt + 1),
                         });
+                        feedback = Some(format!(
+                            "[Eviq] Oracle candidate {} exceeded the local generation deadline before producing a complete repair. Return a much smaller complete corrected unit, close the fence, then output EVIQ_DONE.",
+                            attempt + 1
+                        ));
                         continue;
                     }
                 }
@@ -2268,38 +2272,49 @@ impl Agent {
             };
             total.add(done.usage);
             self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
-            let mut text = oracle_candidate_text(&done.message.text());
-            // Ollama omits a matched stop sequence. When the oracle contract put the opening fence
-            // at byte zero, an otherwise complete end-of-turn suffix is the server-side closing fence.
-            if done.stop == crate::message::Stop::EndTurn
-                && text.trim_start().starts_with("```")
-                && crate::message::closed_fence_end(&text).is_none()
-            {
-                text.push_str("\n```\n");
-            }
+            let text = oracle_candidate_text(&done.message.text());
             if crate::message::closed_fence_end(&text).is_none() {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} was truncated before its fence closed.", attempt + 1),
                 });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} was rejected because its fenced repair never closed. Return only the smallest complete corrected unit, close the fence, then output EVIQ_DONE.",
+                    attempt + 1
+                ));
                 continue;
             }
             let Some((rel, Some(input))) = self.pasted_into(&text) else {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} was not an installable fenced edit/write.", attempt + 1),
                 });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} could not be mapped to a safe workspace edit. Repair the shown project file with one complete corrected function or self-contained unit; do not copy tests, prose, or unrelated code.",
+                    attempt + 1
+                ));
                 continue;
             };
             host.event(Event::Notice {
                 text: format!("Oracle repair: candidate {} proposed `{}`: {}", attempt + 1, rel, oracle_input_snippet(&input)),
             });
-            if scan_active && pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py"))).is_some() {
+            if scan_active
+                && let Some(reason) = pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py")))
+            {
                 host.event(Event::Notice {
-                    text: format!("Oracle repair: candidate {} violated the scan-before-unwrapping contract.", attempt + 1),
+                    text: format!("Oracle repair: candidate {} violated the scan-before-unwrapping contract: {}.", attempt + 1, reason),
                 });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} was rejected before execution because {}. Follow the scan-before-unwrapping invariant exactly: scan the extracted value while tracking quote state, stop at outside delimiters, trim, and only then remove one outer quote pair. Do not use direct delimiter splitting or pre-scan unwrapping.",
+                    attempt + 1,
+                    reason
+                ));
                 continue;
             }
             if !seen.insert(input.to_string()) {
                 host.event(Event::Notice { text: format!("Oracle repair: candidate {} duplicated an earlier candidate.", attempt + 1) });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} duplicated an already rejected repair. Generate a materially different algorithm instead of rearranging or repeating the same code.",
+                    attempt + 1
+                ));
                 continue;
             }
             host.event(Event::Notice { text: format!("Oracle repair: evaluating candidate {} in a private workspace copy.", attempt + 1) });
@@ -2309,8 +2324,7 @@ impl Agent {
             };
             if outcome.error {
                 let safe = redact::redact(&outcome.content);
-                let detail =
-                    if safe.contains("Traceback") { safe.clone() } else { proof::failure_line(&safe).unwrap_or_else(|| safe.clone()) };
+                let detail = proof::failure_line(&safe).unwrap_or_else(|| safe.clone());
                 let detail = crate::tools::clip(&detail, 700).trim().to_string();
                 feedback = Some(format!(
                     "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different algorithm that satisfies the original repair contract; return exactly one fenced code block.",
@@ -2331,6 +2345,14 @@ impl Agent {
             let mut selected = done;
             selected.usage = total;
             return Ok((Some((selected, input)), samples, total));
+        }
+        if let Some(note) = feedback {
+            self.session.record(Record::Msg {
+                m: Message::user_text(format!(
+                    "{note}
+[Eviq] This is evidence from internally rejected oracle candidates. Use it to avoid repeating the same algorithm."
+                )),
+            })?;
         }
         Ok((None, samples, total))
     }
@@ -2916,7 +2938,13 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
         rev.push(m);
     }
     rev.reverse();
-    rev
+    if rev.len() <= 1 {
+        return rev;
+    }
+    // Oracle compaction removes assistant/tool turns, so every remaining turn is user-authored
+    // evidence. Keep it as one user turn for chat templates that reject consecutive user roles.
+    let blocks = rev.into_iter().flat_map(|m| m.blocks).collect();
+    vec![Message { role: Role::User, blocks }]
 }
 
 fn model_series(name: &str) -> &str {

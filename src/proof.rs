@@ -398,4 +398,12 @@ mod tests {
         assert!(got.contains("First failing test: test_one"), "{got}");
         assert!(got.contains("test_two: actual value produced: 'c'; value required by test: 'd'"), "{got}");
     }
+
+    #[test]
+    fn unittest_assertions_become_oracle_ready_values() {
+        let out = "======================================================================\nFAIL: test_hash_inside_quotes_is_kept (test_ini.TestIni.test_hash_inside_quotes_is_kept)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/x/tests/test_ini.py\", line 25, in test_hash_inside_quotes_is_kept\n    self.assertEqual(doc[\"a\"][\"color\"], \"#fff\")\nAssertionError: '\"#fff\" # fallback' != '#fff'\n\nFAIL: test_inline_comments_are_stripped (test_ini.TestIni.test_inline_comments_are_stripped)\n----------------------------------------------------------------------\nTraceback (most recent call last):\nAssertionError: 'v  # the real comment' != 'v'\n";
+        let got = super::failure_line(out).unwrap();
+        assert!(got.contains("actual value produced: '\"#fff\" # fallback'; value required by test: '#fff'"), "{got}");
+        assert!(!got.contains("======================================================================"), "{got}");
+    }
 }
