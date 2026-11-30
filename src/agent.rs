@@ -568,10 +568,7 @@ impl Agent {
                 thinking_budget: self.settings.thinking,
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
-                // In a failing-check repair the plain protocol is strictly single-action. If the
-                // model falls back to a fenced paste, trailing explanation cannot be a valid action;
-                // ending at the fence saves substantial local-model generation time.
-                stop_at_fence: self.settings.interface == crate::adaptive::Interface::PlainAction && evidence == Evidence::CheckFailed,
+                stop_at_fence: false,
                 context_window: Some(self.settings.context),
             };
             // Hooks may inspect workspace state in an ordering an isolated preview cannot reproduce;

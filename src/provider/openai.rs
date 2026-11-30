@@ -130,10 +130,11 @@ impl OpenAi {
         let root = self.base.trim_end_matches('/').trim_end_matches("/v1");
         let effort = super::effort().or_else(|| self.effort.as_deref().and_then(super::Effort::parse));
         let think = effort.map(|e| match e {
-            super::Effort::Xhigh | super::Effort::Max => "max",
+            super::Effort::Xhigh | super::Effort::Max => "high",
             e => e.name(),
         });
-        let builder = self.http.post(format!("{root}/api/chat")).json(&ollama_body(&self.model, req, think));
+        let reasoning_model = ["reasoning", "r1", "qwq", "gpt-oss", "deepseek"].iter().any(|m| self.model.to_ascii_lowercase().contains(m));
+        let builder = self.http.post(format!("{root}/api/chat")).json(&ollama_body(&self.model, req, think.filter(|_| reasoning_model)));
         let resp = send(builder, cancel).await?;
 
         let mut text = String::new();
@@ -227,7 +228,8 @@ fn finish_completion(
         blocks.push(Block::Text { text });
     }
     for (i, (id, name, args)) in tools.into_iter().enumerate() {
-        let id = if id.is_empty() { format!("call_{i}") } else { id };
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = if id.is_empty() { format!("call_{}_{}", i, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) } else { id };
         blocks.push(Block::ToolUse { id, name, input: tool_input(&args) });
     }
     if stop == Stop::EndTurn && blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {

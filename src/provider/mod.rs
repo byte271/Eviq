@@ -254,11 +254,15 @@ impl Provider {
         let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
         // Partial Ollama-compatibility layers may implement `/api/show` while still serving
         // OpenAI-shaped chat. Require the version endpoint before selecting the native wire format.
-        let version: serde_json::Value = client.get(format!("{root}/api/version")).send().await.ok()?.json().await.ok()?;
-        version.get("version")?.as_str()?;
+        let native = match client.get(format!("{root}/api/version")).send().await {
+            Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_string)),
+            Err(_) => None,
+        };
         let v: serde_json::Value =
             client.post(url).json(&serde_json::json!({"model": p.model, "verbose": true})).send().await.ok()?.json().await.ok()?;
-        mark_ollama_endpoint(&p.base);
+        if native.is_some() {
+            mark_ollama_endpoint(&p.base);
+        }
         let mut context = None;
         if let Some(info) = v.get("model_info").and_then(serde_json::Value::as_object) {
             for (k, value) in info {

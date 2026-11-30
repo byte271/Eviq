@@ -132,7 +132,11 @@ def stop_ollama_model(model: str) -> None:
     if not Path(exe).exists():
         exe = shutil.which("ollama") or ""
     if exe:
-        subprocess.run([exe, "stop", model], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        
+        try:
+            subprocess.run([exe, "stop", model], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
 
 
 def usage_from_ndjson(log: Path) -> dict:
@@ -211,12 +215,13 @@ def comparison_usage(agent: str, run_dir: Path) -> dict:
                 usage["output"] += int(u.get("output_tokens", u.get("output", 0)))
                 usage["cache_read"] += cached
                 usage["cache_write"] += int(u.get("cache_write_input_tokens", u.get("cache_write", 0)))
+        json_usage = usage["input"] + usage["output"] != 0
         text = (run_dir / "agent.err").read_text(errors="replace") if (run_dir / "agent.err").exists() else ""
         for line in text.splitlines():
             if "codex_otel.log_only" not in line:
                 continue
             match = re.search(r"input_token_count=(\d+) output_token_count=(\d+).*?cached_token_count=(\d+)", line)
-            if match and usage["input"] + usage["output"] == 0:
+            if match and not json_usage:
                 usage["input"] += int(match.group(1)) - int(match.group(3))
                 usage["output"] += int(match.group(2))
                 usage["cache_read"] += int(match.group(3))
@@ -292,9 +297,11 @@ def main():
             if versions and (versions[0] / "bin/node").exists():
                 node_bin = str(versions[0] / "bin")
     parts = os.environ["PATH"].split(":")
-    for extra in [node_bin, str(Path.home() / ".pyenv/shims"), str(Path.home() / ".pyenv/bin")]:
-        if extra and Path(extra).is_dir() and extra not in parts:
-            parts.insert(0, extra)
+    if node_bin and node_bin not in parts:
+        parts.insert(0, node_bin)
+    for extra in [str(Path.home() / ".pyenv/bin"), str(Path.home() / ".pyenv/shims")]:
+        if Path(extra).is_dir() and extra not in parts:
+            parts.append(extra)
     path = ":".join(parts)
 
     for task in tasks:
@@ -339,10 +346,10 @@ def main():
             test_rels = {str(rel) for rel in test_files(fixture)}
             editable = []
             readonly = []
-            for path in sorted(ws.rglob("*")):
-                if not path.is_file():
+            for file_path in sorted(ws.rglob("*")):
+                if not file_path.is_file():
                     continue
-                rel = str(path.relative_to(ws))
+                rel = str(file_path.relative_to(ws))
                 if rel in test_rels:
                     readonly.append(rel)
                 else:
