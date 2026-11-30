@@ -439,6 +439,7 @@ impl Tool for Edit {
                 );
             }
             replace_file(&path, applied.text.as_bytes())?;
+            invalidate_python_cache(&path);
             {
                 let mut st = cx.state.lock().unwrap();
                 if st.seen.remove(&path) == Some(Digest::of(before.as_bytes())) {
@@ -538,6 +539,7 @@ impl Tool for Write {
                 }
                 "Created"
             };
+            invalidate_python_cache(&path);
             let broken = super::syntax::check(&path).await;
             cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
             let lines = a.content.lines().count();
@@ -551,6 +553,24 @@ impl Tool for Write {
                 image: None,
             })
         })
+    }
+}
+
+pub(super) fn invalidate_python_cache(path: &std::path::Path) {
+    if path.extension().and_then(|e| e.to_str()) != Some("py") {
+        return;
+    }
+    let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else { return };
+    let cache = parent.join("__pycache__");
+    let prefix = format!("{stem}.cpython-");
+    if let Ok(entries) = stdfs::read_dir(cache) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(&prefix) && name.ends_with(".pyc") {
+                let _ = stdfs::remove_file(entry.path());
+            }
+        }
     }
 }
 

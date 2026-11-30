@@ -306,6 +306,7 @@ impl Tool for ApplyPatch {
                 }
                 let mode = fs::metadata(abs).ok().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()));
                 crate::snapshot::durable_write(abs, text.as_bytes(), mode.or(Some(0o644)))?;
+                super::fs::invalidate_python_cache(abs);
                 let mut st = cx.state.lock().unwrap();
                 let was_seen = before.as_ref().is_some_and(|b| st.seen.get(abs) == Some(&Digest::of(b.as_bytes())));
                 if before.is_none() || was_seen {
@@ -316,6 +317,7 @@ impl Tool for ApplyPatch {
             }
             for abs in &deletes {
                 fs::remove_file(abs)?;
+                super::fs::invalidate_python_cache(abs);
                 cx.state.lock().unwrap().seen.remove(abs);
             }
             let mut out = String::from("Applied:\n");
