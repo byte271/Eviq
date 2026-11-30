@@ -188,6 +188,16 @@ fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
         // A copied line number plus visible text (`12|text`) is a safe partial form. A bare
         // tag is not sufficient by itself because repeated identical lines have repeated tags;
         // range resolution may still use the opposite endpoint to disambiguate it.
+        if let Some(matches) = partial_candidates(text, lines, anchor) {
+            match matches.as_slice() {
+                // A matching tag plus exact visible text is a strong compact-model recovery
+                // signal when it identifies one line. Repeated lines stay ambiguous here and
+                // can still be disambiguated by the opposite endpoint of a range.
+                [n] => return Ok(*n),
+                [] => bail!("partial anchor {anchor:?} does not match the current file; copy the full LINE:TAG anchor"),
+                _ => bail!("partial anchor {anchor:?} is ambiguous; copy the full LINE:TAG anchor"),
+            }
+        }
         bail!("partial anchor {anchor:?} is incomplete; copy the full LINE:TAG anchor");
     };
     let n: usize = num.trim().parse().map_err(|_| anyhow!("anchor {anchor:?} has no line number"))?;
@@ -579,7 +589,7 @@ mod tests {
         let lines = index(text);
         let line = "    return 1";
         let partial = format!("{}|{}", tag(line), line);
-        assert!(resolve(text, &lines, &partial).is_err());
+        assert_eq!(resolve(text, &lines, &partial).unwrap(), 2);
         assert!(resolve(text, &lines, &format!("{}|wrong", tag(line))).is_err());
     }
 
