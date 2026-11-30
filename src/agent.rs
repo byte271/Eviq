@@ -795,7 +795,8 @@ impl Agent {
                 calls.push((id, "shell".into(), input));
             }
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
-            let stalled = calls.is_empty() && (pasted.is_some() || announces_action(&text));
+            let unmatched_fence = self.settings.small_model && crate::message::closed_fence_end(&text).is_some();
+            let stalled = calls.is_empty() && (pasted.is_some() || unmatched_fence || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
             if let Some(violation) = scan_violation {
                 let note = format!(
@@ -873,6 +874,9 @@ impl Agent {
                     continue;
                 }
                 bail!("Incomplete: the response hit the output token limit.");
+            }
+            if stalled && nudges >= 2 {
+                bail!("Incomplete: the model repeatedly produced an action or fenced repair that Eviq could not apply safely.");
             }
             if stalled && nudges < 2 {
                 nudges += 1;
@@ -2478,9 +2482,16 @@ fn full_rewrite(content: &str, block: &str) -> bool {
         (lines.first().cloned().unwrap_or_default(), lines.last().cloned().unwrap_or_default())
     };
     let (first, last) = edge(content);
-    let covers_edges = block.contains(&first) && block.contains(&last);
+    let edge_distinctive = |line: &str| line.len() >= 3 && !line.chars().all(|c| matches!(c, '{' | '}' | '(' | ')' | '[' | ']'));
+    let before_len = content.lines().filter(|l| !l.trim().is_empty()).count();
+    let after_len = block.lines().filter(|l| !l.trim().is_empty()).count();
+    // A closing brace is often shared by both a single function and the file itself. Treat a
+    // rewrite as whole-file only when distinctive edges survive and the line count is compatible;
+    // false negatives are safe because splice/full generation can still be retried explicitly.
+    let size_close = after_len * 5 >= before_len * 3 && after_len * 5 <= before_len * 7;
+    let covers_edges = edge_distinctive(&first) && edge_distinctive(&last) && block.contains(&first) && block.contains(&last);
     let overlap = common >= 3 && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3;
-    covers_edges && overlap
+    size_close && covers_edges && overlap
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
@@ -3476,6 +3487,23 @@ pub(crate) mod tests {
             a.prompt("fix @dates.py", &mut Recorder::default()).await.unwrap();
             assert_eq!(std::fs::read_to_string(a.root().join("dates.py")).unwrap(), original, "small model: {small}");
         }
+    }
+
+    #[test]
+    fn a_single_opening_function_is_not_a_full_file_rewrite() {
+        let content = "function first() {
+  return 1;
+}
+
+function second() {
+  return 2;
+}
+";
+        let block = "function first() {
+  return 3;
+}
+";
+        assert!(!full_rewrite(content, block));
     }
 
     #[tokio::test]
