@@ -2380,7 +2380,7 @@ fn scan_before_unwrap(delims: Option<&str>) -> String {
     };
     let escaped = delims.chars().map(escape_python).collect::<String>();
     format!(
-        r#"For quote/nesting-sensitive text, scan only the extracted `value` before unwrapping it. Never scan the whole line or document. Delete or reorder any existing pre-scan unwrapping. Apply the scan after extracting and trimming `value`; do not nest it inside an outer-quote `if` or any other pre-scan unwrapping condition. In Python, use this executable shape exactly (translate only the syntax for another language):
+        r#"For quote/nesting-sensitive text, scan only the extracted `value` before unwrapping it. Never scan the whole line or document. Delete or reorder any existing pre-scan unwrapping. Apply the scan after extracting and trimming `value` for every value, including unquoted values; do not nest it inside an outer-quote `if` or any other pre-scan unwrapping condition. In Python, use this executable shape exactly (translate only the syntax for another language):
 ```
 quote = None
 kept = []
