@@ -2032,6 +2032,13 @@ impl Agent {
 
     /// Whether an internally generated edit passes the configured check in an isolated copy.
     async fn candidate_passes(&self, input: &Value, cmd: &str) -> bool {
+        let tool = if input.get("content").is_some() { "write" } else { "edit" };
+        let shell_input = json!({"command": cmd, "timeout": 300});
+        if self.policy.check(tool, Effect::Write, input) != Verdict::Allow
+            || self.policy.check("shell", Effect::Exec, &shell_input) != Verdict::Allow
+        {
+            return false;
+        }
         let Ok(dir) = tempfile::Builder::new().prefix("eviq-oracle-").tempdir() else { return false };
         let ws = dir.path().join("ws");
         if crate::race::copy_tree(self.root(), &ws).await.is_err() || apply_generated_edit(&ws, input).is_err() {
@@ -2511,21 +2518,29 @@ fn apply_generated_edit(root: &std::path::Path, input: &Value) -> Result<()> {
     if rp.is_absolute() || rp.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         bail!("generated edit escapes the workspace");
     }
+    let mut cur = root.to_path_buf();
+    for part in rp.components() {
+        cur.push(part.as_os_str());
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("generated edit would write through a symlink");
+        }
+    }
     let path = root.join(rp);
     if let Some(content) = input.get("content").and_then(Value::as_str) {
         std::fs::write(path, content)?;
         return Ok(());
     }
-    let mut text = std::fs::read_to_string(&path)?;
-    for edit in input.get("edits").and_then(Value::as_array).cloned().unwrap_or_default() {
-        let old = edit.get("old").and_then(Value::as_str).unwrap_or("");
-        let new = edit.get("new").and_then(Value::as_str).unwrap_or("");
-        if old.is_empty() || text.matches(old).count() != 1 {
-            bail!("generated edit does not match exactly once");
-        }
-        text = text.replacen(old, new, 1);
-    }
-    std::fs::write(path, text)?;
+    let before = std::fs::read_to_string(&path)?;
+    let ops = input
+        .get("edits")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|edit| serde_json::from_value::<crate::anchor::Op>(edit).map_err(|e| anyhow!("invalid generated edit: {e}")))
+        .collect::<Result<Vec<_>>>()?;
+    let applied = crate::anchor::apply(&before, &ops)?;
+    std::fs::write(path, applied.text)?;
     Ok(())
 }
 
