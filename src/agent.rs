@@ -254,7 +254,7 @@ impl Agent {
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
         if self.settings.small_model {
-            const CORE: &[&str] = &["read", "find", "grep", "edit", "write", "shell"];
+            const CORE: &[&str] = &["read", "edit", "write", "shell"];
             specs.retain(|t| CORE.contains(&t.name.as_str()));
             return specs.into_iter().map(compact_spec).collect();
         }
@@ -572,6 +572,56 @@ impl Agent {
                 self.session.record(Record::Append { text })?;
             }
             self.emit_state(host);
+            // A malformed anchored edit is evidence about the model's copy fidelity in this
+            // realistic context, not merely a wrong answer. Do not spend another full generation
+            // repeating the same protocol: escalate immediately to generation/actuation separation.
+            let anchor_protocol_failure = self.settings.small_model
+                && evidence == Evidence::CheckFailed
+                && cognitive_resets == 0
+                && !deep_repair_active(&self.session, prompt_len)
+                && self.session.messages.iter().rev().take(3).any(|m| {
+                    m.blocks.iter().any(|b| {
+                        matches!(b, Block::ToolResult { content, is_error: true, .. } if content.contains("partial anchor") || content.contains("anchor ") && content.contains("stale"))
+                    })
+                });
+            if anchor_protocol_failure {
+                cognitive_resets += 1;
+                host.event(Event::Notice {
+                    text: "The local model cannot reliably copy compact anchors in this context; switching to verified whole-unit repair."
+                        .into(),
+                });
+                let followups: Vec<String> = self.session.messages[prompt_len..]
+                    .iter()
+                    .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+                    .filter(|m| m.is_user_direction())
+                    .map(Message::text)
+                    .filter(|t| !t.trim().is_empty())
+                    .collect();
+                if self.settings.configured_max_tokens.is_none() {
+                    repair_output_budget = Some(1_536);
+                }
+                let delimiters = delimiter_hint(&self.session);
+                let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
+                let delimiter_hint = delimiters
+                    .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
+                    .unwrap_or_default();
+                self.session.record(Record::Truncate { len: prompt_len })?;
+                self.brief.lock().unwrap().invalidate_views();
+                repeats.clear();
+                for followup in followups {
+                    self.session.record(Record::Msg {
+                        m: Message::user_text(format!(
+                            "[Eviq] User follow-up preserved across the reset:
+{followup}"
+                        )),
+                    })?;
+                }
+                let reset = format!(
+                    "[Eviq] Cognitive reset: compact anchored fragment editing was unreliable in this context, so that conversation state was discarded. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                );
+                self.session.record(Record::Msg { m: Message::user_text(reset) })?;
+                continue;
+            }
             let budget = (self.settings.context as f64 / self.scale) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
@@ -3811,7 +3861,7 @@ def get(self, key):
         let mut a = agent(dir.path(), vec![]);
         a.settings.small_model = true;
         let specs = a.specs();
-        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "find", "grep", "edit", "write", "shell"]);
+        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "edit", "write", "shell"]);
         for t in &specs {
             assert!(!serde_json::to_string(&t.schema).unwrap().contains("description"), "{}", t.name);
         }
