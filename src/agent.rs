@@ -1004,7 +1004,7 @@ impl Agent {
                 .collect();
             if self.settings.small_model
                 && scan_guidance_active(&self.session)
-                && calls.iter().any(|(_, name, _)| matches!(name.as_str(), "edit" | "write" | "apply_patch"))
+                && calls.iter().any(|(id, name, _)| matches!(name.as_str(), "edit" | "write" | "apply_patch") && !id.starts_with("eviq-apply-"))
             {
                 let note = "[Eviq] The active repair contract requires generation/actuation separation: return only one fenced complete corrected function, not an ACTION or edit fragment. Eviq will install and verify it.";
                 host.event(Event::Notice {
