@@ -2327,7 +2327,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                 req.max_tokens = req.max_tokens.min(448);
             }
             if (refinement.is_some() || patch_first) && self.settings.configured_max_tokens.is_none() {
-                req.max_tokens = req.max_tokens.min(256);
+                req.max_tokens = req.max_tokens.min(128);
             }
             let output_cancel = Cancel::default();
             let propagation = {
@@ -2344,7 +2344,11 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             let mut ignore = |d: Delta| {
                 if let Delta::Text(text) = d {
                     streamed.push_str(&text);
-                    if (patch_first || refinement.is_some())
+                    // Ollama cannot abort an in-flight server-side generation; disconnecting here
+                    // merely hides the work behind the next candidate. Hosted providers can be
+                    // cancelled, but local oracle candidates must finish within their token cap.
+                    if !provider.is_local()
+                        && (patch_first || refinement.is_some())
                         && stream_violation.lock().map(|v| v.is_none()).unwrap_or(false)
                         && let Some(reason) = compact_action_stream_violation(&streamed)
                     {
