@@ -1002,6 +1002,17 @@ impl Agent {
                 .filter(|(_, name, _)| matches!(name.as_str(), "edit" | "write"))
                 .map(|(_, name, input)| mutation_signature(name, input))
                 .collect();
+            if self.settings.small_model
+                && scan_guidance_active(&self.session)
+                && calls.iter().any(|(_, name, _)| matches!(name.as_str(), "edit" | "write" | "apply_patch"))
+            {
+                let note = "[Eviq] The active repair contract requires generation/actuation separation: return only one fenced complete corrected function, not an ACTION or edit fragment. Eviq will install and verify it.";
+                host.event(Event::Notice {
+                    text: "The model used an edit fragment during fenced deep repair; asking for a complete function.".into(),
+                });
+                self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                continue;
+            }
             let before = evidence;
             let changed = self.execute(calls, note, &mut evidence, verification_required, check_hint.as_deref(), host).await?;
             if changed && self.settings.small_model {
