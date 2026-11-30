@@ -960,7 +960,7 @@ impl Agent {
                     })?;
                 }
                 let reset = format!(
-                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes: {SCAN_BEFORE_UNWRAP} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
                 );
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
@@ -2282,11 +2282,11 @@ fn failure_sequence(session: &Session) -> Vec<String> {
     out
 }
 
-const SCAN_BEFORE_UNWRAP: &str = "For quote/nesting-sensitive text, scan before unwrapping: `quote=None; kept=[]; for ch in raw: inside quote copy and close; otherwise open quote/copy, stop at a delimiter, or copy; value=join(kept).trim`; only then remove at most one outer wrapper pair. Never split/replace blindly or strip wrappers before scanning.";
+const SCAN_BEFORE_UNWRAP: &str = "For quote/nesting-sensitive text, scan the extracted value before unwrapping it, never the whole line or document: `quote=None; kept=[]; for ch in value: inside quote copy and close; otherwise open quote/copy, stop at a delimiter, or copy; value=join(kept).trim`; only then remove at most one outer wrapper pair. If the existing implementation strips wrappers before scanning, delete or reorder that block; never split/replace blindly.";
 
 fn repeated_failure_note(name: &str) -> String {
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes: {SCAN_BEFORE_UNWRAP} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
     )
 }
 
