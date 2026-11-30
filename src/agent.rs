@@ -2427,7 +2427,7 @@ fn scan_pattern_violation(text: &str, python: bool) -> Option<&'static str> {
     use std::sync::LazyLock;
     static SPLIT_LITERAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"\.split\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
     static TRUNCATE_LITERAL: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#"\[:\]\s*\w+\s*\.\s*(?:index|find)\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
+        LazyLock::new(|| regex::Regex::new(r#"\[\s*:\s*\w+\s*\.\s*(?:index|find)\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
     let delimiterish = |literal: &str| literal.chars().any(|ch| ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_' && ch != '='));
     let blind_split =
         SPLIT_LITERAL.captures_iter(text).any(|c| delimiterish(&c[1])) || TRUNCATE_LITERAL.captures_iter(text).any(|c| delimiterish(&c[1]));
