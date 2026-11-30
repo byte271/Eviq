@@ -2211,12 +2211,23 @@ impl Agent {
         for (attempt, (provider, temperature)) in cascade.into_iter().enumerate() {
             samples += 1;
             let mut req = base_req.clone();
-            if let Some(feedback) = &feedback {
-                req.messages.push(Message::user_text(feedback.clone()));
-            }
             // Small instruction-tuned models follow a final user directive much more reliably than
-            // a distant system prompt. Repeat it after feedback so it remains the latest instruction.
-            req.messages.push(Message::user_text(oracle_directive.clone()));
+            // a distant system prompt. Merge feedback and the directive into the existing user turn:
+            // some chat serializers require strict role alternation.
+            let directive = feedback.as_ref().map_or_else(
+                || oracle_directive.clone(),
+                |f| {
+                    format!(
+                        "{f}
+
+{oracle_directive}"
+                    )
+                },
+            );
+            match req.messages.last_mut() {
+                Some(m) if m.role == Role::User => m.blocks.push(crate::message::Block::Text { text: directive }),
+                _ => req.messages.push(Message::user_text(directive)),
+            }
             req.temperature = Some(temperature);
             if provider.model_name() != primary_provider.model_name()
                 && provider.is_local()

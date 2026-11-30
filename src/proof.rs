@@ -93,6 +93,9 @@ fn first_failure(out: &str) -> Option<String> {
         let mut detail = String::new();
         for l in lines.iter().skip(i + 1).take(16) {
             let x = l.trim();
+            if x.starts_with("FAIL: ") || x.starts_with("ERROR: ") {
+                break;
+            }
             if x.starts_with("AssertionError") || x.starts_with("assertion") || x.starts_with("panicked") {
                 detail = x.chars().take(160).collect::<String>();
                 if let Some(rest) = x.strip_prefix("AssertionError:").and_then(|r| r.trim().split_once(" != ")) {
@@ -101,7 +104,7 @@ fn first_failure(out: &str) -> Option<String> {
                 }
                 break;
             }
-            if ["SyntaxError", "IndentationError", "TypeError", "NameError", "ImportError", "AttributeError", "ValueError"]
+            if ["SyntaxError", "IndentationError", "TypeError", "NameError", "ImportError", "AttributeError", "ValueError", "KeyError"]
                 .iter()
                 .any(|prefix| x.starts_with(prefix))
             {
