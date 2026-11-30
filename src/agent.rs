@@ -1235,7 +1235,15 @@ impl Agent {
                 continue;
             }
             let before = evidence;
+            let oracle_installed = oracle_call.is_some();
             let changed = self.execute(calls, note, &mut evidence, verification_required, check_hint.as_deref(), host).await?;
+            if oracle_installed && evidence == Evidence::Clear {
+                self.session.record(Record::Msg {
+                    m: Message::user_text(
+                        "[Eviq] The oracle repair is installed and the project check now passes. Do not read files or call more tools unless the user asked for additional non-repair work; reply with one concise completion statement now.",
+                    ),
+                })?;
+            }
             if changed && self.settings.small_model {
                 applied_mutations.extend(mutation_keys);
             }
@@ -2211,10 +2219,8 @@ impl Agent {
         // num_predict instead; hosted APIs can safely use the early fence cutoff.
         base_req.stop_at_fence = !structured;
         let primary_provider = self.provider.clone();
-        // Very small drafts copy the original implementation even when asked for a patch. For
-        // structural scan repairs they waste the most expensive first sample; keep them only for
-        // simpler failures where copying is less attractive.
-        let fast_provider = if scan_active { None } else { fast_provider };
+        // Line-targeted operator edits are cheap enough for a small draft model even in structural
+        // scan repairs. The oracle's isolated check remains the authority if the draft is wrong.
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
             if self.settings.configured_temperature.is_some() {
@@ -2260,7 +2266,7 @@ MATCH: exact trimmed text of the single existing line being replaced
 NEW <<<
 replacement lines only
 >>>
-MATCH must identify exactly one line. Do not copy surrounding code, a whole function, or a whole file. In NEW, write only the replacement lines at the same logical indentation level; Eviq will preserve indentation. After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+MATCH must be one line only and identify exactly one existing line. Do not copy surrounding code, a whole function, or a whole file. In NEW, write only the replacement lines at the same logical indentation level; Eviq will preserve indentation. Example shape only: `MATCH: result = int(result)` then a NEW block containing `result = parse_result(result)`. After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(
@@ -3568,11 +3574,25 @@ fn expand_scan_operator_code(code: &str, delimiters: &str) -> String {
 
 fn compact_action_stream_violation(text: &str) -> Option<&'static str> {
     let lines: Vec<&str> = text.lines().collect();
-    let old_start = lines.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"))?;
+    if let Some(match_pos) = lines.iter().position(|l| control_line(l).starts_with("MATCH:")) {
+        let match_line = control_line(lines[match_pos]).strip_prefix("MATCH:").unwrap_or("").trim();
+        if match_line.is_empty() {
+            return Some("MATCH was empty");
+        }
+        if lines.get(match_pos + 1).is_some_and(|line| !matches!(control_line(line), "NEW" | "NEW <<<" | "EVIQ_DONE")) {
+            return Some("MATCH contained more than one line");
+        }
+    }
+    let old_start = lines.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"));
+    let new_start = lines.iter().position(|l| matches!(control_line(l), "NEW" | "NEW <<<"));
+    if old_start.is_none() && new_start.is_none() {
+        return None;
+    }
     let mut old_lines = 0usize;
     let mut new_lines = 0usize;
     let mut in_new = false;
-    for line in &lines[old_start + 1..] {
+    let start = old_start.map(|i| i + 1).or_else(|| new_start.map(|i| i + 1))?;
+    for line in &lines[start..] {
         let control = control_line(line);
         if matches!(control, ">>>" | "<<<") {
             if in_new {
@@ -3593,7 +3613,7 @@ fn compact_action_stream_violation(text: &str) -> Option<&'static str> {
             if new_lines > 35 {
                 return Some("NEW exceeded thirty-five lines");
             }
-        } else {
+        } else if old_start.is_some() {
             old_lines += 1;
             if old_lines > 10 {
                 return Some("OLD exceeded ten lines");
@@ -3614,7 +3634,7 @@ fn tagged_code_block(text: &str) -> Option<String> {
         }
         let tag_len =
             after.chars().take(32).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).map(char::len_utf8).sum::<usize>();
-        if tag_len == 0 || !after[tag_len..].starts_with('>') {
+        if tag_len == 0 {
             offset = open_start + 1;
             continue;
         }
