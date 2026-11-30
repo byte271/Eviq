@@ -299,9 +299,11 @@ def main():
     parts = os.environ["PATH"].split(":")
     if node_bin and node_bin not in parts:
         parts.insert(0, node_bin)
-    for extra in [str(Path.home() / ".pyenv/bin"), str(Path.home() / ".pyenv/shims")]:
+    python_parts = [str(Path.home() / ".pyenv/shims"), str(Path.home() / ".pyenv/bin")]
+    insert_at = 1 if node_bin and parts and parts[0] == node_bin else 0
+    for extra in reversed(python_parts):
         if Path(extra).is_dir() and extra not in parts:
-            parts.append(extra)
+            parts.insert(insert_at, extra)
     path = ":".join(parts)
 
     for task in tasks:
