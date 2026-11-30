@@ -2158,19 +2158,18 @@ impl Agent {
                 "additionalProperties": false
             }));
         }
-        base_req.system = if structured {
-            format!(
-                "You are Eviq's internal repair oracle. Return only the JSON object required by the response schema: `path` is the project file being repaired and `code` is the complete corrected function or self-contained unit requested by the latest user message. No markdown fence, ACTION block, tool call, explanation, or extra field. Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{}{}",
-                scan_contract,
-                oracle_constraint_sections(&self.settings.system)
-            )
+        let output_contract = if structured {
+            "Return only the JSON object required by the response schema: `path` is the project file being repaired and `code` is the complete corrected function or self-contained unit. No markdown fence, ACTION block, explanation, or extra field."
         } else {
-            format!(
-                "You are Eviq's internal repair oracle. Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message, then close that fence. No ACTION block, tool call, explanation, multiple blocks, or text outside the fence. Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{}{}",
-                scan_contract,
-                oracle_constraint_sections(&self.settings.system)
-            )
+            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, then close that fence. No ACTION block, explanation, multiple blocks, or text outside the fence."
         };
+        let oracle_directive = format!(
+            "[Eviq] Oracle output contract: {output_contract} Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{scan_contract}"
+        );
+        base_req.system = format!(
+            "You are Eviq's internal repair oracle. Follow the final user-message output contract exactly; it is part of Eviq's deterministic repair protocol.{}",
+            oracle_constraint_sections(&self.settings.system)
+        );
         base_req.messages = compact_oracle_messages(&base_req.messages);
         base_req.tools.clear();
         let oracle_output_cap = if self.provider.is_local() { 768 } else { 1_024 };
@@ -2215,6 +2214,9 @@ impl Agent {
             if let Some(feedback) = &feedback {
                 req.messages.push(Message::user_text(feedback.clone()));
             }
+            // Small instruction-tuned models follow a final user directive much more reliably than
+            // a distant system prompt. Repeat it after feedback so it remains the latest instruction.
+            req.messages.push(Message::user_text(oracle_directive.clone()));
             req.temperature = Some(temperature);
             if provider.model_name() != primary_provider.model_name()
                 && provider.is_local()
