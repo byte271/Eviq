@@ -544,6 +544,7 @@ impl Agent {
         let mut sent_back = 0;
         let mut retry_temperature = None;
         let mut repair_output_budget = None;
+        let mut oracle_rounds = 0;
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
@@ -568,13 +569,44 @@ impl Agent {
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
             };
-            let mut on = |d: Delta| match d {
-                Delta::Text(text) => host.event(Event::Text { text }),
-                Delta::Thinking(text) => host.event(Event::Thinking { text }),
-                Delta::Notice(text) => host.event(Event::Notice { text }),
-                Delta::ToolStart { .. } => {}
+            let oracle_repair = self.settings.small_model
+                && self.depth == 0
+                && evidence == Evidence::CheckFailed
+                && self.settings.check.is_some()
+                && deep_repair_active(&self.session, prompt_len);
+            let mut oracle_call = None;
+            let mut oracle_samples = 1;
+            let done = if oracle_repair && oracle_rounds < 2 {
+                oracle_rounds += 1;
+                match self.oracle_completion(&req, &cancel, host).await {
+                    Some((mut done, input, samples)) => {
+                        let id = format!("eviq-oracle-{step}");
+                        let name = if input.get("content").is_some() { "write" } else { "edit" };
+                        done.message =
+                            Message { role: Role::Assistant, blocks: vec![Block::ToolUse { id: id.clone(), name: name.into(), input }] };
+                        oracle_call = Some(id);
+                        oracle_samples = samples;
+                        Ok(done)
+                    }
+                    None => {
+                        let note = "[Eviq] Oracle repair sampled candidate fenced repairs but none passed the project check in an isolated workspace. Generate a materially different algorithm rather than rearranging the same fragment.";
+                        host.event(Event::Notice {
+                            text: "Oracle repair found no passing candidate; asking for a different algorithm.".into(),
+                        });
+                        self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                        continue;
+                    }
+                }
+            } else {
+                let mut on = |d: Delta| match d {
+                    Delta::Text(text) => host.event(Event::Text { text }),
+                    Delta::Thinking(text) => host.event(Event::Thinking { text }),
+                    Delta::Notice(text) => host.event(Event::Notice { text }),
+                    Delta::ToolStart { .. } => {}
+                };
+                self.provider.complete(&req, &mut on, &cancel).await
             };
-            let done = match self.provider.complete(&req, &mut on, &cancel).await {
+            let done = match done {
                 Ok(done) => done,
                 Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                     overflows += 1;
@@ -590,7 +622,7 @@ impl Agent {
                 }
                 Err(e) => return Err(e),
             };
-            let measured = done.usage.input + done.usage.cache_read + done.usage.cache_write;
+            let measured = (done.usage.input + done.usage.cache_read + done.usage.cache_write) / oracle_samples.max(1) as u64;
             let estimated = context::size(&req.messages)
                 + context::text_tokens(&req.system)
                 + req
@@ -665,6 +697,9 @@ impl Agent {
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
             let mut actuated_ids = std::collections::HashSet::new();
+            if let Some(id) = &oracle_call {
+                actuated_ids.insert(id.clone());
+            }
             let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
             let scan_violation = if scan_guidance_active(&self.session) {
                 pasted.as_ref().and_then(|(path, input)| {
@@ -1923,6 +1958,98 @@ fn ask_user(input: &Value, host: &mut dyn Host) -> Outcome {
 }
 
 impl Agent {
+    /// Samples several fenced repairs and returns the one that passes the project check in a
+    /// private workspace copy. This is generate-and-test orchestration for weak models: Eviq,
+    /// not the model, decides which candidate is true.
+    async fn oracle_completion(
+        &self,
+        req: &Request,
+        cancel: &Cancel,
+        host: &mut dyn Host,
+    ) -> Option<(crate::message::Completion, Value, usize)> {
+        let cmd = self.settings.check.clone()?;
+        let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
+            vec![self.settings.temperature.unwrap_or(0.2)]
+        } else {
+            vec![0.2, 0.5, 0.8]
+        };
+        let futures = temperatures.into_iter().map(|temperature| {
+            let mut req = req.clone();
+            req.tools.clear();
+            req.temperature = Some(temperature);
+            let provider = self.provider.clone();
+            let cancel = cancel.clone();
+            async move {
+                let mut ignore = |_: Delta| {};
+                provider.complete(&req, &mut ignore, &cancel).await
+            }
+        });
+        let completions: Vec<crate::message::Completion> = join_all(futures).await.into_iter().flatten().collect();
+        if completions.is_empty() {
+            return None;
+        }
+        let mut total = Usage::default();
+        for done in &completions {
+            total.add(done.usage);
+        }
+        let scan_active = scan_guidance_active(&self.session);
+        let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (i, done) in completions.iter().enumerate() {
+            let text = done.message.text();
+            let Some((rel, Some(input))) = self.pasted_into(&text) else { continue };
+            if scan_active && pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py"))).is_some() {
+                continue;
+            }
+            if seen.insert(input.to_string()) {
+                candidates.push((i, rel, input));
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        host.event(Event::Notice {
+            text: format!(
+                "Oracle repair: evaluating {} candidate{} in private workspace copies.",
+                candidates.len(),
+                if candidates.len() == 1 { "" } else { "s" }
+            ),
+        });
+        let checks = candidates.iter().map(|(_, _, input)| {
+            let input = input.clone();
+            let cmd = cmd.clone();
+            async move { self.candidate_passes(&input, &cmd).await }
+        });
+        let passed = join_all(checks).await;
+        let (winner, _rel, input) = candidates.into_iter().zip(passed).find(|(_, ok)| *ok).map(|(c, _)| c)?;
+        host.event(Event::Notice {
+            text: format!("Oracle repair: candidate {} passed the project check in isolation; installing it.", winner + 1),
+        });
+        let mut selected = completions[winner].clone();
+        selected.usage = total;
+        Some((selected, input, completions.len()))
+    }
+
+    /// Whether an internally generated edit passes the configured check in an isolated copy.
+    async fn candidate_passes(&self, input: &Value, cmd: &str) -> bool {
+        let Ok(dir) = tempfile::Builder::new().prefix("eviq-oracle-").tempdir() else { return false };
+        let ws = dir.path().join("ws");
+        if crate::race::copy_tree(self.root(), &ws).await.is_err() || apply_generated_edit(&ws, input).is_err() {
+            return false;
+        }
+        let ctx = Ctx {
+            root: ws,
+            state: Default::default(),
+            cancel: self.ctx.cancel.clone(),
+            jobs: Default::default(),
+            small: true,
+            home: self.ctx.home.clone(),
+            project: None,
+        };
+        let Some(shell) = self.tools.get("shell") else { return false };
+        shell.run(json!({"command": cmd, "timeout": 300}), &ctx).await.is_ok_and(|o| !o.error)
+    }
+
     /// A file the reply rewrites in a code block instead of editing: a block shares a distinctive
     /// line with a file the model read or the user mentioned, yet is not already in that file.
     /// The focused or read file that a fenced block in a reply rewrites without the file having
@@ -2376,6 +2503,41 @@ fn failure_sequence(session: &Session) -> Vec<String> {
         }
     }
     out
+}
+
+fn apply_generated_edit(root: &std::path::Path, input: &Value) -> Result<()> {
+    let rel = input.get("path").and_then(Value::as_str).ok_or_else(|| anyhow!("generated edit has no path"))?;
+    let rp = std::path::Path::new(rel);
+    if rp.is_absolute() || rp.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        bail!("generated edit escapes the workspace");
+    }
+    let path = root.join(rp);
+    if let Some(content) = input.get("content").and_then(Value::as_str) {
+        std::fs::write(path, content)?;
+        return Ok(());
+    }
+    let mut text = std::fs::read_to_string(&path)?;
+    for edit in input.get("edits").and_then(Value::as_array).cloned().unwrap_or_default() {
+        let old = edit.get("old").and_then(Value::as_str).unwrap_or("");
+        let new = edit.get("new").and_then(Value::as_str).unwrap_or("");
+        if old.is_empty() || text.matches(old).count() != 1 {
+            bail!("generated edit does not match exactly once");
+        }
+        text = text.replacen(old, new, 1);
+    }
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+fn deep_repair_active(session: &Session, prompt_len: usize) -> bool {
+    session
+        .messages
+        .get(prompt_len..)
+        .unwrap_or(&[])
+        .iter()
+        .rev()
+        .take(8)
+        .any(|m| m.role == Role::User && m.text().contains("Return only one fenced code block containing the complete corrected function"))
 }
 
 fn pasted_block_key(text: &str) -> Option<String> {
