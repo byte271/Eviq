@@ -59,6 +59,7 @@ fn request() -> Request {
         require_tool: false,
         stop_at_fence: false,
         context_window: None,
+        response_schema: None,
     }
 }
 
@@ -461,6 +462,25 @@ fn ollama_native_body_uses_real_context_options() {
     assert_eq!(body["shift"], false);
     assert!(body.get("max_tokens").is_none());
     assert!(body.get("stream_options").is_none());
+}
+
+#[test]
+fn ollama_native_body_uses_structured_output_schema() {
+    let mut req = request();
+    req.response_schema = Some(json!({"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}));
+    let body = openai::ollama_body("m", &req, None);
+    assert_eq!(body["format"]["type"], "object");
+    assert_eq!(body["format"]["required"], json!(["code"]));
+    assert!(body.get("response_format").is_none());
+}
+
+#[test]
+fn openai_body_uses_json_schema_response_format() {
+    let mut req = request();
+    req.response_schema = Some(json!({"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}));
+    let body = openai::body("m", &req, None, true, false);
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["response_format"]["json_schema"]["schema"]["required"], json!(["code"]));
 }
 
 #[tokio::test]

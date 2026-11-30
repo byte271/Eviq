@@ -645,6 +645,7 @@ impl Agent {
                 // complete fence closes, any trailing prose is waste; native tool calls carry no text.
                 stop_at_fence: self.settings.interface == crate::adaptive::Interface::HybridCompact && evidence == Evidence::CheckFailed,
                 context_window: Some(self.settings.context),
+                response_schema: None,
             };
             // Hooks may inspect workspace state in an ordering an isolated preview cannot reproduce;
             // conservative fallback keeps their semantics authoritative.
@@ -1771,6 +1772,7 @@ impl Agent {
             require_tool: false,
             stop_at_fence: false,
             context_window: Some(self.settings.context),
+            response_schema: None,
         };
         let mut on = |d: Delta| {
             if let Delta::Text(text) = d {
@@ -1962,6 +1964,7 @@ impl Agent {
             require_tool: false,
             stop_at_fence: false,
             context_window: Some(self.settings.context),
+            response_schema: None,
         };
         // Hold text back while it could still be the start of ESCALATE.
         let mut answer = String::new();
@@ -2140,11 +2143,31 @@ impl Agent {
                 )
             })
             .unwrap_or_default();
-        base_req.system = format!(
-            "You are Eviq's internal repair oracle. Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message, then close that fence. No ACTION block, tool call, explanation, multiple blocks, or text outside the fence. Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{}{}",
-            scan_contract,
-            oracle_constraint_sections(&self.settings.system)
-        );
+        let structured = primary_provider_supports_structured(&self.provider);
+        if structured {
+            base_req.response_schema = Some(json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "code": {"type": "string"}
+                },
+                "required": ["path", "code"],
+                "additionalProperties": false
+            }));
+        }
+        base_req.system = if structured {
+            format!(
+                "You are Eviq's internal repair oracle. Return only the JSON object required by the response schema: `path` is the project file being repaired and `code` is the complete corrected function or self-contained unit requested by the latest user message. No markdown fence, ACTION block, tool call, explanation, or extra field. Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{}{}",
+                scan_contract,
+                oracle_constraint_sections(&self.settings.system)
+            )
+        } else {
+            format!(
+                "You are Eviq's internal repair oracle. Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message, then close that fence. No ACTION block, tool call, explanation, multiple blocks, or text outside the fence. Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{}{}",
+                scan_contract,
+                oracle_constraint_sections(&self.settings.system)
+            )
+        };
         base_req.messages = compact_oracle_messages(&base_req.messages);
         base_req.tools.clear();
         let oracle_output_cap = if self.provider.is_local() { 768 } else { 1_024 };
@@ -2153,7 +2176,7 @@ impl Agent {
         } else {
             base_req.max_tokens.min(oracle_output_cap)
         };
-        base_req.stop_at_fence = true;
+        base_req.stop_at_fence = !structured;
         let primary_provider = self.provider.clone();
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
@@ -2226,7 +2249,7 @@ impl Agent {
             };
             total.add(done.usage);
             self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
-            let text = done.message.text();
+            let text = oracle_candidate_text(&done.message.text());
             if crate::message::closed_fence_end(&text).is_none() {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} was truncated before its fence closed.", attempt + 1),
@@ -2982,6 +3005,32 @@ fn pasted_block_key(text: &str) -> Option<String> {
         .map(|(_, body)| body.trim_end())
         .find(|body| body.lines().count() >= 3)?;
     Some(format!("pasted-block {}", blake3::hash(block.as_bytes()).to_hex()))
+}
+
+fn primary_provider_supports_structured(provider: &crate::provider::Provider) -> bool {
+    provider.supports_structured_outputs()
+}
+
+fn oracle_candidate_text(text: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else { return text.to_string() };
+    let Some(code) = value.get("code").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { return text.to_string() };
+    let path = value.get("path").and_then(Value::as_str).unwrap_or_default().trim();
+    if path.is_empty() {
+        format!(
+            "```
+{}
+```",
+            code.trim_end()
+        )
+    } else {
+        format!(
+            "`{path}`
+```
+{}
+```",
+            code.trim_end()
+        )
+    }
 }
 
 fn pasted_scan_payload(input: &Value) -> Option<String> {

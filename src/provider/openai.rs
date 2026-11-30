@@ -278,6 +278,9 @@ pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Va
     obj.remove("stream_options");
     obj.remove("tool_choice");
     obj.remove("reasoning_effort");
+    if let Some(format) = obj.remove("response_format").and_then(|v| v.pointer("/json_schema/schema").cloned()) {
+        obj.insert("format".into(), format);
+    }
 
     let mut options = json!({"num_predict": max_tokens});
     if let Some(context) = req.context_window {
@@ -418,6 +421,12 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: b
     }
     if let Some(e) = effort {
         body["reasoning_effort"] = json!(e);
+    }
+    if let Some(schema) = &req.response_schema {
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": {"name": "eviq_structured_output", "strict": true, "schema": schema}
+        });
     }
     body
 }

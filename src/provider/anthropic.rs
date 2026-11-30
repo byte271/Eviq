@@ -318,6 +318,7 @@ mod tests {
             require_tool: false,
             stop_at_fence: false,
             context_window: None,
+            response_schema: None,
         };
         let b = body("claude-opus-5-5", &req, None, true);
         assert_eq!(b["thinking"]["type"], "adaptive");

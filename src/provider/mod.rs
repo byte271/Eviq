@@ -254,6 +254,16 @@ impl Provider {
         local_endpoint(&p.base)
     }
 
+    /// Whether the wire protocol can enforce a JSON schema for internal structured generation.
+    pub fn supports_structured_outputs(&self) -> bool {
+        match self {
+            Provider::OpenAi(p) => {
+                is_ollama_endpoint(&p.base) || reqwest::Url::parse(&p.base).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
+            }
+            _ => false,
+        }
+    }
+
     pub fn model_name(&self) -> Option<&str> {
         match self {
             Provider::Anthropic(p) => Some(&p.model),

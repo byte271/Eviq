@@ -148,6 +148,8 @@ pub struct Request {
     pub stop_at_fence: bool,
     /// Total model context window the runtime budgeted for this request, when known.
     pub context_window: Option<usize>,
+    /// Provider-enforced JSON schema for internal structured generation, when supported.
+    pub response_schema: Option<Value>,
 }
 
 /// Byte end of the first complete fenced code block, if one has closed.

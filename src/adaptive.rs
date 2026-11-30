@@ -257,6 +257,7 @@ pub async fn probe_native_tool_behavior(
         require_tool: false,
         stop_at_fence: false,
         context_window: capability.and_then(|c| c.context).map(|c| c.min(16_000)),
+        response_schema: None,
     };
     let started = std::time::Instant::now();
     let cancel = crate::cancel::Cancel::default();
