@@ -564,6 +564,7 @@ impl Agent {
         let mut repair_output_budget = None;
         let mut oracle_rounds = 0;
         let mut oracle_feedback: Option<String> = None;
+        let mut repair_evidence_seen = evidence != Evidence::Clear;
         let fast_oracle_provider = if self.settings.small_model && evidence == Evidence::CheckFailed {
             fast_local_oracle_provider(&self.provider).await
         } else {
@@ -634,6 +635,10 @@ impl Agent {
                 let tokens = context::size(&project(&self.session));
                 host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
             }
+            repair_evidence_seen |= evidence != Evidence::Clear;
+            let user_task = self.session.messages.first().map(Message::text).unwrap_or_default().to_ascii_lowercase();
+            let repair_requested =
+                ["fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify"].iter().any(|w| user_task.contains(w));
             let req = Request {
                 system: self.settings.system.clone(),
                 messages: project(&self.session),
@@ -721,6 +726,22 @@ impl Agent {
                         continue;
                     }
                 }
+            } else if self.settings.small_model
+                && repair_evidence_seen
+                && evidence == Evidence::Clear
+                && self.settings.check.is_some()
+                && repair_requested
+            {
+                // A verified repair needs no extra model sample merely to announce completion.
+                // The fact is already grounded in the check evidence, so synthesizing it avoids
+                // both latency and a possible hallucinated summary.
+                let text = "Done — the project check passes.";
+                host.event(Event::Text { text: text.into() });
+                Ok(crate::message::Completion {
+                    message: Message { role: Role::Assistant, blocks: vec![Block::Text { text: text.into() }] },
+                    stop: crate::message::Stop::EndTurn,
+                    usage: Usage::default(),
+                })
             } else {
                 let mut on = |d: Delta| match d {
                     Delta::Text(text) => host.event(Event::Text { text }),
@@ -2166,7 +2187,7 @@ impl Agent {
         let output_contract = if structured {
             "Return only the JSON object required by the response schema: `path` is the project file being repaired and `code` is the complete corrected function or self-contained unit. No markdown fence, ACTION block, explanation, or extra field."
         } else {
-            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. No ACTION block, explanation, multiple blocks, or other text."
+            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. Do not copy the current implementation unchanged. No ACTION block, explanation, multiple blocks, or other text."
         };
         let oracle_directive = format!(
             "[Eviq] Oracle output contract: {output_contract} Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{scan_contract}"
@@ -2188,6 +2209,10 @@ impl Agent {
         // num_predict instead; hosted APIs can safely use the early fence cutoff.
         base_req.stop_at_fence = !structured;
         let primary_provider = self.provider.clone();
+        // Quote/delimiter scan transformations are precise structural repairs; a much smaller
+        // draft usually copies the existing shape and costs minutes on CPU. Spend those samples
+        // on the primary model instead, while retaining the draft for simpler failures.
+        let fast_provider = if scan_active { None } else { fast_provider };
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
             if self.settings.configured_temperature.is_some() {
