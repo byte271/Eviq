@@ -437,36 +437,6 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
 }
 
 /// Anchored view of the touched regions of `text` with a little context, merged when close.
-pub fn echo_plain(text: &str, touched: &[(usize, usize)]) -> String {
-    let all: Vec<&str> = text.lines().collect();
-    if all.is_empty() {
-        return "(file is now empty)\n".into();
-    }
-    let mut spans: Vec<(usize, usize)> = touched.iter().map(|&(a, b)| (a.saturating_sub(2).max(1), (b + 2).min(all.len()))).collect();
-    spans.sort();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (a, b) in spans {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
-        }
-    }
-    let mut out = String::new();
-    for (i, (a, b)) in merged.into_iter().enumerate() {
-        if a > b {
-            continue;
-        }
-        if i > 0 {
-            out.push_str("…\n");
-        }
-        for line in &all[a - 1..b] {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 pub fn echo(text: &str, touched: &[(usize, usize)]) -> String {
     let all: Vec<&str> = text.lines().collect();
     if all.is_empty() {

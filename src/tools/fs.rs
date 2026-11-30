@@ -100,14 +100,7 @@ impl Tool for Read {
             for (i, line) in lines[start - 1..end].iter().enumerate() {
                 let line = line.trim_end_matches('\r');
                 let tag = anchor::tag(line);
-                if cx.small {
-                    if line.len() > LINE_CHARS {
-                        let cut = (0..=LINE_CHARS).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
-                        let _ = writeln!(out, "{}… [+{} chars]", &line[..cut], line.len() - cut);
-                    } else {
-                        let _ = writeln!(out, "{line}");
-                    }
-                } else if line.len() > LINE_CHARS {
+                if line.len() > LINE_CHARS {
                     let cut = (0..=LINE_CHARS).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
                     let _ = writeln!(out, "{}:{tag}|{}… [+{} chars]", start + i, &line[..cut], line.len() - cut);
                 } else {
@@ -416,7 +409,10 @@ impl Tool for Edit {
             for op in &mut a.edits {
                 match op {
                     anchor::Op::Replace { text, .. } | anchor::Op::Insert { text, .. } => *text = anchor::strip_display_prefixes(text),
-                    anchor::Op::Exact { new, .. } => *new = anchor::strip_display_prefixes(new),
+                    anchor::Op::Exact { old, new, .. } => {
+                        *old = anchor::strip_display_prefixes(old);
+                        *new = anchor::strip_display_prefixes(new);
+                    }
                 }
             }
             let path = cx.writable(&a.path)?;
@@ -447,8 +443,7 @@ impl Tool for Edit {
                 }
             }
             let (add, del) = line_delta(&before, &applied.text);
-            let echo =
-                if cx.small { anchor::echo_plain(&applied.text, &applied.touched) } else { anchor::echo(&applied.text, &applied.touched) };
+            let echo = anchor::echo(&applied.text, &applied.touched);
             let mut warn: String = applied.warnings.iter().map(|w| format!("\n{w}")).collect();
             let broken = super::syntax::check(&path).await;
             if let Some(e) = &broken {
@@ -638,13 +633,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn small_read_returns_plain_file_text() {
+    async fn small_read_returns_anchored_file_text() {
         let dir = tempfile::tempdir().unwrap();
         let mut cx = test_ctx(dir.path());
         cx.small = true;
         stdfs::write(dir.path().join("a.py"), "def f():\n    return 1\n").unwrap();
         let r = run(&Read, &cx, json!({"path": "a.py"})).await;
-        assert_eq!(r.content, "def f():\n    return 1\n");
+        assert!(r.content.starts_with("1:"), "{}", r.content);
+        assert!(r.content.contains("|def f():"), "{}", r.content);
+        assert!(r.content.contains("|    return 1"), "{}", r.content);
     }
 
     #[tokio::test]

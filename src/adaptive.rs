@@ -189,7 +189,7 @@ fn now_unix() -> u64 {
 fn behavior_path(config_dir: Option<&std::path::Path>, provider: &Provider, capability: Option<&Capability>) -> Option<std::path::PathBuf> {
     let dir = config_dir?;
     let model = provider.model_name()?;
-    let mut key = format!("v4\0{}\0{}\0{}", provider.endpoint(), provider.label(), model);
+    let mut key = format!("v5\0{}\0{}\0{}", provider.endpoint(), provider.label(), model);
     if let Some(c) = capability {
         key.push_str(&format!(
             "\0{}\0{}\0{}",
@@ -227,17 +227,17 @@ pub async fn probe_native_tool_behavior(
         "type": "object",
         "properties": {
             "path": {"type": "string"},
-            "old": {"type": "string"},
-            "new": {"type": "string"},
-            "all": {"type": "boolean"}
+            "start_anchor": {"type": "string"},
+            "end_anchor": {"type": "string"},
+            "text": {"type": "string"}
         },
-        "required": ["path", "old", "new"]
+        "required": ["path", "start_anchor", "end_anchor", "text"]
     });
     let tools = vec![ToolSpec { name: "edit".into(), description: "Atomically edit a file with exact old/new text.".into(), schema }];
     let req = Request {
         system: "You are being fingerprinted for coding-agent tool behavior. Use exactly one native tool call and no prose.".into(),
         messages: vec![Message::user_text(
-            "The project check fails. Repair the implementation now: in `src/calc.py`, replace `return left - right` with `return left + right`. Use the edit tool exactly once; do not explain.",
+            "The project check fails. In `src/calc.py`, line `12:abc|    return left - right` must become `    return left + right`. Use the edit tool exactly once with start_anchor `12:abc`, end_anchor `12:abc`, and the corrected text; do not explain.",
         )],
         tools,
         max_tokens: 192,
@@ -264,8 +264,9 @@ pub async fn probe_native_tool_behavior(
     let valid_canary = uses.len() == 1
         && uses[0].1 == "edit"
         && uses[0].2.get("path").and_then(serde_json::Value::as_str) == Some("src/calc.py")
-        && uses[0].2.get("old").and_then(serde_json::Value::as_str) == Some("return left - right")
-        && uses[0].2.get("new").and_then(serde_json::Value::as_str) == Some("return left + right");
+        && uses[0].2.get("start_anchor").and_then(serde_json::Value::as_str) == Some("12:abc")
+        && uses[0].2.get("end_anchor").and_then(serde_json::Value::as_str) == Some("12:abc")
+        && uses[0].2.get("text").and_then(serde_json::Value::as_str) == Some("    return left + right");
     let probe = BehaviorProbe {
         tool_call: native_delta && valid_canary,
         clean: text.trim().is_empty(),

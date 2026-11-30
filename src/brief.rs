@@ -229,7 +229,7 @@ impl Agent {
                 continue;
             }
             st.seen.insert(path, digest);
-            let body = if self.settings.small_model { text } else { crate::anchor::render(1, text.lines()) };
+            let body = crate::anchor::render(1, text.lines());
             out.push(format!("<eviq-file path=\"{rel}\" lines=\"{lines}\">\n{}\n</eviq-file>", body.trim_end()));
         }
         out

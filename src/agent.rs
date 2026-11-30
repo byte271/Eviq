@@ -1954,23 +1954,23 @@ impl Agent {
 fn compact_spec(mut t: ToolSpec) -> ToolSpec {
     if t.name == "edit" {
         // Nested arrays of operation objects are reliably hard for small local models even when
-        // they can use tools. The compact contract is one flat exact replacement; the normalizer
-        // wraps it back into the internal edit operation before execution.
+        // they can use tools. The compact contract is one flat anchored range replacement; the
+        // normalizer wraps it back into the internal edit operation before execution.
         if let Some(props) = t.schema.pointer_mut("/properties").and_then(Value::as_object_mut) {
             props.remove("edits");
-            props.insert("old".into(), json!({"type": "string"}));
-            props.insert("new".into(), json!({"type": "string"}));
-            props.insert("all".into(), json!({"type": "boolean"}));
+            props.insert("start_anchor".into(), json!({"type": "string"}));
+            props.insert("end_anchor".into(), json!({"type": "string"}));
+            props.insert("text".into(), json!({"type": "string"}));
         }
         if let Some(required) = t.schema.pointer_mut("/required").and_then(Value::as_array_mut) {
-            *required = vec!["path".into(), "old".into(), "new".into()];
+            *required = vec!["path".into(), "start_anchor".into(), "end_anchor".into(), "text".into()];
         }
     }
     t.description = match t.name.as_str() {
-        "read" => "Read a text file exactly; optional offset/limit.",
+        "read" => "Read a text file as anchored lines; optional offset/limit.",
         "find" => "Find workspace files by glob; respects ignore rules.",
         "grep" => "Search file contents with a regex; returns anchored lines.",
-        "edit" => "Atomically edit a file with exact old/new text.",
+        "edit" => "Replace one inclusive anchored line range in a file.",
         "write" => "Create a file, or rewrite one only after reading it fully.",
         "shell" => "Run a shell command; use background only for long-running servers.",
         _ => t.description.as_str(),
@@ -3683,7 +3683,10 @@ def get(self, key):
             assert!(!serde_json::to_string(&t.schema).unwrap().contains("description"), "{}", t.name);
         }
         let edit = serde_json::to_string(&specs.iter().find(|t| t.name == "edit").unwrap().schema).unwrap();
-        assert!(edit.contains("old") && edit.contains("new") && !edit.contains("range"), "{edit}");
+        assert!(
+            edit.contains("start_anchor") && edit.contains("end_anchor") && edit.contains("text") && !edit.contains("\"edits\""),
+            "{edit}"
+        );
     }
 
     #[tokio::test]
