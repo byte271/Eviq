@@ -2250,7 +2250,7 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
                 Some(m) if m.role == Role::User => m.blocks.push(crate::message::Block::Text { text: directive }),
                 _ => req.messages.push(Message::user_text(directive)),
             }
-            req.temperature = Some(temperature);
+            req.temperature = Some(if refinement.is_some() { 0.1 } else { temperature });
             if provider.model_name() != primary_provider.model_name()
                 && provider.is_local()
                 && self.settings.configured_max_tokens.is_none()
@@ -2308,7 +2308,11 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             let text = oracle_candidate_text(&done.message.text());
             if crate::message::closed_fence_end(&text).is_none() {
                 host.event(Event::Notice {
-                    text: format!("Oracle repair: candidate {} was truncated before its fence closed.", attempt + 1),
+                    text: format!(
+                        "Oracle repair: candidate {} was truncated before its fence closed. Partial output: {}",
+                        attempt + 1,
+                        oracle_text_snippet(&text)
+                    ),
                 });
                 feedback = Some(format!(
                     "[Eviq] Oracle candidate {} was rejected because its fenced repair never closed. Return only the smallest complete corrected unit, close the fence, then output EVIQ_DONE.",
