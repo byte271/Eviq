@@ -348,6 +348,14 @@ def main():
             ws.mkdir(parents=True)
             copy_fixture(fixture, ws)
 
+            run_config = run_dir / "eviq-config"
+            if agent.startswith("eviq"):
+                shared_behavior = shared_eviq_config / "behavior"
+                if shared_behavior.is_dir():
+                    # Reuse only the completed fingerprint probes. Memory, trusted instructions,
+                    # skills, and other config stay isolated per task so benchmark cases cannot
+                    # contaminate one another.
+                    shutil.copytree(shared_behavior, run_config / "behavior", dirs_exist_ok=True)
             env = {
                 **os.environ,
                 "PATH": path,
@@ -355,7 +363,7 @@ def main():
                 "EVIQ_BASE_URL": "http://localhost:11434/v1",
                 "EVIQ_MODEL": args.model,
                 "EVIQ_DATA_DIR": str(run_dir / "eviq-data"),
-                "EVIQ_CONFIG_DIR": str(shared_eviq_config if agent.startswith("eviq") else run_dir / "eviq-config"),
+                "EVIQ_CONFIG_DIR": str(run_config),
                 "OLLAMA_API_BASE": "http://localhost:11434",
                 "OLLAMA_CONTEXT_LENGTH": "32768",
                 "OPENCODE_CONFIG_CONTENT": json.dumps({
