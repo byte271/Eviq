@@ -939,7 +939,7 @@ impl Agent {
                     continue;
                 }
             }
-            let looping: Vec<(String, usize)> = calls
+            let mut looping: Vec<(String, usize)> = calls
                 .iter()
                 .filter(|(_, name, _)| name != "jobs")
                 .filter_map(|(_, name, input)| {
@@ -953,6 +953,16 @@ impl Agent {
                     (*n >= threshold || repeated_successful_mutation).then(|| (self.title(name, input), threshold))
                 })
                 .collect();
+            if self.settings.small_model
+                && calls.is_empty()
+                && let Some(key) = pasted_block_key(&text)
+            {
+                let n = repeats.entry(key).or_insert(0);
+                *n += 1;
+                if *n >= 2 {
+                    looping.push(("the same unapplied fenced repair".into(), 2));
+                }
+            }
             if !looping.is_empty() && self.settings.small_model && self.settings.configured_temperature.is_none() {
                 let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
                 retry_temperature = Some((base + 0.2).min(0.8));
@@ -2329,6 +2339,18 @@ fn failure_sequence(session: &Session) -> Vec<String> {
         }
     }
     out
+}
+
+fn pasted_block_key(text: &str) -> Option<String> {
+    let block = text
+        .split("```")
+        .skip(1)
+        .step_by(2)
+        .filter_map(|b| b.split_once('\n'))
+        .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
+        .map(|(_, body)| body.trim_end())
+        .find(|body| body.lines().count() >= 3)?;
+    Some(format!("pasted-block {}", blake3::hash(block.as_bytes()).to_hex()))
 }
 
 fn pasted_scan_payload(input: &Value) -> Option<String> {
