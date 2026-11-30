@@ -2143,7 +2143,10 @@ impl Agent {
                 )
             })
             .unwrap_or_default();
-        let structured = primary_provider_supports_structured(&self.provider);
+        // Nested JSON string escaping is a separate capability from code competence; small
+        // local models often corrupt quote literals inside JSON even when grammar-valid. Keep
+        // structured generation for stronger runtimes and use a raw fenced unit for small ones.
+        let structured = primary_provider_supports_structured(&self.provider) && !self.settings.small_model;
         if structured {
             base_req.response_schema = Some(json!({
                 "type": "object",
@@ -2176,7 +2179,10 @@ impl Agent {
         } else {
             base_req.max_tokens.min(oracle_output_cap)
         };
-        base_req.stop_at_fence = !structured;
+        // Disconnecting from Ollama at the closing fence does not reliably stop server-side
+        // generation, which creates hidden CPU concurrency. Local oracle output is bounded by
+        // num_predict instead; hosted APIs can safely use the early fence cutoff.
+        base_req.stop_at_fence = !structured && !self.provider.is_local();
         let primary_provider = self.provider.clone();
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
@@ -2282,7 +2288,8 @@ impl Agent {
             };
             if outcome.error {
                 let safe = redact::redact(&outcome.content);
-                let detail = proof::failure_line(&safe).unwrap_or_else(|| safe.clone());
+                let detail =
+                    if safe.contains("Traceback") { safe.clone() } else { proof::failure_line(&safe).unwrap_or_else(|| safe.clone()) };
                 let detail = crate::tools::clip(&detail, 700).trim().to_string();
                 feedback = Some(format!(
                     "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different algorithm that satisfies the original repair contract; return exactly one fenced code block.",
