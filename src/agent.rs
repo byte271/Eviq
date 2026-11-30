@@ -3056,8 +3056,18 @@ fn oracle_input_snippet(input: &Value) -> String {
             })
         })
         .unwrap_or_default();
-    let compact = code.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::tools::clip(&redact::redact(&compact), 360).trim().to_string()
+    let redacted = redact::redact(&code);
+    let safe = redacted
+        .chars()
+        .map(|c| match c {
+            '\n' => "\\n".into(),
+            '\r' => "\\r".into(),
+            '\t' => "\\t".into(),
+            c if c.is_control() => format!("\\x{:02x}", c as u32),
+            c => c.to_string(),
+        })
+        .collect::<String>();
+    crate::tools::clip(&safe, 360).trim().to_string()
 }
 
 fn pasted_scan_payload(input: &Value) -> Option<String> {
