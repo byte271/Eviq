@@ -2000,6 +2000,10 @@ impl Agent {
         for (attempt, temperature) in temperatures.into_iter().enumerate() {
             samples += 1;
             let mut req = req.clone();
+            // The ordinary small-model system prompt demands ACTION blocks, which directly conflicts
+            // with generation/actuation separation. Candidate generation is internal and validated,
+            // so use a narrow generation contract instead of the interactive tool protocol.
+            req.system = "You are Eviq's repair candidate generator. Return exactly one fenced code block containing the complete corrected code requested by the latest user message. Do not use ACTION, tool calls, explanations, or multiple blocks.".into();
             req.tools.clear();
             req.temperature = Some(temperature);
             let mut ignore = |_: Delta| {};
