@@ -562,6 +562,10 @@ pub(super) fn invalidate_python_cache(path: &std::path::Path) {
     }
     let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else { return };
     let cache = parent.join("__pycache__");
+    let Ok(meta) = stdfs::symlink_metadata(&cache) else { return };
+    if !meta.is_dir() {
+        return;
+    }
     let prefix = format!("{stem}.cpython-");
     if let Ok(entries) = stdfs::read_dir(cache) {
         for entry in entries.flatten() {
@@ -592,6 +596,23 @@ pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
+
+    #[test]
+    fn python_cache_cleanup_does_not_follow_a_symlinked_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source = dir.path().join("x.py");
+        stdfs::write(
+            &source, "x = 1
+",
+        )
+        .unwrap();
+        let cached = outside.path().join("x.cpython-312.pyc");
+        stdfs::write(&cached, "bytecode").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("__pycache__")).unwrap();
+        invalidate_python_cache(&source);
+        assert!(cached.exists());
+    }
 
     async fn run(tool: &dyn Tool, cx: &Ctx, input: Value) -> Outcome {
         match tool.run(input, cx).await {
