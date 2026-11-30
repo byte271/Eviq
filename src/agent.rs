@@ -2941,7 +2941,13 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
     }
     // Oracle compaction removes assistant/tool turns, so every remaining turn is user-authored
     // evidence. Keep it as one user turn for chat templates that reject consecutive user roles.
-    let blocks = rev.into_iter().flat_map(|m| m.blocks).collect();
+    let mut blocks = Vec::new();
+    for m in rev {
+        if !blocks.is_empty() {
+            blocks.push(Block::Text { text: "\n\n".into() });
+        }
+        blocks.extend(m.blocks);
+    }
     vec![Message { role: Role::User, blocks }]
 }
 
