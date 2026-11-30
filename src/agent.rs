@@ -784,7 +784,7 @@ impl Agent {
                                 if self.settings.configured_max_tokens.is_none() {
                                     repair_output_budget = Some(1_536);
                                 }
-                                repeated_failure_note(history.last().unwrap())
+                                repeated_failure_note(history.last().unwrap(), &self.session)
                             } else if sequence.len() > 1 {
                                 return_sequences_note(sequence)
                             } else {
@@ -959,8 +959,11 @@ impl Agent {
                         m: Message::user_text(format!("[Eviq] User follow-up preserved across the reset:\n{followup}")),
                     })?;
                 }
+                let delimiter_hint = delimiter_hint(&self.session)
+                    .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; use exactly those characters in the delimiter branch."))
+                    .unwrap_or_default();
                 let reset = format!(
-                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
                 );
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
@@ -2282,11 +2285,39 @@ fn failure_sequence(session: &Session) -> Vec<String> {
     out
 }
 
-const SCAN_BEFORE_UNWRAP: &str = "For quote/nesting-sensitive text, scan the extracted value before unwrapping it, never the whole line or document. Delete or reorder any existing pre-scan unwrapping. Use this state-machine shape exactly:\n```\nquote = None\nkept = []\nfor ch in value:\n    if quote is not None:\n        kept.append(ch)\n        if ch == quote:\n            quote = None\n    elif ch is a quote character:\n        quote = ch\n        kept.append(ch)\n    elif ch is an outside delimiter:\n        break\n    else:\n        kept.append(ch)\nvalue = join(kept).trim\n```\nOnly after scanning, remove at most one outer wrapper pair. Never split/replace blindly.";
+const SCAN_BEFORE_UNWRAP: &str = "For quote/nesting-sensitive text, scan the extracted value before unwrapping it, never the whole line or document. Delete or reorder any existing pre-scan unwrapping. Use this state-machine shape exactly:\n```\nquote = None\nkept = []\nfor ch in value:\n    if quote is not None:\n        kept.append(ch)\n        if ch == quote:\n            quote = None\n    elif ch is a quote character:\n        quote = ch\n        kept.append(ch)\n    elif ch is an outside delimiter:\n        break\n    else:\n        kept.append(ch)\nvalue = join(kept).trim\n```\nOnly after scanning, if the value starts and ends with the same wrapper character, remove at most one outer pair; never use the scanner state as that condition. Never split/replace blindly.";
 
-fn repeated_failure_note(name: &str) -> String {
+fn delimiter_hint(session: &Session) -> Option<String> {
+    fn strip(s: &str) -> &str {
+        let q = s.chars().next().unwrap_or('\0');
+        if matches!(q, '\'' | '"') && s.len() >= 2 && s.ends_with(q) { &s[1..s.len() - 1] } else { s }
+    }
+    let mut out = String::new();
+    for m in &session.messages {
+        for line in m.text().lines() {
+            let Some((_, rest)) = line.split_once("actual value produced: ") else { continue };
+            let Some((actual, rest)) = rest.split_once("; value required by test: ") else { continue };
+            let required = rest.split("; semantic delta:").next().unwrap_or(rest).trim();
+            let (actual, required) = (strip(actual.trim()), strip(required));
+            let Some(at) = (!required.is_empty()).then(|| actual.find(required)).flatten() else { continue };
+            let suffix = &actual[at + required.len()..];
+            if let Some(ch) = suffix.chars().find(|c| !c.is_whitespace() && !matches!(c, '\'' | '"'))
+                && (!ch.is_alphanumeric() && ch != '_')
+                && !out.contains(ch)
+            {
+                out.push(ch);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn repeated_failure_note(name: &str, session: &Session) -> String {
+    let delimiter_hint = delimiter_hint(session)
+        .map(|d| format!(" Observed outside delimiter characters in the failing evidence: `{d}`; use exactly those characters in the delimiter branch."))
+        .unwrap_or_default();
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {SCAN_BEFORE_UNWRAP} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
     )
 }
 
