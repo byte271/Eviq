@@ -667,11 +667,9 @@ impl Agent {
             let mut actuated_ids = std::collections::HashSet::new();
             let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
             let scan_violation = if scan_guidance_active(&self.session) {
-                pasted
-                    .as_ref()
-                    .and_then(|(_, input)| input.as_ref())
-                    .and_then(pasted_scan_payload)
-                    .and_then(|code| scan_pattern_violation(&code))
+                pasted.as_ref().and_then(|(path, input)| {
+                    input.as_ref().and_then(pasted_scan_payload).and_then(|code| scan_pattern_violation(&code, path.ends_with(".py")))
+                })
             } else {
                 None
             };
@@ -2347,12 +2345,15 @@ fn scan_guidance_active(session: &Session) -> bool {
     session.messages.iter().rev().take(6).any(|m| m.role == Role::User && m.text().contains("quote = None\nkept = []"))
 }
 
-fn scan_pattern_violation(text: &str) -> Option<&'static str> {
-    let pythonish = text.contains("```python") || text.contains("def ");
-    if !pythonish {
+fn scan_pattern_violation(text: &str, python: bool) -> Option<&'static str> {
+    if !python {
         return None;
     }
-    if !text.lines().any(|line| line.starts_with("def ") || line.starts_with("class ")) {
+    let complete_unit = text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("def ") || line.starts_with("async def ") || line.starts_with("class ")
+    });
+    if !complete_unit {
         return Some("it is a fragment rather than a complete function or file");
     }
     if text.contains("kept") && !text.contains("kept =") {
