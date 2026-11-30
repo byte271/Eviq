@@ -327,8 +327,13 @@ def main():
         warm_cmd = [str(eviq_bin), "-p", "--json", "--mode", "auto", "Reply exactly: ok"]
         # Fingerprinting is a persistent real-user cache. Warm it outside the timed task so the
         # benchmark measures steady-state agent work rather than one cold-start probe every run.
-        with (warm_dir / "agent.log").open("w") as stdout, (warm_dir / "agent.err").open("w") as stderr:
-            subprocess.run(warm_cmd, cwd=warm_ws, env=warm_env, stdout=stdout, stderr=stderr, timeout=min(180, max(90, args.timeout)))
+        try:
+            with (warm_dir / "agent.log").open("w") as stdout, (warm_dir / "agent.err").open("w") as stderr:
+                subprocess.run(warm_cmd, cwd=warm_ws, env=warm_env, stdout=stdout, stderr=stderr, timeout=75)
+        except subprocess.TimeoutExpired:
+            # The fingerprint cache is written during startup. A trivial warm prompt need not
+            # finish; small local models sometimes wander even when the cache is already warm.
+            pass
 
     for task in tasks:
         fixture = tasks_dir / task
