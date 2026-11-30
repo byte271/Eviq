@@ -711,6 +711,50 @@ impl Agent {
                 self.session.record(Record::Msg { m: Message::user_text(note) })?;
                 continue;
             }
+            if self.settings.small_model
+                && calls.is_empty()
+                && let Some(key) = pasted_block_key(&text)
+            {
+                let n = repeats.entry(key).or_insert(0);
+                *n += 1;
+                if *n >= 2 && cognitive_resets < 2 {
+                    cognitive_resets += 1;
+                    host.event(Event::Notice {
+                        text: "The local model repeated an unapplied repair; resetting its working context.".into(),
+                    });
+                    let followups: Vec<String> = self.session.messages[prompt_len..]
+                        .iter()
+                        .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+                        .map(Message::text)
+                        .filter(|t| !t.trim().is_empty() && !t.starts_with("[Eviq]"))
+                        .collect();
+                    if self.settings.configured_max_tokens.is_none() {
+                        repair_output_budget = Some(1_536);
+                    }
+                    if self.settings.configured_temperature.is_none() {
+                        let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
+                        retry_temperature = Some((base + 0.2).min(0.8));
+                    }
+                    let delimiters = delimiter_hint(&self.session);
+                    let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
+                    let delimiter_hint = delimiters
+                        .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
+                        .unwrap_or_default();
+                    self.session.record(Record::Truncate { len: prompt_len })?;
+                    self.brief.lock().unwrap().invalidate_views();
+                    repeats.clear();
+                    for followup in followups {
+                        self.session.record(Record::Msg {
+                            m: Message::user_text(format!("[Eviq] User follow-up preserved across the reset:\n{followup}")),
+                        })?;
+                    }
+                    let reset = format!(
+                        "[Eviq] Cognitive reset: the previous repair loop repeated the same unapplied fenced repair and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                    );
+                    self.session.record(Record::Msg { m: Message::user_text(reset) })?;
+                    continue;
+                }
+            }
             if malformed_action && !hit_limit {
                 if malformed_actions < 2 {
                     malformed_actions += 1;
