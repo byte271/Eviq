@@ -76,6 +76,17 @@ pub fn apply_update_text(path: &str, before: &str, patch: &str) -> Result<String
     }
     match &ops[0] {
         Op::Update { path: p, to: None, hunks } if p.trim_start_matches("./") == path.trim_start_matches("./") => {
+            let lines: Vec<&str> = before.lines().collect();
+            let mut cursor = 0;
+            for h in hunks {
+                if h.old.len() > lines.len()
+                    || !(cursor..=lines.len().saturating_sub(h.old.len()))
+                        .any(|at| h.old.iter().enumerate().all(|(k, w)| lines.get(at + k).copied() == Some(w.as_str())))
+                {
+                    bail!("oracle refinement patch context must match exactly");
+                }
+                cursor += h.old.len();
+            }
             apply_hunks(path, before, hunks)
         }
         Op::Update { .. } => bail!("the refinement patch path does not match the candidate"),

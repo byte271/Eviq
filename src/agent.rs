@@ -2318,7 +2318,7 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             }
             let refined = refinement.as_ref().and_then(|(path, base_input, base_code)| {
                 extract_oracle_patch(&text).and_then(|patch| {
-                    crate::tools::apply_update_text(path, base_code, patch)
+                    crate::tools::apply_update_text(path, base_code, &patch)
                         .ok()
                         .and_then(|patched| oracle_replace_payload(base_input, &patched).map(|input| (path.clone(), input)))
                 })
@@ -2402,6 +2402,9 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             let mut selected = done;
             selected.usage = total;
             return Ok((Some((selected, input)), samples, total, feedback));
+        }
+        if refinement.is_some() {
+            feedback = Some("[Eviq] Oracle patch refinement did not produce a passing candidate in the previous round. Return one complete corrected fenced unit for the original project file, close the fence, then output EVIQ_DONE.".into());
         }
         Ok((None, samples, total, feedback))
     }
@@ -3153,10 +3156,11 @@ fn oracle_candidate_text(text: &str) -> String {
     }
 }
 
-fn extract_oracle_patch(text: &str) -> Option<&str> {
-    let start = text.find("*** Begin Patch")?;
-    let end = text[start..].find("*** End Patch").map(|i| start + i + "*** End Patch".len())?;
-    Some(&text[start..end])
+fn extract_oracle_patch(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| l.trim() == "*** Begin Patch")?;
+    let end = lines.iter().skip(start + 1).position(|l| l.trim() == "*** End Patch").map(|i| start + 1 + i)?;
+    Some(lines[start..=end].join("\n"))
 }
 
 fn oracle_replace_payload(input: &Value, patched: &str) -> Option<Value> {
