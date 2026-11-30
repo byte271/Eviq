@@ -2120,15 +2120,6 @@ impl Agent {
         host: &mut dyn Host,
     ) -> Result<(Option<(crate::message::Completion, Value)>, usize, Usage, Option<String>)> {
         let Some(cmd) = self.settings.check.clone() else { return Ok((None, 0, Usage::default(), prior_feedback.map(str::to_string))) };
-        let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
-            vec![self.settings.temperature.unwrap_or(0.2)]
-        } else if self.provider.is_local() {
-            // Local CPU inference pays full prefill and generation cost for every sample. Two
-            // diverse candidates preserve the oracle advantage without making repair unusably slow.
-            vec![0.2, 0.6]
-        } else {
-            vec![0.2, 0.5, 0.8]
-        };
         let mut total = Usage::default();
         let mut seen = std::collections::HashSet::new();
         let mut feedback: Option<String> = prior_feedback.map(str::to_string);
@@ -2139,6 +2130,17 @@ impl Agent {
         // substantial local-model prefill time.
         let delimiters = delimiter_hint(&self.session);
         let scan_active = scan_guidance_active(&self.session) || delimiters.is_some();
+        let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
+            vec![self.settings.temperature.unwrap_or(0.2)]
+        } else if self.provider.is_local() {
+            // Local CPU inference pays full prefill and generation cost for every sample. Oracle
+            // repair starts only after ordinary precise editing failed, so structural quote/delimiter
+            // transformations need exploration before exploitation; simpler failures keep the
+            // conservative order.
+            if scan_active { vec![0.6, 0.2] } else { vec![0.2, 0.6] }
+        } else {
+            vec![0.2, 0.5, 0.8]
+        };
         let scan_contract = delimiters
             .as_deref()
             .map(|d| {
