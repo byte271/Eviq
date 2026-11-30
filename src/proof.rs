@@ -88,7 +88,7 @@ fn first_failure(out: &str) -> Option<String> {
     let mut blocks: Vec<(String, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim();
-        let Some(raw_name) = t.strip_prefix("FAIL: ") else { continue };
+        let Some(raw_name) = t.strip_prefix("FAIL: ").or_else(|| t.strip_prefix("ERROR: ")) else { continue };
         let name = raw_name.split_whitespace().next().unwrap_or(raw_name).to_string();
         let mut detail = String::new();
         for l in lines.iter().skip(i + 1).take(16) {
@@ -99,6 +99,13 @@ fn first_failure(out: &str) -> Option<String> {
                     let delta = semantic_delta(rest.0.trim(), rest.1.trim()).map(|d| format!("; semantic delta: {d}")).unwrap_or_default();
                     detail = format!("actual value produced: {}; value required by test: {}{delta}", rest.0.trim(), rest.1.trim());
                 }
+                break;
+            }
+            if ["SyntaxError", "IndentationError", "TypeError", "NameError", "ImportError", "AttributeError", "ValueError"]
+                .iter()
+                .any(|prefix| x.starts_with(prefix))
+            {
+                detail = x.chars().take(160).collect::<String>();
                 break;
             }
         }
