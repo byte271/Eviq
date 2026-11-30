@@ -716,13 +716,18 @@ impl Agent {
             let text = message.text();
             if self.settings.small_model
                 && !hit_limit
-                && let Some((name, input)) = displayed_tool_call(&text)
-                && !calls.iter().any(|(_, n, i)| *n == name && *i == input)
+                && let Some((raw_name, raw_input)) = displayed_tool_call(&text)
             {
-                host.event(Event::Notice { text: format!("The model wrote a {name} call as text; running it as the first action.") });
-                let id = format!("eviq-text-{step}");
-                message.blocks.insert(0, Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() });
-                calls.insert(0, (id, name, input));
+                let (name, input, notes) = self.tools.repair(&raw_name, raw_input);
+                if !calls.iter().any(|(_, n, i)| *n == name && *i == input) {
+                    let repaired = if notes.is_empty() { String::new() } else { format!(" Repaired: {}.", notes.join(", ")) };
+                    host.event(Event::Notice {
+                        text: format!("The model wrote a {name} call as text; running it as the first action.{repaired}"),
+                    });
+                    let id = format!("eviq-text-{step}");
+                    message.blocks.insert(0, Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() });
+                    calls.insert(0, (id, name, input));
+                }
             }
             if self.settings.small_model && calls.len() > 1 {
                 let keep = calls[0].0.clone();

@@ -4,7 +4,7 @@
 //! conservative name-based inference. The profile it produces is deliberately small: each field
 //! changes real behavior, so adaptation stays measurable instead of becoming prompt decoration.
 
-use crate::message::{Delta, Message, Request, ToolSpec};
+use crate::message::{Delta, Message, Request, Stop, ToolSpec};
 use crate::provider::{Capability, Provider};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +189,7 @@ fn now_unix() -> u64 {
 fn behavior_path(config_dir: Option<&std::path::Path>, provider: &Provider, capability: Option<&Capability>) -> Option<std::path::PathBuf> {
     let dir = config_dir?;
     let model = provider.model_name()?;
-    let mut key = format!("v3\0{}\0{}\0{}", provider.endpoint(), provider.label(), model);
+    let mut key = format!("v4\0{}\0{}\0{}", provider.endpoint(), provider.label(), model);
     if let Some(c) = capability {
         key.push_str(&format!(
             "\0{}\0{}\0{}",
@@ -249,11 +249,25 @@ pub async fn probe_native_tool_behavior(
     };
     let started = std::time::Instant::now();
     let cancel = crate::cancel::Cancel::default();
-    let mut sink = |_: Delta| {};
+    let mut native_delta = false;
+    let mut sink = |d: Delta| {
+        if matches!(d, Delta::ToolStart { .. }) {
+            native_delta = true;
+        }
+    };
     let done = tokio::time::timeout(std::time::Duration::from_secs(45), provider.complete(&req, &mut sink, &cancel)).await.ok()?.ok()?;
+    if done.stop == Stop::MaxTokens {
+        return None;
+    }
     let text = done.message.text();
+    let uses: Vec<_> = done.message.tool_uses().collect();
+    let valid_canary = uses.len() == 1
+        && uses[0].1 == "edit"
+        && uses[0].2.get("path").and_then(serde_json::Value::as_str) == Some("src/calc.py")
+        && uses[0].2.get("old").and_then(serde_json::Value::as_str) == Some("return left - right")
+        && uses[0].2.get("new").and_then(serde_json::Value::as_str) == Some("return left + right");
     let probe = BehaviorProbe {
-        tool_call: done.message.tool_uses().next().is_some(),
+        tool_call: native_delta && valid_canary,
         clean: text.trim().is_empty(),
         output_tokens: done.usage.output,
         latency_ms: started.elapsed().as_millis() as u64,
