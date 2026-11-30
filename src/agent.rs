@@ -2080,7 +2080,6 @@ impl Agent {
             "\n\n# Internal repair candidate generation\nFor this response only, the ACTION and interactive tool protocol above is suspended. Return exactly one fenced code block containing the complete corrected code requested by the latest user message. Do not use ACTION, tool calls, explanations, or multiple blocks.",
         );
         base_req.tools.clear();
-        base_req.max_tokens = base_req.max_tokens.min(512);
         base_req.stop_at_fence = true;
         for (attempt, temperature) in temperatures.into_iter().enumerate() {
             samples += 1;
