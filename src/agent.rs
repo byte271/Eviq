@@ -2250,19 +2250,17 @@ impl Agent {
             // Compact ACTION edits are ideal for ordinary local repairs. For evidence-derived
             // structural scanner transformations, local models repeatedly copy the whole function
             // into OLD; verified whole-unit generation is cheaper because it avoids that doomed round.
-            let patch_first = attempt == 0 && refinement.is_none() && provider.is_local() && !scan_active;
+            let patch_first = attempt == 0 && refinement.is_none() && provider.is_local();
             let base_directive = if patch_first {
                 format!(
                     "[Eviq] Oracle compact-edit contract: repair the shown project file. Begin immediately with exactly this plain action format and no Markdown fence:
 ACTION: edit
 PATH: path
-OLD <<<
-exact current text copied from the file
->>>
+MATCH: exact trimmed text of the single existing line being replaced
 NEW <<<
-exact replacement
+replacement lines only
 >>>
-Copy only the smallest unique text being changed, normally one to eight lines; never copy a whole function or file just to change a few lines. Preserve exact leading spaces. After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+MATCH must identify exactly one line. Do not copy surrounding code, a whole function, or a whole file. In NEW, write only the replacement lines at the same logical indentation level; Eviq will preserve indentation. After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(
@@ -2421,9 +2419,11 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                         return None;
                     }
                     let path = input.get("path")?.as_str()?.to_string();
-                    let edits = input.get("edits")?.as_array()?;
-                    if edits.len() != 1 {
-                        return None;
+                    if input.get("match_line").is_none() {
+                        let edits = input.get("edits")?.as_array()?;
+                        if edits.len() != 1 {
+                            return None;
+                        }
                     }
                     let abs = self.ctx.writable(&path).ok()?;
                     let before = std::fs::read_to_string(abs).ok()?;
@@ -2443,7 +2443,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                     ),
                 });
                 feedback = Some(format!(
-                    "[Eviq] Oracle candidate {} was rejected because its ACTION edit did not apply exactly once to the current file. Return one small ACTION edit whose OLD text is copied exactly from the shown file and whose NEW text preserves exact indentation.",
+                    "[Eviq] Oracle candidate {} was rejected because its ACTION edit did not apply exactly once to the current file. Return one small ACTION edit whose MATCH text appears in exactly one current line and whose NEW text contains only the replacement lines.",
                     attempt + 1
                 ));
                 continue;
@@ -2514,7 +2514,9 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                     }
                 })
             {
-                if let Some(code) = pasted_scan_payload(&input) {
+                // Structural scanner repairs need a fresh verified unit: compact refinement makes
+                // local models copy the whole candidate into OLD, which costs more than regenerating.
+                if !scan_active && let Some(code) = pasted_scan_payload(&input) {
                     refinement = Some((rel.clone(), input.clone(), code));
                 }
                 host.event(Event::Notice {
@@ -2541,7 +2543,9 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                 continue;
             };
             if outcome.error {
-                if let Some(code) = pasted_scan_payload(&input) {
+                // Structural scanner repairs need a fresh verified unit: compact refinement makes
+                // local models copy the whole candidate into OLD, which costs more than regenerating.
+                if !scan_active && let Some(code) = pasted_scan_payload(&input) {
                     refinement = Some((rel.clone(), input.clone(), code));
                 }
                 let safe = redact::redact(&outcome.content);
@@ -2771,6 +2775,16 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 }
                 body.join("\n")
             };
+            if let Some(match_line) = field("MATCH:") {
+                let new_pos = rest.iter().position(|l| matches!(control_line(l), "NEW" | "NEW <<<"))?;
+                let new_body = &rest[new_pos + 1..];
+                let new_end = new_body.iter().position(|l| {
+                    let t = control_line(l);
+                    t == ">>>" || t == "<<<" || t == "EVIQ_DONE"
+                })?;
+                let new = clean(&new_body[..new_end]);
+                return Some((name.into(), json!({"path": path, "match_line": match_line, "new": new})));
+            }
             let old_pos = rest.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"))?;
             let after_old = &rest[old_pos + 1..];
             let old_end = after_old.iter().position(|l| matches!(control_line(l), ">>>" | "<<<" | "NEW" | "NEW <<<"))?;
@@ -3392,6 +3406,11 @@ fn oracle_compact_action(text: &str, before: &str, delimiters: Option<&str>) -> 
         return None;
     }
     let path = input.get("path")?.as_str()?.to_string();
+    if let Some(match_line) = input.get("match_line").and_then(Value::as_str) {
+        let new = input.get("new")?.as_str()?;
+        let after = replace_matching_line(before, match_line, new, path.ends_with(".py"), delimiters.unwrap_or("#;"))?;
+        return (after != before).then_some((path, after));
+    }
     let edits = input.get("edits")?.as_array()?;
     if edits.len() != 1 {
         return None;
@@ -3402,6 +3421,45 @@ fn oracle_compact_action(text: &str, before: &str, delimiters: Option<&str>) -> 
     }
     let after = crate::anchor::apply(before, &ops).ok()?.text;
     (after != before).then_some((path, after))
+}
+
+fn replace_matching_line(before: &str, match_line: &str, new: &str, python: bool, delimiters: &str) -> Option<String> {
+    let wanted = match_line.trim();
+    if wanted.is_empty() || wanted.contains('\n') {
+        return None;
+    }
+    let lines: Vec<&str> = before.lines().collect();
+    let matches: Vec<usize> = lines.iter().enumerate().filter_map(|(i, line)| (line.trim() == wanted).then_some(i)).collect();
+    if matches.len() != 1 {
+        return None;
+    }
+    let index = matches[0];
+    let indent: String = lines[index].chars().take_while(|c| c.is_whitespace() && *c != '\n').collect();
+    let min_new_indent = new
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.chars().take_while(|c| c.is_whitespace() && *c != '\n').count())
+        .min()
+        .unwrap_or(0);
+    let mut replacement = if min_new_indent == 0 && !indent.is_empty() {
+        new.lines()
+            .map(|line| if line.trim().is_empty() { line.to_string() } else { format!("{indent}{line}") })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        new.to_string()
+    };
+    if python {
+        replacement = expand_scan_operator_code(&replacement, delimiters);
+    }
+    let mut out: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    let replacement_lines: Vec<String> = replacement.lines().map(str::to_string).collect();
+    out.splice(index..=index, replacement_lines);
+    let mut text = out.join("\n");
+    if before.ends_with('\n') {
+        text.push('\n');
+    }
+    Some(text)
 }
 
 fn expand_scan_operator(ops: &mut [crate::anchor::Op], delimiters: &str) {
@@ -5021,6 +5079,17 @@ MMM"
     fn oracle_scan_validation_rejects_duplicate_unwrapping() {
         let code = "def parse(text):\n    value = value[1:-1]\n    value = value[1:-1]\n";
         assert!(repeated_single_unwrap(code));
+    }
+
+    #[test]
+    fn oracle_match_line_action_expands_operator_with_target_indentation() {
+        let before = "def parse(text):\n    for line in text.splitlines():\n        value = value[1:-1]\n        return value\n";
+        let action = "ACTION: edit\nPATH: ini.py\nMATCH: value = value[1:-1]\nNEW <<<\nEVIQ_SCAN_BEFORE_UNWRAP(value)\n>>>\nEVIQ_DONE\n";
+        let (path, after) = oracle_compact_action(action, before, Some("#;")).unwrap();
+        assert_eq!(path, "ini.py");
+        assert!(after.contains("        for ch in value:"));
+        assert!(!after.contains("EVIQ_SCAN_BEFORE_UNWRAP"));
+        assert_eq!(after.matches("value = value[1:-1]").count(), 1);
     }
 
     #[test]
