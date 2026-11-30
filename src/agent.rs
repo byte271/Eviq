@@ -563,6 +563,7 @@ impl Agent {
         let mut retry_temperature = None;
         let mut repair_output_budget = None;
         let mut oracle_rounds = 0;
+        let mut oracle_feedback: Option<String> = None;
         let fast_oracle_provider = if self.settings.small_model && evidence == Evidence::CheckFailed {
             fast_local_oracle_provider(&self.provider).await
         } else {
@@ -667,7 +668,9 @@ impl Agent {
             let mut oracle_call = None;
             let mut oracle_samples = 1;
             let done = if oracle_repair && oracle_rounds < 2 {
-                let (oracle, samples, oracle_usage) = match self.oracle_completion(&req, fast_oracle_provider.as_ref(), &cancel, host).await
+                let (oracle, samples, oracle_usage, next_oracle_feedback) = match self
+                    .oracle_completion(&req, fast_oracle_provider.as_ref(), oracle_feedback.as_deref(), &cancel, host)
+                    .await
                 {
                     Ok(result) => result,
                     Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
@@ -694,6 +697,7 @@ impl Agent {
                     Err(e) => return Err(e),
                 };
                 oracle_rounds += 1;
+                oracle_feedback = next_oracle_feedback;
                 oracle_samples = samples.max(1);
                 match oracle {
                     Some((mut done, input)) => {
@@ -2111,10 +2115,11 @@ impl Agent {
         &mut self,
         req: &Request,
         fast_provider: Option<&crate::provider::Provider>,
+        prior_feedback: Option<&str>,
         cancel: &Cancel,
         host: &mut dyn Host,
-    ) -> Result<(Option<(crate::message::Completion, Value)>, usize, Usage)> {
-        let Some(cmd) = self.settings.check.clone() else { return Ok((None, 0, Usage::default())) };
+    ) -> Result<(Option<(crate::message::Completion, Value)>, usize, Usage, Option<String>)> {
+        let Some(cmd) = self.settings.check.clone() else { return Ok((None, 0, Usage::default(), prior_feedback.map(str::to_string))) };
         let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
             vec![self.settings.temperature.unwrap_or(0.2)]
         } else if self.provider.is_local() {
@@ -2126,7 +2131,7 @@ impl Agent {
         };
         let mut total = Usage::default();
         let mut seen = std::collections::HashSet::new();
-        let mut feedback: Option<String> = None;
+        let mut feedback: Option<String> = prior_feedback.map(str::to_string);
         let mut samples = 0;
         let mut base_req = req.clone();
         // The oracle is an internal generator, not the interactive agent. Replacing rather than
@@ -2192,10 +2197,11 @@ impl Agent {
                 }
             } else {
                 cascade.push((fast, 0.2));
-                if let Some(first) = temperatures.first() {
-                    cascade.push((primary_provider.as_ref(), *first));
+                // Once the cheap draft is wrong, additional diversity is more valuable from the
+                // stronger primary model than from another weak-draft sample at the same prompt.
+                for temperature in temperatures {
+                    cascade.push((primary_provider.as_ref(), temperature));
                 }
-                cascade.push((fast, 0.6));
             }
             host.event(Event::Notice {
                 text: format!(
@@ -2344,17 +2350,9 @@ impl Agent {
             });
             let mut selected = done;
             selected.usage = total;
-            return Ok((Some((selected, input)), samples, total));
+            return Ok((Some((selected, input)), samples, total, feedback));
         }
-        if let Some(note) = feedback {
-            self.session.record(Record::Msg {
-                m: Message::user_text(format!(
-                    "{note}
-[Eviq] This is evidence from internally rejected oracle candidates. Use it to avoid repeating the same algorithm."
-                )),
-            })?;
-        }
-        Ok((None, samples, total))
+        Ok((None, samples, total, feedback))
     }
 
     /// Runs the configured check after an internally generated edit in an isolated copy.

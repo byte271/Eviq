@@ -104,10 +104,9 @@ fn first_failure(out: &str) -> Option<String> {
                 }
                 break;
             }
-            if ["SyntaxError", "IndentationError", "TypeError", "NameError", "ImportError", "AttributeError", "ValueError", "KeyError"]
-                .iter()
-                .any(|prefix| x.starts_with(prefix))
-            {
+            if x.split([':', '(']).next().and_then(|name| name.rsplit('.').next()).is_some_and(|name| {
+                name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && (name.ends_with("Error") || name.ends_with("Exception"))
+            }) {
                 detail = x.chars().take(160).collect::<String>();
             }
         }
