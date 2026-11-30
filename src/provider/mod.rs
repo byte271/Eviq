@@ -227,6 +227,22 @@ impl Provider {
         }
     }
 
+    /// Clone an OpenAI-compatible provider with another model on the same endpoint.
+    /// Used for local generator cascades where a small draft model proposes candidates and
+    /// deterministic project checks decide truth.
+    pub fn clone_with_model(&self, model: &str) -> Option<Self> {
+        match self {
+            Provider::OpenAi(p) => Some(Provider::OpenAi(openai::OpenAi {
+                http: p.http.clone(),
+                base: p.base.clone(),
+                key: p.key.clone(),
+                model: model.into(),
+                effort: p.effort.clone(),
+            })),
+            _ => None,
+        }
+    }
+
     /// Stable endpoint identity used by local behavioral caches.
     pub fn endpoint(&self) -> String {
         self.base().trim_end_matches('/').to_string()

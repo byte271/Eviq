@@ -400,7 +400,7 @@ impl RuntimeProfile {
     }
 }
 
-fn parameter_b(text: &str) -> Option<f64> {
+pub(crate) fn parameter_b(text: &str) -> Option<f64> {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut best = None;

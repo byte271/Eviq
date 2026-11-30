@@ -146,7 +146,11 @@ pub(crate) fn verifies(cmd: &str) -> bool {
 
 impl Agent {
     pub(crate) fn invalidate_file_views(&self) {
-        self.ctx.state.lock().unwrap().seen.clear();
+        let mut state = self.ctx.state.lock().unwrap();
+        for digest in state.seen.values_mut() {
+            *digest = Digest::stale_marker();
+        }
+        drop(state);
         self.brief.lock().unwrap().invalidate_views();
     }
 

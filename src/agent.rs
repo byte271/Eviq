@@ -584,7 +584,9 @@ impl Agent {
                         Block::ToolResult { content, is_error: true, .. } => {
                             content.contains("partial anchor") || content.contains("anchor ") && content.contains("stale")
                         }
-                        Block::Text { text } => text.contains("Do not add, change, weaken or delete tests"),
+                        Block::Text { text } => {
+                            text.contains("Do not add, change, weaken or delete tests") && text.contains("That edit was refused")
+                        }
                         _ => false,
                     })
                 });
@@ -2130,7 +2132,27 @@ impl Agent {
         let oracle_output_cap = if self.provider.is_local() { 768 } else { 1_024 };
         base_req.max_tokens = base_req.max_tokens.min(oracle_output_cap);
         base_req.stop_at_fence = true;
-        for (attempt, temperature) in temperatures.into_iter().enumerate() {
+        let fast_provider = fast_local_oracle_provider(&self.provider).await;
+        let primary_provider = self.provider.clone();
+        let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
+        if let Some(fast) = fast_provider.as_ref() {
+            cascade.push((fast, 0.2));
+            if let Some(first) = temperatures.first() {
+                cascade.push((primary_provider.as_ref(), *first));
+            }
+            cascade.push((fast, 0.6));
+            host.event(Event::Notice {
+                text: format!(
+                    "Oracle repair: trying fast local draft model `{}` before the primary model.",
+                    fast.model_name().unwrap_or("unknown")
+                ),
+            });
+        } else {
+            for temperature in temperatures {
+                cascade.push((primary_provider.as_ref(), temperature));
+            }
+        }
+        for (attempt, (provider, temperature)) in cascade.into_iter().enumerate() {
             samples += 1;
             let mut req = base_req.clone();
             if let Some(feedback) = &feedback {
@@ -2138,8 +2160,8 @@ impl Agent {
             }
             req.temperature = Some(temperature);
             let mut ignore = |_: Delta| {};
-            let completion = self.provider.complete(&req, &mut ignore, cancel);
-            let done = if self.provider.is_local() {
+            let completion = provider.complete(&req, &mut ignore, cancel);
+            let done = if provider.is_local() {
                 match tokio::time::timeout(std::time::Duration::from_secs(120), completion).await {
                     Ok(done) => done,
                     Err(_) => {
@@ -2792,6 +2814,52 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
     rev
 }
 
+fn model_series(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
+fn choose_fast_oracle_model<'a>(current: &str, available: &'a [String]) -> Option<&'a str> {
+    let current_params = crate::adaptive::parameter_b(current)?;
+    if current_params < 5.0 {
+        return None;
+    }
+    let series = model_series(current);
+    available
+        .iter()
+        .filter(|name| model_series(name).eq_ignore_ascii_case(series))
+        .filter_map(|name| crate::adaptive::parameter_b(name).map(|p| (p, name.as_str())))
+        .filter(|(params, _)| *params < current_params * 0.75 && *params >= 1.0)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, name)| name)
+}
+
+/// Pick a smaller same-series local model as the first oracle generator. Verification, not the
+/// draft model's confidence, decides correctness; the primary model remains the fallback.
+async fn fast_local_oracle_provider(provider: &crate::provider::Provider) -> Option<crate::provider::Provider> {
+    if !provider.is_local() {
+        return None;
+    }
+    if let Ok(model) = std::env::var("EVIQ_ORACLE_MODEL")
+        && !model.trim().is_empty()
+    {
+        return provider.clone_with_model(model.trim());
+    }
+    let current = provider.model_name()?;
+    let endpoint = provider.endpoint();
+    let root = endpoint.trim_end_matches('/').trim_end_matches("/v1");
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(1200)).build().ok()?;
+    let value: Value = client.get(format!("{root}/api/tags")).send().await.ok()?.json().await.ok()?;
+    let names: Vec<String> = value
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("name").or_else(|| m.get("model")).and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let fast = choose_fast_oracle_model(current, &names)?;
+    if fast == current { None } else { provider.clone_with_model(fast) }
+}
+
 /// User/project constraints that still govern internally generated repair candidates. The
 /// interactive protocol sections are intentionally omitted, but normative instruction sections are not.
 fn oracle_constraint_sections(system: &str) -> String {
@@ -3160,6 +3228,15 @@ fn untrusted(source: &str, content: &str) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::provider::{Provider, Script};
+
+    #[test]
+    fn fast_oracle_model_stays_in_same_series_and_shrinks() {
+        let available = vec!["hermes3:3b".to_string(), "hermes3:8b".to_string(), "qwen2.5-coder:1.5b".to_string()];
+        assert_eq!(choose_fast_oracle_model("hermes3:8b", &available), Some("hermes3:3b"));
+        assert_eq!(choose_fast_oracle_model("hermes3:3b", &available), None);
+        assert_eq!(choose_fast_oracle_model("qwen2.5-coder:7b", &available), Some("qwen2.5-coder:1.5b"));
+        assert_eq!(choose_fast_oracle_model("llama3.1:8b", &available), None);
+    }
 
     #[derive(Default)]
     pub(crate) struct Recorder {
