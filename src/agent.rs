@@ -2404,7 +2404,15 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             return Ok((Some((selected, input)), samples, total, feedback));
         }
         if refinement.is_some() {
-            feedback = Some("[Eviq] Oracle patch refinement did not produce a passing candidate in the previous round. Return one complete corrected fenced unit for the original project file, close the fence, then output EVIQ_DONE.".into());
+            let reset = "[Eviq] Oracle patch refinement did not produce a passing candidate in the previous round. Return one complete corrected fenced unit for the original project file, close the fence, then output EVIQ_DONE.";
+            feedback = Some(match feedback {
+                Some(f) if f.contains("failed the isolated project check. Evidence:") => format!(
+                    "{f}
+
+{reset}"
+                ),
+                _ => reset.into(),
+            });
         }
         Ok((None, samples, total, feedback))
     }
