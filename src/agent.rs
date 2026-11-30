@@ -2203,10 +2203,8 @@ impl Agent {
         // num_predict instead; hosted APIs can safely use the early fence cutoff.
         base_req.stop_at_fence = !structured;
         let primary_provider = self.provider.clone();
-        // Quote/delimiter scan transformations are precise structural repairs; a much smaller
-        // draft usually copies the existing shape and costs minutes on CPU. Spend those samples
-        // on the primary model instead, while retaining the draft for simpler failures.
-        let fast_provider = if scan_active { None } else { fast_provider };
+        // Draft models are poor at regenerating whole algorithms, but patch-first repair is a
+        // much smaller output modality. Keep the cheap cascade and let project checks decide.
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
             if self.settings.configured_temperature.is_some() {
@@ -2242,7 +2240,7 @@ impl Agent {
             let patch_first = attempt == 0 && refinement.is_none() && provider.is_local();
             let base_directive = if patch_first {
                 format!(
-                    "[Eviq] Oracle patch contract: repair the shown project file. Begin immediately with one fenced `apply_patch` patch, using `*** Begin Patch`, one `*** Update File: path` section, exact context lines copied from the current file, and `*** End Patch`. Make the smallest correct change, close the fence, then output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+                    "[Eviq] Oracle patch contract: repair the shown project file. Begin immediately with one fenced `apply_patch` patch, using `*** Begin Patch`, one `*** Update File: path` section, exact context lines copied from the current file, and `*** End Patch`. Hunk lines must start with `@@`, ` ` for unchanged context, `-` for removed lines, and `+` for added lines. Make the smallest correct change, close the fence, then output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(|| oracle_directive.clone(), |(path, _, code)| {
