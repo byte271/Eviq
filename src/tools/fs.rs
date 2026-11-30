@@ -426,8 +426,7 @@ impl Tool for Edit {
                         comments_code_out(&path, &old, new)
                     }
                     anchor::Op::Replace { range, text } => {
-                        let old = anchor::range_text(&before, range)?;
-                        comments_code_out(&path, &old, text)
+                        anchor::range_text(&before, range).ok().is_some_and(|old| comments_code_out(&path, &old, text))
                     }
                     anchor::Op::Insert { .. } => false,
                 };

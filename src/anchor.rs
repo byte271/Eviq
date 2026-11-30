@@ -330,6 +330,22 @@ fn duplicate_definition(text: &str, hit: usize, old: &str, new: &str) -> Option<
     new_counts.iter().find_map(|(key, _)| (!old_counts.contains_key(key) && outside_counts.contains_key(key)).then(|| key.clone()))
 }
 
+fn line_sequence_matches(text: &str, lines: &[Line], old: &str) -> usize {
+    let old_lines = split_lines_exact(old);
+    if old_lines.is_empty() || old_lines.len() > lines.len() || old_lines.iter().all(|l| l.trim().is_empty()) {
+        return 0;
+    }
+    let width = old_lines.len();
+    (0..=lines.len() - width)
+        .filter(|start| {
+            old_lines.iter().enumerate().all(|(off, want)| {
+                let line = &lines[start + off];
+                text[line.start..line.end].trim() == want.trim()
+            })
+        })
+        .count()
+}
+
 fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option<(Splice, String)> {
     let old_lines = split_lines_exact(old);
     if old_lines.is_empty() || old_lines.len() > lines.len() || old_lines.iter().all(|l| l.trim().is_empty()) {
@@ -364,7 +380,7 @@ fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option
 /// Select the effective exact-match text for a copied edit. Literal file content always wins;
 /// display prefixes are removed only when the unprefixed literal form is absent.
 pub(crate) fn canonical_exact_old<'a>(text: &str, old: &'a str) -> std::borrow::Cow<'a, str> {
-    if text.contains(old) {
+    if text.contains(old) || line_sequence_matches(text, &index(text), old) > 0 {
         return std::borrow::Cow::Borrowed(old);
     }
     let stripped = strip_display_prefixes(old);

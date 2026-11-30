@@ -797,7 +797,9 @@ impl Agent {
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
             let task_text = self.session.messages.first().map(Message::text).unwrap_or_default().to_ascii_lowercase();
             let repair_intent = evidence == Evidence::CheckFailed
-                || ["fix", "repair", "implement", "update", "change", "edit"].iter().any(|w| task_text.contains(w));
+                || ["fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify"]
+                    .iter()
+                    .any(|w| task_text.contains(w));
             let unmatched_fence = self.settings.small_model && repair_intent && crate::message::closed_fence_end(&text).is_some();
             let stalled = calls.is_empty() && (pasted.is_some() || unmatched_fence || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
@@ -1077,8 +1079,11 @@ impl Agent {
                                     || rel.contains(".spec.")
                                     || rel.ends_with("_test.rs")
                             }) || {
-                                let before =
-                                    input.get("path").and_then(Value::as_str).and_then(|p| std::fs::read_to_string(self.ctx.path(p)).ok());
+                                let before = input
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .and_then(|p| self.ctx.writable(p).ok())
+                                    .and_then(|path| std::fs::read_to_string(path).ok());
                                 edit_adds_test_code(input, before.as_deref())
                             })
                     });
@@ -2593,6 +2598,10 @@ fn edit_adds_test_code(input: &Value, before: Option<&str>) -> bool {
                 .and_then(|(range, text)| crate::anchor::range_text(text, &range).ok());
             let old = e.get("old").and_then(Value::as_str).or(ranged_old.as_deref()).unwrap_or("");
             let new = e.get("new").or_else(|| e.get("text")).and_then(Value::as_str).unwrap_or("");
+            let touches_test = old.lines().any(&test_line) || new.lines().any(&test_line);
+            if touches_test && old != new {
+                return true;
+            }
             new.lines().filter(|l| test_line(l)).any(|l| !old.lines().any(|o| o.trim_start() == l.trim_start()))
         })
     })
