@@ -147,9 +147,8 @@ pub(crate) fn verifies(cmd: &str) -> bool {
 impl Agent {
     pub(crate) fn invalidate_file_views(&self) {
         let mut state = self.ctx.state.lock().unwrap();
-        for digest in state.seen.values_mut() {
-            *digest = Digest::stale_marker();
-        }
+        let paths: Vec<_> = state.seen.keys().cloned().collect();
+        state.force_view.extend(paths);
         drop(state);
         self.brief.lock().unwrap().invalidate_views();
     }
@@ -220,15 +219,18 @@ impl Agent {
                     out.push(format!("<eviq-file path=\"{rel}\">\nUnreadable ({e}); dropped from focus.\n</eviq-file>"));
                     st.focus.remove(&rel);
                     st.seen.remove(&path);
+                    st.force_view.remove(&path);
                     b.shown.remove(&path);
                     continue;
                 }
             };
             remaining -= raw.len() as u64;
             let digest = Digest::of(raw.as_bytes());
-            if st.seen.get(&path) == Some(&digest) || b.shown.get(&path) == Some(&digest) {
+            let forced = st.force_view.contains(&path);
+            if !forced && (st.seen.get(&path) == Some(&digest) || b.shown.get(&path) == Some(&digest)) {
                 continue;
             }
+            st.force_view.remove(&path);
             b.shown.insert(path.clone(), digest);
             let text = redact::redact(&raw);
             let lines = text.lines().count();

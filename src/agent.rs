@@ -2136,11 +2136,18 @@ impl Agent {
         let primary_provider = self.provider.clone();
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
-            cascade.push((fast, 0.2));
-            if let Some(first) = temperatures.first() {
-                cascade.push((primary_provider.as_ref(), *first));
+            if self.settings.configured_temperature.is_some() {
+                if let Some(first) = temperatures.first() {
+                    cascade.push((fast, *first));
+                    cascade.push((primary_provider.as_ref(), *first));
+                }
+            } else {
+                cascade.push((fast, 0.2));
+                if let Some(first) = temperatures.first() {
+                    cascade.push((primary_provider.as_ref(), *first));
+                }
+                cascade.push((fast, 0.6));
             }
-            cascade.push((fast, 0.6));
             host.event(Event::Notice {
                 text: format!(
                     "Oracle repair: trying fast local draft model `{}` before the primary model.",
@@ -2176,7 +2183,18 @@ impl Agent {
             };
             let done = match done {
                 Ok(done) => done,
-                Err(e) if overflowed(&e) => return Err(e),
+                Err(e) if overflowed(&e) => {
+                    if provider.model_name() != primary_provider.model_name() {
+                        host.event(Event::Notice {
+                            text: format!(
+                                "Oracle repair: draft candidate {} did not fit its context; falling back to the primary model.",
+                                attempt + 1
+                            ),
+                        });
+                        continue;
+                    }
+                    return Err(e);
+                }
                 Err(_) => continue,
             };
             total.add(done.usage);
@@ -2818,16 +2836,18 @@ fn model_series(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
 }
 
-fn choose_fast_oracle_model<'a>(current: &str, available: &'a [String]) -> Option<&'a str> {
-    let current_params = crate::adaptive::parameter_b(current)?;
+fn choose_fast_oracle_model<'a>(current: &str, available: &'a [(String, Option<f64>)]) -> Option<&'a str> {
+    let current_params = crate::adaptive::parameter_b(current).or_else(|| {
+        available.iter().find(|(name, _)| name == current || *name == format!("{current}:latest")).and_then(|(_, params)| *params)
+    })?;
     if current_params < 5.0 {
         return None;
     }
     let series = model_series(current);
     available
         .iter()
-        .filter(|name| model_series(name).eq_ignore_ascii_case(series))
-        .filter_map(|name| crate::adaptive::parameter_b(name).map(|p| (p, name.as_str())))
+        .filter(|(name, _)| model_series(name).eq_ignore_ascii_case(series))
+        .filter_map(|(name, params)| params.map(|p| (p, name.as_str())))
         .filter(|(params, _)| *params < current_params * 0.75 && *params >= 1.0)
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, name)| name)
@@ -2849,13 +2869,21 @@ async fn fast_local_oracle_provider(provider: &crate::provider::Provider) -> Opt
     let root = endpoint.trim_end_matches('/').trim_end_matches("/v1");
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(1200)).build().ok()?;
     let value: Value = client.get(format!("{root}/api/tags")).send().await.ok()?.json().await.ok()?;
-    let names: Vec<String> = value
+    let names = value
         .get("models")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|m| m.get("name").or_else(|| m.get("model")).and_then(Value::as_str).map(str::to_string))
-        .collect();
+        .filter_map(|m| {
+            let name = m.get("name").or_else(|| m.get("model")).and_then(Value::as_str)?.to_string();
+            let params = m
+                .pointer("/details/parameter_size")
+                .and_then(Value::as_str)
+                .and_then(crate::adaptive::parameter_b)
+                .or_else(|| crate::adaptive::parameter_b(&name));
+            Some((name, params))
+        })
+        .collect::<Vec<(String, Option<f64>)>>();
     let fast = choose_fast_oracle_model(current, &names)?;
     if fast == current { None } else { provider.clone_with_model(fast) }
 }
@@ -3231,11 +3259,17 @@ pub(crate) mod tests {
 
     #[test]
     fn fast_oracle_model_stays_in_same_series_and_shrinks() {
-        let available = vec!["hermes3:3b".to_string(), "hermes3:8b".to_string(), "qwen2.5-coder:1.5b".to_string()];
+        let available = vec![
+            ("hermes3:3b".to_string(), Some(3.0)),
+            ("hermes3:8b".to_string(), Some(8.0)),
+            ("qwen2.5-coder:1.5b".to_string(), Some(1.5)),
+        ];
         assert_eq!(choose_fast_oracle_model("hermes3:8b", &available), Some("hermes3:3b"));
         assert_eq!(choose_fast_oracle_model("hermes3:3b", &available), None);
         assert_eq!(choose_fast_oracle_model("qwen2.5-coder:7b", &available), Some("qwen2.5-coder:1.5b"));
         assert_eq!(choose_fast_oracle_model("llama3.1:8b", &available), None);
+        let untagged = vec![("hermes3:latest".to_string(), Some(8.0)), ("hermes3:3b".to_string(), Some(3.0))];
+        assert_eq!(choose_fast_oracle_model("hermes3", &untagged), Some("hermes3:3b"));
     }
 
     #[derive(Default)]

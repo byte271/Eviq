@@ -35,11 +35,6 @@ impl Digest {
     pub fn parse(s: &str) -> Result<Self> {
         Ok(Self(*blake3::Hash::from_hex(s).context("invalid digest")?.as_bytes()))
     }
-
-    /// Impossible-in-practice marker used to force a fresh view while remembering the file path.
-    pub(crate) fn stale_marker() -> Self {
-        Self([0; 32])
-    }
 }
 
 impl fmt::Display for Digest {

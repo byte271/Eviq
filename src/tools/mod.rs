@@ -76,6 +76,8 @@ pub struct State {
     pub focus: BTreeSet<String>,
     /// Content digest of each file as the model last saw it in full.
     pub seen: HashMap<PathBuf, Digest>,
+    /// Read files whose cached digest must not suppress one fresh view after a reset.
+    pub force_view: BTreeSet<PathBuf>,
     pub notes: Vec<Note>,
 }
 
