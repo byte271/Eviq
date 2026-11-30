@@ -2400,6 +2400,7 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
                 text: format!("Oracle repair: candidate {} proposed `{}`: {}", attempt + 1, rel, oracle_input_snippet(&input)),
             });
             if scan_active
+                && input.get("content").is_none()
                 && let Some(reason) = pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py")))
             {
                 if let Some(code) = pasted_scan_payload(&input) {
@@ -3297,11 +3298,8 @@ fn oracle_text_snippet(code: &str) -> String {
 }
 
 fn pasted_scan_payload(input: &Value) -> Option<String> {
-    // Whole-file writes may contain unrelated helpers that legitimately split delimiters;
-    // the isolated project check is the authority for those. Scan contracts apply only to
-    // the replacement unit carried by edits.
-    if input.get("content").and_then(Value::as_str).is_some() {
-        return None;
+    if let Some(content) = input.get("content").and_then(Value::as_str) {
+        return Some(content.to_string());
     }
     input
         .get("edits")
