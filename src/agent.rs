@@ -412,16 +412,22 @@ impl Agent {
             && let Some(cmd) = self.settings.check.clone()
         {
             let mut e = Evidence::NeedsCheck;
-            let _ = write!(text, "\n\n{}", self.check(&cmd, &mut e, host).await);
+            let check_note = self.check(&cmd, &mut e, host).await;
+            let unavailable = check_note.contains("could not run: the shell could not find or execute its command");
+            let _ = write!(text, "\n\n{check_note}");
             if e == Evidence::CheckFailed {
-                let contract = match self.settings.interface {
-                    crate::adaptive::Interface::PlainAction => {
-                        "Your next reply must be exactly one plain ACTION block; no prose or Markdown fence. If the failing evidence already identifies the fix, make that edit now."
+                let contract = if unavailable {
+                    "The check itself is unavailable because of the environment. Do not edit implementation code for that; explain the missing prerequisite to the user."
+                } else {
+                    match self.settings.interface {
+                        crate::adaptive::Interface::PlainAction => {
+                            "Your next reply must be exactly one plain ACTION block; no prose or Markdown fence. If the failing evidence already identifies the fix, make that edit now."
+                        }
+                        crate::adaptive::Interface::HybridCompact => {
+                            "Your next reply must be exactly one native tool call (`read`, `grep` or `edit`); no prose, Markdown fence or pasted code. If the failing evidence already identifies the fix, call `edit` now."
+                        }
+                        _ => "Use the failing check evidence as the current source of truth and act on it directly.",
                     }
-                    crate::adaptive::Interface::HybridCompact => {
-                        "Your next reply must be exactly one native tool call (`read`, `grep` or `edit`); no prose, Markdown fence or pasted code. If the failing evidence already identifies the fix, call `edit` now."
-                    }
-                    _ => "Use the failing check evidence as the current source of truth and act on it directly.",
                 };
                 let _ = write!(text, "\n\n[Eviq] The project check already fails. {contract}");
             }
