@@ -2746,7 +2746,7 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
             seen_brief = true;
         }
         let mut m = m.clone();
-        m.blocks.retain(|b| matches!(b, Block::Text { .. }));
+        m.blocks.retain(|b| matches!(b, Block::Text { .. } | Block::Image { .. }));
         if m.blocks.is_empty() {
             continue;
         }
@@ -2759,15 +2759,23 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
 /// User/project constraints that still govern internally generated repair candidates. The
 /// interactive protocol sections are intentionally omitted, but normative instruction sections are not.
 fn oracle_constraint_sections(system: &str) -> String {
+    const HEADERS: &[&str] =
+        &["Custom instructions", "Environment", "User instructions", "What you know about this user", "Project instructions", "Skills"];
+    let mut marks: Vec<(usize, &str)> = Vec::new();
+    for header in HEADERS {
+        let needle = format!("\n\n# {header}");
+        if let Some(pos) = system.find(&needle) {
+            marks.push((pos, header));
+        }
+    }
+    marks.sort_unstable();
     let mut out = String::new();
-    for section in system.split("\n\n# ").skip(1) {
-        let keep = section.starts_with("Custom instructions")
-            || section.starts_with("User instructions")
-            || section.starts_with("What you know about this user")
-            || section.starts_with("Project instructions");
-        if keep {
-            out.push_str("\n\n# ");
-            out.push_str(section);
+    for (i, (pos, header)) in marks.iter().enumerate() {
+        let normative =
+            matches!(*header, "Custom instructions" | "User instructions" | "What you know about this user" | "Project instructions");
+        if normative {
+            let end = marks.get(i + 1).map(|(p, _)| *p).unwrap_or(system.len());
+            out.push_str(&system[*pos..end]);
         }
     }
     out
@@ -4015,10 +4023,16 @@ MMM"
         m.blocks.push(Block::ToolResult { id: "x".into(), content: "orphan".into(), is_error: true });
         let compact = compact_oracle_messages(&[m]);
         assert_eq!(compact.len(), 1);
-        assert!(compact[0].blocks.iter().all(|b| matches!(b, Block::Text { .. })));
-        let system = "protocol\n\n# Environment\nenv\n\n# Project instructions (EVIQ.md)\nuse rustfmt\n\n# User instructions\nbe careful";
+        assert!(compact[0].blocks.iter().all(|b| matches!(b, Block::Text { .. } | Block::Image { .. })));
+        let system = "protocol\n\n# Environment\nenv\n\n# Project instructions (EVIQ.md)\nuse rustfmt\n\n# Project-local details\nkeep these too\n\n# User instructions\nbe careful";
         let constraints = oracle_constraint_sections(system);
-        assert!(constraints.contains("use rustfmt") && constraints.contains("be careful") && !constraints.contains("env"), "{constraints}");
+        assert!(
+            constraints.contains("use rustfmt")
+                && constraints.contains("keep these too")
+                && constraints.contains("be careful")
+                && !constraints.contains("env"),
+            "{constraints}"
+        );
     }
 
     #[tokio::test]
