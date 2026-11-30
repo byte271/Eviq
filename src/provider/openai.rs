@@ -143,7 +143,6 @@ impl OpenAi {
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
         let mut finished = false;
-        let mut fence_stopped = false;
         let mut gate = super::Gate::new(&req.tools);
         ndjson_events(resp, cancel, |v| {
             if let Some(msg) = v["error"].as_str() {
@@ -158,15 +157,6 @@ impl OpenAi {
                 let shown = gate.push(s);
                 if !shown.is_empty() {
                     on(Delta::Text(shown));
-                }
-                if req.stop_at_fence
-                    && let Some(end) = closed_fence_end(&text)
-                {
-                    text.truncate(end);
-                    finished = true;
-                    fence_stopped = true;
-                    stop = Stop::EndTurn;
-                    return Ok(false);
                 }
             }
             for call in message["tool_calls"].as_array().into_iter().flatten() {
@@ -202,9 +192,6 @@ impl OpenAi {
         let tail = gate.finish();
         if !tail.is_empty() {
             on(Delta::Text(tail));
-        }
-        if fence_stopped && usage.output == 0 {
-            usage.output = crate::context::text_tokens(&text) as u64;
         }
         Ok(finish_completion(text, tools, usage, stop, req))
     }

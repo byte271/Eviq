@@ -109,7 +109,6 @@ fn first_failure(out: &str) -> Option<String> {
                 .any(|prefix| x.starts_with(prefix))
             {
                 detail = x.chars().take(160).collect::<String>();
-                break;
             }
         }
         if detail.is_empty() {
