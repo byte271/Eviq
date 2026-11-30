@@ -2121,7 +2121,6 @@ impl Agent {
         } else {
             vec![0.2, 0.5, 0.8]
         };
-        let scan_active = scan_guidance_active(&self.session);
         let mut total = Usage::default();
         let mut seen = std::collections::HashSet::new();
         let mut feedback: Option<String> = None;
@@ -2130,8 +2129,20 @@ impl Agent {
         // The oracle is an internal generator, not the interactive agent. Replacing rather than
         // extending the action-protocol system prompt avoids contradictory instructions and saves
         // substantial local-model prefill time.
+        let delimiters = delimiter_hint(&self.session);
+        let scan_active = scan_guidance_active(&self.session) || delimiters.is_some();
+        let scan_contract = delimiters
+            .as_deref()
+            .map(|d| {
+                format!(
+                    " For quote/nesting-sensitive transformations, use this invariant: {} Observed outside delimiter characters in the failing evidence: `{d}`.",
+                    scan_before_unwrap(Some(d))
+                )
+            })
+            .unwrap_or_default();
         base_req.system = format!(
-            "You are Eviq's internal repair oracle. Return exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message. No ACTION block, tool call, explanation, or multiple blocks. Satisfy every test expectation while preserving behavior the tests require.{}",
+            "You are Eviq's internal repair oracle. Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message, then close that fence. No ACTION block, tool call, explanation, multiple blocks, or text outside the fence. Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{}{}",
+            scan_contract,
             oracle_constraint_sections(&self.settings.system)
         );
         base_req.messages = compact_oracle_messages(&base_req.messages);
@@ -2176,6 +2187,12 @@ impl Agent {
                 req.messages.push(Message::user_text(feedback.clone()));
             }
             req.temperature = Some(temperature);
+            if provider.model_name() != primary_provider.model_name()
+                && provider.is_local()
+                && self.settings.configured_max_tokens.is_none()
+            {
+                req.max_tokens = req.max_tokens.min(448);
+            }
             let mut ignore = |_: Delta| {};
             let completion = provider.complete(&req, &mut ignore, cancel);
             let done = if provider.is_local() {
