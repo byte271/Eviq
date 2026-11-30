@@ -664,6 +664,7 @@ impl Agent {
                 }
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
+            let mut actuated_ids = std::collections::HashSet::new();
             let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
             let scan_violation = if scan_guidance_active(&self.session) {
                 pasted
@@ -682,6 +683,7 @@ impl Agent {
             {
                 host.event(Event::Notice { text: format!("The model wrote code for {path} into its reply; applying it as an edit.") });
                 let id = format!("eviq-apply-{step}");
+                actuated_ids.insert(id.clone());
                 let name = if input.get("content").is_some() { "write" } else { "edit" };
                 message.blocks.push(Block::ToolUse { id: id.clone(), name: name.into(), input: input.clone() });
                 calls.push((id, name.into(), input.clone()));
@@ -1004,9 +1006,7 @@ impl Agent {
                 .collect();
             if self.settings.small_model
                 && scan_guidance_active(&self.session)
-                && calls
-                    .iter()
-                    .any(|(id, name, _)| matches!(name.as_str(), "edit" | "write" | "apply_patch") && !id.starts_with("eviq-apply-"))
+                && calls.iter().any(|(id, name, _)| matches!(name.as_str(), "edit" | "write" | "apply_patch") && !actuated_ids.contains(id))
             {
                 let note = "[Eviq] The active repair contract requires generation/actuation separation: return only one fenced complete corrected function, not an ACTION or edit fragment. Eviq will install and verify it.";
                 host.event(Event::Notice {
@@ -2351,6 +2351,9 @@ fn scan_pattern_violation(text: &str) -> Option<&'static str> {
     let pythonish = text.contains("```python") || text.contains("def ");
     if !pythonish {
         return None;
+    }
+    if !text.lines().any(|line| line.starts_with("def ") || line.starts_with("class ")) {
+        return Some("it is a fragment rather than a complete function or file");
     }
     if text.contains("kept") && !text.contains("kept =") {
         return Some("it uses `kept` without initializing it");
