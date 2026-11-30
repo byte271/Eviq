@@ -713,7 +713,7 @@ impl Agent {
             }
             if self.settings.small_model
                 && calls.is_empty()
-                && deep_repair_active(&self.session, prompt_len)
+                && evidence == Evidence::CheckFailed
                 && let Some(key) = pasted_block_key(&text)
             {
                 let n = repeats.entry(key).or_insert(0);
@@ -2376,16 +2376,6 @@ fn failure_sequence(session: &Session) -> Vec<String> {
         }
     }
     out
-}
-
-fn deep_repair_active(session: &Session, prompt_len: usize) -> bool {
-    session
-        .messages
-        .get(prompt_len..)
-        .unwrap_or(&[])
-        .iter()
-        .rev()
-        .any(|m| m.role == Role::User && m.text().contains("Return only one fenced code block containing the complete corrected function"))
 }
 
 fn pasted_block_key(text: &str) -> Option<String> {
