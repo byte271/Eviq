@@ -2239,15 +2239,22 @@ impl Agent {
             // Small instruction-tuned models follow a final user directive much more reliably than
             // a distant system prompt. Merge feedback and the directive into the existing user turn:
             // some chat serializers require strict role alternation.
-            let base_directive = refinement.as_ref().map_or_else(|| oracle_directive.clone(), |(path, _, code)| {
+            let patch_first = attempt == 0 && refinement.is_none() && provider.is_local();
+            let base_directive = if patch_first {
                 format!(
-                    "[Eviq] Oracle refinement contract: the previous candidate for `{path}` is exactly this unit:
+                    "[Eviq] Oracle patch contract: repair the shown project file. Begin immediately with one fenced `apply_patch` patch, using `*** Begin Patch`, one `*** Update File: path` section, exact context lines copied from the current file, and `*** End Patch`. Make the smallest correct change, close the fence, then output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+                )
+            } else {
+                refinement.as_ref().map_or_else(|| oracle_directive.clone(), |(path, _, code)| {
+                    format!(
+                        "[Eviq] Oracle refinement contract: the previous candidate for `{path}` is exactly this unit:
 ```
 {code}
 ```
 Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, using `*** Begin Patch`, one `*** Update File: {path}` hunk, and `*** End Patch`. Keep the patch as small as possible, close the fence, then output `EVIQ_DONE`. No explanation or other text."
-                )
-            });
+                    )
+                })
+            };
             let directive = feedback.as_ref().map_or_else(
                 || base_directive.clone(),
                 |f| {
@@ -2269,7 +2276,7 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             {
                 req.max_tokens = req.max_tokens.min(448);
             }
-            if refinement.is_some() && self.settings.configured_max_tokens.is_none() {
+            if (refinement.is_some() || patch_first) && self.settings.configured_max_tokens.is_none() {
                 req.max_tokens = req.max_tokens.min(256);
             }
             let mut streamed = String::new();
@@ -2332,11 +2339,37 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
                 ));
                 continue;
             }
-            let refined = refinement.as_ref().and_then(|(path, base_input, base_code)| {
-                extract_oracle_patch(&text).and_then(|patch| {
-                    crate::tools::apply_update_text(path, base_code, &patch)
-                        .ok()
-                        .and_then(|patched| oracle_replace_payload(base_input, &patched).map(|input| (path.clone(), input)))
+            let first_patch = patch_first
+                .then(|| {
+                    extract_oracle_patch(&text).and_then(|patch| {
+                        let paths = crate::tools::patch_paths(&patch);
+                        let path = paths.first()?.clone();
+                        if paths.len() != 1 {
+                            return None;
+                        }
+                        let abs = self.ctx.path(&path);
+                        let before = std::fs::read_to_string(abs).ok()?;
+                        crate::tools::apply_update_text(&path, &before, &patch)
+                            .ok()
+                            .map(|after| (path.clone(), json!({"path": path, "content": after})))
+                    })
+                })
+                .flatten();
+            if patch_first && first_patch.is_none() {
+                host.event(Event::Notice { text: format!("Oracle repair: candidate {} was not an applicable patch.", attempt + 1) });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} was rejected because its patch did not apply exactly to the current file. Return one small apply_patch update whose context lines match the shown file exactly.",
+                    attempt + 1
+                ));
+                continue;
+            }
+            let refined = first_patch.or_else(|| {
+                refinement.as_ref().and_then(|(path, base_input, base_code)| {
+                    extract_oracle_patch(&text).and_then(|patch| {
+                        crate::tools::apply_update_text(path, base_code, &patch)
+                            .ok()
+                            .and_then(|patched| oracle_replace_payload(base_input, &patched).map(|input| (path.clone(), input)))
+                    })
                 })
             });
             if refinement.is_some() && refined.is_none() {
