@@ -2352,7 +2352,7 @@ fn scan_pattern_violation(text: &str) -> Option<&'static str> {
     static SPLIT_LITERAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"\.split\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
     let blind_split = SPLIT_LITERAL
         .captures(text)
-        .is_some_and(|c| c[2].chars().any(|ch| ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_' && ch != '=')));
+        .is_some_and(|c| c[1].chars().any(|ch| ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_' && ch != '=')));
     if blind_split {
         return Some("it still uses blind split-based delimiter trimming");
     }
