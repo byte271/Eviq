@@ -82,10 +82,10 @@ impl Brief {
         self.record_check_at(cmd, ok, output, self.changes);
     }
 
-    /// A check that ran after a mutation in the same tool batch belongs to the checkpoint that
-    /// batch is about to create, not to the previous workspace generation.
+    /// A check that ran after a mutation in the same tool batch belongs to the mutation
+    /// generation recorded when that edit completed.
     pub fn record_check_after_mutation(&mut self, cmd: &str, ok: bool, output: &str) {
-        self.record_check_at(cmd, ok, output, self.changes + 1);
+        self.record_check_at(cmd, ok, output, self.changes);
     }
 
     fn record_check_at(&mut self, cmd: &str, ok: bool, output: &str, at: u64) {

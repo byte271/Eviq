@@ -1243,8 +1243,12 @@ impl Agent {
                 // the repair trajectory before the final response so weak local models do not spend
                 // a large prompt re-reading failed candidates or imitate their malformed output.
                 let followups = preserved_followups(&self.session, prompt_len);
-                self.session.record(Record::Truncate { len: prompt_len })?;
+                let base_prompts = clean_base_prompts(&self.session, prompt_len);
+                self.session.record(Record::Truncate { len: 0 })?;
                 self.invalidate_file_views();
+                for m in base_prompts {
+                    self.session.record(Record::Msg { m })?;
+                }
                 for followup in followups {
                     self.session.record(Record::Msg {
                         m: Message::user_text(format!("[Eviq] User follow-up preserved across the verified repair:\n{followup}")),
@@ -1402,6 +1406,10 @@ impl Agent {
                         changed = true;
                     }
                     if !o.error && matches!(name.as_str(), "edit" | "write" | "apply_patch") {
+                        if !mutated_before_check {
+                            // A check sees the mutation generation, not the later checkpoint number.
+                            self.brief.lock().unwrap().changes += 1;
+                        }
                         mutated_before_check = true;
                     }
                     let cmd = input["command"].as_str().unwrap_or("");
@@ -1699,7 +1707,6 @@ impl Agent {
         let titles: Vec<String> = changes.iter().take(3).map(|c| c.path.clone()).collect();
         let n = self.session.checkpoint(snap, format!("changed {}", titles.join(", ")), false)?;
         self.session.record(Record::Baseline { snap })?;
-        self.brief.lock().unwrap().changes += 1;
         host.event(Event::Checkpoint { n, changes });
         Ok(true)
     }
@@ -2173,6 +2180,10 @@ impl Agent {
         // substantial local-model prefill time.
         let delimiters = delimiter_hint(&self.session);
         let scan_active = scan_guidance_active(&self.session) || delimiters.is_some();
+        // Structural transformations are the cases where a small draft most often burns a full
+        // prompt and still produces malformed ACTION syntax. Use the primary model there; keep
+        // the cheap cascade for ordinary localized repairs.
+        let fast_provider = if scan_active { None } else { fast_provider };
         let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
             vec![self.settings.temperature.unwrap_or(0.2)]
         } else if self.provider.is_local() {
@@ -2188,9 +2199,14 @@ impl Agent {
             .as_deref()
             .map(|d| {
                 format!(
-                    " For quote/nesting-sensitive transformations, use this invariant: {} Observed outside delimiter characters in the failing evidence: `{d}`.",
-                    scan_before_unwrap_oracle(Some(d))
+                    " For quote/nesting-sensitive transformations, scan only the extracted `value` while tracking quote state, stop at outside `{d}` delimiters, trim, and only then remove at most one matching outer quote pair. Never pre-unwrap or scan the whole line."
                 )
+            })
+            .unwrap_or_default();
+        let scan_operator_contract = delimiters
+            .as_deref()
+            .map(|_d| {
+                " In Python ACTION repairs write `EVIQ_SCAN_BEFORE_UNWRAP(value)` alone on its own line where that invariant belongs; Eviq will expand the verified operator. Use it instead of quote-stripping lines and do not expand the scanner yourself.".to_string()
             })
             .unwrap_or_default();
         // Nested JSON string escaping is a separate capability from code competence; small
@@ -2306,7 +2322,7 @@ NEW <<<
 result = parse_result(result)
 >>>
 EVIQ_DONE
-After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract}{scan_operator_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(
@@ -2353,7 +2369,8 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                 req.max_tokens = req.max_tokens.min(448);
             }
             if (refinement.is_some() || patch_first) && self.settings.configured_max_tokens.is_none() {
-                req.max_tokens = req.max_tokens.min(128);
+                let compact_cap = if provider.model_name() == primary_provider.model_name() { 192 } else { 128 };
+                req.max_tokens = req.max_tokens.min(compact_cap);
             }
             let output_cancel = Cancel::default();
             let propagation = {
@@ -3384,6 +3401,20 @@ fn oracle_constraint_sections(system: &str) -> String {
     out
 }
 
+fn clean_base_prompts(session: &Session, prompt_len: usize) -> Vec<Message> {
+    session
+        .messages
+        .get(..prompt_len)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|m| m.is_user_direction())
+        .filter_map(|m| {
+            let words = m.words();
+            (!words.trim().is_empty()).then(|| Message::user_text(words))
+        })
+        .collect()
+}
+
 fn preserved_followups(session: &Session, prompt_len: usize) -> Vec<String> {
     let mut out = Vec::new();
     for m in session.messages.get(prompt_len..).unwrap_or(&[]) {
@@ -3904,13 +3935,6 @@ fn escape_python(c: char) -> String {
         c if c.is_control() => format!("\\x{:02x}", c as u32),
         c => c.to_string(),
     }
-}
-
-fn scan_before_unwrap_oracle(delims: Option<&str>) -> String {
-    let delims = delims.unwrap_or("#;");
-    format!(
-        "scan only the extracted `value` before unwrapping it: track quote state character by character, stop at outside `{delims}` delimiters, then trim and remove at most one matching outer quote pair. Never pre-unwrap, scan the whole line, or split delimiters directly. In Python repair code, write `EVIQ_SCAN_BEFORE_UNWRAP(value)` alone on its own line exactly where that operator is needed; it is a statement macro, not a function or boolean, and Eviq will expand this verified operator. Use it instead of any existing quote-stripping lines; do not keep `value = value[1:-1]` before or after it, and do not expand the scanner yourself."
-    )
 }
 
 fn scan_before_unwrap(delims: Option<&str>) -> String {
