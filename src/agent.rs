@@ -413,6 +413,18 @@ impl Agent {
         {
             let mut e = Evidence::NeedsCheck;
             let _ = write!(text, "\n\n{}", self.check(&cmd, &mut e, host).await);
+            if e == Evidence::CheckFailed {
+                let contract = match self.settings.interface {
+                    crate::adaptive::Interface::PlainAction => {
+                        "Your next reply must be exactly one plain ACTION block; no prose or Markdown fence. If the failing evidence already identifies the fix, make that edit now."
+                    }
+                    crate::adaptive::Interface::HybridCompact => {
+                        "Your next reply must be exactly one native tool call (`read`, `grep` or `edit`); no prose, Markdown fence or pasted code. If the failing evidence already identifies the fix, call `edit` now."
+                    }
+                    _ => "Use the failing check evidence as the current source of truth and act on it directly.",
+                };
+                let _ = write!(text, "\n\n[Eviq] The project check already fails. {contract}");
+            }
             evidence = Some(e);
         }
         let test_focus = if self.settings.small_model { self.test_files(&text) } else { Vec::new() };
