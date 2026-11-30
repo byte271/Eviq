@@ -49,15 +49,26 @@ fn unrepr(s: &str) -> &str {
     if matches!(q, '\'' | '"') && s.len() >= 2 && s.ends_with(q) { &s[1..s.len() - 1] } else { s }
 }
 
-fn semantic_delta(actual: &str, required: &str) -> Option<&'static str> {
+fn semantic_delta(actual: &str, required: &str) -> Option<String> {
     let (a, r) = (unrepr(actual), unrepr(required));
     let quoted = |s: &str| s.len() >= 2 && (s.starts_with('\'') && s.ends_with('\'') || s.starts_with('"') && s.ends_with('"'));
-    if (quoted(actual) || quoted(required))
-        && (a == format!("\"{r}\"") || a == format!("'{r}'") || r == format!("\"{a}\"") || r == format!("'{a}'"))
-    {
+    if !quoted(actual) && !quoted(required) {
+        return None;
+    }
+    if a == format!("\"{r}\"") || a == format!("'{r}'") || r == format!("\"{a}\"") || r == format!("'{a}'") {
         return Some(
-            "one operand is exactly the other still wrapped in quote characters; use the test source to identify the produced value, and remove wrappers only after quote-aware scanning",
+            "one operand is exactly the other still wrapped in quote characters; use the test source to identify the produced value, and remove wrappers only after quote-aware scanning".into(),
         );
+    }
+    if !r.is_empty()
+        && a.len() > r.len()
+        && let Some(at) = a.find(r)
+    {
+        let prefix = &a[..at];
+        let suffix = &a[at + r.len()..];
+        return Some(format!(
+            "the required operand appears inside the actual operand; extra prefix `{prefix}` and suffix `{suffix}` are not part of the required result"
+        ));
     }
     None
 }
