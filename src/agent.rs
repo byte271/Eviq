@@ -568,6 +568,7 @@ impl Agent {
                 thinking_budget: self.settings.thinking,
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
+                stop_at_fence: false,
             };
             // Hooks may inspect workspace state in an ordering an isolated preview cannot reproduce;
             // conservative fallback keeps their semantics authoritative.
@@ -1668,6 +1669,7 @@ impl Agent {
             thinking_budget: None,
             temperature: None,
             require_tool: false,
+            stop_at_fence: false,
         };
         let mut on = |d: Delta| {
             if let Delta::Text(text) = d {
@@ -1857,6 +1859,7 @@ impl Agent {
             thinking_budget: None,
             temperature: None,
             require_tool: false,
+            stop_at_fence: false,
         };
         // Hold text back while it could still be the start of ESCALATE.
         let mut answer = String::new();
@@ -2020,6 +2023,8 @@ impl Agent {
             "\n\n# Internal repair candidate generation\nFor this response only, the ACTION and interactive tool protocol above is suspended. Return exactly one fenced code block containing the complete corrected code requested by the latest user message. Do not use ACTION, tool calls, explanations, or multiple blocks.",
         );
         base_req.tools.clear();
+        base_req.max_tokens = base_req.max_tokens.min(512);
+        base_req.stop_at_fence = true;
         for (attempt, temperature) in temperatures.into_iter().enumerate() {
             samples += 1;
             let mut req = base_req.clone();

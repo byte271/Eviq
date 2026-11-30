@@ -15,6 +15,24 @@ pub struct OpenAi {
     pub effort: Option<String>,
 }
 
+fn closed_fence_end(text: &str) -> Option<usize> {
+    let mut open = false;
+    let mut content = false;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']).trim_end();
+        if !open && trimmed.starts_with("```") {
+            open = true;
+        } else if open && trimmed.starts_with("```") {
+            return content.then_some(offset + line.len());
+        } else if open && !trimmed.trim().is_empty() {
+            content = true;
+        }
+        offset += line.len();
+    }
+    None
+}
+
 impl OpenAi {
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         let official = reqwest::Url::parse(&self.base).is_ok_and(|u| u.host_str() == Some("api.openai.com"));
@@ -62,6 +80,14 @@ impl OpenAi {
                 let shown = gate.push(s);
                 if !shown.is_empty() {
                     on(Delta::Text(shown));
+                }
+                if req.stop_at_fence
+                    && let Some(end) = closed_fence_end(&text)
+                {
+                    text.truncate(end);
+                    finished = true;
+                    stop = Stop::EndTurn;
+                    return Ok(false);
                 }
             }
             for call in d["tool_calls"].as_array().into_iter().flatten() {

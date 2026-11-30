@@ -36,7 +36,7 @@ async fn serve(responses: Vec<(u16, String)>) -> (String, tokio::task::JoinHandl
                 format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
             // Dribble the body to exercise chunk boundaries.
             for piece in resp.as_bytes().chunks(7) {
-                sock.write_all(piece).await.unwrap();
+                let _ = sock.write_all(piece).await;
             }
         }
         bodies
@@ -57,6 +57,7 @@ fn request() -> Request {
         thinking_budget: None,
         temperature: None,
         require_tool: false,
+        stop_at_fence: false,
     }
 }
 
@@ -408,4 +409,24 @@ async fn chatgpt_failed_response_is_an_error() {
     let p = Responses { http: http(), base, model: "m".into(), effort: None, auth: Auth::ChatGpt };
     let err = p.complete_as("t", &request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
     assert!(err.to_string().starts_with("subscription_sharing_usage_limit_exceeded"), "{err}");
+}
+
+#[tokio::test]
+async fn openai_fence_contract_ends_stream_without_waiting_for_trailing_text() {
+    let chunks = [
+        json!({"choices": [{"index": 0, "delta": {"content": "```python\n"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "def value():\n    return 1\n"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "```\nEXTRA TEXT THAT SHOULD NOT STREAM"}}]}),
+    ];
+    let mut stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    stream.push_str("data: [DONE]\n\n");
+    let (base, _server) = serve(vec![(200, stream)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let mut req = request();
+    req.tools.clear();
+    req.stop_at_fence = true;
+    let done = p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+    assert_eq!(done.stop, Stop::EndTurn);
+    assert_eq!(done.message.text(), "```python\ndef value():\n    return 1\n```\n");
+    assert!(!done.message.text().contains("EXTRA"));
 }

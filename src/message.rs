@@ -144,6 +144,8 @@ pub struct Request {
     pub temperature: Option<f32>,
     /// Require one tool call because the current evidence state means prose cannot finish the task.
     pub require_tool: bool,
+    /// End the stream as soon as one complete fenced code block has arrived.
+    pub stop_at_fence: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
