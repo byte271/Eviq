@@ -2282,7 +2282,7 @@ fn failure_sequence(session: &Session) -> Vec<String> {
     out
 }
 
-const SCAN_BEFORE_UNWRAP: &str = "For quote/nesting-sensitive text, scan the extracted value before unwrapping it, never the whole line or document: `quote=None; kept=[]; for ch in value: inside quote copy and close; otherwise open quote/copy, stop at a delimiter, or copy; value=join(kept).trim`; only then remove at most one outer wrapper pair. If the existing implementation strips wrappers before scanning, delete or reorder that block; never split/replace blindly.";
+const SCAN_BEFORE_UNWRAP: &str = "For quote/nesting-sensitive text, scan the extracted value before unwrapping it, never the whole line or document. Delete or reorder any existing pre-scan unwrapping. Use this state-machine shape exactly:\n```\nquote = None\nkept = []\nfor ch in value:\n    if quote is not None:\n        kept.append(ch)\n        if ch == quote:\n            quote = None\n    elif ch is a quote character:\n        quote = ch\n        kept.append(ch)\n    elif ch is an outside delimiter:\n        break\n    else:\n        kept.append(ch)\nvalue = join(kept).trim\n```\nOnly after scanning, remove at most one outer wrapper pair. Never split/replace blindly.";
 
 fn repeated_failure_note(name: &str) -> String {
     format!(
