@@ -590,7 +590,22 @@ impl Agent {
             let mut oracle_samples = 1;
             let done = if oracle_repair && oracle_rounds < 2 {
                 oracle_rounds += 1;
-                let (oracle, samples, oracle_usage) = self.oracle_completion(&req, &cancel, host).await;
+                let (oracle, samples, oracle_usage) = match self.oracle_completion(&req, &cancel, host).await {
+                    Ok(result) => result,
+                    Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
+                        overflows += 1;
+                        let sent = context::size(&req.messages) as f64 * self.scale;
+                        self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
+                        host.event(Event::Notice {
+                            text: format!(
+                                "The oracle repair request did not fit the model's context window; folding older history to {} tokens and retrying.",
+                                self.settings.context
+                            ),
+                        });
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 oracle_samples = samples.max(1);
                 match oracle {
                     Some((mut done, input)) => {
@@ -1985,8 +2000,8 @@ impl Agent {
         req: &Request,
         cancel: &Cancel,
         host: &mut dyn Host,
-    ) -> (Option<(crate::message::Completion, Value)>, usize, Usage) {
-        let Some(cmd) = self.settings.check.clone() else { return (None, 0, Usage::default()) };
+    ) -> Result<(Option<(crate::message::Completion, Value)>, usize, Usage)> {
+        let Some(cmd) = self.settings.check.clone() else { return Ok((None, 0, Usage::default())) };
         let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
             vec![self.settings.temperature.unwrap_or(0.2)]
         } else {
@@ -2009,7 +2024,11 @@ impl Agent {
             let mut req = base_req.clone();
             req.temperature = Some(temperature);
             let mut ignore = |_: Delta| {};
-            let Ok(done) = self.provider.complete(&req, &mut ignore, cancel).await else { continue };
+            let done = match self.provider.complete(&req, &mut ignore, cancel).await {
+                Ok(done) => done,
+                Err(e) if overflowed(&e) => return Err(e),
+                Err(_) => continue,
+            };
             total.add(done.usage);
             let text = done.message.text();
             let Some((rel, Some(input))) = self.pasted_into(&text) else {
@@ -2040,11 +2059,11 @@ impl Agent {
             self.update_scale(&base_req, measured);
             let mut selected = done;
             selected.usage = total;
-            return (Some((selected, input)), samples, total);
+            return Ok((Some((selected, input)), samples, total));
         }
         let measured = (total.input + total.cache_read + total.cache_write) / samples.max(1) as u64;
         self.update_scale(&base_req, measured);
-        (None, samples, total)
+        Ok((None, samples, total))
     }
 
     /// Whether an internally generated edit passes the configured check in an isolated copy.
