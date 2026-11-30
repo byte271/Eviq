@@ -590,17 +590,25 @@ impl Agent {
             let mut oracle_samples = 1;
             let done = if oracle_repair && oracle_rounds < 2 {
                 oracle_rounds += 1;
-                match self.oracle_completion(&req, &cancel, host).await {
-                    Some((mut done, input, samples)) => {
+                let (oracle, samples, oracle_usage) = self.oracle_completion(&req, &cancel, host).await;
+                oracle_samples = samples.max(1);
+                match oracle {
+                    Some((mut done, input)) => {
                         let id = format!("eviq-oracle-{step}");
                         let name = if input.get("content").is_some() { "write" } else { "edit" };
                         done.message =
                             Message { role: Role::Assistant, blocks: vec![Block::ToolUse { id: id.clone(), name: name.into(), input }] };
                         oracle_call = Some(id);
-                        oracle_samples = samples;
                         Ok(done)
                     }
                     None => {
+                        if oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write + oracle_usage.output > 0 {
+                            let measured =
+                                (oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write) / oracle_samples as u64;
+                            self.update_scale(&req, measured);
+                            self.session.record(Record::Usage { u: oracle_usage })?;
+                            host.event(Event::Usage { usage: oracle_usage });
+                        }
                         let note = "[Eviq] Oracle repair sampled candidate fenced repairs but none passed the project check in an isolated workspace. Generate a materially different algorithm rather than rearranging the same fragment.";
                         host.event(Event::Notice {
                             text: "Oracle repair found no passing candidate; asking for a different algorithm.".into(),
@@ -635,16 +643,7 @@ impl Agent {
                 Err(e) => return Err(e),
             };
             let measured = (done.usage.input + done.usage.cache_read + done.usage.cache_write) / oracle_samples.max(1) as u64;
-            let estimated = context::size(&req.messages)
-                + context::text_tokens(&req.system)
-                + req
-                    .tools
-                    .iter()
-                    .map(|t| context::text_tokens(&t.description) + context::text_tokens(&t.schema.to_string()))
-                    .sum::<usize>();
-            if measured > 0 && estimated > 0 {
-                self.scale = (measured as f64 / estimated as f64).clamp(0.25, 4.0);
-            }
+            self.update_scale(&req, measured);
             self.session.record(Record::Usage { u: done.usage })?;
             host.event(Event::Usage { usage: done.usage });
             let hit_limit = done.stop == Stop::MaxTokens;
@@ -1970,6 +1969,15 @@ fn ask_user(input: &Value, host: &mut dyn Host) -> Outcome {
 }
 
 impl Agent {
+    fn update_scale(&mut self, req: &Request, measured: u64) {
+        let estimated = context::size(&req.messages)
+            + context::text_tokens(&req.system)
+            + req.tools.iter().map(|t| context::text_tokens(&t.description) + context::text_tokens(&t.schema.to_string())).sum::<usize>();
+        if measured > 0 && estimated > 0 {
+            self.scale = (measured as f64 / estimated as f64).clamp(0.25, 4.0);
+        }
+    }
+
     /// Samples several fenced repairs and returns the one that passes the project check in a
     /// private workspace copy. This is generate-and-test orchestration for weak models: Eviq,
     /// not the model, decides which candidate is true.
@@ -1978,8 +1986,8 @@ impl Agent {
         req: &Request,
         cancel: &Cancel,
         host: &mut dyn Host,
-    ) -> Option<(crate::message::Completion, Value, usize)> {
-        let cmd = self.settings.check.clone()?;
+    ) -> (Option<(crate::message::Completion, Value)>, usize, Usage) {
+        let Some(cmd) = self.settings.check.clone() else { return (None, 0, Usage::default()) };
         let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
             vec![self.settings.temperature.unwrap_or(0.2)]
         } else {
@@ -1998,15 +2006,25 @@ impl Agent {
             let Ok(done) = self.provider.complete(&req, &mut ignore, cancel).await else { continue };
             total.add(done.usage);
             let text = done.message.text();
-            let Some((rel, Some(input))) = self.pasted_into(&text) else { continue };
+            let Some((rel, Some(input))) = self.pasted_into(&text) else {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: candidate {} was not an installable fenced edit/write.", attempt + 1),
+                });
+                continue;
+            };
             if scan_active && pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py"))).is_some() {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: candidate {} violated the scan-before-unwrapping contract.", attempt + 1),
+                });
                 continue;
             }
             if !seen.insert(input.to_string()) {
+                host.event(Event::Notice { text: format!("Oracle repair: candidate {} duplicated an earlier candidate.", attempt + 1) });
                 continue;
             }
             host.event(Event::Notice { text: format!("Oracle repair: evaluating candidate {} in a private workspace copy.", attempt + 1) });
             if !self.candidate_passes(&input, &cmd).await {
+                host.event(Event::Notice { text: format!("Oracle repair: candidate {} failed the isolated project check.", attempt + 1) });
                 continue;
             }
             host.event(Event::Notice {
@@ -2014,9 +2032,9 @@ impl Agent {
             });
             let mut selected = done;
             selected.usage = total;
-            return Some((selected, input, samples));
+            return (Some((selected, input)), samples, total);
         }
-        None
+        (None, samples, total)
     }
 
     /// Whether an internally generated edit passes the configured check in an isolated copy.
