@@ -2161,7 +2161,7 @@ impl Agent {
         let output_contract = if structured {
             "Return only the JSON object required by the response schema: `path` is the project file being repaired and `code` is the complete corrected function or self-contained unit. No markdown fence, ACTION block, explanation, or extra field."
         } else {
-            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, then close that fence. No ACTION block, explanation, multiple blocks, or text outside the fence."
+            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. No ACTION block, explanation, multiple blocks, or other text."
         };
         let oracle_directive = format!(
             "[Eviq] Oracle output contract: {output_contract} Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{scan_contract}"
