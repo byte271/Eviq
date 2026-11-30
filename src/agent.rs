@@ -2530,14 +2530,10 @@ fn apply_generated_edit(root: &std::path::Path, input: &Value) -> Result<()> {
 }
 
 fn deep_repair_active(session: &Session, prompt_len: usize) -> bool {
-    session
-        .messages
-        .get(prompt_len..)
-        .unwrap_or(&[])
-        .iter()
-        .rev()
-        .take(8)
-        .any(|m| m.role == Role::User && m.text().contains("Return only one fenced code block containing the complete corrected function"))
+    session.messages.get(prompt_len..).unwrap_or(&[]).iter().rev().take(8).any(|m| {
+        m.role == Role::User
+            && m.text().to_ascii_lowercase().contains("return only one fenced code block containing the complete corrected function")
+    })
 }
 
 fn pasted_block_key(text: &str) -> Option<String> {
@@ -3741,5 +3737,36 @@ MMM"
         a.prompt("fix addition", &mut Recorder::default()).await.unwrap();
         let got = std::fs::read_to_string(a.root().join("a.txt")).unwrap();
         assert!(got.contains("return a + b") && !got.contains(":000|"), "{got}");
+    }
+    #[tokio::test]
+    async fn oracle_repair_installs_only_a_candidate_that_passes_in_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = "def value():\n    return 2\n";
+        let wrong = "def value():\n    return 3\n";
+        let fixed = "def value():\n    return 1\n";
+        let candidate = format!("```\n{fixed}```");
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "edit", json!({"path": "x.py", "edits": [{"old": bad, "new": wrong}]}))],
+                vec![Block::Text { text: candidate }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.settings.interface = crate::adaptive::Interface::PlainAction;
+        a.settings.check = Some("python3 -m unittest discover -s tests -q".into());
+        a.policy = Policy::new(Mode::Auto, []);
+        std::fs::write(a.root().join("x.py"), bad).unwrap();
+        std::fs::create_dir(a.root().join("tests")).unwrap();
+        std::fs::write(
+            a.root().join("tests/test_x.py"),
+            "import unittest\nfrom x import value\n\nclass X(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(value(), 1)\n",
+        )
+        .unwrap();
+        let mut host = Recorder::default();
+        a.prompt("fix x.py so tests pass", &mut host).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("x.py")).unwrap(), fixed);
+        assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("Oracle repair: candidate 1 passed"))));
     }
 }
