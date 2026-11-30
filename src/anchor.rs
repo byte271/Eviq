@@ -153,19 +153,26 @@ fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
             let ident = ident.trim();
             let shown = shown.trim();
             let mut matches: Vec<usize> = Vec::new();
-            if let Ok(n) = ident.parse::<usize>()
+            let tag_matches: Vec<usize> =
+                lines.iter().enumerate().filter_map(|(i, l)| (tag(&text[l.start..l.end]) == ident).then_some(i + 1)).collect();
+            match tag_matches.as_slice() {
+                // The tag is a short hash of the full line. When it is unique it is stronger
+                // evidence than the copied line text, which is often generic (`continue`, `}`).
+                [n] => matches.push(*n),
+                many if many.len() > 1 => {
+                    matches.extend(
+                        many.iter().copied().filter(|n| !shown.is_empty() && text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown),
+                    );
+                }
+                _ => {}
+            }
+            if matches.is_empty()
+                && let Ok(n) = ident.parse::<usize>()
                 && n >= 1
                 && n <= lines.len()
                 && text[lines[n - 1].start..lines[n - 1].end].trim() == shown
             {
                 matches.push(n);
-            }
-            for (i, l) in lines.iter().enumerate() {
-                let line = &text[l.start..l.end];
-                let n = i + 1;
-                if tag(line) == ident && !shown.is_empty() && line.trim() == shown && !matches.contains(&n) {
-                    matches.push(n);
-                }
             }
             match matches.as_slice() {
                 [n] => return Ok(*n),
@@ -700,6 +707,19 @@ def f():
             Err(e) => e.to_string(),
         };
         assert!(err.contains("duplicate existing definition"), "{err}");
+    }
+
+    #[test]
+    fn unique_partial_tag_recovers_generic_line_text() {
+        let before = "if a {\n    continue\n}\nif b {\n    continue\n}\n";
+        let lines = index(before);
+        let second = tag(&before[lines[4].start..lines[4].end]);
+        let op = Op::Replace {
+            range: [format!("{second}|            continue"), format!("{second}|            continue")],
+            text: "    break".into(),
+        };
+        let out = apply(before, &[op]).unwrap();
+        assert!(out.text.matches("continue").count() == 1 && out.text.contains("    break"), "{}", out.text);
     }
 
     #[test]
