@@ -983,7 +983,7 @@ impl Agent {
                     continue;
                 }
             }
-            let mut looping: Vec<(String, usize)> = calls
+            let looping: Vec<(String, usize)> = calls
                 .iter()
                 .filter(|(_, name, _)| name != "jobs")
                 .filter_map(|(_, name, input)| {
