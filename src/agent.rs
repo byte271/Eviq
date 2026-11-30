@@ -797,7 +797,6 @@ impl Agent {
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
             let task_text = self.session.messages.first().map(Message::text).unwrap_or_default().to_ascii_lowercase();
             let repair_intent = evidence == Evidence::CheckFailed
-                || !self.session.focus.is_empty()
                 || ["fix", "repair", "implement", "update", "change", "edit"].iter().any(|w| task_text.contains(w));
             let unmatched_fence = self.settings.small_model && repair_intent && crate::message::closed_fence_end(&text).is_some();
             let stalled = calls.is_empty() && (pasted.is_some() || unmatched_fence || announces_action(&text));
@@ -1077,7 +1076,11 @@ impl Agent {
                                     || rel.contains(".test.")
                                     || rel.contains(".spec.")
                                     || rel.ends_with("_test.rs")
-                            }) || edit_adds_test_code(input))
+                            }) || {
+                                let before =
+                                    input.get("path").and_then(Value::as_str).and_then(|p| std::fs::read_to_string(self.ctx.path(p)).ok());
+                                edit_adds_test_code(input, before.as_deref())
+                            })
                     });
                 if bad_test_edit {
                     host.event(Event::Notice {
@@ -2534,14 +2537,28 @@ fn splice(content: &str, block: &str) -> Option<(String, String)> {
 fn mutation_signature(name: &str, input: &Value) -> String {
     if name == "edit" {
         let path = input.get("path").and_then(Value::as_str).unwrap_or("");
-        let new = input
-            .get("edits")
-            .and_then(Value::as_array)
+        let edits = input.get("edits").and_then(Value::as_array);
+        let new = edits
             .map(|edits| {
                 edits.iter().filter_map(|e| e.get("new").or_else(|| e.get("text")).and_then(Value::as_str)).collect::<Vec<_>>().join("\n")
             })
             .unwrap_or_default();
-        return format!("{name} {path} => {new}");
+        let target = edits
+            .map(|edits| {
+                edits
+                    .iter()
+                    .map(|e| {
+                        e.get("range")
+                            .and_then(Value::as_array)
+                            .map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(".."))
+                            .or_else(|| e.get("old").and_then(Value::as_str).map(|old| old.chars().take(160).collect()))
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";")
+            })
+            .unwrap_or_default();
+        return format!("{name} {path} [{target}] => {new}");
     }
     if name == "write" {
         let path = input.get("path").and_then(Value::as_str).unwrap_or("");
@@ -2551,7 +2568,7 @@ fn mutation_signature(name: &str, input: &Value) -> String {
     format!("{name} {input}")
 }
 
-fn edit_adds_test_code(input: &Value) -> bool {
+fn edit_adds_test_code(input: &Value, before: Option<&str>) -> bool {
     let test_line = |line: &str| {
         let t = line.trim_start();
         t.starts_with("def test_")
@@ -2565,7 +2582,16 @@ fn edit_adds_test_code(input: &Value) -> bool {
     }
     input.get("edits").and_then(Value::as_array).is_some_and(|edits| {
         edits.iter().any(|e| {
-            let old = e.get("old").and_then(Value::as_str).unwrap_or("");
+            let ranged_old = e
+                .get("range")
+                .and_then(Value::as_array)
+                .and_then(|r| {
+                    let pair: Vec<String> = r.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                    (pair.len() == 2).then(|| [pair[0].clone(), pair[1].clone()])
+                })
+                .zip(before)
+                .and_then(|(range, text)| crate::anchor::range_text(text, &range).ok());
+            let old = e.get("old").and_then(Value::as_str).or(ranged_old.as_deref()).unwrap_or("");
             let new = e.get("new").or_else(|| e.get("text")).and_then(Value::as_str).unwrap_or("");
             new.lines().filter(|l| test_line(l)).any(|l| !old.lines().any(|o| o.trim_start() == l.trim_start()))
         })
@@ -3459,7 +3485,7 @@ pub(crate) mod tests {
     fn anchored_replacement_shapes_feed_guards_and_repeat_detection() {
         let input = json!({"path":"x.py","edits":[{"range":["1:abc","1:abc"],"text":"def test_x():\n    pass"}]});
         assert!(mutation_signature("edit", &input).contains("def test_x"));
-        assert!(edit_adds_test_code(&input));
+        assert!(edit_adds_test_code(&input, None));
     }
 
     #[test]

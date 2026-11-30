@@ -144,43 +144,51 @@ fn context(text: &str, lines: &[Line], around: usize) -> String {
     render(lo, lines[lo - 1..hi].iter().map(|l| &text[l.start..l.end]))
 }
 
-fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
-    let anchor = anchor.trim();
-    let Some((num, want)) = anchor.split_once(':') else {
-        // Compact models often copy only part of `LINE:TAG|text`. Accept a partial anchor only
-        // when the visible line content makes it unambiguous in the current file.
-        if let Some((ident, shown)) = anchor.split_once('|') {
-            let ident = ident.trim();
-            let shown = shown.trim();
-            let mut matches: Vec<usize> = Vec::new();
-            let tag_matches: Vec<usize> =
-                lines.iter().enumerate().filter_map(|(i, l)| (tag(&text[l.start..l.end]) == ident).then_some(i + 1)).collect();
-            match tag_matches.as_slice() {
-                // The tag is a short hash of the full line. When it is unique it is stronger
-                // evidence than the copied line text, which is often generic (`continue`, `}`).
-                [n] => matches.push(*n),
-                many if many.len() > 1 => {
-                    matches.extend(
-                        many.iter().copied().filter(|n| !shown.is_empty() && text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown),
-                    );
-                }
-                _ => {}
-            }
-            if matches.is_empty()
-                && let Ok(n) = ident.parse::<usize>()
-                && n >= 1
-                && n <= lines.len()
-                && text[lines[n - 1].start..lines[n - 1].end].trim() == shown
-            {
-                matches.push(n);
-            }
-            match matches.as_slice() {
-                [n] => return Ok(*n),
-                [] => bail!("partial anchor {anchor:?} does not match the current file; copy the full LINE:TAG anchor"),
-                _ => bail!("partial anchor {anchor:?} is ambiguous; copy the full LINE:TAG anchor"),
+fn partial_candidates(text: &str, lines: &[Line], anchor: &str) -> Option<Vec<usize>> {
+    if anchor.split_once(':').is_some_and(|(num, _)| num.trim().parse::<usize>().is_ok()) {
+        return None;
+    }
+    let (ident, shown) = anchor.trim().split_once('|')?;
+    let ident = ident.trim();
+    let shown = shown.trim();
+    let tag_matches: Vec<usize> =
+        lines.iter().enumerate().filter_map(|(i, l)| (tag(&text[l.start..l.end]) == ident).then_some(i + 1)).collect();
+    let mut matches = Vec::new();
+    match tag_matches.as_slice() {
+        [n] => {
+            if shown.is_empty() || text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown {
+                matches.push(*n);
             }
         }
-        bail!("anchor {anchor:?} must look like LINE:TAG, e.g. \"12:a3f\"");
+        many if many.len() > 1 => matches
+            .extend(many.iter().copied().filter(|n| !shown.is_empty() && text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown)),
+        _ => {}
+    }
+    if matches.is_empty()
+        && let Ok(n) = ident.parse::<usize>()
+        && n >= 1
+        && n <= lines.len()
+        && text[lines[n - 1].start..lines[n - 1].end].trim() == shown
+    {
+        matches.push(n);
+    }
+    Some(matches)
+}
+
+fn resolve_range_bound(text: &str, lines: &[Line], anchor: &str, other: usize, start: bool, original: anyhow::Error) -> Result<usize> {
+    let candidates = partial_candidates(text, lines, anchor).unwrap_or_default();
+    let valid: Vec<usize> = candidates.into_iter().filter(|n| if start { *n <= other } else { *n >= other }).collect();
+    if valid.len() == 1 { Ok(valid[0]) } else { Err(original) }
+}
+
+fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
+    let anchor = anchor.trim();
+    let full = anchor.split_once(':').filter(|(num, _)| num.trim().parse::<usize>().is_ok());
+    let Some((num, want)) = full else {
+        // A copied line number plus visible text (`12|text`) is a safe partial form. A bare
+        // tag is not sufficient by itself because repeated identical lines have repeated tags;
+        // range resolution may still use the opposite endpoint to disambiguate it.
+        bail!("partial anchor {anchor:?} is incomplete; copy the full LINE:TAG anchor");
     };
     let n: usize = num.trim().parse().map_err(|_| anyhow!("anchor {anchor:?} has no line number"))?;
     let want = want.split('|').next().unwrap_or("").trim();
@@ -353,6 +361,16 @@ fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option
     ))
 }
 
+/// Select the effective exact-match text for a copied edit. Literal file content always wins;
+/// display prefixes are removed only when the unprefixed literal form is absent.
+pub(crate) fn canonical_exact_old<'a>(text: &str, old: &'a str) -> std::borrow::Cow<'a, str> {
+    if text.contains(old) {
+        return std::borrow::Cow::Borrowed(old);
+    }
+    let stripped = strip_display_prefixes(old);
+    if stripped != old { std::borrow::Cow::Owned(stripped) } else { std::borrow::Cow::Borrowed(old) }
+}
+
 /// The exact inclusive text addressed by an anchored range, using the same freshness checks as edit.
 pub(crate) fn range_text(text: &str, range: &[String; 2]) -> Result<String> {
     let lines = index(text);
@@ -373,7 +391,12 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
     for op in ops {
         match op {
             Op::Replace { range: [from, to], text: with } => {
-                let (a, b) = (resolve(text, &lines, from)?, resolve(text, &lines, to)?);
+                let (a, b) = match (resolve(text, &lines, from), resolve(text, &lines, to)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Ok(a), Err(berr)) => (a, resolve_range_bound(text, &lines, to, a, false, berr)?),
+                    (Err(aerr), Ok(b)) => (resolve_range_bound(text, &lines, from, b, true, aerr)?, b),
+                    (Err(aerr), Err(_)) => return Err(aerr),
+                };
                 if b < a {
                     bail!("range {from}..{to} is reversed");
                 }
@@ -413,6 +436,8 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 }
             }
             Op::Exact { old, new, all } => {
+                let canonical_old = canonical_exact_old(text, old);
+                let old = canonical_old.as_ref();
                 if old.is_empty() {
                     bail!("`old` must not be empty; use an insert to add text");
                 }
@@ -424,14 +449,6 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                         );
                     }
                 }
-                let stripped_old = strip_display_prefixes(old);
-                let old_owned;
-                let old = if stripped_old != *old && !text.contains(old.as_str()) && text.contains(&stripped_old) {
-                    old_owned = stripped_old;
-                    old_owned.as_str()
-                } else {
-                    old.as_str()
-                };
                 let hits: Vec<usize> = text.match_indices(old).map(|(i, _)| i).collect();
                 if only_comments_out(old, new) {
                     bail!("this edit only comments out executable code. Fix the logic instead; do not disable code");
@@ -546,7 +563,7 @@ mod tests {
         let lines = index(text);
         let line = "    return 1";
         let partial = format!("{}|{}", tag(line), line);
-        assert_eq!(resolve(text, &lines, &partial).unwrap(), 2);
+        assert!(resolve(text, &lines, &partial).is_err());
         assert!(resolve(text, &lines, &format!("{}|wrong", tag(line))).is_err());
     }
 
@@ -710,16 +727,18 @@ def f():
     }
 
     #[test]
-    fn unique_partial_tag_recovers_generic_line_text() {
-        let before = "if a {\n    continue\n}\nif b {\n    continue\n}\n";
+    fn range_end_disambiguates_repeated_partial_anchor() {
+        let before = "def parse(text):\n    for line in text.splitlines():\n        if not line.strip():\n            continue\n        if line.startswith(\"#\"):\n            continue\n        print(line)\n";
         let lines = index(before);
-        let second = tag(&before[lines[4].start..lines[4].end]);
-        let op = Op::Replace {
-            range: [format!("{second}|            continue"), format!("{second}|            continue")],
-            text: "    break".into(),
-        };
+        let repeated = &before[lines[3].start..lines[3].end];
+        assert_eq!(repeated, &before[lines[5].start..lines[5].end]);
+        let partial = format!("{}|{}", tag(repeated), repeated);
+        assert!(resolve(before, &lines, &partial).is_err());
+        let end = format!("4:{}", tag(repeated));
+        let op = Op::Replace { range: [partial, end], text: "            pass".into() };
         let out = apply(before, &[op]).unwrap();
-        assert!(out.text.matches("continue").count() == 1 && out.text.contains("    break"), "{}", out.text);
+        assert!(out.text.lines().nth(3).is_some_and(|l| l.trim() == "pass"), "{}", out.text);
+        assert!(out.text.lines().nth(5).is_some_and(|l| l.trim() == "continue"), "{}", out.text);
     }
 
     #[test]

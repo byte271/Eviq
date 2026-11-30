@@ -421,7 +421,10 @@ impl Tool for Edit {
             let before = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
             for op in &a.edits {
                 let comments_out = match op {
-                    anchor::Op::Exact { old, new, .. } => comments_code_out(&path, old, new),
+                    anchor::Op::Exact { old, new, .. } => {
+                        let old = anchor::canonical_exact_old(&before, old);
+                        comments_code_out(&path, &old, new)
+                    }
                     anchor::Op::Replace { range, text } => {
                         let old = anchor::range_text(&before, range)?;
                         comments_code_out(&path, &old, text)
