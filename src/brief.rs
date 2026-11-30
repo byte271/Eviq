@@ -79,18 +79,22 @@ pub(crate) struct Brief {
 
 impl Brief {
     pub fn record_check(&mut self, cmd: &str, ok: bool, output: &str) {
+        self.record_check_at(cmd, ok, output, self.changes);
+    }
+
+    /// A check that ran after a mutation in the same tool batch belongs to the checkpoint that
+    /// batch is about to create, not to the previous workspace generation.
+    pub fn record_check_after_mutation(&mut self, cmd: &str, ok: bool, output: &str) {
+        self.record_check_at(cmd, ok, output, self.changes + 1);
+    }
+
+    fn record_check_at(&mut self, cmd: &str, ok: bool, output: &str, at: u64) {
         let detail = crate::proof::failure_line(output).unwrap_or_else(|| {
             let last = output.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("[exit")).unwrap_or("");
             last.chars().take(160).collect()
         });
         self.checks.retain(|c| c.cmd != cmd);
-        self.checks.push(CheckRun {
-            cmd: cmd.to_string(),
-            ok,
-            detail,
-            failures: crate::proof::unsuccessful_count(output),
-            at: self.changes,
-        });
+        self.checks.push(CheckRun { cmd: cmd.to_string(), ok, detail, failures: crate::proof::unsuccessful_count(output), at });
         if self.checks.len() > 4 {
             self.checks.remove(0);
         }

@@ -1299,6 +1299,7 @@ impl Agent {
         }
         let repair_candidate = mutation_paths.iter().any(|p| source_path(p));
         let mut changed = false;
+        let mut mutated_before_check = false;
         let mut i = 0;
         while i < calls.len() {
             crate::pressure::hold(&cancel).await;
@@ -1385,10 +1386,18 @@ impl Agent {
                     if !o.error || !matches!(name.as_str(), "edit" | "write") {
                         changed = true;
                     }
+                    if !o.error && matches!(name.as_str(), "edit" | "write" | "apply_patch") {
+                        mutated_before_check = true;
+                    }
                     let cmd = input["command"].as_str().unwrap_or("");
                     let foreground = name == "shell" && input["background"] != true;
                     if foreground && (self.settings.check.as_deref() == Some(cmd) || crate::brief::verifies(cmd)) {
-                        self.brief.lock().unwrap().record_check(cmd, !o.error, &o.content);
+                        let mut brief = self.brief.lock().unwrap();
+                        if mutated_before_check {
+                            brief.record_check_after_mutation(cmd, !o.error, &o.content);
+                        } else {
+                            brief.record_check(cmd, !o.error, &o.content);
+                        }
                     } else if name == "diagnostics" {
                         self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
                     }
@@ -2256,7 +2265,9 @@ impl Agent {
             // Compact ACTION edits are ideal for ordinary local repairs. For evidence-derived
             // structural scanner transformations, local models repeatedly copy the whole function
             // into OLD; verified whole-unit generation is cheaper because it avoids that doomed round.
-            let patch_first = attempt == 0 && refinement.is_none() && provider.is_local();
+            let first_primary_attempt =
+                provider.model_name() == primary_provider.model_name() && cascade_index_is_first_primary(attempt, fast_provider.is_some());
+            let patch_first = first_primary_attempt && refinement.is_none() && provider.is_local();
             let base_directive = if patch_first {
                 format!(
                     "[Eviq] Oracle compact-edit contract: repair the shown project file. Begin immediately with exactly this plain action format and no Markdown fence:
@@ -3257,6 +3268,10 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
 
 fn model_series(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
+}
+
+fn cascade_index_is_first_primary(attempt: usize, has_fast_draft: bool) -> bool {
+    if has_fast_draft { attempt == 1 } else { attempt == 0 }
 }
 
 fn choose_fast_oracle_model<'a>(current: &str, available: &'a [(String, Option<f64>)]) -> Option<&'a str> {
