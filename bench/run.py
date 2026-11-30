@@ -328,33 +328,24 @@ def main():
 
     shared_eviq_config = out / "eviq-config-shared"
     eviq_selected = any(a.startswith("eviq") for a in agents)
-    if eviq_selected and not args.no_prewarm:
+    if eviq_selected:
         shared_eviq_config.mkdir(parents=True, exist_ok=True)
-        warm_dir = out / "eviq-prewarm"
-        warm_ws = warm_dir / "workspace"
-        warm_ws.mkdir(parents=True, exist_ok=True)
-        warm_env = {
-            **os.environ,
-            "PATH": path,
-            "EVIQ_PROVIDER": "openai",
-            "EVIQ_BASE_URL": "http://localhost:11434/v1",
-            "EVIQ_MODEL": args.model,
-            "EVIQ_DATA_DIR": str(warm_dir / "eviq-data"),
-            "EVIQ_CONFIG_DIR": str(shared_eviq_config),
-        }
-        eviq_bin = cmddefs[[a for a in agents if a.startswith("eviq")][0]][1]
-        warm_cmd = [str(eviq_bin), "-p", "--json", "--mode", "auto", "Reply exactly: ok"]
-        # Fingerprinting is a persistent real-user cache. Warm it outside the timed task so the
-        # benchmark measures steady-state agent work rather than one cold-start probe every run.
+    if not args.no_prewarm:
+        # Warm only the model runtime with a one-token request. Running an agentic warm prompt
+        # can wander and, if killed, leave hidden server-side generation that distorts timing.
+        body = json.dumps({
+            "model": args.model,
+            "stream": False,
+            "messages": [{"role": "user", "content": "ok"}],
+            "options": {"num_predict": 1},
+        }).encode()
         try:
-            with (warm_dir / "agent.log").open("w") as stdout, (warm_dir / "agent.err").open("w") as stderr:
-                subprocess.run(warm_cmd, cwd=warm_ws, env=warm_env, stdout=stdout, stderr=stderr, timeout=25)
-        except subprocess.TimeoutExpired:
-            # The fingerprint cache is written during startup. A trivial warm prompt need not
-            # finish; small local models sometimes wander even when the cache is already warm.
-            # Killing the client does not necessarily cancel server-side generation, so unload it
-            # before the timed task rather than measuring against a hidden concurrent load.
-            stop_all_ollama_models()
+            req = urllib.request.Request(
+                "http://localhost:11434/api/chat", data=body, headers={"Content-Type": "application/json"}
+            )
+            urllib.request.urlopen(req, timeout=90).read()
+        except Exception:
+            pass
 
     for task in tasks:
         fixture = tasks_dir / task
