@@ -589,7 +589,6 @@ impl Agent {
             let mut oracle_call = None;
             let mut oracle_samples = 1;
             let done = if oracle_repair && oracle_rounds < 2 {
-                oracle_rounds += 1;
                 let (oracle, samples, oracle_usage) = match self.oracle_completion(&req, &cancel, host).await {
                     Ok(result) => result,
                     Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
@@ -606,6 +605,7 @@ impl Agent {
                     }
                     Err(e) => return Err(e),
                 };
+                oracle_rounds += 1;
                 oracle_samples = samples.max(1);
                 match oracle {
                     Some((mut done, input)) => {
@@ -2058,8 +2058,9 @@ impl Agent {
                 continue;
             };
             if outcome.error {
-                let detail =
-                    proof::failure_line(&outcome.content).unwrap_or_else(|| crate::tools::clip(&outcome.content, 700).trim().to_string());
+                let safe = redact::redact(&outcome.content);
+                let detail = proof::failure_line(&safe).unwrap_or_else(|| safe.clone());
+                let detail = crate::tools::clip(&detail, 700).trim().to_string();
                 feedback = Some(format!(
                     "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different algorithm that satisfies the original repair contract; return exactly one fenced code block.",
                     attempt + 1
