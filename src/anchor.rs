@@ -165,6 +165,7 @@ fn partial_candidates(text: &str, lines: &[Line], anchor: &str) -> Option<Vec<us
         _ => {}
     }
     if matches.is_empty()
+        && tag_matches.is_empty()
         && let Ok(n) = ident.parse::<usize>()
         && n >= 1
         && n <= lines.len()
@@ -754,6 +755,17 @@ def f():
             Err(e) => e.to_string(),
         };
         assert!(err.contains("duplicate existing definition"), "{err}");
+    }
+
+    #[test]
+    fn numeric_blank_line_tag_does_not_become_a_line_number() {
+        let before = "a\n\n\nb\n";
+        let lines = index(before);
+        let blank_tag = tag("");
+        let partial = format!("{blank_tag}|");
+        if blank_tag.parse::<usize>().is_ok() {
+            assert!(resolve(before, &lines, &partial).is_err());
+        }
     }
 
     #[test]
