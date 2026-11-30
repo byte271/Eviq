@@ -1217,8 +1217,21 @@ impl Agent {
                 && let (Some(store), Some(target)) = (&self.store, rollback_target)
                 && store.restore_from(&now_manifest, &target).is_ok()
             {
-                let restored = self.snapshot()?.map(|(snap, _)| snap).unwrap_or(snap);
+                let (restored, restored_manifest) =
+                    self.snapshot()?.map(|(snap, manifest)| (Some(snap), Some(manifest))).unwrap_or((Some(snap), None));
+                let restored = restored.unwrap_or(snap);
                 rollback_snap = Some(restored);
+                if let Some(manifest) = restored_manifest {
+                    let mut state = self.ctx.state.lock().unwrap();
+                    for rel in &mutation_paths {
+                        let path = self.ctx.path(rel);
+                        if let Some(entry) = manifest.get(rel) {
+                            state.seen.insert(path, entry.hash);
+                        } else {
+                            state.seen.remove(&path);
+                        }
+                    }
+                }
                 self.brief.lock().unwrap().invalidate_views();
                 note = self.check(cmd, evidence, host).await;
                 note.push_str(
