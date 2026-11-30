@@ -2203,8 +2203,10 @@ impl Agent {
         // num_predict instead; hosted APIs can safely use the early fence cutoff.
         base_req.stop_at_fence = !structured;
         let primary_provider = self.provider.clone();
-        // Draft models are poor at regenerating whole algorithms, but patch-first repair is a
-        // much smaller output modality. Keep the cheap cascade and let project checks decide.
+        // Very small drafts copy the original implementation even when asked for a patch. For
+        // structural scan repairs they waste the most expensive first sample; keep them only for
+        // simpler failures where copying is less attractive.
+        let fast_provider = if scan_active { None } else { fast_provider };
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
             if self.settings.configured_temperature.is_some() {
