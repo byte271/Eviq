@@ -572,8 +572,8 @@ impl Agent {
             let oracle_allowed =
                 self.settings.check.as_ref().is_some_and(|cmd| {
                     self.policy.check("shell", Effect::Exec, &json!({"command": cmd, "timeout": 300})) == Verdict::Allow
-                }) && self.policy.check("write", Effect::Write, &json!({"path": ".eviq-oracle-probe", "content": ""})) == Verdict::Allow
-                    && self.policy.check("edit", Effect::Write, &json!({"path": ".eviq-oracle-probe", "edits": []})) == Verdict::Allow;
+                }) && (self.policy.check("write", Effect::Write, &json!({"path": ".eviq-oracle-probe", "content": ""})) == Verdict::Allow
+                    || self.policy.check("edit", Effect::Write, &json!({"path": ".eviq-oracle-probe", "edits": []})) == Verdict::Allow);
             let oracle_repair = self.settings.small_model
                 && self.depth == 0
                 && evidence == Evidence::CheckFailed
