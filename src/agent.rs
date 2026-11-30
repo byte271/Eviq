@@ -424,7 +424,7 @@ impl Agent {
                             "Your next reply must be exactly one plain ACTION block; no prose or Markdown fence. If the failing evidence already identifies the fix, make that edit now."
                         }
                         crate::adaptive::Interface::HybridCompact => {
-                            "Your next reply must be exactly one native tool call (`read`, `grep` or `edit`); no prose, Markdown fence or pasted code. If the failing evidence already identifies the fix, call `edit` now."
+                            "Your next reply must be either exactly one native tool call (`read`, `grep` or `edit`) or, only when the whole small algorithm must be replaced, exactly one fenced complete corrected function. No prose or explanation. If a small exact edit is enough, call `edit` now."
                         }
                         _ => "Use the failing check evidence as the current source of truth and act on it directly.",
                     }
@@ -586,7 +586,9 @@ impl Agent {
                 thinking_budget: self.settings.thinking,
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
-                stop_at_fence: false,
+                // Hybrid repair may deliberately use generation/actuation separation. Once its
+                // complete fence closes, any trailing prose is waste; native tool calls carry no text.
+                stop_at_fence: self.settings.interface == crate::adaptive::Interface::HybridCompact && evidence == Evidence::CheckFailed,
                 context_window: Some(self.settings.context),
             };
             // Hooks may inspect workspace state in an ordering an isolated preview cannot reproduce;
