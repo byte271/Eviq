@@ -1221,15 +1221,10 @@ impl Agent {
                     self.snapshot()?.map(|(snap, manifest)| (Some(snap), Some(manifest))).unwrap_or((Some(snap), None));
                 let restored = restored.unwrap_or(snap);
                 rollback_snap = Some(restored);
-                if let Some(manifest) = restored_manifest {
+                if restored_manifest.is_some() {
                     let mut state = self.ctx.state.lock().unwrap();
                     for rel in &mutation_paths {
-                        let path = self.ctx.path(rel);
-                        if let Some(entry) = manifest.get(rel) {
-                            state.seen.insert(path, entry.hash);
-                        } else {
-                            state.seen.remove(&path);
-                        }
+                        state.seen.remove(&self.ctx.path(rel));
                     }
                 }
                 self.brief.lock().unwrap().invalidate_views();
