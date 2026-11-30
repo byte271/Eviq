@@ -1239,11 +1239,25 @@ impl Agent {
             let oracle_installed = oracle_call.is_some();
             let changed = self.execute(calls, note, &mut evidence, verification_required, check_hint.as_deref(), host).await?;
             if oracle_installed && evidence == Evidence::Clear {
+                // The verified oracle outcome is the only state still needed for completion. Fold
+                // the repair trajectory before the final response so weak local models do not spend
+                // a large prompt re-reading failed candidates or imitate their malformed output.
+                let followups = preserved_followups(&self.session, prompt_len);
+                self.session.record(Record::Truncate { len: prompt_len })?;
+                self.invalidate_file_views();
+                for followup in followups {
+                    self.session.record(Record::Msg {
+                        m: Message::user_text(format!("[Eviq] User follow-up preserved across the verified repair:\n{followup}")),
+                    })?;
+                }
                 self.session.record(Record::Msg {
                     m: Message::user_text(
                         "[Eviq] The oracle repair is installed and the project check now passes. Do not read files or call more tools unless the user asked for additional non-repair work; reply with one concise completion statement now.",
                     ),
                 })?;
+                if self.settings.configured_max_tokens.is_none() {
+                    repair_output_budget = Some(64);
+                }
             }
             if changed && self.settings.small_model {
                 applied_mutations.extend(mutation_keys);
@@ -2284,7 +2298,15 @@ MATCH: exact trimmed text of the single existing line being replaced
 NEW <<<
 replacement lines only
 >>>
-MATCH must be one line only and identify exactly one existing line. Do not copy surrounding code, a whole function, or a whole file. In NEW, write only the replacement lines at the same logical indentation level; Eviq will preserve indentation. Example shape only: `MATCH: result = int(result)` then a NEW block containing `result = parse_result(result)`. After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+MATCH must be one line only and identify exactly one existing line. Copy that line; do not describe it. Do not copy surrounding code, a whole function, or a whole file. In NEW, write only the replacement lines at the same logical indentation level; Eviq will preserve indentation. Example shape only:
+ACTION: edit
+PATH: parser.py
+MATCH: result = int(result)
+NEW <<<
+result = parse_result(result)
+>>>
+EVIQ_DONE
+After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(
