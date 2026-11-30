@@ -35,7 +35,7 @@ pub use fs::line_delta;
 pub use jobs::Jobs;
 pub use meta::{FOCUS_BUDGET, render_plan};
 pub(crate) use outline::pattern as outline_pattern;
-pub use patch::{patch_paths, patch_text};
+pub use patch::{apply_update_text, patch_paths, patch_text};
 pub use readonly::is_read_only;
 pub use web::{WebSearch, host};
 

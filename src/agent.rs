@@ -2124,6 +2124,7 @@ impl Agent {
         let mut seen = std::collections::HashSet::new();
         let mut feedback: Option<String> = prior_feedback.map(str::to_string);
         let mut samples = 0;
+        let mut refinement: Option<(String, Value, String)> = None;
         let mut base_req = req.clone();
         // The oracle is an internal generator, not the interactive agent. Replacing rather than
         // extending the action-protocol system prompt avoids contradictory instructions and saves
@@ -2137,7 +2138,7 @@ impl Agent {
             // repair starts only after ordinary precise editing failed, so structural quote/delimiter
             // transformations need exploration before exploitation; simpler failures keep the
             // conservative order.
-            if scan_active { vec![0.6, 0.2] } else { vec![0.2, 0.6] }
+            vec![0.2, 0.6]
         } else {
             vec![0.2, 0.5, 0.8]
         };
@@ -2226,13 +2227,22 @@ impl Agent {
             // Small instruction-tuned models follow a final user directive much more reliably than
             // a distant system prompt. Merge feedback and the directive into the existing user turn:
             // some chat serializers require strict role alternation.
+            let base_directive = refinement.as_ref().map_or_else(|| oracle_directive.clone(), |(path, _, code)| {
+                format!(
+                    "[Eviq] Oracle refinement contract: the previous candidate for `{path}` is exactly this unit:
+```
+{code}
+```
+Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, using `*** Begin Patch`, one `*** Update File: {path}` hunk, and `*** End Patch`. Keep the patch as small as possible, close the fence, then output `EVIQ_DONE`. No explanation or other text."
+                )
+            });
             let directive = feedback.as_ref().map_or_else(
-                || oracle_directive.clone(),
+                || base_directive.clone(),
                 |f| {
                     format!(
                         "{f}
 
-{oracle_directive}"
+{base_directive}"
                     )
                 },
             );
@@ -2246,6 +2256,9 @@ impl Agent {
                 && self.settings.configured_max_tokens.is_none()
             {
                 req.max_tokens = req.max_tokens.min(448);
+            }
+            if refinement.is_some() && self.settings.configured_max_tokens.is_none() {
+                req.max_tokens = req.max_tokens.min(256);
             }
             let mut streamed = String::new();
             let mut ignore = |d: Delta| {
@@ -2303,7 +2316,25 @@ impl Agent {
                 ));
                 continue;
             }
-            let Some((rel, Some(input))) = self.pasted_into(&text) else {
+            let refined = refinement.as_ref().and_then(|(path, base_input, base_code)| {
+                extract_oracle_patch(&text).and_then(|patch| {
+                    crate::tools::apply_update_text(path, base_code, patch)
+                        .ok()
+                        .and_then(|patched| oracle_replace_payload(base_input, &patched).map(|input| (path.clone(), input)))
+                })
+            });
+            if refinement.is_some() && refined.is_none() {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: candidate {} was not an applicable refinement patch.", attempt + 1),
+                });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} was rejected because its patch did not apply exactly to the shown candidate. Return one small apply_patch update whose context lines match that candidate exactly.",
+                    attempt + 1
+                ));
+                continue;
+            }
+            let parsed = if let Some((path, input)) = refined { Some((path, Some(input))) } else { self.pasted_into(&text) };
+            let Some((rel, Some(input))) = parsed else {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} was not an installable fenced edit/write.", attempt + 1),
                 });
@@ -2319,6 +2350,9 @@ impl Agent {
             if scan_active
                 && let Some(reason) = pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py")))
             {
+                if let Some(code) = pasted_scan_payload(&input) {
+                    refinement = Some((rel.clone(), input.clone(), code));
+                }
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} violated the scan-before-unwrapping contract: {}.", attempt + 1, reason),
                 });
@@ -2343,11 +2377,14 @@ impl Agent {
                 continue;
             };
             if outcome.error {
+                if let Some(code) = pasted_scan_payload(&input) {
+                    refinement = Some((rel.clone(), input.clone(), code));
+                }
                 let safe = redact::redact(&outcome.content);
                 let detail = proof::failure_line(&safe).unwrap_or_else(|| safe.clone());
                 let detail = crate::tools::clip(&detail, 700).trim().to_string();
                 feedback = Some(format!(
-                    "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different algorithm that satisfies the original repair contract; return exactly one fenced code block.",
+                    "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different repair that satisfies the original contract, then follow the current oracle output contract exactly.",
                     attempt + 1
                 ));
                 host.event(Event::Notice {
@@ -3114,6 +3151,27 @@ fn oracle_candidate_text(text: &str) -> String {
             code.trim_end()
         )
     }
+}
+
+fn extract_oracle_patch(text: &str) -> Option<&str> {
+    let start = text.find("*** Begin Patch")?;
+    let end = text[start..].find("*** End Patch").map(|i| start + i + "*** End Patch".len())?;
+    Some(&text[start..end])
+}
+
+fn oracle_replace_payload(input: &Value, patched: &str) -> Option<Value> {
+    if input.get("content").and_then(Value::as_str).is_some() {
+        let mut out = input.clone();
+        out["content"] = Value::String(patched.to_string());
+        return Some(out);
+    }
+    let edits = input.get("edits")?.as_array()?;
+    if edits.len() != 1 {
+        return None;
+    }
+    let mut out = input.clone();
+    out["edits"][0]["new"] = Value::String(patched.to_string());
+    Some(out)
 }
 
 fn oracle_input_snippet(input: &Value) -> String {

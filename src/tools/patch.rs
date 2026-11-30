@@ -67,6 +67,22 @@ pub fn patch_paths(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Apply one update-file patch to an in-memory text. Used by oracle refinement, where the
+/// candidate exists only in memory until the real project check proves it.
+pub fn apply_update_text(path: &str, before: &str, patch: &str) -> Result<String> {
+    let ops = parse(patch)?;
+    if ops.len() != 1 {
+        bail!("the refinement patch must update exactly one file");
+    }
+    match &ops[0] {
+        Op::Update { path: p, to: None, hunks } if p.trim_start_matches("./") == path.trim_start_matches("./") => {
+            apply_hunks(path, before, hunks)
+        }
+        Op::Update { .. } => bail!("the refinement patch path does not match the candidate"),
+        _ => bail!("the refinement patch must be an update, not an add or delete"),
+    }
+}
+
 fn parse(text: &str) -> Result<Vec<Op>> {
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut i = lines.iter().position(|l| l.trim() == "*** Begin Patch").context("the patch must start with `*** Begin Patch`")? + 1;
