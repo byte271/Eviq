@@ -603,9 +603,6 @@ impl Agent {
                     }
                     None => {
                         if oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write + oracle_usage.output > 0 {
-                            let measured =
-                                (oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write) / oracle_samples as u64;
-                            self.update_scale(&req, measured);
                             self.session.record(Record::Usage { u: oracle_usage })?;
                             host.event(Event::Usage { usage: oracle_usage });
                         }
@@ -642,8 +639,10 @@ impl Agent {
                 }
                 Err(e) => return Err(e),
             };
-            let measured = (done.usage.input + done.usage.cache_read + done.usage.cache_write) / oracle_samples.max(1) as u64;
-            self.update_scale(&req, measured);
+            if oracle_call.is_none() {
+                let measured = (done.usage.input + done.usage.cache_read + done.usage.cache_write) / oracle_samples.max(1) as u64;
+                self.update_scale(&req, measured);
+            }
             self.session.record(Record::Usage { u: done.usage })?;
             host.event(Event::Usage { usage: done.usage });
             let hit_limit = done.stop == Stop::MaxTokens;
@@ -1982,7 +1981,7 @@ impl Agent {
     /// private workspace copy. This is generate-and-test orchestration for weak models: Eviq,
     /// not the model, decides which candidate is true.
     async fn oracle_completion(
-        &self,
+        &mut self,
         req: &Request,
         cancel: &Cancel,
         host: &mut dyn Host,
@@ -1997,14 +1996,17 @@ impl Agent {
         let mut total = Usage::default();
         let mut seen = std::collections::HashSet::new();
         let mut samples = 0;
+        let mut base_req = req.clone();
+        // Keep project and user instructions, but suspend the interactive ACTION protocol for this
+        // internal generation. The instruction is scoped and terminal so it overrides that protocol
+        // without discarding higher-level constraints.
+        base_req.system.push_str(
+            "\n\n# Internal repair candidate generation\nFor this response only, the ACTION and interactive tool protocol above is suspended. Return exactly one fenced code block containing the complete corrected code requested by the latest user message. Do not use ACTION, tool calls, explanations, or multiple blocks.",
+        );
+        base_req.tools.clear();
         for (attempt, temperature) in temperatures.into_iter().enumerate() {
             samples += 1;
-            let mut req = req.clone();
-            // The ordinary small-model system prompt demands ACTION blocks, which directly conflicts
-            // with generation/actuation separation. Candidate generation is internal and validated,
-            // so use a narrow generation contract instead of the interactive tool protocol.
-            req.system = "You are Eviq's repair candidate generator. Return exactly one fenced code block containing the complete corrected code requested by the latest user message. Do not use ACTION, tool calls, explanations, or multiple blocks.".into();
-            req.tools.clear();
+            let mut req = base_req.clone();
             req.temperature = Some(temperature);
             let mut ignore = |_: Delta| {};
             let Ok(done) = self.provider.complete(&req, &mut ignore, cancel).await else { continue };
@@ -2034,10 +2036,14 @@ impl Agent {
             host.event(Event::Notice {
                 text: format!("Oracle repair: candidate {} passed the project check in isolation; installing it.", attempt + 1),
             });
+            let measured = (total.input + total.cache_read + total.cache_write) / samples.max(1) as u64;
+            self.update_scale(&base_req, measured);
             let mut selected = done;
             selected.usage = total;
             return (Some((selected, input)), samples, total);
         }
+        let measured = (total.input + total.cache_read + total.cache_write) / samples.max(1) as u64;
+        self.update_scale(&base_req, measured);
         (None, samples, total)
     }
 
