@@ -795,7 +795,8 @@ impl Agent {
                 calls.push((id, "shell".into(), input));
             }
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
-            let unmatched_fence = self.settings.small_model && crate::message::closed_fence_end(&text).is_some();
+            let unmatched_fence =
+                self.settings.small_model && evidence == Evidence::CheckFailed && crate::message::closed_fence_end(&text).is_some();
             let stalled = calls.is_empty() && (pasted.is_some() || unmatched_fence || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
             if let Some(violation) = scan_violation {
