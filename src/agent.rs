@@ -2166,7 +2166,7 @@ impl Agent {
         let output_contract = if structured {
             "Return only the JSON object required by the response schema: `path` is the project file being repaired and `code` is the complete corrected function or self-contained unit. No markdown fence, ACTION block, explanation, or extra field."
         } else {
-            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. Do not copy the current implementation unchanged. No ACTION block, explanation, multiple blocks, or other text."
+            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. No ACTION block, explanation, multiple blocks, or other text."
         };
         let oracle_directive = format!(
             "[Eviq] Oracle output contract: {output_contract} Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{scan_contract}"
@@ -2245,14 +2245,22 @@ impl Agent {
             {
                 req.max_tokens = req.max_tokens.min(448);
             }
-            let mut ignore = |_: Delta| {};
+            let mut streamed = String::new();
+            let mut ignore = |d: Delta| {
+                if let Delta::Text(text) = d {
+                    streamed.push_str(&text);
+                }
+            };
             let completion = provider.complete(&req, &mut ignore, cancel);
             let done = if provider.is_local() {
                 match tokio::time::timeout(std::time::Duration::from_secs(120), completion).await {
                     Ok(done) => done,
                     Err(_) => {
+                        provider.stop_local_model().await;
+                        let partial = oracle_text_snippet(&streamed);
+                        let detail = if partial.is_empty() { String::new() } else { format!(" Partial output: {partial}") };
                         host.event(Event::Notice {
-                            text: format!("Oracle repair: candidate {} exceeded the local generation deadline.", attempt + 1),
+                            text: format!("Oracle repair: candidate {} exceeded the local generation deadline.{detail}", attempt + 1),
                         });
                         feedback = Some(format!(
                             "[Eviq] Oracle candidate {} exceeded the local generation deadline before producing a complete repair. Return a much smaller complete corrected unit, close the fence, then output EVIQ_DONE.",
@@ -3120,7 +3128,11 @@ fn oracle_input_snippet(input: &Value) -> String {
             })
         })
         .unwrap_or_default();
-    let redacted = redact::redact(&code);
+    oracle_text_snippet(&code)
+}
+
+fn oracle_text_snippet(code: &str) -> String {
+    let redacted = redact::redact(code);
     let safe = redacted
         .chars()
         .map(|c| match c {
