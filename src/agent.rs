@@ -2205,7 +2205,7 @@ impl Agent {
         );
         base_req.messages = compact_oracle_messages(&base_req.messages);
         base_req.tools.clear();
-        let oracle_output_cap = if self.provider.is_local() { 512 } else { 1_024 };
+        let oracle_output_cap = if self.provider.is_local() { 384 } else { 1_024 };
         base_req.max_tokens = if self.provider.is_local() && self.settings.configured_max_tokens.is_none() {
             oracle_output_cap
         } else {
@@ -2226,7 +2226,10 @@ impl Agent {
         // Disconnecting from Ollama at the closing fence does not reliably stop server-side
         // generation, which creates hidden CPU concurrency. Local oracle output is bounded by
         // num_predict instead; hosted APIs can safely use the early fence cutoff.
-        base_req.stop_at_fence = !structured;
+        // Never disconnect a local generation at the closing fence: Ollama continues server-side
+        // work after client disconnect, creating hidden CPU concurrency behind the next candidate.
+        // The server-side EVIQ_DONE stop sequence is the safe local cutoff.
+        base_req.stop_at_fence = !structured && !self.provider.is_local();
         let primary_provider = self.provider.clone();
         // Line-targeted operator edits are cheap enough for a small draft model even in structural
         // scan repairs. The oracle's isolated check remains the authority if the draft is wrong.
@@ -2267,7 +2270,7 @@ impl Agent {
             // into OLD; verified whole-unit generation is cheaper because it avoids that doomed round.
             let first_primary_attempt =
                 provider.model_name() == primary_provider.model_name() && cascade_index_is_first_primary(attempt, fast_provider.is_some());
-            let patch_first = first_primary_attempt && refinement.is_none() && provider.is_local();
+            let patch_first = (attempt == 0 || first_primary_attempt) && refinement.is_none() && provider.is_local();
             let base_directive = if patch_first {
                 format!(
                     "[Eviq] Oracle compact-edit contract: repair the shown project file. Begin immediately with exactly this plain action format and no Markdown fence:
@@ -2391,7 +2394,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                         ),
                     });
                     feedback = Some(format!(
-                        "[Eviq] Oracle candidate {} was stopped because {}. Use ACTION edit only for a local replacement: OLD must be at most ten lines copied exactly from the file, and NEW must be at most thirty-five lines. If the whole function must change, make only the smallest complete block replacement.",
+                        "[Eviq] Oracle candidate {} was stopped because {}. Use ACTION edit only for a local replacement: MATCH must be exactly one existing line, never empty or multiline, and NEW must be at most thirty-five lines containing only the replacement. If the whole function must change, make only the smallest complete block replacement.",
                         attempt + 1,
                         reason
                     ));
