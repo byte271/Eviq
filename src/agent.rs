@@ -563,6 +563,11 @@ impl Agent {
         let mut retry_temperature = None;
         let mut repair_output_budget = None;
         let mut oracle_rounds = 0;
+        let fast_oracle_provider = if self.settings.small_model && evidence == Evidence::CheckFailed {
+            fast_local_oracle_provider(&self.provider).await
+        } else {
+            None
+        };
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
@@ -657,11 +662,12 @@ impl Agent {
                 && self.depth == 0
                 && evidence == Evidence::CheckFailed
                 && oracle_allowed
-                && deep_repair_active(&self.session, prompt_len);
+                && (deep_repair_active(&self.session, prompt_len) || fast_oracle_provider.is_some());
             let mut oracle_call = None;
             let mut oracle_samples = 1;
             let done = if oracle_repair && oracle_rounds < 2 {
-                let (oracle, samples, oracle_usage) = match self.oracle_completion(&req, &cancel, host).await {
+                let (oracle, samples, oracle_usage) = match self.oracle_completion(&req, fast_oracle_provider.as_ref(), &cancel, host).await
+                {
                     Ok(result) => result,
                     Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                         overflows += 1;
@@ -2101,6 +2107,7 @@ impl Agent {
     async fn oracle_completion(
         &mut self,
         req: &Request,
+        fast_provider: Option<&crate::provider::Provider>,
         cancel: &Cancel,
         host: &mut dyn Host,
     ) -> Result<(Option<(crate::message::Completion, Value)>, usize, Usage)> {
@@ -2130,9 +2137,12 @@ impl Agent {
         base_req.messages = compact_oracle_messages(&base_req.messages);
         base_req.tools.clear();
         let oracle_output_cap = if self.provider.is_local() { 768 } else { 1_024 };
-        base_req.max_tokens = base_req.max_tokens.min(oracle_output_cap);
+        base_req.max_tokens = if self.provider.is_local() && self.settings.configured_max_tokens.is_none() {
+            oracle_output_cap
+        } else {
+            base_req.max_tokens.min(oracle_output_cap)
+        };
         base_req.stop_at_fence = true;
-        let fast_provider = fast_local_oracle_provider(&self.provider).await;
         let primary_provider = self.provider.clone();
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
