@@ -2199,14 +2199,8 @@ impl Agent {
             .as_deref()
             .map(|d| {
                 format!(
-                    " For quote/nesting-sensitive transformations, scan only the extracted `value` while tracking quote state, stop at outside `{d}` delimiters, trim, and only then remove at most one matching outer quote pair. Never pre-unwrap or scan the whole line."
+                    " For quote/nesting-sensitive transformations, scan only the extracted `value` while tracking quote state, stop at outside `{d}` delimiters, trim, and only then remove at most one matching outer quote pair. In Python repair code, write `EVIQ_SCAN_BEFORE_UNWRAP(value)` alone on its own line where that invariant belongs; it is a statement macro, not a function or boolean. The macro replaces the entire pre-scan outer-quote conditional and all quote-stripping lines. Do not nest it inside that conditional, call methods on it, use it in an expression, keep `value = value[1:-1]`, or expand the scanner yourself; Eviq will expand the verified operator."
                 )
-            })
-            .unwrap_or_default();
-        let scan_operator_contract = delimiters
-            .as_deref()
-            .map(|_d| {
-                " In Python ACTION repairs write `EVIQ_SCAN_BEFORE_UNWRAP(value)` alone on its own line where that invariant belongs; Eviq will expand the verified operator. Use it instead of quote-stripping lines and do not expand the scanner yourself.".to_string()
             })
             .unwrap_or_default();
         // Nested JSON string escaping is a separate capability from code competence; small
@@ -2304,7 +2298,7 @@ impl Agent {
             // into OLD; verified whole-unit generation is cheaper because it avoids that doomed round.
             let first_primary_attempt =
                 provider.model_name() == primary_provider.model_name() && cascade_index_is_first_primary(attempt, fast_provider.is_some());
-            let patch_first = (attempt == 0 || first_primary_attempt) && refinement.is_none() && provider.is_local();
+            let patch_first = (attempt == 0 || first_primary_attempt) && refinement.is_none() && provider.is_local() && !scan_active;
             let base_directive = if patch_first {
                 format!(
                     "[Eviq] Oracle compact-edit contract: repair the shown project file. Begin immediately with exactly this plain action format and no Markdown fence:
@@ -2322,7 +2316,7 @@ NEW <<<
 result = parse_result(result)
 >>>
 EVIQ_DONE
-After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract}{scan_operator_contract} No explanation or other text."
+After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(
