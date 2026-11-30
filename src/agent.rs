@@ -3022,6 +3022,27 @@ fn apply_generated_edit(root: &std::path::Path, input: &Value) -> Result<()> {
 /// Oracle generation does not need assistant/tool history. Keep the user's task, Eviq's latest
 /// repair contract, and the newest view of each focused file; that is the evidence needed for a
 /// candidate and avoids paying local-model prefill cost for superseded views.
+fn strip_oracle_anchor_prefixes(text: &str) -> String {
+    static ANCHOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\d+:[A-Za-z0-9]+\|").unwrap());
+    let mut out = String::with_capacity(text.len());
+    let mut in_file = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("<eviq-file ") {
+            in_file = true;
+        }
+        if in_file && !trimmed.starts_with("<eviq-file ") && !trimmed.starts_with("</eviq-file>") {
+            out.push_str(&ANCHOR.replace(line, ""));
+        } else {
+            out.push_str(line);
+        }
+        if trimmed.starts_with("</eviq-file>") {
+            in_file = false;
+        }
+    }
+    out
+}
+
 fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
     let mut seen_files = std::collections::HashSet::new();
     let mut seen_brief = false;
@@ -3043,6 +3064,11 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
             seen_brief = true;
         }
         let mut m = m.clone();
+        for b in &mut m.blocks {
+            if let Block::Text { text } = b {
+                *text = strip_oracle_anchor_prefixes(text);
+            }
+        }
         m.blocks.retain(|b| matches!(b, Block::Text { .. } | Block::Image { .. }));
         if m.blocks.is_empty() {
             continue;
