@@ -2172,7 +2172,7 @@ impl Agent {
         );
         base_req.messages = compact_oracle_messages(&base_req.messages);
         base_req.tools.clear();
-        let oracle_output_cap = if self.provider.is_local() { 768 } else { 1_024 };
+        let oracle_output_cap = if self.provider.is_local() { 512 } else { 1_024 };
         base_req.max_tokens = if self.provider.is_local() && self.settings.configured_max_tokens.is_none() {
             oracle_output_cap
         } else {
@@ -2181,7 +2181,7 @@ impl Agent {
         // Disconnecting from Ollama at the closing fence does not reliably stop server-side
         // generation, which creates hidden CPU concurrency. Local oracle output is bounded by
         // num_predict instead; hosted APIs can safely use the early fence cutoff.
-        base_req.stop_at_fence = !structured && !self.provider.is_local();
+        base_req.stop_at_fence = !structured;
         let primary_provider = self.provider.clone();
         let mut cascade: Vec<(&crate::provider::Provider, f32)> = Vec::new();
         if let Some(fast) = fast_provider.as_ref() {
@@ -2268,7 +2268,15 @@ impl Agent {
             };
             total.add(done.usage);
             self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
-            let text = oracle_candidate_text(&done.message.text());
+            let mut text = oracle_candidate_text(&done.message.text());
+            // Ollama omits a matched stop sequence. When the oracle contract put the opening fence
+            // at byte zero, an otherwise complete end-of-turn suffix is the server-side closing fence.
+            if done.stop == crate::message::Stop::EndTurn
+                && text.trim_start().starts_with("```")
+                && crate::message::closed_fence_end(&text).is_none()
+            {
+                text.push_str("\n```\n");
+            }
             if crate::message::closed_fence_end(&text).is_none() {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} was truncated before its fence closed.", attempt + 1),

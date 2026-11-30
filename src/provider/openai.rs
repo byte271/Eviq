@@ -71,6 +71,7 @@ impl OpenAi {
                     on(Delta::Text(shown));
                 }
                 if req.stop_at_fence
+                    && !super::is_ollama_endpoint(&self.base)
                     && let Some(end) = closed_fence_end(&text)
                 {
                     text.truncate(end);
@@ -283,6 +284,11 @@ pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Va
     }
 
     let mut options = json!({"num_predict": max_tokens});
+    if req.stop_at_fence {
+        // The contract requires the fence at byte zero, so a newline-prefixed fence can only be
+        // the closing fence. Making the server stop there avoids hidden generation after a client disconnect.
+        options["stop"] = json!(["\n```"]);
+    }
     if let Some(context) = req.context_window {
         options["num_ctx"] = json!(context);
     }
