@@ -453,7 +453,7 @@ fn ollama_native_body_uses_real_context_options() {
     req.context_window = Some(12_000);
     req.max_tokens = 256;
     req.temperature = Some(0.2);
-    let body = openai::ollama_body("m", &req);
+    let body = openai::ollama_body("m", &req, None);
     assert_eq!(body["options"]["num_ctx"], 12_000);
     assert_eq!(body["options"]["num_predict"], 256);
     assert!((body["options"]["temperature"].as_f64().unwrap() - 0.2).abs() < 0.0001);
@@ -461,4 +461,38 @@ fn ollama_native_body_uses_real_context_options() {
     assert_eq!(body["shift"], false);
     assert!(body.get("max_tokens").is_none());
     assert!(body.get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn ollama_native_stream_preserves_split_unicode() {
+    let lines = [
+        json!({"message": {"role": "assistant", "content": "hé🙂"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 2}),
+    ];
+    let body = lines.iter().map(|v| v.to_string() + "\n").collect::<String>();
+    let (base, server) = serve(vec![(200, body)]).await;
+    mark_ollama_endpoint(&base);
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let (done, text) = run(p).await;
+    server.await.unwrap();
+    assert_eq!(text, "hé🙂");
+    assert_eq!(done.message.text(), "hé🙂");
+    assert_eq!(done.usage.input, 3);
+    assert_eq!(done.usage.output, 2);
+}
+
+#[test]
+fn ollama_native_body_preserves_tool_names_and_think() {
+    let mut req = request();
+    req.messages = vec![
+        Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolUse { id: "call_1".into(), name: "read".into(), input: json!({"path": "x"}) }],
+        },
+        Message { role: Role::User, blocks: vec![Block::ToolResult { id: "call_1".into(), content: "ok".into(), is_error: false }] },
+    ];
+    let body = openai::ollama_body("m", &req, Some("high"));
+    assert_eq!(body["think"], "high");
+    let tool = body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(tool["tool_name"], "read");
 }

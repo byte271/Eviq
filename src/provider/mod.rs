@@ -252,6 +252,10 @@ impl Provider {
         let root = p.base.trim_end_matches('/').trim_end_matches("/v1");
         let url = format!("{root}/api/show");
         let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
+        // Partial Ollama-compatibility layers may implement `/api/show` while still serving
+        // OpenAI-shaped chat. Require the version endpoint before selecting the native wire format.
+        let version: serde_json::Value = client.get(format!("{root}/api/version")).send().await.ok()?.json().await.ok()?;
+        version.get("version")?.as_str()?;
         let v: serde_json::Value =
             client.post(url).json(&serde_json::json!({"model": p.model, "verbose": true})).send().await.ok()?.json().await.ok()?;
         mark_ollama_endpoint(&p.base);

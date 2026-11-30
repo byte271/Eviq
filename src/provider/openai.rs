@@ -128,7 +128,12 @@ impl OpenAi {
     /// per-request way to pin `num_ctx`, so local Ollama endpoints use that route instead.
     async fn complete_ollama(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         let root = self.base.trim_end_matches('/').trim_end_matches("/v1");
-        let builder = self.http.post(format!("{root}/api/chat")).json(&ollama_body(&self.model, req));
+        let effort = super::effort().or_else(|| self.effort.as_deref().and_then(super::Effort::parse));
+        let think = effort.map(|e| match e {
+            super::Effort::Xhigh | super::Effort::Max => "max",
+            e => e.name(),
+        });
+        let builder = self.http.post(format!("{root}/api/chat")).json(&ollama_body(&self.model, req, think));
         let resp = send(builder, cancel).await?;
 
         let mut text = String::new();
@@ -233,7 +238,7 @@ fn finish_completion(
 
 async fn ndjson_events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(Value) -> Result<bool>) -> Result<()> {
     let mut stream = resp.bytes_stream();
-    let mut pending = String::new();
+    let mut pending: Vec<u8> = Vec::new();
     loop {
         let chunk = tokio::select! {
             c = stream.next() => c,
@@ -241,28 +246,29 @@ async fn ndjson_events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnM
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|e| anyhow!(super::Transient(format!("stream interrupted: {e}"))))?;
-        pending.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = pending.find('\n') {
-            let line = pending[..pos].trim().to_string();
-            pending.drain(..=pos);
+        pending.extend_from_slice(&chunk);
+        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=pos).collect();
+            let line = String::from_utf8(line).map_err(|_| anyhow!("invalid UTF-8 in Ollama stream"))?;
+            let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let v: Value = serde_json::from_str(&line).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
+            let v: Value = serde_json::from_str(line).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
             if !f(v)? {
                 return Ok(());
             }
         }
     }
-    let line = pending.trim();
-    if !line.is_empty() {
-        let v: Value = serde_json::from_str(line).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
+    if !pending.iter().all(|b| b.is_ascii_whitespace()) {
+        let line = String::from_utf8(pending).map_err(|_| anyhow!("invalid UTF-8 in Ollama stream"))?;
+        let v: Value = serde_json::from_str(line.trim()).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
         let _ = f(v)?;
     }
     Ok(())
 }
 
-pub(crate) fn ollama_body(model: &str, req: &Request) -> Value {
+pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Value {
     let mut body = body(model, req, None, false, true);
     let obj = body.as_object_mut().expect("chat body object");
     let max_tokens = obj.remove("max_tokens").and_then(|v| v.as_u64()).unwrap_or(req.max_tokens as u64);
@@ -283,8 +289,22 @@ pub(crate) fn ollama_body(model: &str, req: &Request) -> Value {
     // overflow as an error so the normal fold-and-retry path handles it explicitly.
     obj.insert("truncate".into(), json!(false));
     obj.insert("shift".into(), json!(false));
+    if let Some(think) = think {
+        obj.insert("think".into(), json!(think));
+    }
 
     if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        let mut tool_names = std::collections::HashMap::new();
+        for msg in messages.iter() {
+            if msg["role"] != "assistant" {
+                continue;
+            }
+            for call in msg["tool_calls"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) = (call["id"].as_str(), call.pointer("/function/name").and_then(Value::as_str)) {
+                    tool_names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
         for msg in messages {
             if msg["role"] == "assistant" {
                 if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
@@ -297,6 +317,10 @@ pub(crate) fn ollama_body(model: &str, req: &Request) -> Value {
                         }
                         call.as_object_mut().unwrap().remove("type");
                     }
+                }
+            } else if msg["role"] == "tool" {
+                if let Some(name) = msg["tool_call_id"].as_str().and_then(|id| tool_names.get(id)) {
+                    msg["tool_name"] = json!(name);
                 }
             } else if msg["role"] == "user"
                 && let Some(parts) = msg.get("content").and_then(Value::as_array).cloned()
