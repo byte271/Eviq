@@ -1999,7 +1999,7 @@ impl Agent {
                 continue;
             }
             host.event(Event::Notice { text: format!("Oracle repair: evaluating candidate {} in a private workspace copy.", attempt + 1) });
-            if !self.candidate_passes(&input, &cmd).await {
+            if !self.candidate_passes(&input, &cmd, host).await {
                 continue;
             }
             host.event(Event::Notice {
@@ -2013,12 +2013,15 @@ impl Agent {
     }
 
     /// Whether an internally generated edit passes the configured check in an isolated copy.
-    async fn candidate_passes(&self, input: &Value, cmd: &str) -> bool {
+    async fn candidate_passes(&self, input: &Value, cmd: &str, host: &mut dyn Host) -> bool {
         let tool = if input.get("content").is_some() { "write" } else { "edit" };
         let shell_input = json!({"command": cmd, "timeout": 300});
         if self.policy.check(tool, Effect::Write, input) != Verdict::Allow
             || self.policy.check("shell", Effect::Exec, &shell_input) != Verdict::Allow
         {
+            return false;
+        }
+        if self.guard(tool, input, host).await.is_some() || self.guard("shell", &shell_input, host).await.is_some() {
             return false;
         }
         let Ok(dir) = tempfile::Builder::new().prefix("eviq-oracle-").tempdir() else { return false };
