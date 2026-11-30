@@ -446,3 +446,19 @@ fn local_openai_requests_carry_the_budgeted_context_window() {
 fn indented_fence_is_complete() {
     assert_eq!(crate::message::closed_fence_end("  ```python\n  x = 1\n  ```\n"), Some("  ```python\n  x = 1\n  ```\n".len()));
 }
+
+#[test]
+fn ollama_native_body_uses_real_context_options() {
+    let mut req = request();
+    req.context_window = Some(12_000);
+    req.max_tokens = 256;
+    req.temperature = Some(0.2);
+    let body = openai::ollama_body("m", &req);
+    assert_eq!(body["options"]["num_ctx"], 12_000);
+    assert_eq!(body["options"]["num_predict"], 256);
+    assert!((body["options"]["temperature"].as_f64().unwrap() - 0.2).abs() < 0.0001);
+    assert_eq!(body["truncate"], false);
+    assert_eq!(body["shift"], false);
+    assert!(body.get("max_tokens").is_none());
+    assert!(body.get("stream_options").is_none());
+}

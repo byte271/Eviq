@@ -1,6 +1,7 @@
 //! OpenAI-compatible Chat Completions (OpenAI, OpenRouter, Ollama, vLLM, LM Studio, ...).
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::{events, send, tool_input};
@@ -17,6 +18,9 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        if super::is_ollama_endpoint(&self.base) {
+            return self.complete_ollama(req, on, cancel).await;
+        }
         let official = reqwest::Url::parse(&self.base).is_ok_and(|u| u.host_str() == Some("api.openai.com"));
         let local = super::local_endpoint(&self.base);
         let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
@@ -117,26 +121,208 @@ impl OpenAi {
         if fence_stopped && usage.output == 0 {
             usage.output = crate::context::text_tokens(&text) as u64;
         }
-        if tools.is_empty() {
-            let (calls, rest) = super::calls_in_text(&text, &req.tools);
-            if !calls.is_empty() {
-                text = rest;
-                tools = calls.into_iter().map(|(name, args)| (String::new(), name, args.to_string())).collect();
+        Ok(finish_completion(text, tools, usage, stop, req))
+    }
+
+    /// Ollama's OpenAI-compatible route ignores `options`; its native chat route is the only
+    /// per-request way to pin `num_ctx`, so local Ollama endpoints use that route instead.
+    async fn complete_ollama(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        let root = self.base.trim_end_matches('/').trim_end_matches("/v1");
+        let builder = self.http.post(format!("{root}/api/chat")).json(&ollama_body(&self.model, req));
+        let resp = send(builder, cancel).await?;
+
+        let mut text = String::new();
+        let mut tools: Vec<(String, String, String)> = Vec::new();
+        let mut usage = Usage::default();
+        let mut stop = Stop::Other;
+        let mut finished = false;
+        let mut fence_stopped = false;
+        let mut gate = super::Gate::new(&req.tools);
+        ndjson_events(resp, cancel, |v| {
+            if let Some(msg) = v["error"].as_str() {
+                anyhow::bail!(super::Transient(msg.to_string()));
+            }
+            let message = &v["message"];
+            if let Some(s) = message["thinking"].as_str().filter(|s| !s.is_empty()) {
+                on(Delta::Thinking(s.to_string()));
+            }
+            if let Some(s) = message["content"].as_str().filter(|s| !s.is_empty()) {
+                text.push_str(s);
+                let shown = gate.push(s);
+                if !shown.is_empty() {
+                    on(Delta::Text(shown));
+                }
+                if req.stop_at_fence
+                    && let Some(end) = closed_fence_end(&text)
+                {
+                    text.truncate(end);
+                    finished = true;
+                    fence_stopped = true;
+                    stop = Stop::EndTurn;
+                    return Ok(false);
+                }
+            }
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                let name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or_default().to_string();
+                let args = match call.pointer("/function/arguments") {
+                    Some(Value::String(raw)) => raw.clone(),
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                let id = call["id"].as_str().unwrap_or_default().to_string();
+                if !name.is_empty() {
+                    on(Delta::ToolStart { id: id.clone(), name: name.clone() });
+                    tools.push((id, name, args));
+                }
+            }
+            if v["done"].as_bool() == Some(true) {
+                finished = true;
+                usage.input = v["prompt_eval_count"].as_u64().unwrap_or(usage.input);
+                usage.output = v["eval_count"].as_u64().unwrap_or(usage.output);
+                stop = match v["done_reason"].as_str() {
+                    Some("stop") | None => Stop::EndTurn,
+                    Some("length") => Stop::MaxTokens,
+                    _ => Stop::Other,
+                };
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .await?;
+        if !finished {
+            anyhow::bail!(super::Transient("the response stream ended before it completed".into()));
+        }
+        let tail = gate.finish();
+        if !tail.is_empty() {
+            on(Delta::Text(tail));
+        }
+        if fence_stopped && usage.output == 0 {
+            usage.output = crate::context::text_tokens(&text) as u64;
+        }
+        Ok(finish_completion(text, tools, usage, stop, req))
+    }
+}
+
+fn finish_completion(
+    mut text: String,
+    mut tools: Vec<(String, String, String)>,
+    usage: Usage,
+    mut stop: Stop,
+    req: &Request,
+) -> Completion {
+    if tools.is_empty() {
+        let (calls, rest) = super::calls_in_text(&text, &req.tools);
+        if !calls.is_empty() {
+            text = rest;
+            tools = calls.into_iter().map(|(name, args)| (String::new(), name, args.to_string())).collect();
+        }
+    }
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(Block::Text { text });
+    }
+    for (i, (id, name, args)) in tools.into_iter().enumerate() {
+        let id = if id.is_empty() { format!("call_{i}") } else { id };
+        blocks.push(Block::ToolUse { id, name, input: tool_input(&args) });
+    }
+    if stop == Stop::EndTurn && blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+        stop = Stop::ToolUse;
+    }
+    Completion { message: Message { role: Role::Assistant, blocks }, stop, usage }
+}
+
+async fn ndjson_events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(Value) -> Result<bool>) -> Result<()> {
+    let mut stream = resp.bytes_stream();
+    let mut pending = String::new();
+    loop {
+        let chunk = tokio::select! {
+            c = stream.next() => c,
+            _ = cancel.fired() => return Err(anyhow!("cancelled")),
+        };
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|e| anyhow!(super::Transient(format!("stream interrupted: {e}"))))?;
+        pending.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = pending.find('\n') {
+            let line = pending[..pos].trim().to_string();
+            pending.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(&line).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
+            if !f(v)? {
+                return Ok(());
             }
         }
-        let mut blocks = Vec::new();
-        if !text.is_empty() {
-            blocks.push(Block::Text { text });
-        }
-        for (i, (id, name, args)) in tools.into_iter().enumerate() {
-            let id = if id.is_empty() { format!("call_{i}") } else { id };
-            blocks.push(Block::ToolUse { id, name, input: tool_input(&args) });
-        }
-        if stop == Stop::EndTurn && blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
-            stop = Stop::ToolUse;
-        }
-        Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })
     }
+    let line = pending.trim();
+    if !line.is_empty() {
+        let v: Value = serde_json::from_str(line).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
+        let _ = f(v)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ollama_body(model: &str, req: &Request) -> Value {
+    let mut body = body(model, req, None, false, true);
+    let obj = body.as_object_mut().expect("chat body object");
+    let max_tokens = obj.remove("max_tokens").and_then(|v| v.as_u64()).unwrap_or(req.max_tokens as u64);
+    let temperature = obj.remove("temperature");
+    obj.remove("stream_options");
+    obj.remove("tool_choice");
+    obj.remove("reasoning_effort");
+
+    let mut options = json!({"num_predict": max_tokens});
+    if let Some(context) = req.context_window {
+        options["num_ctx"] = json!(context);
+    }
+    if let Some(t) = temperature.and_then(|v| v.as_f64()) {
+        options["temperature"] = json!(t);
+    }
+    obj.insert("options".into(), options);
+    // Silent truncation would make Eviq's deterministic context accounting meaningless. Surface
+    // overflow as an error so the normal fold-and-retry path handles it explicitly.
+    obj.insert("truncate".into(), json!(false));
+    obj.insert("shift".into(), json!(false));
+
+    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages {
+            if msg["role"] == "assistant" {
+                if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                    for call in calls {
+                        if let Some(raw) = call.pointer("/function/arguments").and_then(Value::as_str).map(str::to_string) {
+                            call["function"]["arguments"] = serde_json::from_str(&raw).unwrap_or_else(|_| json!({"_invalid_json": raw}));
+                        }
+                        if let Some(index) = call["index"].as_u64().or(Some(0)) {
+                            call["function"]["index"] = json!(index);
+                        }
+                        call.as_object_mut().unwrap().remove("type");
+                    }
+                }
+            } else if msg["role"] == "user"
+                && let Some(parts) = msg.get("content").and_then(Value::as_array).cloned()
+            {
+                let mut texts = Vec::new();
+                let mut images = Vec::new();
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("text") => texts.push(part["text"].as_str().unwrap_or_default().to_string()),
+                        Some("image_url") => {
+                            let url = part.pointer("/image_url/url").and_then(Value::as_str).unwrap_or_default();
+                            if let Some((_, data)) = url.split_once(";base64,") {
+                                images.push(json!(data));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                msg["content"] = json!(texts.join("\n\n"));
+                if !images.is_empty() {
+                    msg["images"] = json!(images);
+                }
+            }
+        }
+    }
+    body
 }
 
 /// `official` is OpenAI's own endpoint, whose reasoning models take `max_completion_tokens` and

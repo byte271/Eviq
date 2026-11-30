@@ -106,6 +106,20 @@ impl Effort {
 }
 
 static EFFORT: std::sync::Mutex<Option<Effort>> = std::sync::Mutex::new(None);
+static OLLAMA_ENDPOINTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn endpoint_key(base: &str) -> String {
+    base.trim_end_matches('/').trim_end_matches("/v1").to_ascii_lowercase()
+}
+
+pub(crate) fn mark_ollama_endpoint(base: &str) {
+    OLLAMA_ENDPOINTS.lock().unwrap_or_else(|p| p.into_inner()).insert(endpoint_key(base));
+}
+
+pub(crate) fn is_ollama_endpoint(base: &str) -> bool {
+    OLLAMA_ENDPOINTS.lock().unwrap_or_else(|p| p.into_inner()).contains(&endpoint_key(base))
+}
 
 pub fn set_effort(e: Effort) {
     *EFFORT.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -240,6 +254,7 @@ impl Provider {
         let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
         let v: serde_json::Value =
             client.post(url).json(&serde_json::json!({"model": p.model, "verbose": true})).send().await.ok()?.json().await.ok()?;
+        mark_ollama_endpoint(&p.base);
         let mut context = None;
         if let Some(info) = v.get("model_info").and_then(serde_json::Value::as_object) {
             for (k, value) in info {
