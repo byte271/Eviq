@@ -126,6 +126,25 @@ def ollama_model_present(model: str) -> tuple[bool, str]:
     return False, f"Ollama model {model!r} is not pulled; available: {', '.join(sorted(names)) or '(none)'}"
 
 
+def stop_all_ollama_models() -> None:
+    """Stop every loaded local model after a killed client; Ollama may otherwise keep generating."""
+    exe = os.environ.get("OLLAMA_BIN") or str(Path.home() / "tools/ollama/bin/ollama")
+    if not Path(exe).exists():
+        exe = shutil.which("ollama") or ""
+    if not exe:
+        return
+    try:
+        ps = subprocess.run([exe, "ps"], capture_output=True, text=True, timeout=5)
+        names = [line.split()[0] for line in ps.stdout.splitlines()[1:] if line.split()]
+    except Exception:
+        names = []
+    for name in names:
+        try:
+            subprocess.run([exe, "stop", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+
+
 def stop_ollama_model(model: str) -> None:
     """Cancel orphaned server-side generation after a timed-out local agent."""
     exe = os.environ.get("OLLAMA_BIN") or str(Path.home() / "tools/ollama/bin/ollama")
@@ -329,11 +348,13 @@ def main():
         # benchmark measures steady-state agent work rather than one cold-start probe every run.
         try:
             with (warm_dir / "agent.log").open("w") as stdout, (warm_dir / "agent.err").open("w") as stderr:
-                subprocess.run(warm_cmd, cwd=warm_ws, env=warm_env, stdout=stdout, stderr=stderr, timeout=75)
+                subprocess.run(warm_cmd, cwd=warm_ws, env=warm_env, stdout=stdout, stderr=stderr, timeout=25)
         except subprocess.TimeoutExpired:
             # The fingerprint cache is written during startup. A trivial warm prompt need not
             # finish; small local models sometimes wander even when the cache is already warm.
-            pass
+            # Killing the client does not necessarily cancel server-side generation, so unload it
+            # before the timed task rather than measuring against a hidden concurrent load.
+            stop_all_ollama_models()
 
     for task in tasks:
         fixture = tasks_dir / task
@@ -403,7 +424,7 @@ def main():
             except subprocess.TimeoutExpired:
                 code = "timeout"
                 if agent in local_agents:
-                    stop_ollama_model(args.model)
+                    stop_all_ollama_models()
             wall = time.time() - start
 
             tests_touched = False
