@@ -1206,6 +1206,9 @@ impl Agent {
                 }),
                 _ => None,
             };
+            let rollback_delimiter_hint = delimiter_hint(&self.session)
+                .map(|d| format!(" Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
+                .unwrap_or_default();
             if self.settings.small_model
                 && repair_candidate
                 && *evidence == Evidence::CheckFailed
@@ -1219,7 +1222,7 @@ impl Agent {
                 self.brief.lock().unwrap().invalidate_views();
                 note = self.check(cmd, evidence, host).await;
                 note.push_str(
-                    &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: replace the complete small function or block containing the defect, not a one-line fragment, unless you first probe the behavior with shell. {SCAN_BEFORE_UNWRAP}"),
+                    &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation. {SCAN_BEFORE_UNWRAP}{rollback_delimiter_hint}"),
                 );
             }
             blocks.push(Block::Text { text: note });
