@@ -2085,7 +2085,10 @@ impl Agent {
         // The oracle is an internal generator, not the interactive agent. Replacing rather than
         // extending the action-protocol system prompt avoids contradictory instructions and saves
         // substantial local-model prefill time.
-        base_req.system = "You are Eviq's internal repair oracle. Return exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message. No ACTION block, tool call, explanation, or multiple blocks. Satisfy every test expectation while preserving behavior the tests require.".into();
+        base_req.system = format!(
+            "You are Eviq's internal repair oracle. Return exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message. No ACTION block, tool call, explanation, or multiple blocks. Satisfy every test expectation while preserving behavior the tests require.{}",
+            oracle_constraint_sections(&self.settings.system)
+        );
         base_req.messages = compact_oracle_messages(&base_req.messages);
         base_req.tools.clear();
         let oracle_output_cap = if self.provider.is_local() { 768 } else { 1_024 };
@@ -2742,10 +2745,32 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
             }
             seen_brief = true;
         }
-        rev.push(m.clone());
+        let mut m = m.clone();
+        m.blocks.retain(|b| matches!(b, Block::Text { .. }));
+        if m.blocks.is_empty() {
+            continue;
+        }
+        rev.push(m);
     }
     rev.reverse();
     rev
+}
+
+/// User/project constraints that still govern internally generated repair candidates. The
+/// interactive protocol sections are intentionally omitted, but normative instruction sections are not.
+fn oracle_constraint_sections(system: &str) -> String {
+    let mut out = String::new();
+    for section in system.split("\n\n# ").skip(1) {
+        let keep = section.starts_with("Custom instructions")
+            || section.starts_with("User instructions")
+            || section.starts_with("What you know about this user")
+            || section.starts_with("Project instructions");
+        if keep {
+            out.push_str("\n\n# ");
+            out.push_str(section);
+        }
+    }
+    out
 }
 
 fn deep_repair_active(session: &Session, prompt_len: usize) -> bool {
@@ -3984,6 +4009,18 @@ MMM"
         let got = std::fs::read_to_string(a.root().join("a.txt")).unwrap();
         assert!(got.contains("return a + b") && !got.contains(":000|"), "{got}");
     }
+    #[test]
+    fn oracle_context_removes_orphaned_tool_blocks_but_keeps_constraints() {
+        let mut m = Message::user_text("fix it");
+        m.blocks.push(Block::ToolResult { id: "x".into(), content: "orphan".into(), is_error: true });
+        let compact = compact_oracle_messages(&[m]);
+        assert_eq!(compact.len(), 1);
+        assert!(compact[0].blocks.iter().all(|b| matches!(b, Block::Text { .. })));
+        let system = "protocol\n\n# Environment\nenv\n\n# Project instructions (EVIQ.md)\nuse rustfmt\n\n# User instructions\nbe careful";
+        let constraints = oracle_constraint_sections(system);
+        assert!(constraints.contains("use rustfmt") && constraints.contains("be careful") && !constraints.contains("env"), "{constraints}");
+    }
+
     #[tokio::test]
     async fn oracle_repair_installs_only_a_candidate_that_passes_in_isolation() {
         let dir = tempfile::tempdir().unwrap();
