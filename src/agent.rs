@@ -726,7 +726,7 @@ impl Agent {
                     let followups: Vec<String> = self.session.messages[prompt_len..]
                         .iter()
                         .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
-                        .filter(|m| m.is_human_prompt())
+                        .filter(|m| m.is_user_direction())
                         .map(Message::text)
                         .filter(|t| !t.trim().is_empty())
                         .collect();
@@ -1011,7 +1011,7 @@ impl Agent {
                 let followups: Vec<String> = self.session.messages[prompt_len..]
                     .iter()
                     .filter(|m| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. })))
-                    .filter(|m| m.is_human_prompt())
+                    .filter(|m| m.is_user_direction())
                     .map(Message::text)
                     .filter(|t| !t.trim().is_empty())
                     .collect();

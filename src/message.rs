@@ -100,9 +100,12 @@ impl Message {
     /// A prompt typed by the person, not an internal control or recovery message.
     pub fn is_human_prompt(&self) -> bool {
         self.is_prompt()
-            && (!self.text().starts_with("[Eviq]")
-                || self.text().starts_with("[Eviq] The user wrote instructions for you as comments")
-                || self.text().starts_with("[Eviq] The user added while you worked"))
+            && (!self.text().starts_with("[Eviq]") || self.text().starts_with("[Eviq] The user wrote instructions for you as comments"))
+    }
+
+    /// A prompt carrying directions typed by the person, including live follow-ups relayed by Eviq.
+    pub fn is_user_direction(&self) -> bool {
+        self.is_human_prompt() || (self.is_prompt() && self.text().starts_with("[Eviq] The user added while you worked"))
     }
 }
 
