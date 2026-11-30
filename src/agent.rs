@@ -2247,7 +2247,10 @@ impl Agent {
             // Small instruction-tuned models follow a final user directive much more reliably than
             // a distant system prompt. Merge feedback and the directive into the existing user turn:
             // some chat serializers require strict role alternation.
-            let patch_first = attempt == 0 && refinement.is_none() && provider.is_local();
+            // Compact ACTION edits are ideal for ordinary local repairs. For evidence-derived
+            // structural scanner transformations, local models repeatedly copy the whole function
+            // into OLD; verified whole-unit generation is cheaper because it avoids that doomed round.
+            let patch_first = attempt == 0 && refinement.is_none() && provider.is_local() && !scan_active;
             let base_directive = if patch_first {
                 format!(
                     "[Eviq] Oracle compact-edit contract: repair the shown project file. Begin immediately with exactly this plain action format and no Markdown fence:
@@ -2483,12 +2486,25 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                 ));
                 continue;
             };
+            let scan_operator_error =
+                if scan_active { pasted_scan_payload(&input).and_then(|code| scan_operator_usage_error(&code)) } else { None };
             if rel.ends_with(".py") {
                 expand_scan_operator_input(&mut input, delimiters.as_deref().unwrap_or("#;"));
             }
             host.event(Event::Notice {
                 text: format!("Oracle repair: candidate {} proposed `{}`: {}", attempt + 1, rel, oracle_input_snippet(&input)),
             });
+            if scan_active && let Some(reason) = scan_operator_error {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: candidate {} misused the scan operator: {}.", attempt + 1, reason),
+                });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} was rejected before execution because {}. `EVIQ_SCAN_BEFORE_UNWRAP(value)` is a statement macro, not a function: write it alone on its own line exactly where value scanning and unwrapping belongs. Do not call methods on it, use it in a condition, assign its result, or expand the scanner yourself.",
+                    attempt + 1,
+                    reason
+                ));
+                continue;
+            }
             if scan_active
                 && let Some(reason) = pasted_scan_payload(&input).and_then(|code| {
                     if input.get("content").is_some() {
@@ -2622,15 +2638,18 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             let edit = splice(&content, &block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
             return Some((rel, edit));
         }
-        let mut blocks: Vec<String> = tagged_code_block(text).into_iter().collect();
-        blocks.extend(
-            text.split("```")
-                .skip(1)
-                .step_by(2)
-                .filter_map(|b| b.split_once('\n'))
-                .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
-                .map(|(_, body)| crate::anchor::strip_display_prefixes(body.trim_end())),
-        );
+        // Complete fenced repairs are more specific than any HTML-like wrapper they may contain.
+        // Try them first; tagged recovery is only a fallback for models that emit pseudo-XML instead
+        // of Markdown fences.
+        let mut blocks: Vec<String> = text
+            .split("```")
+            .skip(1)
+            .step_by(2)
+            .filter_map(|b| b.split_once('\n'))
+            .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
+            .map(|(_, body)| crate::anchor::strip_display_prefixes(body.trim_end()))
+            .collect();
+        blocks.extend(tagged_code_block(text));
         blocks.extend(displayed_anchor_blocks(text));
         if blocks.is_empty() {
             return None;
@@ -3542,7 +3561,16 @@ fn tagged_code_block(text: &str) -> Option<String> {
             continue;
         }
         let tag = &after[..tag_len];
-        let body_start = open_start + 1 + tag_len + 1;
+        let open_tail = &after[tag_len..];
+        let Some(open_attrs) = open_tail.find('>') else {
+            offset = open_start + 1;
+            continue;
+        };
+        if open_tail[..open_attrs].contains('<') || open_tail[..open_attrs].contains('\n') {
+            offset = open_start + 1;
+            continue;
+        }
+        let body_start = open_start + 1 + tag_len + open_attrs + 1;
         let close = format!("</{tag}>");
         let Some(end) = text[body_start..].find(&close).map(|i| body_start + i) else {
             offset = body_start;
@@ -3641,6 +3669,23 @@ fn scan_guidance_active(session: &Session) -> bool {
     session.messages.iter().rev().take(6).any(|m| m.role == Role::User && m.text().contains("quote = None\nkept = []"))
 }
 
+fn repeated_single_unwrap(text: &str) -> bool {
+    let Ok(re) = regex::Regex::new(r"(?m)([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\[1:-1\]") else { return false };
+    let mut counts = std::collections::HashMap::new();
+    for caps in re.captures_iter(text) {
+        if caps[1] == caps[2] {
+            *counts.entry(caps[1].to_string()).or_insert(0usize) += 1;
+        }
+    }
+    counts.values().any(|count| *count > 1)
+}
+
+fn uses_unassigned_name(text: &str, name: &str) -> bool {
+    let usage = regex::Regex::new(&format!(r"\b{}\b", regex::escape(name))).unwrap();
+    let assignment = regex::Regex::new(&format!(r"(?m)^\s*{}\s*=", regex::escape(name))).unwrap();
+    usage.is_match(text) && !assignment.is_match(text)
+}
+
 fn scan_pattern_violation(text: &str, python: bool) -> Option<&'static str> {
     if !python {
         return None;
@@ -3652,14 +3697,18 @@ fn scan_pattern_violation(text: &str, python: bool) -> Option<&'static str> {
     if !complete_unit {
         return Some("it is a fragment rather than a complete function or file");
     }
-    if text.contains("kept") && !text.contains("kept =") {
+    if uses_unassigned_name(text, "kept") {
         return Some("it uses `kept` without initializing it");
     }
-    if text.contains("quote") && !text.contains("quote =") {
+    if uses_unassigned_name(text, "quote") {
         return Some("it uses `quote` without initializing it");
     }
-    if text.contains("for ch in line") || text.contains("for ch in text") {
+    let scans_line_or_document = regex::Regex::new(r"for\s+ch\s+in\s+(?:line|text)\s*:").unwrap();
+    if scans_line_or_document.is_match(text) {
         return Some("it scans the line or document instead of the extracted value");
+    }
+    if repeated_single_unwrap(text) {
+        return Some("it removes an outer quote pair more than once");
     }
     use std::sync::LazyLock;
     static SPLIT_LITERAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"\.split\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
@@ -3678,18 +3727,35 @@ fn scan_pattern_violation(text: &str, python: bool) -> Option<&'static str> {
     None
 }
 
+fn scan_operator_usage_error(text: &str) -> Option<&'static str> {
+    if !text.to_ascii_lowercase().contains("eviq_scan_before_unwrap") {
+        return None;
+    }
+    let exact = regex::Regex::new(r"(?i)^EVIQ_SCAN_BEFORE_UNWRAP(?:\(\s*[A-Za-z_]\w*\s*\))?$").unwrap();
+    for line in text.lines() {
+        if line.to_ascii_lowercase().contains("eviq_scan_before_unwrap") && !exact.is_match(line.trim()) {
+            return Some("it used the scan operator inside an expression instead of as a standalone statement");
+        }
+    }
+    None
+}
+
 fn scan_whole_file_violation(text: &str, python: bool) -> Option<&'static str> {
     if !python {
         return None;
     }
-    if text.contains("kept") && !text.contains("kept =") {
+    if uses_unassigned_name(text, "kept") {
         return Some("it uses `kept` without initializing it");
     }
-    if text.contains("quote") && !text.contains("quote =") {
+    if uses_unassigned_name(text, "quote") {
         return Some("it uses `quote` without initializing it");
     }
-    if text.contains("for ch in line") || text.contains("for ch in text") {
+    let scans_line_or_document = regex::Regex::new(r"for\s+ch\s+in\s+(?:line|text)\s*:").unwrap();
+    if scans_line_or_document.is_match(text) {
         return Some("it scans the line or document instead of the extracted value");
+    }
+    if repeated_single_unwrap(text) {
+        return Some("it removes an outer quote pair more than once");
     }
     let scanner_state_unwrap = regex::Regex::new(
         r"if\s+quote\s+is\s+not\s+None\s*:\s*
@@ -3717,7 +3783,7 @@ fn escape_python(c: char) -> String {
 fn scan_before_unwrap_oracle(delims: Option<&str>) -> String {
     let delims = delims.unwrap_or("#;");
     format!(
-        "scan only the extracted `value` before unwrapping it: track quote state character by character, stop at outside `{delims}` delimiters, then trim and remove at most one matching outer quote pair. Never pre-unwrap, scan the whole line, or split delimiters directly. In Python repair code, write `EVIQ_SCAN_BEFORE_UNWRAP(value)` where that operator is needed and Eviq will expand this verified operator; do not expand the scanner yourself."
+        "scan only the extracted `value` before unwrapping it: track quote state character by character, stop at outside `{delims}` delimiters, then trim and remove at most one matching outer quote pair. Never pre-unwrap, scan the whole line, or split delimiters directly. In Python repair code, write `EVIQ_SCAN_BEFORE_UNWRAP(value)` alone on its own line exactly where that operator is needed; it is a statement macro, not a function or boolean, and Eviq will expand this verified operator. Use it instead of any existing quote-stripping lines; do not keep `value = value[1:-1]` before or after it, and do not expand the scanner yourself."
     )
 }
 
@@ -4934,6 +5000,27 @@ MMM"
         let got = compress_oracle_failure_evidence(text);
         assert!(got.contains("produced '\"#fff\" # fallback' -> required '#fff'; extra prefix `\"`, suffix `\" # fallback`"), "{got}");
         assert!(!got.contains("20: source") && got.contains("[Eviq] act"), "{got}");
+    }
+
+    #[test]
+    fn oracle_whole_file_scan_validation_allows_extracted_text_value() {
+        let code = "def parse(text):\n    text_value = value.strip()\n    for ch in text_value:\n        pass\n";
+        assert_eq!(scan_whole_file_violation(code, true), None);
+    }
+
+    #[test]
+    fn oracle_scan_operator_rejects_expression_use() {
+        let code = "if EVIQ_SCAN_BEFORE_UNWRAP(value).endswith(end):\n    pass\n";
+        assert_eq!(
+            scan_operator_usage_error(code),
+            Some("it used the scan operator inside an expression instead of as a standalone statement")
+        );
+    }
+
+    #[test]
+    fn oracle_scan_validation_rejects_duplicate_unwrapping() {
+        let code = "def parse(text):\n    value = value[1:-1]\n    value = value[1:-1]\n";
+        assert!(repeated_single_unwrap(code));
     }
 
     #[test]
