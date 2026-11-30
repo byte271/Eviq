@@ -330,14 +330,14 @@ def main():
     eviq_selected = any(a.startswith("eviq") for a in agents)
     if eviq_selected:
         shared_eviq_config.mkdir(parents=True, exist_ok=True)
-    if not args.no_prewarm:
+    if not args.no_prewarm and local_agents.intersection(agents):
         # Warm only the model runtime with a one-token request. Running an agentic warm prompt
         # can wander and, if killed, leave hidden server-side generation that distorts timing.
         body = json.dumps({
             "model": args.model,
             "stream": False,
             "messages": [{"role": "user", "content": "ok"}],
-            "options": {"num_predict": 1},
+            "options": {"num_predict": 1, "num_ctx": 16000},
         }).encode()
         try:
             req = urllib.request.Request(
@@ -346,6 +346,22 @@ def main():
             urllib.request.urlopen(req, timeout=90).read()
         except Exception:
             pass
+        if os.environ.get("EVIQ_BEHAVIOR_PROBE") and eviq_selected:
+            # `eviq prompt` performs startup fingerprinting and exits before agentic generation,
+            # so the shared behavior cache is warm without creating hidden server-side work.
+            eviq_bin = cmddefs[[a for a in agents if a.startswith("eviq")][0]][1]
+            warm_env = {
+                **os.environ,
+                "EVIQ_PROVIDER": "openai",
+                "EVIQ_BASE_URL": "http://localhost:11434/v1",
+                "EVIQ_MODEL": args.model,
+                "EVIQ_DATA_DIR": str(out / "eviq-prewarm" / "eviq-data"),
+                "EVIQ_CONFIG_DIR": str(shared_eviq_config),
+            }
+            try:
+                subprocess.run([str(eviq_bin), "prompt"], cwd=out, env=warm_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=150)
+            except subprocess.TimeoutExpired:
+                stop_all_ollama_models()
 
     for task in tasks:
         fixture = tasks_dir / task
