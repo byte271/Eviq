@@ -687,7 +687,7 @@ impl<'a> Gate<'a> {
                 continue;
             }
             if self.held.is_empty() {
-                if self.line_start && matches!(ch, '{' | '<' | '`') {
+                if !self.tools.is_empty() && self.line_start && matches!(ch, '{' | '<' | '`') {
                     self.held.push(ch);
                     continue;
                 }
