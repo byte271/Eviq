@@ -2347,11 +2347,14 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
                         if paths.len() != 1 {
                             return None;
                         }
-                        let abs = self.ctx.path(&path);
+                        let abs = self.ctx.writable(&path).ok()?;
                         let before = std::fs::read_to_string(abs).ok()?;
-                        crate::tools::apply_update_text(&path, &before, &patch)
-                            .ok()
-                            .map(|after| (path.clone(), json!({"path": path, "content": after})))
+                        if crate::redact::redact(&before) != before {
+                            return None;
+                        }
+                        crate::tools::apply_update_text(&path, &before, &patch).ok().and_then(|after| {
+                            (crate::redact::redact(&after) == after).then(|| (path.clone(), json!({"path": path, "content": after})))
+                        })
                     })
                 })
                 .flatten();
@@ -3268,8 +3271,11 @@ fn oracle_text_snippet(code: &str) -> String {
 }
 
 fn pasted_scan_payload(input: &Value) -> Option<String> {
-    if let Some(content) = input.get("content").and_then(Value::as_str) {
-        return Some(content.to_string());
+    // Whole-file writes may contain unrelated helpers that legitimately split delimiters;
+    // the isolated project check is the authority for those. Scan contracts apply only to
+    // the replacement unit carried by edits.
+    if input.get("content").and_then(Value::as_str).is_some() {
+        return None;
     }
     input
         .get("edits")
