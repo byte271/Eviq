@@ -2240,7 +2240,15 @@ impl Agent {
             let patch_first = attempt == 0 && refinement.is_none() && provider.is_local();
             let base_directive = if patch_first {
                 format!(
-                    "[Eviq] Oracle patch contract: repair the shown project file. Begin immediately with one fenced `apply_patch` patch, using `*** Begin Patch`, one `*** Update File: path` section, exact context lines copied from the current file, and `*** End Patch`. Hunk lines must start with `@@`, ` ` for unchanged context, `-` for removed lines, and `+` for added lines. Make the smallest correct change, close the fence, then output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+                    "[Eviq] Oracle patch contract: repair the shown project file. Begin immediately with one fenced `patch` block containing an apply_patch patch, using this shape exactly:
+*** Begin Patch
+*** Update File: path
+@@
+ context line
+-removed line
++added line
+*** End Patch
+Copy context exactly from the current file; do not use line numbers or unified-diff ranges. Make the smallest correct change, close the fence, then output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(|| oracle_directive.clone(), |(path, _, code)| {
