@@ -1978,61 +1978,38 @@ impl Agent {
         } else {
             vec![0.2, 0.5, 0.8]
         };
-        let futures = temperatures.into_iter().map(|temperature| {
+        let scan_active = scan_guidance_active(&self.session);
+        let mut total = Usage::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut samples = 0;
+        for (attempt, temperature) in temperatures.into_iter().enumerate() {
+            samples += 1;
             let mut req = req.clone();
             req.tools.clear();
             req.temperature = Some(temperature);
-            let provider = self.provider.clone();
-            let cancel = cancel.clone();
-            async move {
-                let mut ignore = |_: Delta| {};
-                provider.complete(&req, &mut ignore, &cancel).await
-            }
-        });
-        let completions: Vec<crate::message::Completion> = join_all(futures).await.into_iter().flatten().collect();
-        if completions.is_empty() {
-            return None;
-        }
-        let mut total = Usage::default();
-        for done in &completions {
+            let mut ignore = |_: Delta| {};
+            let Ok(done) = self.provider.complete(&req, &mut ignore, cancel).await else { continue };
             total.add(done.usage);
-        }
-        let scan_active = scan_guidance_active(&self.session);
-        let mut candidates = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for (i, done) in completions.iter().enumerate() {
             let text = done.message.text();
             let Some((rel, Some(input))) = self.pasted_into(&text) else { continue };
             if scan_active && pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py"))).is_some() {
                 continue;
             }
-            if seen.insert(input.to_string()) {
-                candidates.push((i, rel, input));
+            if !seen.insert(input.to_string()) {
+                continue;
             }
+            host.event(Event::Notice { text: format!("Oracle repair: evaluating candidate {} in a private workspace copy.", attempt + 1) });
+            if !self.candidate_passes(&input, &cmd).await {
+                continue;
+            }
+            host.event(Event::Notice {
+                text: format!("Oracle repair: candidate {} passed the project check in isolation; installing it.", attempt + 1),
+            });
+            let mut selected = done;
+            selected.usage = total;
+            return Some((selected, input, samples));
         }
-        if candidates.is_empty() {
-            return None;
-        }
-        host.event(Event::Notice {
-            text: format!(
-                "Oracle repair: evaluating {} candidate{} in private workspace copies.",
-                candidates.len(),
-                if candidates.len() == 1 { "" } else { "s" }
-            ),
-        });
-        let checks = candidates.iter().map(|(_, _, input)| {
-            let input = input.clone();
-            let cmd = cmd.clone();
-            async move { self.candidate_passes(&input, &cmd).await }
-        });
-        let passed = join_all(checks).await;
-        let (winner, _rel, input) = candidates.into_iter().zip(passed).find(|(_, ok)| *ok).map(|(c, _)| c)?;
-        host.event(Event::Notice {
-            text: format!("Oracle repair: candidate {} passed the project check in isolation; installing it.", winner + 1),
-        });
-        let mut selected = completions[winner].clone();
-        selected.usage = total;
-        Some((selected, input, completions.len()))
+        None
     }
 
     /// Whether an internally generated edit passes the configured check in an isolated copy.
