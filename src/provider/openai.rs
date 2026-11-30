@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{events, send, tool_input};
 use crate::cancel::Cancel;
-use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage, closed_fence_end};
 
 pub struct OpenAi {
     pub http: reqwest::Client,
@@ -13,24 +13,6 @@ pub struct OpenAi {
     pub key: Option<String>,
     pub model: String,
     pub effort: Option<String>,
-}
-
-fn closed_fence_end(text: &str) -> Option<usize> {
-    let mut open = false;
-    let mut content = false;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\n', '\r']).trim_end();
-        if !open && trimmed.starts_with("```") {
-            open = true;
-        } else if open && trimmed.starts_with("```") {
-            return content.then_some(offset + line.len());
-        } else if open && !trimmed.trim().is_empty() {
-            content = true;
-        }
-        offset += line.len();
-    }
-    None
 }
 
 impl OpenAi {
@@ -54,6 +36,7 @@ impl OpenAi {
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
         let mut finished = false;
+        let mut fence_stopped = false;
         let mut gate = super::Gate::new(&req.tools);
         events(resp, cancel, |ev| {
             if ev.data.trim() == "[DONE]" {
@@ -86,6 +69,7 @@ impl OpenAi {
                 {
                     text.truncate(end);
                     finished = true;
+                    fence_stopped = true;
                     stop = Stop::EndTurn;
                     return Ok(false);
                 }
@@ -128,6 +112,9 @@ impl OpenAi {
             on(Delta::Text(tail));
         }
 
+        if fence_stopped && usage.output == 0 {
+            usage.output = crate::context::text_tokens(&text) as u64;
+        }
         if tools.is_empty() {
             let (calls, rest) = super::calls_in_text(&text, &req.tools);
             if !calls.is_empty() {

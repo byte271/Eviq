@@ -604,6 +604,15 @@ impl Agent {
                         });
                         continue;
                     }
+                    Err(e) if overflowed(&e) => {
+                        oracle_rounds = 2;
+                        host.event(Event::Notice {
+                            text:
+                                "Oracle repair still exceeds the model context after folding; falling back to the normal repair protocol."
+                                    .into(),
+                        });
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
                 oracle_rounds += 1;
@@ -2041,6 +2050,12 @@ impl Agent {
             total.add(done.usage);
             self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
             let text = done.message.text();
+            if crate::message::closed_fence_end(&text).is_none() {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: candidate {} was truncated before its fence closed.", attempt + 1),
+                });
+                continue;
+            }
             let Some((rel, Some(input))) = self.pasted_into(&text) else {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} was not an installable fenced edit/write.", attempt + 1),

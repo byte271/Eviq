@@ -148,6 +148,25 @@ pub struct Request {
     pub stop_at_fence: bool,
 }
 
+/// Byte end of the first complete fenced code block, if one has closed.
+pub fn closed_fence_end(text: &str) -> Option<usize> {
+    let mut open = false;
+    let mut content = false;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']).trim_end();
+        if !open && trimmed.starts_with("```") {
+            open = true;
+        } else if open && trimmed.starts_with("```") {
+            return content.then_some(offset + line.len());
+        } else if open && !trimmed.trim().is_empty() {
+            content = true;
+        }
+        offset += line.len();
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
     Text(String),

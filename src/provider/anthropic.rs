@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Transient, events, send, tool_input};
 use crate::cancel::Cancel;
-use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage, closed_fence_end};
 
 pub struct Anthropic {
     pub http: reqwest::Client,
@@ -80,6 +80,8 @@ impl Anthropic {
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
         let mut finished = false;
+        let mut fence_stopped = false;
+        let mut output_text = String::new();
         let mut refusal = String::new();
         events(resp, cancel, |ev| {
             let v: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
@@ -118,6 +120,23 @@ impl Anthropic {
                     match (parts.get_mut(i), d["type"].as_str()) {
                         (Some(Partial::Text(t)), Some("text_delta")) => {
                             let s = d["text"].as_str().unwrap_or("");
+                            let before = output_text.len();
+                            output_text.push_str(s);
+                            if req.stop_at_fence
+                                && let Some(end) = closed_fence_end(&output_text)
+                            {
+                                let keep = end.saturating_sub(before).min(s.len());
+                                let shown = &s[..keep];
+                                t.push_str(shown);
+                                output_text.truncate(end);
+                                if !shown.is_empty() {
+                                    on(Delta::Text(shown.to_string()));
+                                }
+                                finished = true;
+                                fence_stopped = true;
+                                stop = Stop::EndTurn;
+                                return Ok(false);
+                            }
                             t.push_str(s);
                             on(Delta::Text(s.to_string()));
                         }
@@ -164,6 +183,9 @@ impl Anthropic {
         .await?;
         if !finished {
             return Err(anyhow!(Transient("the response stream ended before the message was complete".into())));
+        }
+        if fence_stopped && usage.output == 0 {
+            usage.output = crate::context::text_tokens(&output_text) as u64;
         }
 
         let mut blocks: Vec<Block> = parts

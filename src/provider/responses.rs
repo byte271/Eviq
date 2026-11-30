@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{Transient, events, send, tool_input};
 use crate::cancel::Cancel;
-use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage, closed_fence_end};
 
 /// Who pays for a request.
 pub enum Auth {
@@ -52,12 +52,27 @@ impl Responses {
         let mut blocks = Vec::new();
         let mut usage = Usage::default();
         let mut stop = None;
+        let mut fence_stopped = false;
         events(resp, cancel, |ev| {
             let v: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
             match v["type"].as_str().unwrap_or_default() {
                 "response.output_text.delta" => {
                     let d = v["delta"].as_str().unwrap_or_default();
+                    let before = text.len();
                     text.push_str(d);
+                    if req.stop_at_fence
+                        && let Some(end) = closed_fence_end(&text)
+                    {
+                        let keep = end.saturating_sub(before).min(d.len());
+                        let shown = &d[..keep];
+                        text.truncate(end);
+                        if !shown.is_empty() {
+                            on(Delta::Text(shown.into()));
+                        }
+                        fence_stopped = true;
+                        stop = Some(Stop::EndTurn);
+                        return Ok(false);
+                    }
                     on(Delta::Text(d.into()));
                 }
                 "response.reasoning_summary_text.delta" => on(Delta::Thinking(v["delta"].as_str().unwrap_or_default().into())),
@@ -118,6 +133,9 @@ impl Responses {
         })
         .await?;
         let Some(stop) = stop else { bail!(Transient("the response stream ended before it completed".into())) };
+        if fence_stopped && usage.output == 0 {
+            usage.output = crate::context::text_tokens(&text) as u64;
+        }
         if !text.is_empty() {
             let at = blocks.iter().position(|b| !matches!(b, Block::Reasoning { .. })).unwrap_or(blocks.len());
             blocks.insert(at, Block::Text { text });
