@@ -957,11 +957,7 @@ impl Agent {
                 let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
                 retry_temperature = Some((base + 0.2).min(0.8));
             }
-            let stagnant_failure = {
-                let history = failure_history(&self.session);
-                history.len() >= 3 && history[history.len() - 3..].iter().all(|f| f == history.last().unwrap())
-            };
-            if (!looping.is_empty() || stagnant_failure) && self.settings.small_model && cognitive_resets < 2 {
+            if !looping.is_empty() && self.settings.small_model && cognitive_resets < 2 {
                 cognitive_resets += 1;
                 host.event(Event::Notice {
                     text: "The local model is fixated on a rejected repair; resetting its working context.".into(),
