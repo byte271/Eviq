@@ -156,7 +156,7 @@ pub fn closed_fence_end(text: &str) -> Option<usize> {
     let mut content = false;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\n', '\r']).trim_end();
+        let trimmed = line.trim();
         if !open && trimmed.starts_with("```") {
             open = true;
         } else if open && trimmed.starts_with("```") {

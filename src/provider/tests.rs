@@ -441,3 +441,8 @@ fn local_openai_requests_carry_the_budgeted_context_window() {
     let hosted = openai::body("m", &req, None, false, false);
     assert!(hosted.get("options").is_none());
 }
+
+#[test]
+fn indented_fence_is_complete() {
+    assert_eq!(crate::message::closed_fence_end("  ```python\n  x = 1\n  ```\n"), Some("  ```python\n  x = 1\n  ```\n".len()));
+}
