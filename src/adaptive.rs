@@ -240,7 +240,7 @@ pub async fn probe_native_tool_behavior(
             "The project check fails. In `src/calc.py`, line `12:abc|    return left - right` must become `    return left + right`. Use the edit tool exactly once with start_anchor `12:abc`, end_anchor `12:abc`, and the corrected text; do not explain.",
         )],
         tools,
-        max_tokens: 192,
+        max_tokens: 96,
         thinking_budget: None,
         temperature: Some(0.0),
         require_tool: false,
@@ -255,7 +255,7 @@ pub async fn probe_native_tool_behavior(
             native_delta = true;
         }
     };
-    let done = tokio::time::timeout(std::time::Duration::from_secs(45), provider.complete(&req, &mut sink, &cancel)).await.ok()?.ok()?;
+    let done = tokio::time::timeout(std::time::Duration::from_secs(12), provider.complete(&req, &mut sink, &cancel)).await.ok()?.ok()?;
     if done.stop == Stop::MaxTokens {
         return None;
     }
