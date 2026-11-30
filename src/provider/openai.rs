@@ -283,7 +283,7 @@ pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Va
     if req.stop_at_fence && req.tools.is_empty() {
         // Internal oracle repairs end their closing fence with an explicit sentinel. Server-side
         // stop avoids hidden generation without confusing opening and closing fences.
-        options["stop"] = json!(["EVIQ_DONE"]);
+        options["stop"] = json!(["EVIQ_DONE", "*** End Patch"]);
     }
     if let Some(context) = req.context_window {
         options["num_ctx"] = json!(context);

@@ -23,6 +23,14 @@ use crate::session::{Record, Session};
 use crate::snapshot::{self, Change, ChangeKind, Digest, Store};
 use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, spec};
 
+struct AbortTask(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -2138,7 +2146,7 @@ impl Agent {
             // repair starts only after ordinary precise editing failed, so structural quote/delimiter
             // transformations need exploration before exploitation; simpler failures keep the
             // conservative order.
-            vec![0.2, 0.6]
+            vec![0.2, 0.6, 0.4, 0.7]
         } else {
             vec![0.2, 0.5, 0.8]
         };
@@ -2147,7 +2155,7 @@ impl Agent {
             .map(|d| {
                 format!(
                     " For quote/nesting-sensitive transformations, use this invariant: {} Observed outside delimiter characters in the failing evidence: `{d}`.",
-                    scan_before_unwrap(Some(d))
+                    scan_before_unwrap_oracle(Some(d))
                 )
             })
             .unwrap_or_default();
@@ -2242,26 +2250,39 @@ impl Agent {
             let patch_first = attempt == 0 && refinement.is_none() && provider.is_local();
             let base_directive = if patch_first {
                 format!(
-                    "[Eviq] Oracle patch contract: repair the shown project file. Begin immediately with one fenced `patch` block containing an apply_patch patch, using this shape exactly:
-*** Begin Patch
-*** Update File: path
-@@
- context line
--removed line
-+added line
-*** End Patch
-Copy context exactly from the current file; do not use line numbers or unified-diff ranges. Make the smallest correct change, close the fence, then output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+                    "[Eviq] Oracle compact-edit contract: repair the shown project file. Begin immediately with exactly this plain action format and no Markdown fence:
+ACTION: edit
+PATH: path
+OLD <<<
+exact current text copied from the file
+>>>
+NEW <<<
+exact replacement
+>>>
+Copy only the smallest unique text being changed, normally one to eight lines; never copy a whole function or file just to change a few lines. Preserve exact leading spaces. After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
                 )
             } else {
-                refinement.as_ref().map_or_else(|| oracle_directive.clone(), |(path, _, code)| {
-                    format!(
-                        "[Eviq] Oracle refinement contract: the previous candidate for `{path}` is exactly this unit:
+                refinement.as_ref().map_or_else(
+                    || oracle_directive.clone(),
+                    |(path, _, code)| {
+                        format!(
+                            "[Eviq] Oracle refinement contract: the previous candidate for `{path}` is exactly this unit:
 ```
 {code}
 ```
-Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, using `*** Begin Patch`, one `*** Update File: {path}` hunk, and `*** End Patch`. Keep the patch as small as possible, close the fence, then output `EVIQ_DONE`. No explanation or other text."
-                    )
-                })
+Repair that exact unit. Begin immediately with exactly this plain action format and no Markdown fence:
+ACTION: edit
+PATH: {path}
+OLD <<<
+exact text copied from that candidate
+>>>
+NEW <<<
+exact replacement
+>>>
+Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DONE`. No explanation or other text."
+                        )
+                    },
+                )
             };
             let directive = feedback.as_ref().map_or_else(
                 || base_directive.clone(),
@@ -2287,13 +2308,33 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             if (refinement.is_some() || patch_first) && self.settings.configured_max_tokens.is_none() {
                 req.max_tokens = req.max_tokens.min(256);
             }
+            let output_cancel = Cancel::default();
+            let propagation = {
+                let parent = cancel.clone();
+                let child = output_cancel.clone();
+                AbortTask(tokio::spawn(async move {
+                    parent.fired().await;
+                    child.fire();
+                }))
+            };
+            let _propagation = propagation;
+            let stream_violation = Arc::new(Mutex::new(None::<String>));
             let mut streamed = String::new();
             let mut ignore = |d: Delta| {
                 if let Delta::Text(text) = d {
                     streamed.push_str(&text);
+                    if (patch_first || refinement.is_some())
+                        && stream_violation.lock().map(|v| v.is_none()).unwrap_or(false)
+                        && let Some(reason) = compact_action_stream_violation(&streamed)
+                    {
+                        if let Ok(mut v) = stream_violation.lock() {
+                            *v = Some(reason.to_string());
+                        }
+                        output_cancel.fire();
+                    }
                 }
             };
-            let completion = provider.complete(&req, &mut ignore, cancel);
+            let completion = provider.complete(&req, &mut ignore, &output_cancel);
             let done = if provider.is_local() {
                 match tokio::time::timeout(std::time::Duration::from_secs(150), completion).await {
                     Ok(done) => done,
@@ -2316,6 +2357,28 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             };
             let done = match done {
                 Ok(done) => done,
+                Err(_) if output_cancel.is_fired() && !cancel.is_fired() => {
+                    provider.stop_local_model().await;
+                    let reason = stream_violation
+                        .lock()
+                        .ok()
+                        .and_then(|v| v.clone())
+                        .unwrap_or_else(|| "the compact-edit stream violated its contract".into());
+                    host.event(Event::Notice {
+                        text: format!(
+                            "Oracle repair: candidate {} was stopped during generation because {}. Partial output: {}",
+                            attempt + 1,
+                            reason,
+                            oracle_text_snippet(&streamed)
+                        ),
+                    });
+                    feedback = Some(format!(
+                        "[Eviq] Oracle candidate {} was stopped because {}. Use ACTION edit only for a local replacement: OLD must be at most ten lines copied exactly from the file, and NEW must be at most thirty-five lines. If the whole function must change, make only the smallest complete block replacement.",
+                        attempt + 1,
+                        reason
+                    ));
+                    continue;
+                }
                 Err(e) if overflowed(&e) => {
                     if provider.model_name() != primary_provider.model_name() {
                         host.event(Event::Notice {
@@ -2334,7 +2397,7 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
             let text = oracle_candidate_text(&done.message.text());
             let patch_mode = patch_first || refinement.is_some();
-            if !patch_mode && crate::message::closed_fence_end(&text).is_none() {
+            if !patch_mode && crate::message::closed_fence_end(&text).is_none() && tagged_code_block(&text).is_none() {
                 host.event(Event::Notice {
                     text: format!(
                         "Oracle repair: candidate {} was truncated before its fence closed. Partial output: {}",
@@ -2350,52 +2413,67 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             }
             let first_patch = patch_first
                 .then(|| {
-                    extract_oracle_patch(&text).and_then(|patch| {
-                        let paths = crate::tools::patch_paths(&patch);
-                        let path = paths.first()?.clone();
-                        if paths.len() != 1 {
-                            return None;
-                        }
-                        let abs = self.ctx.writable(&path).ok()?;
-                        let before = std::fs::read_to_string(abs).ok()?;
-                        if crate::redact::redact(&before) != before {
-                            return None;
-                        }
-                        crate::tools::apply_update_text(&path, &before, &patch).ok().and_then(|after| {
-                            (crate::redact::redact(&after) == after).then(|| (path.clone(), json!({"path": path, "content": after})))
-                        })
-                    })
+                    let (name, input) = displayed_plain_action(&text)?;
+                    if name != "edit" {
+                        return None;
+                    }
+                    let path = input.get("path")?.as_str()?.to_string();
+                    let edits = input.get("edits")?.as_array()?;
+                    if edits.len() != 1 {
+                        return None;
+                    }
+                    let abs = self.ctx.writable(&path).ok()?;
+                    let before = std::fs::read_to_string(abs).ok()?;
+                    if crate::redact::redact(&before) != before {
+                        return None;
+                    }
+                    let (_, after) = oracle_compact_action(&text, &before, delimiters.as_deref())?;
+                    (crate::redact::redact(&after) == after).then(|| (path.clone(), json!({"path": path, "content": after})))
                 })
                 .flatten();
             if patch_first && first_patch.is_none() {
-                host.event(Event::Notice { text: format!("Oracle repair: candidate {} was not an applicable patch.", attempt + 1) });
+                host.event(Event::Notice {
+                    text: format!(
+                        "Oracle repair: candidate {} was not an applicable compact edit. Partial output: {}",
+                        attempt + 1,
+                        oracle_text_snippet(&text)
+                    ),
+                });
                 feedback = Some(format!(
-                    "[Eviq] Oracle candidate {} was rejected because its patch did not apply exactly to the current file. Return one small apply_patch update whose context lines match the shown file exactly.",
+                    "[Eviq] Oracle candidate {} was rejected because its ACTION edit did not apply exactly once to the current file. Return one small ACTION edit whose OLD text is copied exactly from the shown file and whose NEW text preserves exact indentation.",
                     attempt + 1
                 ));
                 continue;
             }
             let refined = first_patch.or_else(|| {
                 refinement.as_ref().and_then(|(path, base_input, base_code)| {
-                    extract_oracle_patch(&text).and_then(|patch| {
-                        crate::tools::apply_update_text(path, base_code, &patch)
-                            .ok()
-                            .and_then(|patched| oracle_replace_payload(base_input, &patched).map(|input| (path.clone(), input)))
-                    })
+                    let action_patched = oracle_compact_action(&text, base_code, delimiters.as_deref())
+                        .and_then(|(action_path, patched)| (action_path == *path).then_some(patched));
+                    let patched = action_patched.or_else(|| {
+                        extract_oracle_patch(&text).and_then(|patch| crate::tools::apply_update_text(path, base_code, &patch).ok())
+                    })?;
+                    if crate::redact::redact(&patched) != patched {
+                        return None;
+                    }
+                    oracle_replace_payload(base_input, &patched).map(|input| (path.clone(), input))
                 })
             });
             if refinement.is_some() && refined.is_none() {
                 host.event(Event::Notice {
-                    text: format!("Oracle repair: candidate {} was not an applicable refinement patch.", attempt + 1),
+                    text: format!(
+                        "Oracle repair: candidate {} was not an applicable refinement edit. Partial output: {}",
+                        attempt + 1,
+                        oracle_text_snippet(&text)
+                    ),
                 });
                 feedback = Some(format!(
-                    "[Eviq] Oracle candidate {} was rejected because its patch did not apply exactly to the shown candidate. Return one small apply_patch update whose context lines match that candidate exactly.",
+                    "[Eviq] Oracle candidate {} was rejected because its edit did not apply exactly to the shown candidate. Return one small ACTION edit whose OLD text matches that candidate exactly.",
                     attempt + 1
                 ));
                 continue;
             }
             let parsed = if let Some((path, input)) = refined { Some((path, Some(input))) } else { self.pasted_into(&text) };
-            let Some((rel, Some(input))) = parsed else {
+            let Some((rel, Some(mut input))) = parsed else {
                 host.event(Event::Notice {
                     text: format!("Oracle repair: candidate {} was not an installable fenced edit/write.", attempt + 1),
                 });
@@ -2405,12 +2483,20 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
                 ));
                 continue;
             };
+            if rel.ends_with(".py") {
+                expand_scan_operator_input(&mut input, delimiters.as_deref().unwrap_or("#;"));
+            }
             host.event(Event::Notice {
                 text: format!("Oracle repair: candidate {} proposed `{}`: {}", attempt + 1, rel, oracle_input_snippet(&input)),
             });
             if scan_active
-                && input.get("content").is_none()
-                && let Some(reason) = pasted_scan_payload(&input).and_then(|code| scan_pattern_violation(&code, rel.ends_with(".py")))
+                && let Some(reason) = pasted_scan_payload(&input).and_then(|code| {
+                    if input.get("content").is_some() {
+                        scan_whole_file_violation(&code, rel.ends_with(".py"))
+                    } else {
+                        scan_pattern_violation(&code, rel.ends_with(".py"))
+                    }
+                })
             {
                 if let Some(code) = pasted_scan_payload(&input) {
                     refinement = Some((rel.clone(), input.clone(), code));
@@ -2536,14 +2622,15 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             let edit = splice(&content, &block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
             return Some((rel, edit));
         }
-        let mut blocks: Vec<String> = text
-            .split("```")
-            .skip(1)
-            .step_by(2)
-            .filter_map(|b| b.split_once('\n'))
-            .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
-            .map(|(_, body)| crate::anchor::strip_display_prefixes(body.trim_end()))
-            .collect();
+        let mut blocks: Vec<String> = tagged_code_block(text).into_iter().collect();
+        blocks.extend(
+            text.split("```")
+                .skip(1)
+                .step_by(2)
+                .filter_map(|b| b.split_once('\n'))
+                .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
+                .map(|(_, body)| crate::anchor::strip_display_prefixes(body.trim_end())),
+        );
         blocks.extend(displayed_anchor_blocks(text));
         if blocks.is_empty() {
             return None;
@@ -3053,7 +3140,28 @@ fn strip_oracle_anchor_prefixes(text: &str) -> String {
     out
 }
 
+fn compress_oracle_failure_evidence(text: &str) -> String {
+    let mut out = text.to_string();
+    if let Some(start) = out.find("\nFailing test source:") {
+        let tail = &out[start + 1..];
+        let end = tail.find("\n[Eviq]").map(|i| start + 1 + i).unwrap_or(out.len());
+        out.replace_range(start..end, "");
+    }
+    let Ok(pattern) = regex::Regex::new(
+        r"actual value produced: (.+?); value required by test: (.+?); semantic delta: the required operand appears inside the actual operand; extra prefix `(.*?)` and suffix `(.*?)` are not part of the required result",
+    ) else {
+        return out;
+    };
+    pattern.replace_all(&out, "produced $1 -> required $2; extra prefix `$3`, suffix `$4`").into_owned()
+}
+
 fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
+    let detailed_failure_evidence = messages.iter().any(|m| {
+        m.role == Role::User && {
+            let text = m.text();
+            text.contains("Failing tests:") && text.contains("semantic delta:")
+        }
+    });
     let mut seen_files = std::collections::HashSet::new();
     let mut seen_brief = false;
     let mut rev = Vec::new();
@@ -3064,11 +3172,17 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
         let text = m.text();
         if let Some(rest) = text.strip_prefix("<eviq-file path=\"") {
             let path = rest.split_once('"').map(|(p, _)| p).unwrap_or("");
-            if !seen_files.insert(path.to_string()) {
+            // Focused test files are usually redundant in oracle repair: check evidence already
+            // carries the failing source and semantic deltas, while the isolated project check
+            // remains the authoritative regression oracle. Dropping them materially lowers local
+            // prompt-processing cost and keeps small-model output within the generation deadline.
+            if test_evidence_path(path) || !seen_files.insert(path.to_string()) {
                 continue;
             }
         } else if text.starts_with("<eviq-brief>") {
-            if seen_brief {
+            // The brief repeats the freshest check failure already present in the repair evidence.
+            // Keeping both costs local prefill time without adding information.
+            if seen_brief || detailed_failure_evidence {
                 continue;
             }
             seen_brief = true;
@@ -3076,6 +3190,7 @@ fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
         let mut m = m.clone();
         for b in &mut m.blocks {
             if let Block::Text { text } = b {
+                *text = compress_oracle_failure_evidence(text);
                 *text = strip_oracle_anchor_prefixes(text);
             }
         }
@@ -3252,11 +3367,217 @@ fn oracle_candidate_text(text: &str) -> String {
     }
 }
 
+fn oracle_compact_action(text: &str, before: &str, delimiters: Option<&str>) -> Option<(String, String)> {
+    let (name, input) = displayed_plain_action(text)?;
+    if name != "edit" {
+        return None;
+    }
+    let path = input.get("path")?.as_str()?.to_string();
+    let edits = input.get("edits")?.as_array()?;
+    if edits.len() != 1 {
+        return None;
+    }
+    let mut ops: Vec<crate::anchor::Op> = serde_json::from_value(Value::Array(edits.clone())).ok()?;
+    if path.ends_with(".py") {
+        expand_scan_operator(&mut ops, delimiters.unwrap_or("#;"));
+    }
+    let after = crate::anchor::apply(before, &ops).ok()?.text;
+    (after != before).then_some((path, after))
+}
+
+fn expand_scan_operator(ops: &mut [crate::anchor::Op], delimiters: &str) {
+    for op in ops {
+        let crate::anchor::Op::Exact { old, new, .. } = op else { continue };
+        if !new.contains("EVIQ_SCAN_BEFORE_UNWRAP") {
+            continue;
+        }
+        let Some(expanded) = expand_scan_macro(new, old, delimiters) else { continue };
+        *new = expanded;
+    }
+}
+
+fn expand_scan_macro(new: &str, old: &str, delimiters: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)EVIQ_SCAN_BEFORE_UNWRAP(?:\(\s*([A-Za-z_]\w*)\s*\))?").ok()?;
+    let caps = re.captures(new)?;
+    let variable = caps.get(1).map(|m| m.as_str()).or_else(|| infer_unwrap_variable(old))?;
+    let line = new.lines().find(|l| l.contains("EVIQ_SCAN_BEFORE_UNWRAP"))?;
+    let macro_indent: String = line.chars().take_while(|c| c.is_whitespace() && *c != '\n').collect();
+    let old_indent =
+        old.lines().find(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace() && *c != '\n').collect::<String>());
+    let indent = old_indent.unwrap_or(macro_indent);
+    let expansion = python_scan_operator(variable, &indent, delimiters);
+    Some(new.replacen(line, &expansion, 1))
+}
+
+fn infer_unwrap_variable(old: &str) -> Option<&str> {
+    for line in old.lines() {
+        let line = line.trim();
+        let Some((left, right)) = line.split_once('=') else { continue };
+        let variable = left.trim();
+        if !variable.chars().all(|c| c.is_alphanumeric() || c == '_') || variable.is_empty() {
+            continue;
+        }
+        if right.trim().starts_with(&format!("{variable}[1:-1]")) {
+            return Some(variable);
+        }
+    }
+    None
+}
+
+fn python_scan_operator(variable: &str, indent: &str, delimiters: &str) -> String {
+    let escaped = delimiters.chars().map(escape_python).collect::<String>();
+    format!(
+        r#"{indent}quote = None
+{indent}kept = []
+{indent}for ch in {variable}:
+{indent}    if quote is not None:
+{indent}        kept.append(ch)
+{indent}        if ch == quote:
+{indent}            quote = None
+{indent}    elif ch in "\"'":
+{indent}        quote = ch
+{indent}        kept.append(ch)
+{indent}    elif ch in "{escaped}":
+{indent}        break
+{indent}    else:
+{indent}        kept.append(ch)
+{indent}{variable} = "".join(kept).strip()
+{indent}if len({variable}) >= 2 and {variable}[0] in "\"'" and {variable}[-1] == {variable}[0]:
+{indent}    {variable} = {variable}[1:-1]"#
+    )
+}
+
+fn expand_scan_operator_input(input: &mut Value, delimiters: &str) {
+    if let Some(content) = input.get("content").and_then(Value::as_str).map(str::to_string) {
+        let expanded = expand_scan_operator_code(&content, delimiters);
+        input["content"] = Value::String(expanded);
+    }
+    if let Some(edits) = input.get_mut("edits").and_then(Value::as_array_mut) {
+        for edit in edits {
+            if let Some(new) = edit.get("new").and_then(Value::as_str).map(str::to_string) {
+                edit["new"] = Value::String(expand_scan_operator_code(&new, delimiters));
+            }
+        }
+    }
+}
+
+fn expand_scan_operator_code(code: &str, delimiters: &str) -> String {
+    if !code.to_ascii_lowercase().contains("eviq_scan_before_unwrap") {
+        return code.to_string();
+    }
+    let Ok(re) = regex::Regex::new(r"(?i)EVIQ_SCAN_BEFORE_UNWRAP(?:\(\s*([A-Za-z_]\w*)\s*\))?") else {
+        return code.to_string();
+    };
+    let mut out = Vec::new();
+    for line in code.lines() {
+        let Some(caps) = re.captures(line) else {
+            out.push(line.to_string());
+            continue;
+        };
+        let variable = caps
+            .get(1)
+            .map(|m| m.as_str())
+            .or_else(|| line.split_once('=').map(|(left, _)| left.trim()).filter(|v| !v.is_empty()))
+            .or_else(|| infer_unwrap_variable(code));
+        let Some(variable) = variable else {
+            out.push(line.to_string());
+            continue;
+        };
+        let indent: String = line.chars().take_while(|c| c.is_whitespace() && *c != '\n').collect();
+        out.push(python_scan_operator(variable, &indent, delimiters));
+    }
+    out.join("\n")
+}
+
+fn compact_action_stream_violation(text: &str) -> Option<&'static str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let old_start = lines.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"))?;
+    let mut old_lines = 0usize;
+    let mut new_lines = 0usize;
+    let mut in_new = false;
+    for line in &lines[old_start + 1..] {
+        let control = control_line(line);
+        if matches!(control, ">>>" | "<<<") {
+            if in_new {
+                break;
+            }
+            in_new = true;
+            continue;
+        }
+        if matches!(control, "NEW" | "NEW <<<") {
+            in_new = true;
+            continue;
+        }
+        if control == "EVIQ_DONE" {
+            break;
+        }
+        if in_new {
+            new_lines += 1;
+            if new_lines > 35 {
+                return Some("NEW exceeded thirty-five lines");
+            }
+        } else {
+            old_lines += 1;
+            if old_lines > 10 {
+                return Some("OLD exceeded ten lines");
+            }
+        }
+    }
+    None
+}
+
+fn tagged_code_block(text: &str) -> Option<String> {
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find('<') {
+        let open_start = offset + rel;
+        let after = &text[open_start + 1..];
+        if after.starts_with('/') || after.starts_with('!') || after.starts_with('?') {
+            offset = open_start + 1;
+            continue;
+        }
+        let tag_len =
+            after.chars().take(32).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).map(char::len_utf8).sum::<usize>();
+        if tag_len == 0 || !after[tag_len..].starts_with('>') {
+            offset = open_start + 1;
+            continue;
+        }
+        let tag = &after[..tag_len];
+        let body_start = open_start + 1 + tag_len + 1;
+        let close = format!("</{tag}>");
+        let Some(end) = text[body_start..].find(&close).map(|i| body_start + i) else {
+            offset = body_start;
+            continue;
+        };
+        let body = text[body_start..end].trim();
+        if body.contains('\n') && !body.is_empty() {
+            return Some(crate::anchor::strip_display_prefixes(body));
+        }
+        offset = end + close.len();
+    }
+    None
+}
+
 fn extract_oracle_patch(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.iter().position(|l| l.trim() == "*** Begin Patch")?;
-    let end = lines.iter().skip(start + 1).position(|l| l.trim() == "*** End Patch").map(|i| start + 1 + i)?;
+    // Ollama's server-side stop sequence omits the stop marker itself, so a complete patch can
+    // legitimately end at EOF. The patch parser still rejects trailing prose or malformed hunks.
+    let end = lines.iter().skip(start + 1).position(|l| l.trim() == "*** End Patch").map(|i| start + 1 + i).unwrap_or(lines.len() - 1);
     Some(lines[start..=end].join("\n"))
+}
+
+fn test_evidence_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.split('/').any(|part| matches!(part, "tests" | "test" | "spec" | "specs" | "__tests__"))
+        || file.starts_with("test_")
+        || file.ends_with("_test.py")
+        || file.ends_with("_test.rs")
+        || file.ends_with("_tests.rs")
+        || file.ends_with(".test.js")
+        || file.ends_with(".test.ts")
+        || file.ends_with(".spec.js")
+        || file.ends_with(".spec.ts")
 }
 
 fn oracle_replace_payload(input: &Value, patched: &str) -> Option<Value> {
@@ -3355,6 +3676,49 @@ fn scan_pattern_violation(text: &str, python: bool) -> Option<&'static str> {
         return Some("it uses scanner state as the unwrapping condition");
     }
     None
+}
+
+fn scan_whole_file_violation(text: &str, python: bool) -> Option<&'static str> {
+    if !python {
+        return None;
+    }
+    if text.contains("kept") && !text.contains("kept =") {
+        return Some("it uses `kept` without initializing it");
+    }
+    if text.contains("quote") && !text.contains("quote =") {
+        return Some("it uses `quote` without initializing it");
+    }
+    if text.contains("for ch in line") || text.contains("for ch in text") {
+        return Some("it scans the line or document instead of the extracted value");
+    }
+    let scanner_state_unwrap = regex::Regex::new(
+        r"if\s+quote\s+is\s+not\s+None\s*:\s*
+\s*value\s*=\s*value\[1:-1\]",
+    )
+    .unwrap();
+    if scanner_state_unwrap.is_match(text) {
+        return Some("it uses scanner state as the unwrapping condition");
+    }
+    None
+}
+
+fn escape_python(c: char) -> String {
+    match c {
+        '\\' => "\\\\".into(),
+        '"' => "\\\"".into(),
+        '\n' => "\\n".into(),
+        '\r' => "\\r".into(),
+        '\t' => "\\t".into(),
+        c if c.is_control() => format!("\\x{:02x}", c as u32),
+        c => c.to_string(),
+    }
+}
+
+fn scan_before_unwrap_oracle(delims: Option<&str>) -> String {
+    let delims = delims.unwrap_or("#;");
+    format!(
+        "scan only the extracted `value` before unwrapping it: track quote state character by character, stop at outside `{delims}` delimiters, then trim and remove at most one matching outer quote pair. Never pre-unwrap, scan the whole line, or split delimiters directly. In Python repair code, write `EVIQ_SCAN_BEFORE_UNWRAP(value)` where that operator is needed and Eviq will expand this verified operator; do not expand the scanner yourself."
+    )
 }
 
 fn scan_before_unwrap(delims: Option<&str>) -> String {
@@ -4538,6 +4902,55 @@ MMM"
         let got = std::fs::read_to_string(a.root().join("a.txt")).unwrap();
         assert!(got.contains("return a + b") && !got.contains(":000|"), "{got}");
     }
+    #[test]
+    fn oracle_scan_operator_expands_inside_compact_action() {
+        let before = "def parse(text):\n    value = \\\"x\\\"\n    if value.startswith('\\\"') and value.endswith('\\\"'):\n        value = value[1:-1]\n    return value\n";
+        let action = "ACTION: edit\nPATH: ini.py\nOLD <<<\n    if value.startswith('\\\"') and value.endswith('\\\"'):\n        value = value[1:-1]\n>>>\nNEW <<<\n    EVIQ_SCAN_BEFORE_UNWRAP(value)\n>>>\nEVIQ_DONE";
+        let (_, after) = oracle_compact_action(action, before, Some("#;")).unwrap();
+        assert!(after.contains("    quote = None\n    kept = []\n    for ch in value:"), "{after}");
+        assert!(after.contains("elif ch in \"#;\":"), "{after}");
+        assert!(!after.contains("EVIQ_SCAN_BEFORE_UNWRAP"), "{after}");
+    }
+
+    #[test]
+    fn oracle_scan_operator_expands_mixed_case_macro_in_generated_code() {
+        let code = "def parse(text):\n    value = EviQ_SCAN_BEFORE_UNWRAP(value)\n    return value\n";
+        let expanded = expand_scan_operator_code(code, "#;");
+        assert!(expanded.contains("    quote = None"), "{expanded}");
+        assert!(expanded.contains("for ch in value:"), "{expanded}");
+        assert!(!expanded.contains("EviQ_SCAN"), "{expanded}");
+    }
+
+    #[test]
+    fn oracle_whole_file_scan_validation_rejects_line_scanning() {
+        let code =
+            "def parse(text):\n    for raw in text.splitlines():\n        line = raw.strip()\n        for ch in line:\n            pass\n";
+        assert_eq!(scan_whole_file_violation(code, true), Some("it scans the line or document instead of the extracted value"));
+    }
+
+    #[test]
+    fn oracle_failure_compression_removes_redundant_source_and_boilerplate() {
+        let text = "fail\nFailure: actual value produced: '\"#fff\" # fallback'; value required by test: '#fff'; semantic delta: the required operand appears inside the actual operand; extra prefix `\"` and suffix `\" # fallback` are not part of the required result\nFailing test source:\n20: source\n\n[Eviq] act";
+        let got = compress_oracle_failure_evidence(text);
+        assert!(got.contains("produced '\"#fff\" # fallback' -> required '#fff'; extra prefix `\"`, suffix `\" # fallback`"), "{got}");
+        assert!(!got.contains("20: source") && got.contains("[Eviq] act"), "{got}");
+    }
+
+    #[test]
+    fn oracle_recovers_generic_tagged_code_blocks() {
+        let text = "edit\n<new-func>\ndef parse(text):\n    return parse_text(text)\n</new-func>";
+        assert_eq!(tagged_code_block(text).unwrap(), "def parse(text):\n    return parse_text(text)");
+    }
+
+    #[test]
+    fn compact_action_stream_rejects_whole_function_old_text_early() {
+        let mut text = "ACTION: edit\nPATH: x.py\nOLD <<<\n".to_string();
+        for i in 0..11 {
+            text.push_str(&format!("    line{i}\n"));
+        }
+        assert_eq!(compact_action_stream_violation(&text), Some("OLD exceeded ten lines"));
+    }
+
     #[test]
     fn oracle_context_removes_orphaned_tool_blocks_but_keeps_constraints() {
         let mut m = Message::user_text("fix it");
