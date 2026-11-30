@@ -100,7 +100,9 @@ impl Message {
     /// A prompt typed by the person, not an internal control or recovery message.
     pub fn is_human_prompt(&self) -> bool {
         self.is_prompt()
-            && (!self.text().starts_with("[Eviq]") || self.text().starts_with("[Eviq] The user wrote instructions for you as comments"))
+            && (!self.text().starts_with("[Eviq]")
+                || self.text().starts_with("[Eviq] The user wrote instructions for you as comments")
+                || self.text().starts_with("[Eviq] The user added while you worked"))
     }
 }
 
