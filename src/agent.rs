@@ -958,7 +958,7 @@ impl Agent {
                                 if self.settings.interface == crate::adaptive::Interface::PlainAction {
                                     "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Cause:` and `Fix:` lines for a different root cause, then output exactly one plain ACTION block that inspects or edits the implementation.".into()
                                 } else {
-                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure. Write `Cause:` and `Fix:` lines for a different root cause, then make exactly one native tool call that inspects or edits the implementation.".into()
+                                    "The project check still fails. Previous edits did not solve it. Use the first remaining failure and choose a different root cause. Reply under the hybrid contract: exactly one native tool call, or exactly one fenced complete corrected function when the whole small algorithm must be replaced. No prose.".into()
                                 }
                             }
                         }

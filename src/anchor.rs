@@ -146,7 +146,35 @@ fn context(text: &str, lines: &[Line], around: usize) -> String {
 
 fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
     let anchor = anchor.trim();
-    let (num, want) = anchor.split_once(':').ok_or_else(|| anyhow!("anchor {anchor:?} must look like LINE:TAG, e.g. \"12:a3f\""))?;
+    let Some((num, want)) = anchor.split_once(':') else {
+        // Compact models often copy only part of `LINE:TAG|text`. Accept a partial anchor only
+        // when the visible line content makes it unambiguous in the current file.
+        if let Some((ident, shown)) = anchor.split_once('|') {
+            let ident = ident.trim();
+            let shown = shown.trim();
+            let mut matches: Vec<usize> = Vec::new();
+            if let Ok(n) = ident.parse::<usize>()
+                && n >= 1
+                && n <= lines.len()
+                && text[lines[n - 1].start..lines[n - 1].end].trim() == shown
+            {
+                matches.push(n);
+            }
+            for (i, l) in lines.iter().enumerate() {
+                let line = &text[l.start..l.end];
+                let n = i + 1;
+                if tag(line) == ident && !shown.is_empty() && line.trim() == shown && !matches.contains(&n) {
+                    matches.push(n);
+                }
+            }
+            match matches.as_slice() {
+                [n] => return Ok(*n),
+                [] => bail!("partial anchor {anchor:?} does not match the current file; copy the full LINE:TAG anchor"),
+                _ => bail!("partial anchor {anchor:?} is ambiguous; copy the full LINE:TAG anchor"),
+            }
+        }
+        bail!("anchor {anchor:?} must look like LINE:TAG, e.g. \"12:a3f\"");
+    };
     let n: usize = num.trim().parse().map_err(|_| anyhow!("anchor {anchor:?} has no line number"))?;
     let want = want.split('|').next().unwrap_or("").trim();
     if n == 0 || n > lines.len() {
@@ -485,6 +513,16 @@ pub fn strip_display_prefixes(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn partial_tag_anchor_resolves_only_with_matching_content() {
+        let text = "def f():\n    return 1\n";
+        let lines = index(text);
+        let line = "    return 1";
+        let partial = format!("{}|{}", tag(line), line);
+        assert_eq!(resolve(text, &lines, &partial).unwrap(), 2);
+        assert!(resolve(text, &lines, &format!("{}|wrong", tag(line))).is_err());
+    }
 
     #[test]
     fn warns_when_a_replacement_overruns_its_range() {
