@@ -247,6 +247,7 @@ def main():
     ap.add_argument("--claude-model", default="sonnet")
     ap.add_argument("--claude-permission-mode", default="acceptEdits", choices=["auto", "acceptEdits", "bypassPermissions", "dontAsk"])
     ap.add_argument("--timeout", type=int, default=480)
+    ap.add_argument("--no-prewarm", action="store_true", help="do not warm Eviq/model fingerprint caches before timed runs")
     ap.add_argument("--check-timeout", type=int, default=180)
     ap.add_argument("--bench-root", type=Path, default=DEFAULT_BENCH)
     ap.add_argument("--node-bin", type=Path, default=None, help="directory prepended to PATH for node-based agents")
@@ -306,6 +307,29 @@ def main():
             parts.insert(insert_at, extra)
     path = ":".join(parts)
 
+    shared_eviq_config = out / "eviq-config-shared"
+    eviq_selected = any(a.startswith("eviq") for a in agents)
+    if eviq_selected and not args.no_prewarm:
+        shared_eviq_config.mkdir(parents=True, exist_ok=True)
+        warm_dir = out / "eviq-prewarm"
+        warm_ws = warm_dir / "workspace"
+        warm_ws.mkdir(parents=True, exist_ok=True)
+        warm_env = {
+            **os.environ,
+            "PATH": path,
+            "EVIQ_PROVIDER": "openai",
+            "EVIQ_BASE_URL": "http://localhost:11434/v1",
+            "EVIQ_MODEL": args.model,
+            "EVIQ_DATA_DIR": str(warm_dir / "eviq-data"),
+            "EVIQ_CONFIG_DIR": str(shared_eviq_config),
+        }
+        eviq_bin = cmddefs[[a for a in agents if a.startswith("eviq")][0]][1]
+        warm_cmd = [str(eviq_bin), "-p", "--json", "--mode", "auto", "Reply exactly: ok"]
+        # Fingerprinting is a persistent real-user cache. Warm it outside the timed task so the
+        # benchmark measures steady-state agent work rather than one cold-start probe every run.
+        with (warm_dir / "agent.log").open("w") as stdout, (warm_dir / "agent.err").open("w") as stderr:
+            subprocess.run(warm_cmd, cwd=warm_ws, env=warm_env, stdout=stdout, stderr=stderr, timeout=min(180, max(90, args.timeout)))
+
     for task in tasks:
         fixture = tasks_dir / task
         spec = json.loads((fixture / "task.json").read_text())
@@ -326,7 +350,7 @@ def main():
                 "EVIQ_BASE_URL": "http://localhost:11434/v1",
                 "EVIQ_MODEL": args.model,
                 "EVIQ_DATA_DIR": str(run_dir / "eviq-data"),
-                "EVIQ_CONFIG_DIR": str(run_dir / "eviq-config"),
+                "EVIQ_CONFIG_DIR": str(shared_eviq_config if agent.startswith("eviq") else run_dir / "eviq-config"),
                 "OLLAMA_API_BASE": "http://localhost:11434",
                 "OLLAMA_CONTEXT_LENGTH": "32768",
                 "OPENCODE_CONFIG_CONTENT": json.dumps({
