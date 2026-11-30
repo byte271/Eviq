@@ -16,6 +16,7 @@ Usage: python3 bench/run.py --agents eviq,opencode --out bench/runs/round1
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -64,9 +65,11 @@ def commands(args):
     eviq = Path(os.environ.get("EVIQ_BIN", ROOT / "target/release/eviq"))
     aider = args.bench_root / "venv/bin/aider"
     opencode = args.bench_root / "tools/opencode"
+    codex = args.bench_root / "tools/codex"
+    claude = args.bench_root / "tools/claude"
 
     def eviq_cmd(verify):
-        def build(prompt, check):
+        def build(prompt, check, editable, readonly):
             cmd = [str(eviq), "-p", "--json", "--mode", "auto"]
             if verify:
                 cmd += ["--check", check]
@@ -75,18 +78,39 @@ def commands(args):
 
         return build
 
+    def aider_cmd(prompt, check, editable, readonly):
+        cmd = [
+            str(aider), "--model", f"ollama_chat/{args.model}", "--yes-always", "--no-auto-commits", "--no-git",
+            "--no-suggest-shell-commands", "--message", prompt,
+        ]
+        for rel in readonly:
+            cmd += ["--read", rel]
+        cmd += editable
+        return cmd
+
     return {
         "eviq": (eviq_cmd(False), eviq),
         "eviq+check": (eviq_cmd(True), eviq),
-        "aider": (
-            lambda prompt, check: [
-                str(aider), "--model", f"ollama_chat/{args.model}", "--yes-always", "--no-auto-commits",
-                "--no-suggest-shell-commands", "--message", prompt,
-            ],
-            aider,
+        "aider": (aider_cmd, aider),
+        "opencode": (
+            lambda prompt, check, editable, readonly: [str(opencode), "run", "--model", f"ollama/{args.model}", "--auto", "--format", "json", prompt],
+            opencode,
         ),
-        "opencode": (lambda prompt, check: [str(opencode), "run", "--model", f"ollama/{args.model}", prompt], opencode),
-        "pi": (lambda prompt, check: ["pi", "--print", "--model", f"ollama/{args.model}", prompt], Path(shutil.which("pi") or "pi")),
+        "codex": (
+            lambda prompt, check, editable, readonly: [
+                str(codex), "exec", "--oss", "--local-provider", "ollama", "--model", args.model,
+                "--approve-for-me", "--skip-git-repo-check", "--ephemeral", prompt,
+            ],
+            codex,
+        ),
+        "claude": (
+            lambda prompt, check, editable, readonly: [
+                str(claude), "--print", "--output-format", "json", "--model", args.claude_model,
+                "--permission-mode", args.claude_permission_mode, prompt,
+            ],
+            claude,
+        ),
+        "pi": (lambda prompt, check, editable, readonly: ["pi", "--print", "--model", f"ollama/{args.model}", prompt], Path(shutil.which("pi") or "pi")),
     }
 
 
@@ -134,12 +158,58 @@ def usage_from_ndjson(log: Path) -> dict:
     return {"usage": usage, "context_events": context_events, "notices": notices, "tool_calls": calls, "tool_errors": errors, "malformed_repairs": repairs}
 
 
+def comparison_usage(agent: str, run_dir: Path) -> dict:
+    """Best-effort token accounting for non-Eviq agents, parsed from their own machine-readable logs."""
+    usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    if agent == "aider":
+        text = (run_dir / "agent.log").read_text(errors="replace") if (run_dir / "agent.log").exists() else ""
+        for sent, received in re.findall(r"Tokens:\s*([0-9,]+) sent,\s*([0-9,]+) received", text):
+            usage["input"] += int(sent.replace(",", ""))
+            usage["output"] += int(received.replace(",", ""))
+    elif agent == "opencode":
+        log = run_dir / "agent.log"
+        if log.exists():
+            for line in log.read_text(errors="replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                tokens = ev.get("part", {}).get("tokens", {}) if ev.get("type") == "step_finish" else {}
+                usage["input"] += int(tokens.get("input", 0))
+                usage["output"] += int(tokens.get("output", 0))
+                usage["cache_read"] += int(tokens.get("cache", {}).get("read", 0))
+                usage["cache_write"] += int(tokens.get("cache", {}).get("write", 0))
+    elif agent == "codex":
+        text = (run_dir / "agent.err").read_text(errors="replace") if (run_dir / "agent.err").exists() else ""
+        for line in text.splitlines():
+            if "codex_otel.log_only" not in line:
+                continue
+            match = re.search(r"input_token_count=(\d+) output_token_count=(\d+).*?cached_token_count=(\d+)", line)
+            if match:
+                usage["input"] += int(match.group(1)) - int(match.group(3))
+                usage["output"] += int(match.group(2))
+                usage["cache_read"] += int(match.group(3))
+    elif agent == "claude":
+        try:
+            data = json.loads((run_dir / "agent.log").read_text(errors="replace"))
+        except Exception:
+            data = {}
+        u = data.get("usage", {}) if isinstance(data, dict) else {}
+        usage["input"] = int(u.get("input_tokens", 0))
+        usage["output"] = int(u.get("output_tokens", 0))
+        usage["cache_read"] = int(u.get("cache_read_input_tokens", 0))
+        usage["cache_write"] = int(u.get("cache_creation_input_tokens", 0))
+    return usage
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--agents", default="eviq")
     ap.add_argument("--tasks", default="all")
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--claude-model", default="sonnet")
+    ap.add_argument("--claude-permission-mode", default="bypassPermissions", choices=["auto", "acceptEdits", "bypassPermissions", "dontAsk"])
     ap.add_argument("--timeout", type=int, default=480)
     ap.add_argument("--check-timeout", type=int, default=180)
     ap.add_argument("--bench-root", type=Path, default=DEFAULT_BENCH)
@@ -177,7 +247,8 @@ def main():
     missing_bins = [str(cmddefs[a][1]) for a in agents if not cmddefs[a][1].exists() and not shutil.which(str(cmddefs[a][1]))]
     if missing_bins and not args.no_preflight:
         raise SystemExit("missing agent executables: " + ", ".join(missing_bins))
-    if not args.no_preflight:
+    local_agents = {"eviq", "eviq+check", "aider", "opencode", "codex", "pi"}
+    if not args.no_preflight and local_agents.intersection(agents):
         ok, why = ollama_model_present(args.model)
         if not ok:
             raise SystemExit(why + " (use --no-preflight for offline/scripted experiments)")
@@ -208,13 +279,34 @@ def main():
                 "EVIQ_CONFIG_DIR": str(run_dir / "eviq-config"),
                 "OLLAMA_API_BASE": "http://localhost:11434",
                 "OLLAMA_CONTEXT_LENGTH": "32768",
+                "OPENCODE_CONFIG_CONTENT": json.dumps({
+                    "provider": {
+                        "ollama": {
+                            "npm": "@ai-sdk/openai-compatible",
+                            "name": "Ollama",
+                            "options": {"baseURL": "http://localhost:11434/v1"},
+                            "models": {args.model: {"name": args.model}},
+                        }
+                    }
+                }),
             }
             (run_dir / "environment.json").write_text(json.dumps({
                 "model": args.model, "eviq_provider": "openai", "eviq_base_url": "http://localhost:11434/v1",
                 "workspace": str(ws), "node_bin": node_bin or None,
             }, indent=2) + "\n")
 
-            cmd = cmddefs[agent][0](task_prompt(spec), spec["check"])
+            test_rels = {str(rel) for rel in test_files(fixture)}
+            editable = []
+            readonly = []
+            for path in sorted(ws.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = str(path.relative_to(ws))
+                if rel in test_rels:
+                    readonly.append(rel)
+                else:
+                    editable.append(rel)
+            cmd = cmddefs[agent][0](task_prompt(spec), spec["check"], editable, readonly)
             (run_dir / "command.json").write_text(json.dumps(cmd) + "\n")
             start = time.time()
             try:
@@ -254,6 +346,8 @@ def main():
             }
             if agent.startswith("eviq"):
                 rec["eviq"] = usage_from_ndjson(run_dir / "agent.log")
+            else:
+                rec["tokens"] = comparison_usage(agent, run_dir)
             with (out / "results.jsonl").open("a") as f:
                 f.write(json.dumps(rec) + "\n")
             print(
@@ -282,7 +376,7 @@ def main():
         by_agent = {}
         for agent in sorted({r.get("agent", "") for r in results}):
             rows = [r for r in results if r.get("agent") == agent]
-            usage = [r.get("eviq", {}).get("usage", {}) for r in rows]
+            usage = [r.get("eviq", {}).get("usage", r.get("tokens", {})) for r in rows]
             input_tokens = sum(int(u.get("input", 0)) + int(u.get("cache_write", 0)) for u in usage)
             output_tokens = sum(int(u.get("output", 0)) for u in usage)
             cache_read = sum(int(u.get("cache_read", 0)) for u in usage)
