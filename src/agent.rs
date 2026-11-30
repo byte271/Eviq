@@ -677,6 +677,7 @@ impl Agent {
             // Only small models paste code instead of calling a tool; from a model that calls tools,
             // code in prose is an illustration, and it is never written without a call.
             if self.settings.small_model
+                && scan_violation.is_none()
                 && let Some((path, Some(input))) = &pasted
             {
                 host.event(Event::Notice { text: format!("The model wrote code for {path} into its reply; applying it as an edit.") });
@@ -2347,8 +2348,13 @@ fn scan_pattern_violation(text: &str) -> Option<&'static str> {
     if text.contains("for ch in line") || text.contains("for ch in text") {
         return Some("it scans the line or document instead of the extracted value");
     }
-    if text.contains(".split(\"#") || text.contains(".split('#'") || text.contains(".split(\";") || text.contains(".split(';'") {
-        return Some("it still uses blind split-based comment trimming");
+    use std::sync::LazyLock;
+    static SPLIT_LITERAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"\.split\(\s*['\"]([^'\"]*)['\"]"#).unwrap());
+    let blind_split = SPLIT_LITERAL
+        .captures(text)
+        .is_some_and(|c| c[2].chars().any(|ch| ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_' && ch != '=')));
+    if blind_split {
+        return Some("it still uses blind split-based delimiter trimming");
     }
     let scanner_state_unwrap = regex::Regex::new(r"if\s+quote\s+is\s+not\s+None\s*:\s*\n\s*value\s*=\s*value\[1:-1\]").unwrap();
     if scanner_state_unwrap.is_match(text) {
