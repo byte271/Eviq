@@ -346,6 +346,17 @@ fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option
     ))
 }
 
+/// The exact inclusive text addressed by an anchored range, using the same freshness checks as edit.
+pub(crate) fn range_text(text: &str, range: &[String; 2]) -> Result<String> {
+    let lines = index(text);
+    let a = resolve(text, &lines, &range[0])?;
+    let b = resolve(text, &lines, &range[1])?;
+    if b < a {
+        anyhow::bail!("range {}..{} is reversed", range[0], range[1]);
+    }
+    Ok(text[lines[a - 1].start..lines[b - 1].next].to_string())
+}
+
 /// Applies all operations atomically against the *original* text.
 pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
     let lines = index(text);
@@ -398,7 +409,7 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 if old.is_empty() {
                     bail!("`old` must not be empty; use an insert to add text");
                 }
-                if !new.is_empty() && old != new && new.contains(old.as_str()) {
+                if !new.is_empty() && old != new && new.contains(old) {
                     let unindented = |s: &str| s.lines().map(str::trim_start).collect::<Vec<_>>().join("\n");
                     if text.contains(new.as_str()) || unindented(text).contains(&unindented(new)) {
                         bail!(
@@ -406,7 +417,15 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                         );
                     }
                 }
-                let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
+                let stripped_old = strip_display_prefixes(old);
+                let old_owned;
+                let old = if stripped_old != *old && !text.contains(old.as_str()) && text.contains(&stripped_old) {
+                    old_owned = stripped_old;
+                    old_owned.as_str()
+                } else {
+                    old.as_str()
+                };
+                let hits: Vec<usize> = text.match_indices(old).map(|(i, _)| i).collect();
                 if only_comments_out(old, new) {
                     bail!("this edit only comments out executable code. Fix the logic instead; do not disable code");
                 }
@@ -681,6 +700,14 @@ def f():
             Err(e) => e.to_string(),
         };
         assert!(err.contains("duplicate existing definition"), "{err}");
+    }
+
+    #[test]
+    fn literal_anchor_like_text_wins_over_prefix_stripping() {
+        let before = "12:abc|value\n";
+        let op = Op::Exact { old: "12:abc|value".into(), new: "replacement".into(), all: false };
+        let out = apply(before, &[op]).unwrap();
+        assert_eq!(out.text, "replacement\n");
     }
 
     #[test]

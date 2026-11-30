@@ -409,10 +409,7 @@ impl Tool for Edit {
             for op in &mut a.edits {
                 match op {
                     anchor::Op::Replace { text, .. } | anchor::Op::Insert { text, .. } => *text = anchor::strip_display_prefixes(text),
-                    anchor::Op::Exact { old, new, .. } => {
-                        *old = anchor::strip_display_prefixes(old);
-                        *new = anchor::strip_display_prefixes(new);
-                    }
+                    anchor::Op::Exact { new, .. } => *new = anchor::strip_display_prefixes(new),
                 }
             }
             let path = cx.writable(&a.path)?;
@@ -422,8 +419,18 @@ impl Tool for Edit {
                 bail!("{rel} is binary");
             }
             let before = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
-            if a.edits.iter().any(|op| matches!(op, anchor::Op::Exact { old, new, .. } if comments_code_out(&path, old, new))) {
-                bail!("the edit only comments out executable code; change the logic instead of disabling it");
+            for op in &a.edits {
+                let comments_out = match op {
+                    anchor::Op::Exact { old, new, .. } => comments_code_out(&path, old, new),
+                    anchor::Op::Replace { range, text } => {
+                        let old = anchor::range_text(&before, range)?;
+                        comments_code_out(&path, &old, text)
+                    }
+                    anchor::Op::Insert { .. } => false,
+                };
+                if comments_out {
+                    bail!("the edit only comments out executable code; change the logic instead of disabling it");
+                }
             }
             let applied = anchor::apply(&before, &a.edits)?;
             if applied.text.len() as u64 > MAX_FILE {
@@ -642,6 +649,19 @@ mod tests {
         assert!(r.content.starts_with("1:"), "{}", r.content);
         assert!(r.content.contains("|def f():"), "{}", r.content);
         assert!(r.content.contains("|    return 1"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn anchored_comment_only_edit_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let original = "def f():\n    run()\n";
+        stdfs::write(dir.path().join("a.py"), original).unwrap();
+        let read = run(&Read, &cx, json!({"path":"a.py"})).await;
+        let anchor = read.content.lines().nth(1).unwrap().split('|').next().unwrap();
+        let r = run(&Edit, &cx, json!({"path":"a.py","edits":[{"range":[anchor,anchor],"text":"    # run()"}]})).await;
+        assert!(r.error && r.content.contains("comments out"), "{}", r.content);
+        assert_eq!(stdfs::read_to_string(dir.path().join("a.py")).unwrap(), original);
     }
 
     #[tokio::test]
