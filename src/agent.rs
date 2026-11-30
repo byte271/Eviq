@@ -2280,7 +2280,7 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             };
             let completion = provider.complete(&req, &mut ignore, cancel);
             let done = if provider.is_local() {
-                match tokio::time::timeout(std::time::Duration::from_secs(120), completion).await {
+                match tokio::time::timeout(std::time::Duration::from_secs(150), completion).await {
                     Ok(done) => done,
                     Err(_) => {
                         provider.stop_local_model().await;
