@@ -664,8 +664,16 @@ impl Agent {
                 }
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
-            let scan_violation = (calls.is_empty() && scan_guidance_active(&self.session)).then(|| scan_pattern_violation(&text)).flatten();
-            let pasted = (scan_violation.is_none() && calls.is_empty()).then(|| self.pasted_into(&text)).flatten();
+            let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
+            let scan_violation = if scan_guidance_active(&self.session) {
+                pasted
+                    .as_ref()
+                    .and_then(|(_, input)| input.as_ref())
+                    .and_then(pasted_scan_payload)
+                    .and_then(|code| scan_pattern_violation(&code))
+            } else {
+                None
+            };
             // Only small models paste code instead of calling a tool; from a model that calls tools,
             // code in prose is an illustration, and it is never written without a call.
             if self.settings.small_model
@@ -2311,6 +2319,16 @@ fn failure_sequence(session: &Session) -> Vec<String> {
     out
 }
 
+fn pasted_scan_payload(input: &Value) -> Option<String> {
+    if let Some(content) = input.get("content").and_then(Value::as_str) {
+        return Some(content.to_string());
+    }
+    input
+        .get("edits")
+        .and_then(Value::as_array)
+        .map(|edits| edits.iter().filter_map(|edit| edit.get("new").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"))
+}
+
 fn scan_guidance_active(session: &Session) -> bool {
     session.messages.iter().rev().take(6).any(|m| m.role == Role::User && m.text().contains("quote = None\nkept = []"))
 }
@@ -2326,14 +2344,11 @@ fn scan_pattern_violation(text: &str) -> Option<&'static str> {
     if text.contains("quote") && !text.contains("quote =") {
         return Some("it uses `quote` without initializing it");
     }
-    if !text.contains("for ch in") || !text.contains("kept") || !text.contains("quote") {
-        return Some("it omits the required quote-aware scanning state machine");
-    }
     if text.contains("for ch in line") || text.contains("for ch in text") {
         return Some("it scans the line or document instead of the extracted value");
     }
-    if text.contains(".split(") {
-        return Some("it still uses blind split-based trimming");
+    if text.contains(".split(\"#") || text.contains(".split('#'") || text.contains(".split(\";") || text.contains(".split(';'") {
+        return Some("it still uses blind split-based comment trimming");
     }
     let scanner_state_unwrap = regex::Regex::new(r"if\s+quote\s+is\s+not\s+None\s*:\s*\n\s*value\s*=\s*value\[1:-1\]").unwrap();
     if scanner_state_unwrap.is_match(text) {
