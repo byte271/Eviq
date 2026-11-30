@@ -280,7 +280,7 @@ pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Va
     }
 
     let mut options = json!({"num_predict": max_tokens});
-    if req.stop_at_fence && req.tools.is_empty() {
+    if req.server_stop_sentinel && req.tools.is_empty() {
         // Internal oracle repairs end their closing fence with an explicit sentinel. Server-side
         // stop avoids hidden generation without confusing opening and closing fences.
         options["stop"] = json!(["EVIQ_DONE"]);

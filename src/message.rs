@@ -146,6 +146,8 @@ pub struct Request {
     pub require_tool: bool,
     /// End the stream as soon as one complete fenced code block has arrived.
     pub stop_at_fence: bool,
+    /// Ask local providers to stop server-side at Eviq's explicit completion sentinel.
+    pub server_stop_sentinel: bool,
     /// Total model context window the runtime budgeted for this request, when known.
     pub context_window: Option<usize>,
     /// Provider-enforced JSON schema for internal structured generation, when supported.

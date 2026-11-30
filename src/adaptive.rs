@@ -256,6 +256,7 @@ pub async fn probe_native_tool_behavior(
         temperature: Some(0.0),
         require_tool: false,
         stop_at_fence: false,
+        server_stop_sentinel: false,
         context_window: capability.and_then(|c| c.context).map(|c| c.min(16_000)),
         response_schema: None,
     };

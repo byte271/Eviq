@@ -653,6 +653,7 @@ impl Agent {
                 // Hybrid repair may deliberately use generation/actuation separation. Once its
                 // complete fence closes, any trailing prose is waste; native tool calls carry no text.
                 stop_at_fence: self.settings.interface == crate::adaptive::Interface::HybridCompact && evidence == Evidence::CheckFailed,
+                server_stop_sentinel: false,
                 context_window: Some(self.settings.context),
                 response_schema: None,
             };
@@ -1800,6 +1801,7 @@ impl Agent {
             temperature: None,
             require_tool: false,
             stop_at_fence: false,
+            server_stop_sentinel: false,
             context_window: Some(self.settings.context),
             response_schema: None,
         };
@@ -1992,6 +1994,7 @@ impl Agent {
             temperature: None,
             require_tool: false,
             stop_at_fence: false,
+            server_stop_sentinel: false,
             context_window: Some(self.settings.context),
             response_schema: None,
         };
@@ -2230,6 +2233,7 @@ impl Agent {
         // work after client disconnect, creating hidden CPU concurrency behind the next candidate.
         // The server-side EVIQ_DONE stop sequence is the safe local cutoff.
         base_req.stop_at_fence = !structured && !self.provider.is_local();
+        base_req.server_stop_sentinel = true;
         let primary_provider = self.provider.clone();
         // Line-targeted operator edits are cheap enough for a small draft model even in structural
         // scan repairs. The oracle's isolated check remains the authority if the draft is wrong.

@@ -58,6 +58,7 @@ fn request() -> Request {
         temperature: None,
         require_tool: false,
         stop_at_fence: false,
+        server_stop_sentinel: false,
         context_window: None,
         response_schema: None,
     }
