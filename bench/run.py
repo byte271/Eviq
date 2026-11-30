@@ -206,9 +206,11 @@ def comparison_usage(agent: str, run_dir: Path) -> dict:
                 u = ev.get("token_usage") or ev.get("usage") or {}
                 if not isinstance(u, dict):
                     continue
-                usage["input"] += int(u.get("input_tokens", u.get("input", 0)))
+                cached = int(u.get("cached_input_tokens", u.get("cache_read", 0)))
+                usage["input"] += int(u.get("input_tokens", u.get("input", 0))) - cached
                 usage["output"] += int(u.get("output_tokens", u.get("output", 0)))
-                usage["cache_read"] += int(u.get("cached_input_tokens", u.get("cache_read", 0)))
+                usage["cache_read"] += cached
+                usage["cache_write"] += int(u.get("cache_write_input_tokens", u.get("cache_write", 0)))
         text = (run_dir / "agent.err").read_text(errors="replace") if (run_dir / "agent.err").exists() else ""
         for line in text.splitlines():
             if "codex_otel.log_only" not in line:
