@@ -2010,6 +2010,7 @@ impl Agent {
         let scan_active = scan_guidance_active(&self.session);
         let mut total = Usage::default();
         let mut seen = std::collections::HashSet::new();
+        let mut feedback: Option<String> = None;
         let mut samples = 0;
         let mut base_req = req.clone();
         // Keep project and user instructions, but suspend the interactive ACTION protocol for this
@@ -2022,6 +2023,9 @@ impl Agent {
         for (attempt, temperature) in temperatures.into_iter().enumerate() {
             samples += 1;
             let mut req = base_req.clone();
+            if let Some(feedback) = &feedback {
+                req.messages.push(Message::user_text(feedback.clone()));
+            }
             req.temperature = Some(temperature);
             let mut ignore = |_: Delta| {};
             let done = match self.provider.complete(&req, &mut ignore, cancel).await {
@@ -2030,6 +2034,7 @@ impl Agent {
                 Err(_) => continue,
             };
             total.add(done.usage);
+            self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
             let text = done.message.text();
             let Some((rel, Some(input))) = self.pasted_into(&text) else {
                 host.event(Event::Notice {
@@ -2048,37 +2053,43 @@ impl Agent {
                 continue;
             }
             host.event(Event::Notice { text: format!("Oracle repair: evaluating candidate {} in a private workspace copy.", attempt + 1) });
-            if !self.candidate_passes(&input, &cmd).await {
+            let Some(outcome) = self.candidate_check(&input, &cmd).await else {
+                host.event(Event::Notice { text: format!("Oracle repair: candidate {} could not be checked safely.", attempt + 1) });
+                continue;
+            };
+            if outcome.error {
+                let detail =
+                    proof::failure_line(&outcome.content).unwrap_or_else(|| crate::tools::clip(&outcome.content, 700).trim().to_string());
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different algorithm that satisfies the original repair contract; return exactly one fenced code block.",
+                    attempt + 1
+                ));
                 host.event(Event::Notice { text: format!("Oracle repair: candidate {} failed the isolated project check.", attempt + 1) });
                 continue;
             }
             host.event(Event::Notice {
                 text: format!("Oracle repair: candidate {} passed the project check in isolation; installing it.", attempt + 1),
             });
-            let measured = (total.input + total.cache_read + total.cache_write) / samples.max(1) as u64;
-            self.update_scale(&base_req, measured);
             let mut selected = done;
             selected.usage = total;
             return Ok((Some((selected, input)), samples, total));
         }
-        let measured = (total.input + total.cache_read + total.cache_write) / samples.max(1) as u64;
-        self.update_scale(&base_req, measured);
         Ok((None, samples, total))
     }
 
-    /// Whether an internally generated edit passes the configured check in an isolated copy.
-    async fn candidate_passes(&self, input: &Value, cmd: &str) -> bool {
+    /// Runs the configured check after an internally generated edit in an isolated copy.
+    async fn candidate_check(&self, input: &Value, cmd: &str) -> Option<Outcome> {
         let tool = if input.get("content").is_some() { "write" } else { "edit" };
         let shell_input = json!({"command": cmd, "timeout": 300});
         if self.policy.check(tool, Effect::Write, input) != Verdict::Allow
             || self.policy.check("shell", Effect::Exec, &shell_input) != Verdict::Allow
         {
-            return false;
+            return None;
         }
-        let Ok(dir) = tempfile::Builder::new().prefix("eviq-oracle-").tempdir() else { return false };
+        let dir = tempfile::Builder::new().prefix("eviq-oracle-").tempdir().ok()?;
         let ws = dir.path().join("ws");
         if crate::race::copy_tree(self.root(), &ws).await.is_err() || apply_generated_edit(&ws, input).is_err() {
-            return false;
+            return None;
         }
         let ctx = Ctx {
             root: ws,
@@ -2089,8 +2100,8 @@ impl Agent {
             home: self.ctx.home.clone(),
             project: None,
         };
-        let Some(shell) = self.tools.get("shell") else { return false };
-        shell.run(json!({"command": cmd, "timeout": 300}), &ctx).await.is_ok_and(|o| !o.error)
+        let shell = self.tools.get("shell")?;
+        shell.run(json!({"command": cmd, "timeout": 300}), &ctx).await.ok()
     }
 
     /// A file the reply rewrites in a code block instead of editing: a block shares a distinctive
