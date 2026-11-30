@@ -587,7 +587,9 @@ impl Agent {
                 && self.depth == 0
                 && evidence == Evidence::CheckFailed
                 && oracle_allowed
-                && deep_repair_active(&self.session, prompt_len);
+                // A verified-failing mutation is enough evidence that local incremental repair is
+                // unreliable; deep-repair markers also keep the older escalation path active.
+                && (!applied_mutations.is_empty() || deep_repair_active(&self.session, prompt_len));
             let mut oracle_call = None;
             let mut oracle_samples = 1;
             let done = if oracle_repair && oracle_rounds < 2 {
