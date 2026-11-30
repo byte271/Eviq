@@ -2069,6 +2069,10 @@ impl Agent {
         let Some(cmd) = self.settings.check.clone() else { return Ok((None, 0, Usage::default())) };
         let temperatures: Vec<f32> = if self.settings.configured_temperature.is_some() {
             vec![self.settings.temperature.unwrap_or(0.2)]
+        } else if self.provider.is_local() {
+            // Local CPU inference pays full prefill and generation cost for every sample. Two
+            // diverse candidates preserve the oracle advantage without making repair unusably slow.
+            vec![0.2, 0.6]
         } else {
             vec![0.2, 0.5, 0.8]
         };
@@ -2078,13 +2082,14 @@ impl Agent {
         let mut feedback: Option<String> = None;
         let mut samples = 0;
         let mut base_req = req.clone();
-        // Keep project and user instructions, but suspend the interactive ACTION protocol for this
-        // internal generation. The instruction is scoped and terminal so it overrides that protocol
-        // without discarding higher-level constraints.
-        base_req.system.push_str(
-            "\n\n# Internal repair candidate generation\nFor this response only, the ACTION and interactive tool protocol above is suspended. Return exactly one fenced code block containing the complete corrected code requested by the latest user message. Do not use ACTION, tool calls, explanations, or multiple blocks.",
-        );
+        // The oracle is an internal generator, not the interactive agent. Replacing rather than
+        // extending the action-protocol system prompt avoids contradictory instructions and saves
+        // substantial local-model prefill time.
+        base_req.system = "You are Eviq's internal repair oracle. Return exactly one fenced code block containing the complete corrected function or self-contained unit requested by the latest user message. No ACTION block, tool call, explanation, or multiple blocks. Satisfy every test expectation while preserving behavior the tests require.".into();
+        base_req.messages = compact_oracle_messages(&base_req.messages);
         base_req.tools.clear();
+        let oracle_output_cap = if self.provider.is_local() { 768 } else { 1_024 };
+        base_req.max_tokens = base_req.max_tokens.min(oracle_output_cap);
         base_req.stop_at_fence = true;
         for (attempt, temperature) in temperatures.into_iter().enumerate() {
             samples += 1;
@@ -2094,7 +2099,21 @@ impl Agent {
             }
             req.temperature = Some(temperature);
             let mut ignore = |_: Delta| {};
-            let done = match self.provider.complete(&req, &mut ignore, cancel).await {
+            let completion = self.provider.complete(&req, &mut ignore, cancel);
+            let done = if self.provider.is_local() {
+                match tokio::time::timeout(std::time::Duration::from_secs(120), completion).await {
+                    Ok(done) => done,
+                    Err(_) => {
+                        host.event(Event::Notice {
+                            text: format!("Oracle repair: candidate {} exceeded the local generation deadline.", attempt + 1),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                completion.await
+            };
+            let done = match done {
                 Ok(done) => done,
                 Err(e) if overflowed(&e) => return Err(e),
                 Err(_) => continue,
@@ -2698,6 +2717,35 @@ fn apply_generated_edit(root: &std::path::Path, input: &Value) -> Result<()> {
     let applied = crate::anchor::apply(&before, &ops)?;
     std::fs::write(path, applied.text)?;
     Ok(())
+}
+
+/// Oracle generation does not need assistant/tool history. Keep the user's task, Eviq's latest
+/// repair contract, and the newest view of each focused file; that is the evidence needed for a
+/// candidate and avoids paying local-model prefill cost for superseded views.
+fn compact_oracle_messages(messages: &[Message]) -> Vec<Message> {
+    let mut seen_files = std::collections::HashSet::new();
+    let mut seen_brief = false;
+    let mut rev = Vec::new();
+    for m in messages.iter().rev() {
+        if m.role != Role::User {
+            continue;
+        }
+        let text = m.text();
+        if let Some(rest) = text.strip_prefix("<eviq-file path=\"") {
+            let path = rest.split_once('"').map(|(p, _)| p).unwrap_or("");
+            if !seen_files.insert(path.to_string()) {
+                continue;
+            }
+        } else if text.starts_with("<eviq-brief>") {
+            if seen_brief {
+                continue;
+            }
+            seen_brief = true;
+        }
+        rev.push(m.clone());
+    }
+    rev.reverse();
+    rev
 }
 
 fn deep_repair_active(session: &Session, prompt_len: usize) -> bool {
