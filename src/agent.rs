@@ -2333,7 +2333,8 @@ Repair that exact unit. Begin immediately with one fenced `apply_patch` patch, u
             total.add(done.usage);
             self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
             let text = oracle_candidate_text(&done.message.text());
-            if crate::message::closed_fence_end(&text).is_none() {
+            let patch_mode = patch_first || refinement.is_some();
+            if !patch_mode && crate::message::closed_fence_end(&text).is_none() {
                 host.event(Event::Notice {
                     text: format!(
                         "Oracle repair: candidate {} was truncated before its fence closed. Partial output: {}",
