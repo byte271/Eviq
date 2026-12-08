@@ -16,7 +16,7 @@ use crate::tools::{is_binary, render_plan};
 
 /// Commands with what they take and do, for /help and completion.
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("help", "list commands and keys"),
+    ("help", "[COMMAND|all]  short command map, or detailed feature help"),
     ("tutorial", "a ten-minute tour of Eviq"),
     ("think", "[low|medium|high|xhigh|max]  how hard the model thinks (ctrl+t cycles)"),
     ("mode", "[plan|ask|guarded|auto|full]  permission mode (shift+tab cycles)"),

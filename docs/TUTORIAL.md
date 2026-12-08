@@ -121,8 +121,9 @@ send_now = "ctrl+s"
 newline = ["shift+enter", "alt+enter"]
 ```
 
-`/keys` lists every key, `/help` every command. If your machine runs short of memory while Eviq
-works, it offers to pause (**ctrl+r** resumes).
+`/keys` lists every key. `/help` is a short command map, `/help COMMAND` explains one feature,
+and `/help all` lists every command. If your machine runs short of memory while Eviq works, it
+offers to pause (**ctrl+r** resumes).
 
 A Markdown file in `~/.config/eviq/commands/` becomes a command: `ship.md` is `/ship`, and
 `$ARGUMENTS` in it is what you type after the name. Hooks run your own commands as Eviq works, for
