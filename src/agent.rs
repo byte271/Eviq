@@ -2091,22 +2091,13 @@ impl Agent {
     /// The changes of this task as a unified diff of at most `limit` characters, and how many files
     /// and lines they touch.
     pub(crate) fn task_diff(&self, limit: usize) -> Option<(String, usize, usize)> {
-        self.task_diff_impl(limit, false)
+        let start = self.session.checkpoints.iter().rev().find(|c| c.prompt)?.snap;
+        self.task_diff_since(start, limit)
     }
 
-    /// The same diff measured from the first prompt of a multi-prompt task, not the latest repair.
-    pub(crate) fn task_diff_from_first_prompt(&self, limit: usize) -> Option<(String, usize, usize)> {
-        self.task_diff_impl(limit, true)
-    }
-
-    fn task_diff_impl(&self, limit: usize, first_prompt: bool) -> Option<(String, usize, usize)> {
+    /// The changes since an arbitrary snapshot, in the same bounded unified-diff form.
+    pub(crate) fn task_diff_since(&self, start: Digest, limit: usize) -> Option<(String, usize, usize)> {
         let store = self.store.as_ref()?;
-        let checkpoint = if first_prompt {
-            self.session.checkpoints.iter().find(|c| c.prompt)
-        } else {
-            self.session.checkpoints.iter().rev().find(|c| c.prompt)
-        };
-        let start = checkpoint?.snap;
         let (_, now) = store.snapshot().ok()?;
         let before = store.manifest(start).ok()?;
         let changes = snapshot::changes(&before, &now);
