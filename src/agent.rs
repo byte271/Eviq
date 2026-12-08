@@ -576,7 +576,7 @@ impl Agent {
                 }
             }
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                let stem = name.split(".test.").next().or_else(|| name.split(".spec.").next()).unwrap_or(name);
+                let stem = name.split_once(".test.").or_else(|| name.split_once(".spec.")).map(|(stem, _)| stem).unwrap_or(name);
                 for ext in ["js", "ts", "jsx", "tsx"] {
                     add(path.parent().unwrap_or_else(|| std::path::Path::new(".")).join(format!("{stem}.{ext}")), &mut out);
                     add(self.ctx.path(&format!("src/{stem}.{ext}")), &mut out);
