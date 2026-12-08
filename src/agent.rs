@@ -441,6 +441,7 @@ impl Agent {
         {
             if self.settings.check.is_none() {
                 self.settings.check = Some(cmd.clone());
+                self.adopted_check = true;
             }
             let mut e = Evidence::NeedsCheck;
             let check_note = self.check(&cmd, &mut e, host).await;
@@ -3470,6 +3471,9 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             }
             let concurrency = if cmd.contains("cargo") { 2 } else { 8 };
             for chunk in pending.chunks(concurrency) {
+                if self.ctx.cancel.is_fired() {
+                    return None;
+                }
                 if started.elapsed() > budget {
                     break 'search;
                 }
