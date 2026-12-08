@@ -3864,6 +3864,12 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 after_marker
             };
             let explicit_end = new_body.iter().position(|l| control_line(l) == ">>>");
+            let following_edit = new_body.iter().position(|l| {
+                control_line(l)
+                    .strip_prefix("ACTION:")
+                    .or_else(|| control_line(l).strip_prefix("ACTION "))
+                    .is_some_and(|name| name.trim() == "edit")
+            });
             let recovered_end = new_body.iter().position(|l| {
                 let t = control_line(l);
                 t == "<<<"
@@ -3878,7 +3884,10 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                     || t == "Fix"
                     || t.starts_with("Fix:")
             });
-            let new_end = explicit_end.or(recovered_end)?;
+            let new_end = match (following_edit, explicit_end) {
+                (Some(edit), Some(end)) if edit < end => edit,
+                _ => explicit_end.or(recovered_end)?,
+            };
             let new = clean(&new_body[..new_end]);
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
         }
@@ -6525,6 +6534,15 @@ def get(self, key):
         let (name, input) = displayed_plain_action(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["edits"][0]["new"], "print('start')\nACTION: recall\nQUERY: example\nprint('end')");
+    }
+
+    #[test]
+    fn unclosed_plain_edit_does_not_consume_the_next_edit() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
+        assert_eq!(input["edits"][0]["new"], "new_a()");
     }
 
     #[test]
