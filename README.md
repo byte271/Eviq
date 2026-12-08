@@ -106,7 +106,8 @@ When your machine runs short of memory or is badly overloaded while Eviq works, 
 If Eviq stops abruptly (a crash, a power cut, a closed terminal), the next start offers to resume.
 When a long task finishes or Eviq needs an answer, your terminal shows a notification.
 
-Keys are configurable; `/keys` lists them and `/help` lists the commands.
+Keys are configurable; `/keys` lists them. `/help` is a short command map, `/help COMMAND`
+explains one feature, and `/help all` lists every command.
 
 There are five permission modes: `plan` (read-only), `ask`, `guarded` (the default), `auto` and
 `full` (no sandbox, no approvals).

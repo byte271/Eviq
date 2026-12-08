@@ -359,6 +359,158 @@ fn compact(b: &Body) -> bool {
     matches!(b, Body::Calls(_) | Body::Note(..))
 }
 
+fn command_row(name: &str, detail: &str) -> String {
+    let (args, about) = detail.split_once("  ").unwrap_or(("", detail));
+    format!("/{:<34} {about}\n", format!("{name} {args}").trim_end())
+}
+
+fn full_help(custom: &[(String, String)], keys: &KeyMap) -> String {
+    let mut body = String::new();
+    for (name, detail) in COMMANDS {
+        body.push_str(&command_row(name, detail));
+    }
+    if !custom.is_empty() {
+        body.push_str("\nYour commands:\n");
+        for (name, detail) in custom {
+            body.push_str(&format!("/{name:<34} {detail}\n"));
+        }
+    }
+    body.push_str(&format!(
+        "\n{TIPS}\n\nKeys: {} interrupt · {} send now · {} browse and fold · {} task panel · {} thinking · {} mode · /keys for all",
+        keys.label(Action::Interrupt),
+        keys.label(Action::SendNow),
+        keys.label(Action::Browse),
+        keys.label(Action::Panel),
+        keys.label(Action::Think),
+        keys.label(Action::Mode)
+    ));
+    body
+}
+
+fn compact_help(keys: &KeyMap) -> String {
+    format!(
+        "Core\n  /think [level]      thinking depth\n  /mode [mode]        permission mode\n  /model NAME         switch model\n  /check [CMD|off]    verify every change\n\nPower\n  /race [2-8] PROMPT  parallel attempts; adopt the best\n  /max [2-8] PROMPT   subagent teams; heavy token use\n  /review [BRANCH]    independent code review\n  /fork [N]           branch at a checkpoint\n\nSession\n  /undo, /rewind      step back\n  /diff [N]           inspect changes\n  /context, /usage    context and tokens\n  /memory             durable memories\n\nInput\n  !CMD shell · @path file\n  Enter queues while busy · {} sends after this step\n\n/help COMMAND feature detail · /COMMAND-help also works\n/help all everything · /keys keys · /tutorial tour",
+        keys.label(Action::SendNow)
+    )
+}
+
+fn canonical_help_topic(topic: &str) -> &str {
+    match topic.trim_start_matches('/') {
+        "token" | "tokens" => "usage",
+        "quit" | "q" => "exit",
+        "clear" => "new",
+        "checkpoints" => "rewind",
+        other => other,
+    }
+}
+
+fn help_shortcut<'a>(name: &'a str, custom: &[(String, String)]) -> Option<&'a str> {
+    let command = name.strip_prefix('/')?;
+    let topic = command.strip_suffix("-help")?;
+    (!custom.iter().any(|(n, _)| n == command)).then_some(topic)
+}
+
+fn command_detail(topic: &str) -> Option<&'static str> {
+    match topic {
+        "help" => Some(
+            "Usage: /help, /help COMMAND, /help all, or /COMMAND-help\n\n/help alone shows the short command map. /help COMMAND or /COMMAND-help explains one feature; /help all lists every command and input convention.",
+        ),
+        "race" => Some(
+            "Usage: /race [2-8] PROMPT\n\nRuns independent attempts in private workspace copies at the same time. Each attempt can be inspected as a diff; you adopt one or discard all. With /check configured, attempts are ranked by that check.\n\nUse it when several sound implementations are plausible. Default: 3 attempts.",
+        ),
+        "max" => Some(
+            "Usage: /max [2-8] PROMPT\n\nEviq Max is the maximum-capability mode: parallel attempts, each with its own subagent team, exploration, implementation, verification and review. Token cost is intentionally not minimized.\n\nUse it for hard or important work, not routine edits. Default: 4 attempts; Eviq asks before starting because paid API cost can be substantial.",
+        ),
+        "check" => Some(
+            "Usage: /check CMD, or /check off\n\nSets the command Eviq runs after changes. The result becomes evidence for repair and verification. Use the fastest command that really proves the change, such as a focused test, type check or project test suite.",
+        ),
+        "think" => Some(
+            "Usage: /think low|medium|high|xhigh|max\n\nControls how much reasoning the model is asked to spend. Higher levels can help difficult design and repair work; lower levels are faster and cheaper. ctrl+t cycles levels.",
+        ),
+        "mode" => Some(
+            "Usage: /mode plan|ask|guarded|auto|full\n\nControls what Eviq may do: plan is read-only, ask confirms actions, guarded is the balanced default, auto permits ordinary workspace work, and full disables sandbox approvals. shift+tab cycles modes.",
+        ),
+        "review" => Some(
+            "Usage: /review [BRANCH]\n\nA read-only reviewer inspects uncommitted changes, or everything since BRANCH. It reports concrete bugs, security issues, missing tests and breaking changes; it does not edit files.",
+        ),
+        "fork" => Some(
+            "Usage: /fork [N]\n\nContinues the conversation in a new session branched at checkpoint N, or at the current state when N is omitted. Use it to explore an alternative without losing this session.",
+        ),
+        "memory" => Some(
+            "Usage: /memory, or /memory rm N\n\nShows durable memories Eviq keeps about you and removes one by number. Memories are user-visible and editable; importing data from another agent must be an explicit user-approved action.",
+        ),
+        "usage" => Some(
+            "Usage: /usage\n\nShows token use for this session, including input, output and cache activity when the provider reports it. Use /context for prompt-window pressure rather than billing-style usage.\n\nAliases: /token-help and /tokens-help open this topic.",
+        ),
+        "context" => Some(
+            "Usage: /context\n\nShows context-window use and fold state. Use it when a long task approaches the model's limit or when you need to understand what Eviq still has in active context.",
+        ),
+        "watch" => Some(
+            "Usage: /watch on|off\n\nWhen enabled, saving a new comment ending in eviq! asks Eviq to make the change, and eviq? asks a question. Only newly written comments count.",
+        ),
+        "computer" => Some(
+            "Usage: /computer on|off\n\nLets Eviq see and control the desktop when you enable it. Keep it off when the task only needs project files and shell commands.",
+        ),
+        "chrome" => Some(
+            "Usage: /chrome\n\nOpens browser settings: profile, cookies/site data and saved logins. Saved passwords are filled into pages only after approval and are never shown to the model.",
+        ),
+        "tutorial" => Some(
+            "Usage: /tutorial\n\nOpens the guided tour of everyday Eviq work: prompts, checkpoints, verification, permissions, models, keys and recovery.",
+        ),
+        "model" => Some(
+            "Usage: /model NAME\n\nSwitches the model and rebuilds Eviq's runtime contract for its capabilities. Explicitly configured token, context, step and temperature limits stay in force.",
+        ),
+        "undo" => Some(
+            "Usage: /undo\n\nReverts files and conversation to before the last prompt. The prompt is put back in the input so it can be edited instead of retyped.",
+        ),
+        "redo" => Some("Usage: /redo\n\nPuts back what the most recent /undo or /rewind removed."),
+        "rewind" => Some(
+            "Usage: /rewind [N] [code|chat|both]\n\nWithout N, lists checkpoints. With N, restores files and conversation to that checkpoint; use code or chat to restore only one side.",
+        ),
+        "diff" => Some("Usage: /diff [N]\n\nShows file changes since checkpoint N. Without N, uses the latest prompt checkpoint."),
+        "plan" => Some("Usage: /plan\n\nShows the current checklist Eviq is working through."),
+        "focus" => Some(
+            "Usage: /focus, /focus +path, or /focus -path\n\nFocused files are shown fresh on every model request. Add paths with + and remove them with -; /focus alone lists the set.",
+        ),
+        "btw" => Some(
+            "Usage: /btw QUESTION\n\nAsks a side question without making it part of the main conversation. Useful when a small answer should not derail the current task.",
+        ),
+        "name" => Some("Usage: /name NAME\n\nNames this session so `eviq --resume NAME` can continue it later."),
+        "copy" => Some("Usage: /copy\n\nCopies the last reply to the clipboard. ctrl+y does the same."),
+        "export" => Some(
+            "Usage: /export [FILE]\n\nWrites the conversation as Markdown. Existing files are not overwritten, except Eviq's own export for this session.",
+        ),
+        "main" => {
+            Some("Usage: /main\n\nAsks the main model the question the scout just answered, when you want the stronger model's answer too.")
+        }
+        "init" => Some("Usage: /init\n\nAsks Eviq to inspect the repository and write EVIQ.md, the project instructions file."),
+        "mouse" => Some("Usage: /mouse\n\nToggles mouse text selection. f2 does the same."),
+        "pause" => Some("Usage: /pause\n\nPauses Eviq and freezes its commands. ctrl+r resumes."),
+        "resume" => Some("Usage: /resume\n\nContinues after a pause. ctrl+r also resumes."),
+        "new" => Some("Usage: /new\n\nStarts a fresh conversation in the same workspace. The previous session remains resumable."),
+        "exit" => Some("Usage: /exit\n\nQuits Eviq. /quit and /q are aliases."),
+        "keys" => Some(
+            "Usage: /keys\n\nShows every keybinding and how to customize it. The help footer only shows the few keys needed most often.",
+        ),
+        _ => None,
+    }
+}
+
+fn topic_help(topic: &str, custom: &[(String, String)]) -> Option<String> {
+    let topic = canonical_help_topic(topic.trim_start_matches('/'));
+    if let Some((_, detail)) = COMMANDS.iter().find(|(name, _)| *name == topic) {
+        let (_, about) = detail.split_once("  ").unwrap_or(("", detail));
+        let mut body = format!("/{topic} — {about}\n\n");
+        if let Some(detail) = command_detail(topic) {
+            body.push_str(detail);
+        } else {
+            body.push_str("No extended note yet. /help all lists every command.");
+        }
+        return Some(body);
+    }
+    custom.iter().find(|(name, _)| name == topic).map(|(name, detail)| format!("/{name} — {detail}\n\nYour project command."))
+}
+
 impl App {
     fn new(init: Init, tx: UnboundedSender<FromUi>) -> Self {
         let history = init
@@ -1002,23 +1154,31 @@ impl App {
         let mut words = text.split_whitespace();
         let name = words.next().unwrap_or("");
         let arg = words.next();
+        if let Some(topic) = help_shortcut(name, &self.custom)
+            && let Some(body) = topic_help(topic, &self.custom)
+        {
+            self.push(Block::new(Body::Panel { title: format!("Help: {}", canonical_help_topic(topic)), body, mono: false }));
+            return true;
+        }
         match name {
             "/help" | "/?" => {
-                let mut body = String::new();
-                for (n, d) in COMMANDS {
-                    let (args, about) = d.split_once("  ").unwrap_or(("", d));
-                    body.push_str(&format!("/{:<34} {about}\n", format!("{n} {args}").trim_end()));
-                }
-                if !self.custom.is_empty() {
-                    body.push_str("\nYour commands:\n");
-                    for (n, d) in &self.custom {
-                        body.push_str(&format!("/{n:<34} {d}\n"));
-                    }
-                }
-                body.push_str(&format!("\n{TIPS}\n\nKeys: {} interrupt · {} send now · {} browse and fold · {} task panel · {} thinking · {} mode · /keys for all",
-                    self.keys.label(Action::Interrupt), self.keys.label(Action::SendNow), self.keys.label(Action::Browse),
-                    self.keys.label(Action::Panel), self.keys.label(Action::Think), self.keys.label(Action::Mode)));
-                self.push(Block::new(Body::Panel { title: "Commands".into(), body, mono: true }));
+                let body = match arg {
+                    None => compact_help(&self.keys),
+                    Some("all") => full_help(&self.custom, &self.keys),
+                    Some(topic) => match topic_help(topic, &self.custom) {
+                        Some(body) => body,
+                        None => {
+                            self.note(Tone::Bad, format!("no help topic `{topic}`; /help lists the main commands"));
+                            return true;
+                        }
+                    },
+                };
+                let title = match arg {
+                    None => "Commands".into(),
+                    Some("all") => "All commands".into(),
+                    Some(topic) => format!("Help: {}", canonical_help_topic(topic)),
+                };
+                self.push(Block::new(Body::Panel { title, body, mono: matches!(arg, None | Some("all")) }));
             }
             "/tutorial" => {
                 let body = include_str!("../../docs/TUTORIAL.md").to_string();
@@ -2269,5 +2429,42 @@ mod tests {
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[1].status, StepStatus::Active);
         assert_eq!(steps[2].text, "Test");
+    }
+
+    #[test]
+    fn compact_help_is_a_short_map_to_detailed_help() {
+        let keys = KeyMap::new(&Default::default()).unwrap();
+        let body = compact_help(&keys);
+        assert!(body.lines().count() <= 24, "{}", body.lines().count());
+        assert!(body.lines().map(str::len).max().unwrap_or(0) <= 80);
+        assert!(body.contains("/race [2-8] PROMPT"));
+        assert!(body.contains("/max [2-8] PROMPT"));
+        assert!(body.contains("/help COMMAND"));
+        assert!(!body.contains("/tutorial  "));
+    }
+
+    #[test]
+    fn command_topics_have_detailed_help_and_aliases() {
+        assert!(topic_help("race", &[]).unwrap().contains("private workspace copies"));
+        assert!(topic_help("/max", &[]).unwrap().contains("maximum-capability mode"));
+        assert!(topic_help("token", &[]).unwrap().contains("token use"));
+        assert!(topic_help("tokens", &[]).unwrap().contains("Aliases: /token-help"));
+        assert!(topic_help("quit", &[]).unwrap().contains("Quits Eviq"));
+        assert!(topic_help("missing", &[]).is_none());
+    }
+
+    #[test]
+    fn help_shortcuts_need_a_slash_and_custom_commands_win() {
+        assert_eq!(help_shortcut("/review-help", &[]), Some("review"));
+        assert_eq!(help_shortcut("review-help", &[]), None);
+        let custom = vec![("review-help".to_string(), "custom".to_string())];
+        assert_eq!(help_shortcut("/review-help", &custom), None);
+    }
+
+    #[test]
+    fn every_builtin_command_has_detailed_help() {
+        for (name, _) in COMMANDS {
+            assert!(command_detail(name).is_some(), "missing detailed help for /{name}");
+        }
     }
 }
