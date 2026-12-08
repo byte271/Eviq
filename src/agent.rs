@@ -4731,7 +4731,10 @@ fn definition_names(source: &str) -> Vec<String> {
     out
 }
 
-fn python_parameter_shape(params: &str) -> Option<Vec<(String, bool)>> {
+type ParameterShape = (String, bool, bool);
+type FunctionShapes = Vec<(String, Vec<ParameterShape>)>;
+
+fn python_parameter_shape(params: &str) -> Option<Vec<ParameterShape>> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
@@ -4767,17 +4770,18 @@ fn python_parameter_shape(params: &str) -> Option<Vec<(String, bool)>> {
             }
         }
         let has_default = default_at.is_some();
-        let head = default_at.map(|at| &raw[..at]).unwrap_or(raw);
-        let name = head.split(':').next().unwrap_or(head).trim().trim_start_matches('*').trim();
+        let head = default_at.map(|at| &raw[..at]).unwrap_or(raw).trim();
+        let variadic = head.starts_with('*') || head.starts_with("...");
+        let name = head.split(':').next().unwrap_or(head).trim().trim_start_matches('*').trim_start_matches("...").trim();
         if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
             return None;
         }
-        out.push((name.to_string(), has_default));
+        out.push((name.to_string(), has_default, variadic));
     }
     Some(out)
 }
 
-fn python_function_shapes(source: &str) -> Vec<(String, Vec<(String, bool)>)> {
+fn python_function_shapes(source: &str) -> FunctionShapes {
     static DEF: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s*def\s+([A-Za-z_]\w*)\s*\(([^()]*)\)").unwrap());
     DEF.captures_iter(source)
@@ -4785,7 +4789,7 @@ fn python_function_shapes(source: &str) -> Vec<(String, Vec<(String, bool)>)> {
         .collect()
 }
 
-fn javascript_function_shapes(source: &str) -> Vec<(String, Vec<(String, bool)>)> {
+fn javascript_function_shapes(source: &str) -> FunctionShapes {
     static DEF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?m)^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^()]*)\)").unwrap()
     });
@@ -4804,14 +4808,19 @@ fn javascript_api_regression(before: &str, after: &str) -> Option<String> {
         if after_params.len() < before_params.len() {
             return Some(format!("`{name}` now takes fewer parameters than the existing API"));
         }
-        for (index, (param, had_default)) in before_params.iter().enumerate() {
-            let Some((after_param, has_default)) = after_params.get(index) else { continue };
+        for (index, (param, had_default, _)) in before_params.iter().enumerate() {
+            let Some((after_param, has_default, _)) = after_params.get(index) else { continue };
             if after_param != param {
                 return Some(format!("`{name}` changed parameter `{}` to `{after_param}`", param));
             }
             if *had_default && !has_default {
                 return Some(format!("`{name}` made optional parameter `{param}` required"));
             }
+        }
+        if let Some((extra, _, _)) =
+            after_params.iter().skip(before_params.len()).find(|(_, has_default, variadic)| !has_default && !variadic)
+        {
+            return Some(format!("`{name}` added required parameter `{extra}`"));
         }
     }
     None
@@ -4847,8 +4856,9 @@ fn python_api_regression(before: &str, after: &str) -> Option<String> {
         let Some((_, after_params)) = after_defs.iter().find(|(after_name, _)| *after_name == name) else {
             return Some(format!("public function `{name}` is missing"));
         };
-        for (index, (param, had_default)) in before_params.iter().enumerate() {
-            let Some((after_index, (_, has_default))) = after_params.iter().enumerate().find(|(_, (after_param, _))| after_param == param)
+        for (index, (param, had_default, _)) in before_params.iter().enumerate() {
+            let Some((after_index, (_, has_default, _))) =
+                after_params.iter().enumerate().find(|(_, (after_param, _, _))| after_param == param)
             else {
                 return Some(format!("`{name}` no longer accepts parameter `{param}`"));
             };
@@ -4858,6 +4868,11 @@ fn python_api_regression(before: &str, after: &str) -> Option<String> {
             if *had_default && !has_default {
                 return Some(format!("`{name}` made optional parameter `{param}` required"));
             }
+        }
+        if let Some((extra, _, _)) =
+            after_params.iter().skip(before_params.len()).find(|(_, has_default, variadic)| !has_default && !variadic)
+        {
+            return Some(format!("`{name}` added required parameter `{extra}`"));
         }
     }
     None
@@ -6854,6 +6869,10 @@ MMM"
         assert!(python_api_regression(before, reordered).is_some());
         let compatible = "class C:\n    def get(self, key: object, default: object = None) -> object:\n        return self._data.get(key, default)\n    def put(self, key, value):\n        pass\n";
         assert_eq!(python_api_regression(before, compatible), None);
+        let added_required = "class C:\n    def get(self, key, default=None, *, strict):\n        return default\n    def put(self, key, value):\n        pass\n";
+        assert_eq!(python_api_regression(before, added_required).as_deref(), Some("`get` added required parameter `strict`"));
+        let added_variadic = "class C:\n    def get(self, key, default=None, *extras):\n        return default\n    def put(self, key, value):\n        pass\n";
+        assert_eq!(python_api_regression(before, added_variadic), None);
     }
 
     #[test]
