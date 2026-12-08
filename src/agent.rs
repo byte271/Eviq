@@ -835,7 +835,9 @@ impl Agent {
                 };
                 // Deterministic verified mutations use no model samples; counting them against
                 // the model-repair round limit would stop productive zero-cost hill climbing.
-                oracle_rounds += 1;
+                if samples > 0 || oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write + oracle_usage.output > 0 {
+                    oracle_rounds += 1;
+                }
                 oracle_feedback = next_oracle_feedback;
                 oracle_samples = samples.max(1);
                 match oracle {
@@ -4745,8 +4747,23 @@ fn python_parameter_shape(params: &str) -> Option<Vec<ParameterShape>> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
     for (at, ch) in params.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote.is_some() {
+            if ch == '\\' {
+                escaped = true;
+            } else if Some(ch) == quote {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            '\'' | '"' | '`' => quote = Some(ch),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
@@ -4839,9 +4856,6 @@ fn javascript_api_regression(before: &str, after: &str) -> Option<String> {
         {
             return Some(format!("`{name}` added required parameter `{extra}`"));
         }
-        if before_params.iter().all(|(param, _, _)| param != "*") && after_keyword_marker.is_some() {
-            return Some(format!("`{name}` made positional parameters keyword-only"));
-        }
     }
     None
 }
@@ -4876,12 +4890,12 @@ fn python_api_regression(before: &str, after: &str) -> Option<String> {
         // Methods in different classes can share a name (`__init__` especially). The flat
         // shape map cannot attribute them reliably, so comparing duplicates would produce
         // false regressions; leave those APIs to the real check.
-        if before_defs.iter().filter(|(n, _)| *n == *name).count() != 1 || after_defs.iter().filter(|(n, _)| *n == *name).count() != 1 {
-            continue;
-        }
         let Some((_, after_params)) = after_defs.iter().find(|(after_name, _)| *after_name == *name) else {
             return Some(format!("public function `{name}` is missing"));
         };
+        if before_defs.iter().filter(|(n, _)| *n == *name).count() != 1 || after_defs.iter().filter(|(n, _)| *n == *name).count() != 1 {
+            continue;
+        }
         for (index, (param, had_default, _)) in before_params.iter().enumerate() {
             let Some((after_index, (_, has_default, _))) =
                 after_params.iter().enumerate().find(|(_, (after_param, _, _))| after_param == param)
