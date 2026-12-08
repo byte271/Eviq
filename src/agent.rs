@@ -2249,6 +2249,7 @@ fn compact_spec(mut t: ToolSpec) -> ToolSpec {
         "edit" => "Replace one inclusive anchored line range in a file.",
         "write" => "Create a file, or rewrite one only after reading it fully.",
         "shell" => "Run a shell command; use background only for long-running servers.",
+        "recall" => "Search exact session records by words.",
         _ => t.description.as_str(),
     }
     .to_string();
@@ -6448,7 +6449,7 @@ def get(self, key):
         let mut a = agent(dir.path(), vec![]);
         a.settings.small_model = true;
         let specs = a.specs();
-        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "edit", "write", "shell"]);
+        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "recall", "edit", "write", "shell"]);
         for t in &specs {
             assert!(!serde_json::to_string(&t.schema).unwrap().contains("description"), "{}", t.name);
         }
