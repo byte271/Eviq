@@ -559,8 +559,16 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
         "check" => {
             match args.join(" ").trim() {
                 "" => {}
-                "off" => agent.settings.check = None,
-                cmd => agent.settings.check = Some(cmd.to_string()),
+                "off" => {
+                    agent.settings.check = None;
+                    agent.adopted_check = false;
+                    agent.adopted_check_incomplete = false;
+                }
+                cmd => {
+                    agent.settings.check = Some(cmd.to_string());
+                    agent.adopted_check = false;
+                    agent.adopted_check_incomplete = false;
+                }
             }
             ui.note(Tone::Info, format!("check: {}", agent.settings.check.as_deref().unwrap_or("off")));
         }

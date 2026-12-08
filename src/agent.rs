@@ -173,6 +173,8 @@ pub struct Agent {
     pub route: bool,
     /// Whether `settings.check` was adopted from one prompt rather than configured for the project.
     pub(crate) adopted_check: bool,
+    /// Whether the repair that adopted the check ended before completion.
+    pub(crate) adopted_check_incomplete: bool,
 }
 
 type Errors = Vec<(String, String)>;
@@ -245,6 +247,7 @@ impl Agent {
             scout: None,
             route: false,
             adopted_check: false,
+            adopted_check_incomplete: false,
         }
     }
 
@@ -376,7 +379,7 @@ impl Agent {
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
         // A check inferred from one repair prompt is scoped to that repair. Configured checks
         // persist, but an adopted one must not become a blocker for the next unrelated task.
-        if self.adopted_check {
+        if self.adopted_check && !self.adopted_check_incomplete {
             self.settings.check = None;
             self.adopted_check = false;
         }
@@ -480,6 +483,9 @@ impl Agent {
         }
         self.session.record(Record::Msg { m: message })?;
         let result = self.run(host, evidence, verification_required, check_hint).await;
+        if self.adopted_check {
+            self.adopted_check_incomplete = result.is_err();
+        }
         if let Err(e) = &result
             && self.depth == 0
             && !self.ctx.cancel.is_fired()

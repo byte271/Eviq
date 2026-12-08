@@ -148,6 +148,7 @@ impl Agent {
             scout: None,
             route: false,
             adopted_check: false,
+            adopted_check_incomplete: false,
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {
