@@ -195,6 +195,16 @@ impl OpenAi {
             Ok(true)
         })
         .await?;
+        if !finished && req.response_schema.is_some() && serde_json::from_str::<Value>(text.trim()).is_ok() {
+            // Some Ollama/llama.cpp versions end a grammar-constrained JSON stream after the
+            // closing object without a terminal `done` record. The complete JSON value is the
+            // completion; discarding and regenerating it wastes the full local inference cost.
+            finished = true;
+            stop = Stop::EndTurn;
+            if usage.output == 0 {
+                usage.output = crate::context::text_tokens(&text) as u64;
+            }
+        }
         if !finished {
             anyhow::bail!(super::Transient("the response stream ended before it completed".into()));
         }

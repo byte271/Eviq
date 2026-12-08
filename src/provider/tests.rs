@@ -502,6 +502,27 @@ async fn ollama_native_stream_preserves_split_unicode() {
     assert_eq!(done.usage.output, 2);
 }
 
+#[tokio::test]
+async fn ollama_structured_stream_without_done_accepts_complete_json() {
+    let lines = [
+        json!({"message": {"role": "assistant", "content": "{\"path\":\"x.py\","}, "done": false}),
+        json!({"message": {"role": "assistant", "content": "\"code\":\"ok\"}"}, "done": false}),
+    ];
+    let body = lines.iter().map(|v| v.to_string() + "\n").collect::<String>();
+    let (base, server) = serve(vec![(200, body)]).await;
+    mark_ollama_endpoint(&base);
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let mut req = request();
+    req.response_schema = Some(
+        json!({"type": "object", "properties": {"path": {"type": "string"}, "code": {"type": "string"}}, "required": ["path", "code"]}),
+    );
+    let done = p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(done.stop, Stop::EndTurn);
+    assert_eq!(done.message.text(), "{\"path\":\"x.py\",\"code\":\"ok\"}");
+    assert!(done.usage.output > 0);
+}
+
 #[test]
 fn ollama_native_body_preserves_tool_names_and_think() {
     let mut req = request();

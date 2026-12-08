@@ -53,6 +53,17 @@ before the task is reported done. A fix counts as proven only when the check fai
 fix reverted in a private copy. `changes`, `revert` and `check` let the model work from evidence. A
 final reply that claims a pass Eviq never saw, or names files that do not exist, goes back once.
 
+**Repair oracle** (`agent.rs`, `repair_mutation.rs`). Generated repairs are hypotheses, never
+facts. A candidate is applied only in a private workspace copy and must pass the project check
+there before it can touch the real workspace. Language-level mutation operators express common
+state-machine and representation alternatives without task-specific hints; parallel isolated
+checks turn them into a beam search, and a mutation that only reduces the failure count is
+installed as verified progress so multi-file defects can be repaired by hill climbing. Syntax
+and load failures are never treated as partial test progress. Candidates are also rejected
+before execution when they copy tests, switch implementation language, or break an existing
+public Python/JavaScript API signature. Fast draft models may propose candidates, but the same
+oracle decides, and repeated draft failures disable that cascade for the repair.
+
 **Policy and sandbox** (`policy.rs`, `tools/readonly.rs`, `sandbox.rs`, `trust.rs`). Every tool call
 has an effect: read, write or exec. Commands run under Landlock or Seatbelt. `.git` and agent
 configuration are read-only through a private mount namespace on Linux and the profile on macOS.

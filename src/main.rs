@@ -27,6 +27,7 @@ mod race;
 mod reaper;
 mod recall;
 mod redact;
+mod repair_mutation;
 mod role;
 mod sandbox;
 mod scout;

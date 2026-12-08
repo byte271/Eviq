@@ -149,6 +149,7 @@ impl Agent {
             route: false,
             adopted_check: false,
             adopted_check_incomplete: false,
+            oracle_fast_failures: self.oracle_fast_failures,
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {

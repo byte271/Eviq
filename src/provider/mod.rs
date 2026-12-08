@@ -364,10 +364,11 @@ impl Provider {
             };
             match result {
                 Err(e) if e.downcast_ref::<Transient>().is_some() && !cancel.is_fired() => {
+                    let max_stream_restarts = if self.is_local() && req.response_schema.is_some() { 0 } else { 2 };
                     let wait = if !streamed && attempt + 1 < ATTEMPTS {
                         attempt += 1;
                         Duration::from_millis(500 * 2u64.pow(attempt))
-                    } else if streamed && restarts < 2 {
+                    } else if streamed && restarts < max_stream_restarts {
                         restarts += 1;
                         on(Delta::Notice(format!("The response was cut off ({e}); asking again.")));
                         Duration::from_secs(1)
