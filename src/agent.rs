@@ -4828,10 +4828,19 @@ fn javascript_api_regression(before: &str, after: &str) -> Option<String> {
                 return Some(format!("`{name}` made optional parameter `{param}` required"));
             }
         }
-        if let Some((extra, _, _)) =
-            after_params.iter().skip(before_params.len()).find(|(_, has_default, variadic)| !has_default && !variadic)
+        let after_keyword_marker = after_params.iter().position(|(param, _, _)| param == "*");
+        if let Some((extra, _, _)) = after_keyword_marker
+            .and_then(|marker| after_params.iter().skip(marker + 1).find(|(_, has_default, variadic)| !has_default && !variadic))
         {
             return Some(format!("`{name}` added required parameter `{extra}`"));
+        }
+        if let Some((extra, _, _)) =
+            after_params.iter().skip(before_params.len()).find(|(param, has_default, variadic)| param != "*" && !has_default && !variadic)
+        {
+            return Some(format!("`{name}` added required parameter `{extra}`"));
+        }
+        if before_params.iter().all(|(param, _, _)| param != "*") && after_keyword_marker.is_some() {
+            return Some(format!("`{name}` made positional parameters keyword-only"));
         }
     }
     None
@@ -4886,8 +4895,11 @@ fn python_api_regression(before: &str, after: &str) -> Option<String> {
                 return Some(format!("`{name}` made optional parameter `{param}` required"));
             }
         }
+        if !before_params.iter().any(|(param, _, _)| param == "*") && after_params.iter().any(|(param, _, _)| param == "*") {
+            return Some(format!("`{name}` made positional parameters keyword-only"));
+        }
         if let Some((extra, _, _)) =
-            after_params.iter().skip(before_params.len()).find(|(_, has_default, variadic)| !has_default && !variadic)
+            after_params.iter().skip(before_params.len()).find(|(param, has_default, variadic)| param != "*" && !has_default && !variadic)
         {
             return Some(format!("`{name}` added required parameter `{extra}`"));
         }
@@ -6923,7 +6935,7 @@ MMM"
         let compatible = "class C:\n    def get(self, key: object, default: object = None) -> object:\n        return self._data.get(key, default)\n    def put(self, key, value):\n        pass\n";
         assert_eq!(python_api_regression(before, compatible), None);
         let added_required = "class C:\n    def get(self, key, default=None, *, strict):\n        return default\n    def put(self, key, value):\n        pass\n";
-        assert_eq!(python_api_regression(before, added_required).as_deref(), Some("`get` added required parameter `strict`"));
+        assert_eq!(python_api_regression(before, added_required).as_deref(), Some("`get` made positional parameters keyword-only"));
         let added_variadic = "class C:\n    def get(self, key, default=None, *extras):\n        return default\n    def put(self, key, value):\n        pass\n";
         assert_eq!(python_api_regression(before, added_variadic), None);
     }
