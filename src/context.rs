@@ -4,7 +4,8 @@
 //! - Messages before `fold` keep their structure but tool output shrinks to one-line summaries.
 //! - Boundaries only move when the budget is exceeded, and then by half the remaining span, so
 //!   the request prefix stays byte-identical for long stretches and provider caches keep hitting.
-//! - User prompts are never summarized.
+//! - User prompts are never model-summarized; extreme compression uses bounded deterministic
+//!   excerpts with references, while exact records remain searchable with `recall`.
 
 use std::fmt::Write;
 
@@ -225,29 +226,151 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}… [{} chars elided]", &s[..cut], s.len() - cut)
 }
 
+/// The compressed history inserted into a request is evidence, not a model-written summary. When
+/// the detailed ledger would itself become a context problem, it degrades to bounded deterministic
+/// excerpts plus message references; exact originals stay in the append-only session log and are
+/// searchable with `recall` in every execution mode.
+const LEDGER_CHARS: usize = 6_000;
+const COMPACT_USER_EXCERPT: usize = 180;
+const USER_SECTION_CHARS: usize = 2_600;
+const COMPACT_ACTIONS: usize = 12;
+const COMPACT_ACTION_EXCERPT: usize = 120;
+const COMPACT_ANSWERS: usize = 6;
+const COMPACT_ANSWER_EXCERPT: usize = 120;
+
+fn one_line(text: &str, max: usize) -> String {
+    truncate(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+fn spread_positions(len: usize, cap: usize) -> Vec<usize> {
+    if len <= cap {
+        return (0..len).collect();
+    }
+    let cap = cap.max(2);
+    let mut out = std::collections::BTreeSet::new();
+    for k in 0..cap {
+        out.insert((k * (len - 1)).div_ceil(cap - 1).min(len - 1));
+    }
+    let mut pos = 0;
+    while out.len() < cap {
+        out.insert(pos);
+        pos += 1;
+    }
+    out.into_iter().collect()
+}
+
+fn compact_user_section(users: &[(usize, String)]) -> String {
+    for (width, cap) in [(COMPACT_USER_EXCERPT, 12), (100, 18), (70, 24), (45, 32)] {
+        let positions = spread_positions(users.len(), cap);
+        let mut out = String::new();
+        for pos in &positions {
+            let (i, text) = &users[*pos];
+            let _ = writeln!(out, "- User [m{i}]: {}", one_line(text, width));
+        }
+        if positions.len() < users.len() {
+            let _ = writeln!(
+                out,
+                "- … {} further user messages are only in the exact log (recall by their words).",
+                users.len() - positions.len()
+            );
+        }
+        if out.len() <= USER_SECTION_CHARS {
+            return out;
+        }
+    }
+    let positions = spread_positions(users.len(), 8);
+    let mut out = String::new();
+    for pos in positions {
+        let (i, text) = &users[pos];
+        let _ = writeln!(out, "- User [m{i}]: {}", one_line(text, 40));
+    }
+    let _ = writeln!(out, "- … {} further user messages are only in the exact log (recall by their words).", users.len().saturating_sub(8));
+    out
+}
+
+fn ledger_header(s: &Session, msgs: &[Message]) -> String {
+    let last = msgs.len().saturating_sub(1);
+    let recall = if s.dir.is_some() {
+        " Exact originals remain in this session's append-only local log; use `recall` with distinctive words before guessing."
+    } else {
+        ""
+    };
+    format!("[Eviq] Earlier in this session [m0..m{last}] (deterministic condensed evidence; the workspace on disk is current).{recall}\n")
+}
+
 fn ledger(msgs: &[Message], s: &Session) -> String {
-    let mut out = String::from("[Eviq] Earlier in this session (condensed; the workspace on disk is current):\n");
-    for m in msgs {
+    let mut detailed = ledger_header(s, msgs);
+    let mut users: Vec<(usize, String)> = Vec::new();
+    let mut actions: Vec<(usize, String)> = Vec::new();
+    let mut answers: Vec<(usize, String)> = Vec::new();
+    for (i, m) in msgs.iter().enumerate() {
         match m.role {
             Role::User => {
                 for b in &m.blocks {
                     if let Block::Text { text } = b
                         && !text.starts_with("<eviq-")
                     {
-                        let _ = writeln!(out, "- User: {}", truncate(text, FOLDED_TEXT).replace('\n', "\n  "));
+                        users.push((i, text.clone()));
+                        let _ = writeln!(detailed, "- User [m{i}]: {}", truncate(text, FOLDED_TEXT).replace('\n', "\n  "));
                     }
                 }
             }
             Role::Assistant => {
                 for (id, name, _) in m.tool_uses() {
-                    let _ = writeln!(out, "  · {}", s.summaries.get(id).map_or(name, String::as_str));
+                    let summary = s.summaries.get(id).map_or(name, String::as_str).to_string();
+                    actions.push((i, summary.clone()));
+                    let _ = writeln!(detailed, "  · [m{i}] {summary}");
                 }
                 let text = m.text();
                 if !text.trim().is_empty() {
-                    let _ = writeln!(out, "  Assistant: {}", truncate(text.trim(), 300).replace('\n', " "));
+                    answers.push((i, text.trim().to_string()));
+                    let _ = writeln!(detailed, "  Assistant [m{i}]: {}", truncate(text.trim(), 300).replace('\n', " "));
                 }
             }
         }
+    }
+    if detailed.len() <= LEDGER_CHARS {
+        return detailed;
+    }
+
+    let mut out = ledger_header(s, msgs);
+    let compression_note = if s.dir.is_some() {
+        "Projection compressed deterministically; shown details are evidence excerpts, and exact originals stay in the local session log."
+    } else {
+        "Projection compressed deterministically; shown details are evidence excerpts."
+    };
+    let _ = writeln!(out, "{compression_note}\n");
+
+    out.push_str(&compact_user_section(&users));
+
+    let action_start = actions.len().saturating_sub(COMPACT_ACTIONS);
+    let recent_actions = &actions[action_start..];
+    let mut pos = 0;
+    while pos < recent_actions.len() {
+        let (i, summary) = &recent_actions[pos];
+        let mut end = pos + 1;
+        while end < recent_actions.len() && recent_actions[end].1 == *summary {
+            end += 1;
+        }
+        let repeat = end - pos;
+        let summary = one_line(summary, COMPACT_ACTION_EXCERPT);
+        if repeat > 1 {
+            let _ = writeln!(out, "  · [m{i}] {summary} ×{repeat}");
+        } else {
+            let _ = writeln!(out, "  · [m{i}] {summary}");
+        }
+        pos = end;
+    }
+    if action_start > 0 {
+        let _ = writeln!(out, "  · … {action_start} earlier actions are only in the exact log.");
+    }
+
+    let answer_start = answers.len().saturating_sub(COMPACT_ANSWERS);
+    for (i, text) in &answers[answer_start..] {
+        let _ = writeln!(out, "  Assistant [m{i}]: {}", one_line(text, COMPACT_ANSWER_EXCERPT));
+    }
+    if answer_start > 0 {
+        let _ = writeln!(out, "  … {answer_start} earlier assistant messages are only in the exact log.");
     }
     out
 }
@@ -404,8 +527,62 @@ mod tests {
         assert!(s.drop > 0);
         let p = project(&s);
         let Block::Text { text } = &p[0].blocks[0] else { panic!() };
-        assert!(text.starts_with("[Eviq] Earlier") && text.contains("- User: prompt 0"), "{text}");
-        assert!(text.contains("· read f (turn 0)"));
+        assert!(text.starts_with("[Eviq] Earlier") && text.contains("- User [m0]: prompt 0"), "{text}");
+        assert!(text.contains("· [m1] read f (turn 0)"), "{text}");
+    }
+
+    fn projected_bytes(msgs: &[Message]) -> usize {
+        msgs.iter()
+            .flat_map(|m| &m.blocks)
+            .map(|b| match b {
+                Block::Text { text } => text.len(),
+                Block::Thinking { text, .. } => text.len(),
+                Block::Reasoning { summary, .. } => summary.iter().map(|s| s.len()).sum(),
+                Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
+                Block::ToolResult { content, .. } => content.len(),
+                Block::Image { data, .. } => data.len(),
+            })
+            .sum()
+    }
+
+    #[test]
+    fn ten_megabytes_of_tool_output_projects_below_one_megabyte() {
+        let mut s = session(100, 100_000);
+        s.dir = Some(std::path::PathBuf::new());
+        settle(&mut s, 20_000);
+        let p = project(&s);
+        let raw = projected_bytes(&s.messages);
+        let compressed = projected_bytes(&p);
+        assert!(raw >= 10_000_000, "{raw}");
+        assert!(compressed < 1_000_000, "{compressed} bytes from {raw}");
+        assert!(compressed * 10 <= raw, "{compressed} bytes from {raw}");
+    }
+
+    #[test]
+    fn long_dropped_history_becomes_bounded_evidence_with_exact_recall_refs() {
+        let mut s = session(160, 100);
+        s.dir = Some(std::path::PathBuf::new());
+        let text = ledger(&s.messages, &s);
+        assert!(text.len() <= LEDGER_CHARS, "{} > {LEDGER_CHARS}", text.len());
+        assert!(text.contains("deterministic condensed evidence"), "{text}");
+        assert!(text.contains("use `recall`"), "{text}");
+        assert!(text.contains("- User [m0]: prompt 0"), "{text}");
+        assert!(text.contains("- User [m636]: prompt 159"), "{text}");
+        assert!(text.contains("further user messages"), "{text}");
+    }
+
+    #[test]
+    fn many_long_user_prompts_still_fit_the_context_budget() {
+        let mut s = session(120, 100);
+        for (turn, m) in s.messages.iter_mut().enumerate() {
+            if m.is_prompt() {
+                *m = Message::user_text(format!("prompt {} {}", turn, "x".repeat(500)));
+            }
+        }
+        s.dir = Some(std::path::PathBuf::new());
+        settle(&mut s, 5_000);
+        let p = project(&s);
+        assert!(size(&p) <= 5_000, "{} tokens", size(&p));
     }
 
     #[test]

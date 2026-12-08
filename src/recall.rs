@@ -1,26 +1,50 @@
-//! `recall`: search this workspace's earlier sessions, so work and decisions from before are not
-//! lost when a session ends. Local and deterministic: the logs on disk are searched by words, no
+//! `recall`: search this workspace's exact session logs, including the current session after its
+//! context has been compressed. Local and deterministic: the logs on disk are searched by words, no
 //! summaries are generated and nothing leaves the machine.
 
 use std::fmt::Write;
 
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::agent::Agent;
 use crate::message::{Role, ToolSpec};
 use crate::session::{self, Session};
-use crate::tools::{Outcome, clip, spec};
+use crate::tools::{Ctx, Effect, Outcome, Tool, clip, spec};
+
+/// Toolbox entry for permission and tool-list filtering. The agent answers the call itself because
+/// it owns the live session; this implementation is only a fallback if construction bypassed it.
+pub(crate) struct RecallTool;
+
+impl Tool for RecallTool {
+    fn spec(&self) -> ToolSpec {
+        spec_for()
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Read
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("recall {}", input.get("query").and_then(Value::as_str).unwrap_or(""))
+    }
+
+    fn run<'a>(&'a self, _: Value, _: &'a Ctx) -> BoxFuture<'a, anyhow::Result<Outcome>> {
+        Box::pin(async move { Ok(Outcome::fail("`recall` is answered by the agent.")) })
+    }
+}
 
 /// Sessions searched per call, newest first.
 const SESSIONS: usize = 200;
-const LINE_CHARS: usize = 240;
+const LINE_CHARS: usize = 1_000;
 
 pub(crate) fn spec_for() -> ToolSpec {
     spec(
         "recall",
-        "Search earlier sessions in this workspace (the user's prompts, replies, tool summaries and notes) \
-         for words, best matches first. Use it when the user refers to earlier work, or before redoing an \
-         investigation that may already have been done.",
+        "Search exact session records in this workspace (including compressed-out parts of the current session, \
+         earlier sessions, the user's prompts, replies, tool summaries and notes) for words, best matches first. \
+         Use it when compressed history references details you need exactly, when the user refers to earlier work, \
+         or before redoing an investigation that may already have been done.",
         json!({
             "type": "object",
             "properties": {
@@ -32,20 +56,53 @@ pub(crate) fn spec_for() -> ToolSpec {
     )
 }
 
+/// Returns an excerpt centered on the first matching term, so a hit deep in a long record is
+/// visible instead of returning an unrelated prefix.
+fn excerpt_around(text: &str, terms: &[&str], max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let lower = text.to_lowercase();
+    let hit = terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0);
+    let hit_char = lower[..hit].chars().count();
+    let start = hit_char.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(total);
+    let start_byte = text.char_indices().nth(start).map(|(i, _)| i).unwrap_or(text.len());
+    let end_byte = if end == total { text.len() } else { text.char_indices().nth(end).map(|(i, _)| i).unwrap_or(text.len()) };
+    let mut out = String::new();
+    if start > 0 {
+        if let Some(reference) = text.find("[m").and_then(|at| text[at..].find(']').map(|end| &text[at..at + end + 1])) {
+            out.push_str(reference);
+            out.push(' ');
+        }
+        out.push_str("… ");
+    }
+    out.push_str(&text[start_byte..end_byte]);
+    if end < total {
+        out.push_str(" …");
+    }
+    out
+}
+
 /// The searchable lines of a session: what was asked, answered, done and noted.
 fn lines(s: &Session) -> Vec<String> {
     let mut out = Vec::new();
-    for m in &s.messages {
+    for (i, m) in s.messages.iter().enumerate() {
         match m.role {
-            Role::User if m.is_prompt() => out.push(format!("User: {}", m.words().trim())),
-            Role::User => {}
+            Role::User => {
+                let words = m.words();
+                if !words.trim().is_empty() {
+                    out.push(format!("User [m{i}]: {}", words.trim()));
+                }
+            }
             Role::Assistant => {
                 let text = m.text();
                 if !text.trim().is_empty() {
-                    out.push(format!("Assistant: {}", text.trim()));
+                    out.push(format!("Assistant [m{i}]: {}", text.trim()));
                 }
                 for (id, name, _) in m.tool_uses() {
-                    out.push(format!("· {}", s.summaries.get(id).map_or(name, String::as_str)));
+                    out.push(format!("· [m{i}] {}", s.summaries.get(id).map_or(name, String::as_str)));
                 }
             }
         }
@@ -56,7 +113,9 @@ fn lines(s: &Session) -> Vec<String> {
 
 impl Agent {
     pub(crate) fn recall_tool(&self, input: &Value) -> Outcome {
-        let Some(dir) = &self.session.dir else { return Outcome::fail("this session is not saved, so there are no earlier sessions") };
+        let Some(dir) = &self.session.dir else {
+            return Outcome::fail("this session is not saved, so there are no session logs to search");
+        };
         let query = input.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
         let terms: Vec<&str> = query.split_whitespace().filter(|t| t.chars().count() >= 2).collect();
         if terms.is_empty() {
@@ -65,16 +124,13 @@ impl Agent {
         let limit = input.get("limit").and_then(Value::as_u64).map_or(5, |n| n.clamp(1, 20) as usize);
         let mut hits: Vec<(usize, u64, String, String, Vec<String>)> = Vec::new();
         for path in session::list(dir).into_iter().take(SESSIONS) {
-            if path.file_stem().is_some_and(|s| s.to_string_lossy() == self.session.id) {
-                continue;
-            }
             let Ok(s) = Session::open(&path) else { continue };
             let mut matched: Vec<(usize, String)> = lines(&s)
                 .into_iter()
                 .filter_map(|l| {
                     let lower = l.to_lowercase();
                     let n = terms.iter().filter(|t| lower.contains(**t)).count();
-                    (n > 0).then(|| (n, l.chars().take(LINE_CHARS).collect::<String>()))
+                    (n > 0).then(|| (n, excerpt_around(&l, &terms, LINE_CHARS)))
                 })
                 .collect();
             if matched.is_empty() {
@@ -88,7 +144,7 @@ impl Agent {
             hits.push((score, s.created, s.id.clone(), title, matched.into_iter().take(4).map(|(_, l)| l).collect()));
         }
         if hits.is_empty() {
-            return Outcome::ok(format!("No earlier session mentions {query:?}."), format!("recall {query:?}: nothing"));
+            return Outcome::ok(format!("No session record mentions {query:?}."), format!("recall {query:?}: nothing"));
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
         let n = hits.len().min(limit);
@@ -96,7 +152,7 @@ impl Agent {
         for (_, created, id, title, lines) in hits.into_iter().take(limit) {
             let _ = writeln!(out, "## {id} ({}) {title}", session::timestamp(created));
             for l in lines {
-                let _ = writeln!(out, "  {}", l.replace('\n', " "));
+                let _ = writeln!(out, "  {}", l.replace('\n', "\n  "));
             }
         }
         Outcome::ok(clip(&out, 8_000), format!("recall {query:?}: {n} sessions"))
@@ -124,7 +180,46 @@ mod tests {
         })
         .unwrap();
         let o = a.recall_tool(&json!({"query": "parser quotes"}));
-        assert!(!o.error && o.content.contains("User: Why does the parser drop quoted hashes?"), "{}", o.content);
-        assert!(a.recall_tool(&json!({"query": "kubernetes"})).content.starts_with("No earlier session"));
+        assert!(!o.error && o.content.contains("User [m0]: Why does the parser drop quoted hashes?"), "{}", o.content);
+        assert!(a.recall_tool(&json!({"query": "kubernetes"})).content.starts_with("No session record"));
+    }
+
+    #[tokio::test]
+    async fn compressed_current_session_remains_exactly_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        a.session.record(Record::Msg { m: Message::user_text("Remember the exact constraint: never overwrite user memory.") }).unwrap();
+        let o = a.recall_tool(&json!({"query": "exact constraint overwrite"}));
+        assert!(!o.error && o.content.contains("User [m0]: Remember the exact constraint: never overwrite user memory."), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn deep_matches_are_in_the_returned_passage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        let prompt = format!("{} the needle constraint matters", "x".repeat(2_000));
+        a.session.record(Record::Msg { m: Message::user_text(prompt) }).unwrap();
+        let o = a.recall_tool(&json!({"query": "needle"}));
+        assert!(o.content.contains("needle constraint matters"), "{}", o.content);
+        assert!(o.content.contains("[m0]"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn live_followups_saved_with_tool_results_are_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        a.session
+            .record(Record::Msg {
+                m: Message {
+                    role: Role::User,
+                    blocks: vec![
+                        crate::message::Block::ToolResult { id: "tool".into(), content: "done".into(), is_error: false },
+                        crate::message::Block::Text { text: "while you work, preserve the existing API".into() },
+                    ],
+                },
+            })
+            .unwrap();
+        let o = a.recall_tool(&json!({"query": "preserve existing API"}));
+        assert!(o.content.contains("while you work, preserve the existing API"), "{}", o.content);
     }
 }

@@ -105,10 +105,11 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
     let mut agent = Agent::new(
         main.provider.clone(),
         store,
-        Session::ephemeral(),
+        Session::create(&dir.path().join("sessions"), &ws)?,
         Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []),
         settings,
     );
+    agent.completion_proof = false;
     agent.tools = main.tools.for_worker(true);
     agent.roles = main.roles.clone();
     let mine = agent.arm();
@@ -247,8 +248,9 @@ mod tests {
         assert_eq!(got[0].versions("check.log").unwrap().1, b"checked\n");
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
         let first = seen[0].messages[0].text();
-        assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.ends_with("fix the bug"), "{first}");
+        assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.contains("\n\nfix the bug"), "{first}");
         assert!(seen[0].tools.iter().any(|t| t.name == "task"));
+        assert!(seen[0].tools.iter().any(|t| t.name == "recall"));
         assert!(!seen[0].tools.iter().any(|t| matches!(t.name.as_str(), "computer" | "fetch")));
         assert!(!brief(2, 3, "x").contains("most direct sound approach."));
     }

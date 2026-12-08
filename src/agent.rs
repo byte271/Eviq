@@ -178,6 +178,9 @@ pub struct Agent {
     pub(crate) adopted_check_incomplete: bool,
     /// Consecutive oracle candidates from the fast draft model that were rejected or failed verification.
     pub(crate) oracle_fast_failures: u32,
+    /// Whether completion proof runs for this agent. Race attempts already run inside private
+    /// verification copies, so repeating proof there would duplicate work.
+    pub(crate) completion_proof: bool,
 }
 
 type Errors = Vec<(String, String)>;
@@ -252,6 +255,7 @@ impl Agent {
             adopted_check: false,
             adopted_check_incomplete: false,
             oracle_fast_failures: 0,
+            completion_proof: true,
         }
     }
 
@@ -271,8 +275,11 @@ impl Agent {
 
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
+        if self.session.dir.is_none() {
+            specs.retain(|t| t.name != "recall");
+        }
         if self.settings.small_model {
-            const CORE: &[&str] = &["read", "edit", "write", "shell"];
+            const CORE: &[&str] = &["read", "edit", "write", "shell", "recall"];
             specs.retain(|t| CORE.contains(&t.name.as_str()));
             return specs.into_iter().map(compact_spec).collect();
         }
@@ -326,9 +333,6 @@ impl Agent {
             _ => true,
         });
         specs.extend(self.workspace_specs());
-        if self.depth == 0 && self.session.dir.is_some() {
-            specs.push(crate::recall::spec_for());
-        }
         specs.extend(self.task_spec());
         specs
     }
@@ -1066,7 +1070,7 @@ impl Agent {
             if malformed_action && !hit_limit {
                 if malformed_actions < 2 {
                     malformed_actions += 1;
-                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command`. No other text.";
+                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command`; for recall use `ACTION: recall` then `QUERY: words`. No other text.";
                     host.event(Event::Notice { text: "The model wrote a malformed ACTION block; asking for the exact protocol.".into() });
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
@@ -1221,7 +1225,7 @@ impl Agent {
                     continue;
                 }
                 reviewed = true;
-                if self.depth == 0 && self.session.dir.is_some() && evidence == Evidence::Clear {
+                if self.depth == 0 && self.completion_proof && self.session.dir.is_some() && evidence == Evidence::Clear {
                     let receipt = self.verify(self.settings.check.as_deref()).await?;
                     if !receipt.changed.is_empty() {
                         host.event(Event::Notice { text: format!("Verification · changed: {}", receipt.changed.join(", ")) });
@@ -1706,7 +1710,7 @@ impl Agent {
             match name {
                 "changes" if self.store.is_some() => return self.changes_tool(&input),
                 "revert" if self.store.is_some() => return self.revert_tool(&input),
-                "recall" => return self.recall_tool(&input),
+                "recall" if self.session.dir.is_some() && self.tools.get("recall").is_some() => return self.recall_tool(&input),
                 _ => {}
             }
             let Some(tool) = self.tools.get(name) else {
@@ -2245,6 +2249,7 @@ fn compact_spec(mut t: ToolSpec) -> ToolSpec {
         "edit" => "Replace one inclusive anchored line range in a file.",
         "write" => "Create a file, or rewrite one only after reading it fully.",
         "shell" => "Run a shell command; use background only for long-running servers.",
+        "recall" => "Search exact session records by words.",
         _ => t.description.as_str(),
     }
     .to_string();
@@ -3813,7 +3818,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
         } else {
             continue;
         };
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall") {
             continue;
         }
         let rest = &lines[i + 1..];
@@ -3858,23 +3863,69 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             } else {
                 after_marker
             };
-            let new_end = new_body.iter().position(|l| {
+            let closings: Vec<usize> =
+                new_body.iter().enumerate().filter_map(|(pos, l)| (control_line(l) == ">>>").then_some(pos)).collect();
+            let mut explicit_end = closings.last().copied();
+            let following_edits: Vec<usize> = new_body
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, l)| {
+                    control_line(l)
+                        .strip_prefix("ACTION:")
+                        .or_else(|| control_line(l).strip_prefix("ACTION "))
+                        .is_some_and(|name| name.trim() == "edit")
+                        .then_some(pos)
+                })
+                .collect();
+            for edit in following_edits.into_iter().filter(|edit| explicit_end.is_some_and(|last| *edit < last)) {
+                let last = explicit_end.unwrap();
+                let after = &new_body[edit + 1..];
+                let has_edit_fields =
+                    after.iter().any(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<" | "NEW" | "NEW:" | "NEW <<<"));
+                let edit_close = after.iter().position(|l| control_line(l).starts_with("PATH:")).and_then(|path| {
+                    let old = path + 1 + after[path + 1..].iter().position(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<"))?;
+                    let old_close = old + 1 + after[old + 1..].iter().position(|l| control_line(l) == ">>>")?;
+                    let new = old_close
+                        + 1
+                        + after[old_close + 1..].iter().position(|l| matches!(control_line(l), "NEW" | "NEW:" | "NEW <<<"))?;
+                    let new_close = new + 1 + after[new + 1..].iter().position(|l| control_line(l) == ">>>")?;
+                    Some(edit + 1 + new_close)
+                });
+                if edit_close.is_some() || has_edit_fields {
+                    if let Some(first) = closings.iter().copied().find(|pos| *pos < edit) {
+                        // A real edit action after a closing marker is concatenated output, however
+                        // much diagnosis text sits between the two blocks. Only the first action is
+                        // valid in this protocol, so apply it and ignore the rest.
+                        explicit_end = Some(first);
+                    } else {
+                        let close = edit_close?;
+                        if close == last {
+                            return None;
+                        }
+                    }
+                    break;
+                }
+            }
+            let recovered_end = new_body.iter().position(|l| {
                 let t = control_line(l);
-                t == ">>>"
-                    || t == "<<<"
+                t == "<<<"
                     || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
                     || t.strip_prefix("ACTION:")
                         .or_else(|| t.strip_prefix("ACTION "))
-                        .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find"))
+                        .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall"))
                     || t.starts_with("Expectation:")
                     || t.starts_with("Requirements:")
                     || t.starts_with("Cause:")
                     || t.starts_with("Trace:")
                     || t == "Fix"
                     || t.starts_with("Fix:")
-            })?;
+            });
+            let new_end = explicit_end.or(recovered_end)?;
             let new = clean(&new_body[..new_end]);
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
+        }
+        if name == "recall" {
+            return Some((name.into(), json!({"query": field("QUERY:")?})));
         }
         if name == "read" {
             return Some((name.into(), json!({"path": field("PATH:")?})));
@@ -3891,7 +3942,7 @@ fn has_plain_action_marker(text: &str) -> bool {
         let line = line.trim();
         line.strip_prefix("ACTION:")
             .or_else(|| line.strip_prefix("ACTION "))
-            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find"))
+            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall"))
     })
 }
 
@@ -3903,7 +3954,7 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     for (i, line) in trimmed.lines().enumerate() {
         let Some(raw_name) = line.strip_prefix("Tool:") else { continue };
         let name = raw_name.trim().trim_matches('`');
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall") {
             continue;
         }
         let rest = trimmed.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
@@ -3923,7 +3974,7 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let value: Value = serde_json::from_str(&completed).ok()?;
     let obj = value.as_object()?;
     if let Some(name) = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str) {
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall") {
             return None;
         }
         let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
@@ -6440,7 +6491,7 @@ def get(self, key):
         let mut a = agent(dir.path(), vec![]);
         a.settings.small_model = true;
         let specs = a.specs();
-        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "edit", "write", "shell"]);
+        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "recall", "edit", "write", "shell"]);
         for t in &specs {
             assert!(!serde_json::to_string(&t.schema).unwrap().contains("description"), "{}", t.name);
         }
@@ -6507,6 +6558,93 @@ def get(self, key):
         assert_eq!(name, "edit");
         assert_eq!(input["edits"][0]["old"], "old()");
         assert_eq!(input["edits"][0]["new"], "new()");
+    }
+
+    #[test]
+    fn plain_action_edit_keeps_literal_action_lines_in_replacement() {
+        let text =
+            "ACTION: edit\nPATH: a.py\nOLD <<<\nold()\n>>>\nNEW <<<\nprint('start')\nACTION: recall\nQUERY: example\nprint('end')\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "print('start')\nACTION: recall\nQUERY: example\nprint('end')");
+    }
+
+    #[test]
+    fn unclosed_plain_edit_is_rejected_before_a_complete_next_edit() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>";
+        assert_eq!(displayed_plain_action(text), None);
+    }
+
+    #[test]
+    fn unclosed_plain_edit_is_rejected_before_an_unfinished_next_edit() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()";
+        assert_eq!(displayed_plain_action(text), None);
+    }
+
+    #[test]
+    fn closed_plain_edit_is_not_confused_by_a_later_complete_edit() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\n>>>\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
+        assert_eq!(input["edits"][0]["new"], "new_a()");
+    }
+
+    #[test]
+    fn closed_plain_edit_ignores_a_later_edit_after_diagnosis_text() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\n>>>\nDiagnosis: fixed.\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
+        assert_eq!(input["edits"][0]["new"], "new_a()");
+    }
+
+    #[test]
+    fn closed_plain_edit_ignores_two_later_complete_edits() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\n>>>\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>\nACTION: edit\nPATH: c.py\nOLD <<<\nold_c()\n>>>\nNEW <<<\nnew_c()\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
+        assert_eq!(input["edits"][0]["new"], "new_a()");
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_literal_marker_lines() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nfirst part\n>>>\nACTION: edit\nlast part\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "first part\n>>>\nACTION: edit\nlast part");
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_a_quoted_edit_header_and_path() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nexample:\nACTION: edit\nPATH: quoted.py\nend of example\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "example:\nACTION: edit\nPATH: quoted.py\nend of example");
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_a_quoted_edit_header() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nshow this example:\nACTION: edit\nthen close the edit\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "show this example:\nACTION: edit\nthen close the edit");
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_a_quoted_complete_edit() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nexample start\nACTION: edit\nPATH: quoted.py\nOLD <<<\nx\n>>>\nNEW <<<\ny\n>>>\nexample end\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "example start\nACTION: edit\nPATH: quoted.py\nOLD <<<\nx\n>>>\nNEW <<<\ny\n>>>\nexample end");
+    }
+
+    #[test]
+    fn plain_action_recall_is_recovered() {
+        let (name, input) = displayed_plain_action("ACTION: recall\nQUERY: exact constraint").unwrap();
+        assert_eq!(name, "recall");
+        assert_eq!(input["query"], "exact constraint");
     }
 
     #[test]
