@@ -397,8 +397,17 @@ fn compact_help(keys: &KeyMap) -> String {
 fn canonical_help_topic(topic: &str) -> &str {
     match topic.trim_start_matches('/') {
         "token" | "tokens" => "usage",
+        "quit" | "q" => "exit",
+        "clear" => "new",
+        "checkpoints" => "rewind",
         other => other,
     }
+}
+
+fn help_shortcut<'a>(name: &'a str, custom: &[(String, String)]) -> Option<&'a str> {
+    let command = name.strip_prefix('/')?;
+    let topic = command.strip_suffix("-help")?;
+    (!custom.iter().any(|(n, _)| n == command)).then_some(topic)
 }
 
 fn command_detail(topic: &str) -> Option<&'static str> {
@@ -1145,7 +1154,7 @@ impl App {
         let mut words = text.split_whitespace();
         let name = words.next().unwrap_or("");
         let arg = words.next();
-        if let Some(topic) = name.strip_suffix("-help")
+        if let Some(topic) = help_shortcut(name, &self.custom)
             && let Some(body) = topic_help(topic, &self.custom)
         {
             self.push(Block::new(Body::Panel { title: format!("Help: {}", canonical_help_topic(topic)), body, mono: false }));
@@ -2440,7 +2449,16 @@ mod tests {
         assert!(topic_help("/max", &[]).unwrap().contains("maximum-capability mode"));
         assert!(topic_help("token", &[]).unwrap().contains("token use"));
         assert!(topic_help("tokens", &[]).unwrap().contains("Aliases: /token-help"));
+        assert!(topic_help("quit", &[]).unwrap().contains("Quits Eviq"));
         assert!(topic_help("missing", &[]).is_none());
+    }
+
+    #[test]
+    fn help_shortcuts_need_a_slash_and_custom_commands_win() {
+        assert_eq!(help_shortcut("/review-help", &[]), Some("review"));
+        assert_eq!(help_shortcut("review-help", &[]), None);
+        let custom = vec![("review-help".to_string(), "custom".to_string())];
+        assert_eq!(help_shortcut("/review-help", &custom), None);
     }
 
     #[test]
