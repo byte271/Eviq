@@ -244,6 +244,24 @@ fn project_dir(root: &Path) -> Result<PathBuf> {
     Ok(config::data_dir()?.join("projects").join(&key[..16]))
 }
 
+fn confirm_latest_import(yes: bool) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("latest session import needs explicit consent; pass --yes to inspect and import it");
+    }
+    eprint!("inspect Claude Code/Codex session logs and import the newest session for this workspace? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        bail!("import cancelled before session logs were inspected")
+    }
+}
+
 fn confirm_import_read(label: &str, path: &Path, yes: bool) -> Result<()> {
     if yes {
         return Ok(());
@@ -433,14 +451,18 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("memory cleared");
             }
             Some(MemoryAction::Export { file }) => {
-                let text = std::fs::read_to_string(m.path()).unwrap_or_default();
+                let text = match std::fs::read_to_string(m.path()) {
+                    Ok(text) => text,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(e).with_context(|| format!("reading {}", m.path().display())),
+                };
                 match file {
                     None => print!("{text}"),
                     Some(path) => {
                         if path.exists() {
                             bail!("{} already exists; memory export only writes new files", path.display());
                         }
-                        crate::setup::write_private(path, &text)?;
+                        crate::snapshot::durable_write_new(path, text.as_bytes(), Some(0o600))?;
                         println!("exported memory to {}", path.display());
                     }
                 }
@@ -482,10 +504,16 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 return Ok(());
             }
-            Some("latest") => import::discover(&root).into_iter().next().context("no importable session in this workspace")?.path,
-            Some(p) => PathBuf::from(p),
+            Some("latest") => {
+                confirm_latest_import(*yes)?;
+                import::discover(&root).into_iter().next().context("no importable session in this workspace")?.path
+            }
+            Some(p) => {
+                let path = PathBuf::from(p);
+                confirm_import_read("session log", &path, *yes)?;
+                path
+            }
         };
-        confirm_import_read("session log", &path, *yes)?;
         let (app, messages, hash) = import::load(&path)?;
         for p in session::list(&sessions) {
             if let Ok(s) = Session::open(&p)
