@@ -66,18 +66,27 @@ impl Memory {
 
     /// Entries as `(kind, note)`, in the order they were added.
     pub fn entries(&self) -> Vec<(String, String)> {
-        let text = fs::read_to_string(&self.path).unwrap_or_default();
-        text.lines()
+        self.read_entries().unwrap_or_default()
+    }
+
+    fn read_entries(&self) -> Result<Vec<(String, String)>> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+        };
+        Ok(text
+            .lines()
             .filter_map(|l| {
                 let (kind, note) = l.strip_prefix("- [")?.split_once("] ")?;
                 Some((kind.to_string(), note.trim().to_string()))
             })
-            .collect()
+            .collect())
     }
 
     pub fn add(&self, kind: &str, note: &str) -> Result<bool> {
         let (kind, note) = clean(kind, note)?;
-        let mut all = self.entries();
+        let mut all = self.read_entries()?;
         if all.iter().any(|(k, n)| *k == kind && n.eq_ignore_ascii_case(&note)) {
             return Ok(false);
         }
@@ -88,7 +97,7 @@ impl Memory {
 
     /// Add imported entries in one write. Returns `(added, duplicates)`.
     pub fn extend(&self, entries: Vec<(String, String)>) -> Result<(usize, usize)> {
-        let mut all = self.entries();
+        let mut all = self.read_entries()?;
         let mut added = 0;
         let mut duplicates = 0;
         for (kind, note) in entries {
@@ -108,7 +117,7 @@ impl Memory {
 
     /// Removes entry `n` (1-based, as listed); returns it.
     pub fn remove(&self, n: usize) -> Result<(String, String)> {
-        let mut all = self.entries();
+        let mut all = self.read_entries()?;
         if n == 0 || n > all.len() {
             bail!("no entry {n}; there are {}", all.len());
         }
@@ -209,6 +218,15 @@ applies_to: cwd=/repo; reuse_rule=x
                 ("fact".into(), "keep UI stable [Task 1][Task 2]".into()),
             ]
         );
+    }
+
+    #[test]
+    fn unreadable_memory_is_not_replaced_by_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Memory::new(dir.path());
+        std::fs::write(m.path(), [0xff, 0xfe, b'x']).unwrap();
+        assert!(m.extend(vec![("fact".into(), "new".into())]).is_err());
+        assert_eq!(std::fs::read(m.path()).unwrap(), [0xff, 0xfe, b'x']);
     }
 
     #[test]
