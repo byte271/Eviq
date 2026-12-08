@@ -3865,35 +3865,40 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             };
             let closings: Vec<usize> =
                 new_body.iter().enumerate().filter_map(|(pos, l)| (control_line(l) == ">>>").then_some(pos)).collect();
-            let mut explicit_end = closings.first().copied();
+            let mut explicit_end = closings.last().copied();
             let following_edit = new_body.iter().position(|l| {
                 control_line(l)
                     .strip_prefix("ACTION:")
                     .or_else(|| control_line(l).strip_prefix("ACTION "))
                     .is_some_and(|name| name.trim() == "edit")
             });
-            let nested_edit = following_edit.and_then(|pos| {
-                let after = &new_body[pos + 1..];
-                let path = after.iter().position(|l| control_line(l).starts_with("PATH:"))?;
-                let close = (|| {
+            if let Some((edit, last)) = following_edit.zip(explicit_end).filter(|(edit, last)| edit < last) {
+                let after = &new_body[edit + 1..];
+                let edit_close = after.iter().position(|l| control_line(l).starts_with("PATH:")).and_then(|path| {
                     let old = path + 1 + after[path + 1..].iter().position(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<"))?;
                     let old_close = old + 1 + after[old + 1..].iter().position(|l| control_line(l) == ">>>")?;
                     let new = old_close
                         + 1
                         + after[old_close + 1..].iter().position(|l| matches!(control_line(l), "NEW" | "NEW:" | "NEW <<<"))?;
                     let new_close = new + 1 + after[new + 1..].iter().position(|l| control_line(l) == ">>>")?;
-                    Some(pos + 1 + new_close)
-                })();
-                Some((pos, close))
-            });
-            if let Some((edit, close)) = nested_edit
-                && explicit_end.is_some_and(|end| edit < end)
-            {
-                // A closing marker after a complete nested edit makes the outer replacement
-                // unambiguous; incomplete or unclosed concatenated edits are unsafe to apply.
-                let close = close?;
-                let end = closings.iter().copied().find(|pos| *pos > close)?;
-                explicit_end = Some(end);
+                    Some(edit + 1 + new_close)
+                });
+                if let Some(close) = edit_close {
+                    if close == last {
+                        // A complete edit immediately after a closed first edit is concatenated output;
+                        // apply the first. Otherwise the markers are quoted replacement text.
+                        let first = closings.iter().copied().rfind(|pos| *pos < edit)?;
+                        if new_body[first + 1..edit].iter().all(|l| l.trim().is_empty()) {
+                            explicit_end = Some(first);
+                        }
+                    }
+                } else {
+                    let has_edit_fields =
+                        after.iter().any(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<" | "NEW" | "NEW:" | "NEW <<<"));
+                    if has_edit_fields {
+                        return None;
+                    }
+                }
             }
             let recovered_end = new_body.iter().position(|l| {
                 let t = control_line(l);
@@ -6577,6 +6582,22 @@ def get(self, key):
         assert_eq!(name, "edit");
         assert_eq!(input["path"], "a.py");
         assert_eq!(input["edits"][0]["new"], "new_a()");
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_literal_marker_lines() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nfirst part\n>>>\nACTION: edit\nlast part\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "first part\n>>>\nACTION: edit\nlast part");
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_a_quoted_edit_header_and_path() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nexample:\nACTION: edit\nPATH: quoted.py\nend of example\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "example:\nACTION: edit\nPATH: quoted.py\nend of example");
     }
 
     #[test]
