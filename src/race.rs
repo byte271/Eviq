@@ -65,11 +65,11 @@ fn brief(k: usize, n: usize, prompt: &str) -> String {
 /// Eviq Max does not trust the implementer's own final message: a fresh review subagent checks the
 /// actual diff, and requested changes go back to the implementer. This is deliberately token-heavy;
 /// correctness matters more than cost in this mode.
-async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot::Digest) -> Result<()> {
+async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot::Digest) -> Result<Option<Manifest>> {
     for round in 1..=3 {
-        let Some((diff, files, lines)) = agent.task_diff_since(start, 24_000) else { return Ok(()) };
+        let Some((diff, files, lines)) = agent.task_diff_since(start, 24_000) else { return Ok(None) };
         if files == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let report = crate::redact::redact(&agent.session.messages.last().map(|m| m.text()).unwrap_or_default());
         let request = crate::redact::redact(prompt);
@@ -80,10 +80,11 @@ async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
              Read the surrounding code to verify each finding."
         );
-        let digest = |a: &Agent| a.store.as_ref().map(|s| s.snapshot().map(|(d, _)| d)).transpose();
-        let before_review = digest(agent)?;
+        let snap = |a: &Agent| a.store.as_ref().map(|s| s.snapshot()).transpose();
+        let before_review = snap(agent)?;
         let review = agent.review("max-review", review_prompt).await;
-        let changed_during_review = before_review != digest(agent)?;
+        let after_review = snap(agent)?;
+        let changed_during_review = before_review.as_ref().map(|(d, _)| d) != after_review.as_ref().map(|(d, _)| d);
         if review.error {
             bail!("Eviq Max review failed: {}", crate::tools::clip(&review.content, 240));
         }
@@ -95,7 +96,7 @@ async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot
                 }
                 continue;
             }
-            return Ok(());
+            return Ok(after_review.map(|(_, m)| m));
         }
         if verdict != "VERDICT: changes needed" {
             bail!("Eviq Max review did not end with a verdict");
@@ -110,7 +111,7 @@ async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot
         );
         agent.prompt_continuation(&repair, &mut Confined).await?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Runs `n` attempts concurrently and returns them best first. `done` is told about each as it finishes.
@@ -172,12 +173,16 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     let first = agent.prompt(task, &mut Confined).await;
     let result = match first {
         Ok(()) if max => review_max_work(&mut agent, request, start).await,
-        other => other,
+        Ok(()) => Ok(None),
+        Err(e) => Err(e),
     };
     relay.abort();
     let report = agent.session.messages.last().map(|m| m.text()).unwrap_or_default().trim().to_string();
     let source = agent.store.take().unwrap();
-    let (_, after) = source.snapshot()?;
+    let after = match result.as_ref() {
+        Ok(Some(approved)) => approved.clone(),
+        _ => source.snapshot()?.1,
+    };
     let mut a = Attempt {
         n,
         changes: snapshot::changes(&before, &after),
