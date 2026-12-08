@@ -71,9 +71,11 @@ async fn review_max_work(agent: &mut Agent, prompt: &str) -> Result<()> {
         if files == 0 {
             return Ok(());
         }
-        let report = agent.session.messages.last().map(|m| m.text()).unwrap_or_default();
+        let report = crate::redact::redact(&agent.session.messages.last().map(|m| m.text()).unwrap_or_default());
+        let request = crate::redact::redact(prompt);
+        let diff = crate::redact::redact(&diff);
         let review_prompt = format!(
-            "Review this Eviq Max change before it can win a race. The request was:\n{prompt}\n\n\
+            "Review this Eviq Max change before it can win a race. The request was:\n{request}\n\n\
              The implementer's latest report was:\n{report}\n\nThe diff ({files} files, {lines} changed lines):\n```diff\n{diff}```\n\
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
              Read the surrounding code to verify each finding."
@@ -375,5 +377,37 @@ VERDICT: approve",
         main.settings.check = Some(check.into());
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
         assert_eq!(got[0].error.as_deref(), Some("Eviq Max review did not end with a verdict"));
+    }
+
+    #[tokio::test]
+    async fn max_review_redacts_credentials_in_diffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = |s: &str| vec![crate::message::Block::Text { text: s.into() }];
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+        let check = "python3 -c 'assert True'";
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool(
+                    "w",
+                    "write",
+                    serde_json::json!({"path": "config.env", "content": format!("export OPENAI_API_KEY={secret}
+")}),
+                )],
+                vec![crate::agent::tests::tool("v", "shell", serde_json::json!({"command": check}))],
+                text("implemented and verified"),
+                text(
+                    "Looks correct.
+VERDICT: approve",
+                ),
+            ],
+        );
+        main.settings.check = Some(check.into());
+        let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
+        assert!(got[0].error.is_none(), "{:?}", got[0].error);
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        let review = seen[3].messages[0].text();
+        assert!(!review.contains(secret), "{review}");
+        assert!(review.contains("[redacted secret]"), "{review}");
     }
 }
