@@ -3862,10 +3862,10 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             } else {
                 after_marker
             };
-            let new_end = new_body.iter().position(|l| {
+            let explicit_end = new_body.iter().position(|l| control_line(l) == ">>>");
+            let recovered_end = new_body.iter().position(|l| {
                 let t = control_line(l);
-                t == ">>>"
-                    || t == "<<<"
+                t == "<<<"
                     || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
                     || t.strip_prefix("ACTION:")
                         .or_else(|| t.strip_prefix("ACTION "))
@@ -3876,7 +3876,8 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                     || t.starts_with("Trace:")
                     || t == "Fix"
                     || t.starts_with("Fix:")
-            })?;
+            });
+            let new_end = explicit_end.or(recovered_end)?;
             let new = clean(&new_body[..new_end]);
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
         }
@@ -6514,6 +6515,15 @@ def get(self, key):
         assert_eq!(name, "edit");
         assert_eq!(input["edits"][0]["old"], "old()");
         assert_eq!(input["edits"][0]["new"], "new()");
+    }
+
+    #[test]
+    fn plain_action_edit_keeps_literal_action_lines_in_replacement() {
+        let text =
+            "ACTION: edit\nPATH: a.py\nOLD <<<\nold()\n>>>\nNEW <<<\nprint('start')\nACTION: recall\nQUERY: example\nprint('end')\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "print('start')\nACTION: recall\nQUERY: example\nprint('end')");
     }
 
     #[test]
