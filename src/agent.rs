@@ -544,8 +544,8 @@ impl Agent {
                 return;
             }
             let Ok(canon) = std::fs::canonicalize(&path) else { return };
-            if canon.starts_with(&root) {
-                let rel = self.ctx.rel(&canon);
+            if let Ok(rel) = canon.strip_prefix(&root) {
+                let rel = rel.display().to_string();
                 if !out.contains(&rel) {
                     out.push(rel);
                 }
