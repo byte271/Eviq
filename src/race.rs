@@ -108,7 +108,7 @@ async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot
              If a finding is genuinely wrong, correct the implementation only where needed and explain why in your final report.\n\n{}",
             review.content
         );
-        agent.prompt(&repair, &mut Confined).await?;
+        agent.prompt_continuation(&repair, &mut Confined).await?;
     }
     Ok(())
 }

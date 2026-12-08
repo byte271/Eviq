@@ -385,9 +385,18 @@ impl Agent {
 
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
+        self.prompt_impl(text, host, false).await
+    }
+
+    /// Runs an internal continuation of the same task, keeping a check adopted for that task.
+    pub(crate) async fn prompt_continuation(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
+        self.prompt_impl(text, host, true).await
+    }
+
+    async fn prompt_impl(&mut self, text: &str, host: &mut dyn Host, continuation: bool) -> Result<()> {
         // A check inferred from one repair prompt is scoped to that repair. Configured checks
         // persist, but an adopted one must not become a blocker for the next unrelated task.
-        if self.adopted_check && !self.adopted_check_incomplete {
+        if !continuation && self.adopted_check && !self.adopted_check_incomplete {
             self.settings.check = None;
             self.adopted_check = false;
         }
@@ -6424,6 +6433,29 @@ def get(self, key):
         .unwrap();
         assert!(a.adopted_check);
         assert_eq!(a.settings.check.as_deref(), Some("python3 -m unittest discover -s tests -q"));
+        a.prompt("describe the project", &mut Recorder::default()).await.unwrap();
+        assert!(!a.adopted_check);
+        assert_eq!(a.settings.check, None);
+    }
+
+    #[tokio::test]
+    async fn continuation_keeps_an_adopted_check_inside_its_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = "python3 -c 'assert True'";
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "shell", json!({"command": check}))],
+                vec![Block::Text { text: "verified".into() }],
+                vec![Block::Text { text: "continued".into() }],
+                vec![Block::Text { text: "done".into() }],
+            ],
+        );
+        a.prompt(&format!("fix it\n\nCheck command: `{check}`"), &mut Recorder::default()).await.unwrap();
+        assert!(a.adopted_check);
+        a.prompt_continuation("fix the review findings", &mut Recorder::default()).await.unwrap();
+        assert_eq!(a.settings.check.as_deref(), Some(check));
+        assert!(a.adopted_check);
         a.prompt("describe the project", &mut Recorder::default()).await.unwrap();
         assert!(!a.adopted_check);
         assert_eq!(a.settings.check, None);
