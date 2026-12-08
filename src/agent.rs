@@ -3863,13 +3863,36 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             } else {
                 after_marker
             };
-            let explicit_end = new_body.iter().position(|l| control_line(l) == ">>>");
+            let closings: Vec<usize> =
+                new_body.iter().enumerate().filter_map(|(pos, l)| (control_line(l) == ">>>").then_some(pos)).collect();
+            let mut explicit_end = closings.first().copied();
             let following_edit = new_body.iter().position(|l| {
                 control_line(l)
                     .strip_prefix("ACTION:")
                     .or_else(|| control_line(l).strip_prefix("ACTION "))
                     .is_some_and(|name| name.trim() == "edit")
             });
+            let nested_edit_close = following_edit.and_then(|pos| {
+                let after = &new_body[pos + 1..];
+                let path = after.iter().position(|l| control_line(l).starts_with("PATH:"))?;
+                let old = path + 1 + after[path + 1..].iter().position(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<"))?;
+                let old_close = old + 1 + after[old + 1..].iter().position(|l| control_line(l) == ">>>")?;
+                let new =
+                    old_close + 1 + after[old_close + 1..].iter().position(|l| matches!(control_line(l), "NEW" | "NEW:" | "NEW <<<"))?;
+                let new_close = new + 1 + after[new + 1..].iter().position(|l| control_line(l) == ">>>")?;
+                Some(pos + 1 + new_close)
+            });
+            if let Some(close) = nested_edit_close
+                && explicit_end.is_some_and(|end| close >= end)
+            {
+                // A closing marker after the nested edit makes the outer replacement unambiguous;
+                // without one the action is unsafe because the model may have concatenated two edits.
+                if let Some(end) = closings.iter().copied().find(|pos| *pos > close) {
+                    explicit_end = Some(end);
+                } else {
+                    return None;
+                }
+            }
             let recovered_end = new_body.iter().position(|l| {
                 let t = control_line(l);
                 t == "<<<"
@@ -3884,10 +3907,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                     || t == "Fix"
                     || t.starts_with("Fix:")
             });
-            let new_end = match (following_edit, explicit_end) {
-                (Some(edit), Some(end)) if edit < end => edit,
-                _ => explicit_end.or(recovered_end)?,
-            };
+            let new_end = explicit_end.or(recovered_end)?;
             let new = clean(&new_body[..new_end]);
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
         }
@@ -6537,12 +6557,25 @@ def get(self, key):
     }
 
     #[test]
-    fn unclosed_plain_edit_does_not_consume_the_next_edit() {
+    fn unclosed_plain_edit_is_rejected_before_a_complete_next_edit() {
         let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>";
+        assert_eq!(displayed_plain_action(text), None);
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_a_quoted_edit_header() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nshow this example:\nACTION: edit\nthen close the edit\n>>>";
         let (name, input) = displayed_plain_action(text).unwrap();
         assert_eq!(name, "edit");
-        assert_eq!(input["path"], "a.py");
-        assert_eq!(input["edits"][0]["new"], "new_a()");
+        assert_eq!(input["edits"][0]["new"], "show this example:\nACTION: edit\nthen close the edit");
+    }
+
+    #[test]
+    fn closed_plain_edit_keeps_a_quoted_complete_edit() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nexample start\nACTION: edit\nPATH: quoted.py\nOLD <<<\nx\n>>>\nNEW <<<\ny\n>>>\nexample end\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["new"], "example start\nACTION: edit\nPATH: quoted.py\nOLD <<<\nx\n>>>\nNEW <<<\ny\n>>>\nexample end");
     }
 
     #[test]
