@@ -6292,6 +6292,30 @@ def get(self, key):
     }
 
     #[tokio::test]
+    async fn bootstrapped_check_is_scoped_to_its_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }], vec![Block::Text { text: "done".into() }]]);
+        a.settings.small_model = true;
+        std::fs::create_dir(a.root().join("tests")).unwrap();
+        std::fs::write(
+            a.root().join("tests/test_pass.py"),
+            "import unittest\n\nclass TestPass(unittest.TestCase):\n    def test_pass(self):\n        self.assertTrue(True)\n",
+        )
+        .unwrap();
+        a.prompt(
+            "the unit tests fail; fix the implementation\n\nCheck command: `python3 -m unittest discover -s tests -q`",
+            &mut Recorder::default(),
+        )
+        .await
+        .unwrap();
+        assert!(a.adopted_check);
+        assert_eq!(a.settings.check.as_deref(), Some("python3 -m unittest discover -s tests -q"));
+        a.prompt("describe the project", &mut Recorder::default()).await.unwrap();
+        assert!(!a.adopted_check);
+        assert_eq!(a.settings.check, None);
+    }
+
+    #[tokio::test]
     async fn focus_checks_raw_text_before_adding_anchors() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }]]);
