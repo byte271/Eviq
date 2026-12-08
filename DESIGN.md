@@ -50,7 +50,8 @@ edited file is parsed at once, so a broken edit is caught at the step that made 
 configured check, the project's type checker runs after each change and only errors that were not
 there when the task started go back to the model. A configured check runs after each change, and
 failures go back to the model. At xhigh and max effort a fresh reviewer reads large changes once
-before the task is reported done. A fix counts as proven only when the check fails with the
+before the task is reported done. Eviq Max attempts also receive an independent diff review before
+they can win their race. A fix counts as proven only when the check fails with the
 fix reverted in a private copy. `changes`, `revert` and `check` let the model work from evidence. A
 final reply that claims a pass Eviq never saw, or names files that do not exist, goes back once.
 

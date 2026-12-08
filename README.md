@@ -86,7 +86,7 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 | `/review [BRANCH]` | a fresh reviewer reads your uncommitted changes, or everything since `BRANCH` |
 | `/init` | write `EVIQ.md`, the project instructions, from the repository |
 | `/watch [on\|off]` | act on `eviq!` and `eviq?` comments (on by default) |
-| `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; adopt the best |
+| `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; Max adds independent review |
 | `/think [LEVEL]`, `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
 | `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new`, `/computer` | manage the session |
 | `!CMD`, `@path` | run a command, mention a file |

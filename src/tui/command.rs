@@ -33,7 +33,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("memory", "[rm N]  what Eviq remembers about you"),
     ("btw", "QUESTION  a side question that stays out of the conversation"),
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
-    ("max", "[N] PROMPT  Eviq Max: parallel subagent teams; heavy token use"),
+    ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
     ("fork", "[N]  continue in a new session branched at checkpoint N"),
     ("name", "NAME  name this session for --resume"),
     ("copy", "copy the last reply"),
@@ -363,7 +363,7 @@ async fn race(agent: &mut Agent, rest: &str, max: bool, io: &mut Io) -> Result<(
         && !io.ui.confirm(
             "Start Eviq Max?",
             &format!(
-                "Eviq Max runs {n} attempts at once, each with its own subagent team that starts without asking.\n\
+                "Eviq Max runs {n} attempts at once, each with its own subagent team and independent diff review.\n\
                  Expect many times the tokens of a normal prompt; on a paid API that is real money."
             ),
         )

@@ -62,6 +62,46 @@ fn brief(k: usize, n: usize, prompt: &str) -> String {
     )
 }
 
+/// Eviq Max does not trust the implementer's own final message: a fresh review subagent checks the
+/// actual diff, and requested changes go back to the implementer. This is deliberately token-heavy;
+/// correctness matters more than cost in this mode.
+async fn review_max_work(agent: &mut Agent, prompt: &str) -> Result<()> {
+    for round in 1..=3 {
+        let Some((diff, files, lines)) = agent.task_diff_from_first_prompt(24_000) else { return Ok(()) };
+        if files == 0 {
+            return Ok(());
+        }
+        let report = agent.session.messages.last().map(|m| m.text()).unwrap_or_default();
+        let review_prompt = format!(
+            "Review this Eviq Max change before it can win a race. The request was:\n{prompt}\n\n\
+             The implementer's latest report was:\n{report}\n\nThe diff ({files} files, {lines} changed lines):\n```diff\n{diff}```\n\
+             Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
+             Read the surrounding code to verify each finding."
+        );
+        let review = agent.review("max-review", review_prompt).await;
+        if review.error {
+            bail!("Eviq Max review failed: {}", crate::tools::clip(&review.content, 240));
+        }
+        let verdict = review.content.trim().lines().next_back().unwrap_or("").trim();
+        if verdict == "VERDICT: approve" {
+            return Ok(());
+        }
+        if verdict != "VERDICT: changes needed" {
+            bail!("Eviq Max review did not end with a verdict");
+        }
+        if round == 3 {
+            bail!("Eviq Max review still requests changes after two repair rounds");
+        }
+        let repair = format!(
+            "[Eviq Max] Independent review round {round} requests changes. Fix each real problem in this private workspace and verify again. \
+             If a finding is genuinely wrong, correct the implementation only where needed and explain why in your final report.\n\n{}",
+            review.content
+        );
+        agent.prompt(&repair, &mut Confined).await?;
+    }
+    Ok(())
+}
+
 /// Runs `n` attempts concurrently and returns them best first. `done` is told about each as it finishes.
 /// `max` turns each attempt into a full team (Eviq Max): subagents start without asking and the step
 /// budget doubles.
@@ -78,7 +118,7 @@ pub async fn run(
     }
     let attempts = (1..=n).map(|k| async move {
         let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
-        let a = attempt(main, k, &task, max, cancel).await;
+        let a = attempt(main, k, &task, max, cancel, prompt).await;
         if let Ok(a) = &a {
             done(a);
         }
@@ -89,7 +129,7 @@ pub async fn run(
     Ok(out)
 }
 
-async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cancel) -> Result<Attempt> {
+async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel, request: &str) -> Result<Attempt> {
     let dir = tempfile::Builder::new().prefix("eviq-race-").tempdir()?;
     let ws = dir.path().join("ws");
     fs::create_dir(&ws)?;
@@ -99,7 +139,7 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
     let mut settings = main.settings.clone();
     if max {
         settings.ask_subagents = false;
-        settings.max_steps *= 2;
+        settings.max_steps = settings.max_steps.saturating_mul(2);
     }
     settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
     let mut agent = Agent::new(
@@ -118,7 +158,11 @@ async fn attempt(main: &Agent, n: usize, prompt: &str, max: bool, cancel: &Cance
         parent.fired().await;
         child.fire();
     });
-    let result = agent.prompt(prompt, &mut Confined).await;
+    let first = agent.prompt(task, &mut Confined).await;
+    let result = match first {
+        Ok(()) if max => review_max_work(&mut agent, request).await,
+        other => other,
+    };
     relay.abort();
     let report = agent.session.messages.last().map(|m| m.text()).unwrap_or_default().trim().to_string();
     let source = agent.store.take().unwrap();
@@ -239,7 +283,13 @@ mod tests {
     #[tokio::test]
     async fn max_attempts_get_the_brief_and_a_team() {
         let dir = tempfile::tempdir().unwrap();
-        let mut main = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: "done".into() }]]);
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::message::Block::Text { text: "done".into() }],
+                vec![crate::message::Block::Text { text: "Looks correct.\nVERDICT: approve".into() }],
+            ],
+        );
         main.tools.add(crate::tools::computer::Computer::new());
         main.settings.check = Some("echo checked >> check.log".into());
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
@@ -252,6 +302,78 @@ mod tests {
         assert!(seen[0].tools.iter().any(|t| t.name == "task"));
         assert!(seen[0].tools.iter().any(|t| t.name == "recall"));
         assert!(!seen[0].tools.iter().any(|t| matches!(t.name.as_str(), "computer" | "fetch")));
+        assert_eq!(seen.len(), 2, "implementation, then its independent review");
+        let review = seen[1].messages[0].text();
+        assert!(review.contains("Review this Eviq Max change") && review.contains("```diff"), "{review}");
+        assert!(!review.contains("[Eviq Max: attempt"), "the reviewer sees the user request, not the worker brief: {review}");
         assert!(!brief(2, 3, "x").contains("most direct sound approach."));
+    }
+
+    #[tokio::test]
+    async fn max_review_rounds_keep_the_original_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = |s: &str| vec![crate::message::Block::Text { text: s.into() }];
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool(
+                    "w",
+                    "write",
+                    serde_json::json!({"path": "b.txt", "content": "two
+"}),
+                )],
+                vec![crate::agent::tests::tool(
+                    "v",
+                    "shell",
+                    serde_json::json!({"command": "python3 -c 'assert open(\"b.txt\").read() == \"two\\n\"'"}),
+                )],
+                text("implemented and verified"),
+                text(
+                    "problem found
+VERDICT: changes needed",
+                ),
+                text("repaired"),
+                text(
+                    "Looks correct.
+VERDICT: approve",
+                ),
+            ],
+        );
+        main.settings.check = Some("python3 -c 'assert open(\"b.txt\").read() == \"two\\n\"'".into());
+        let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
+        assert_eq!(got[0].report, "repaired", "error: {:?}", got[0].error);
+        assert_eq!(
+            got[0].versions("b.txt").unwrap().1,
+            b"two
+"
+        );
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "implementation edit, verification, implementation report, review, repair, second review");
+        let second_review = seen[5].messages[0].text();
+        assert!(second_review.contains("b.txt") && second_review.contains("two"), "{second_review}");
+    }
+
+    #[tokio::test]
+    async fn max_review_without_a_verdict_cannot_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = |s: &str| vec![crate::message::Block::Text { text: s.into() }];
+        let check = "python3 -c 'assert open(\"b.txt\").read() == \"two\\n\"'";
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool(
+                    "w",
+                    "write",
+                    serde_json::json!({"path": "b.txt", "content": "two
+"}),
+                )],
+                vec![crate::agent::tests::tool("v", "shell", serde_json::json!({"command": check}))],
+                text("implemented and verified"),
+                text("I inspected the diff but forgot the verdict."),
+            ],
+        );
+        main.settings.check = Some(check.into());
+        let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
+        assert_eq!(got[0].error.as_deref(), Some("Eviq Max review did not end with a verdict"));
     }
 }
