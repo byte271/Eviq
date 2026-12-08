@@ -224,7 +224,8 @@ pub fn timestamp(secs: u64) -> String {
 }
 
 impl Session {
-    /// An unpersisted session (subagents, tests).
+    /// An unpersisted session used by tests.
+    #[cfg(test)]
     pub fn ephemeral() -> Self {
         Self { created: now(), ..Self::default() }
     }

@@ -49,6 +49,10 @@ fn excerpt_around(text: &str, terms: &[&str], max_chars: usize) -> String {
     let end_byte = if end == total { text.len() } else { text.char_indices().nth(end).map(|(i, _)| i).unwrap_or(text.len()) };
     let mut out = String::new();
     if start > 0 {
+        if let Some(reference) = text.find("[m").and_then(|at| text[at..].find(']').map(|end| &text[at..at + end + 1])) {
+            out.push_str(reference);
+            out.push(' ');
+        }
         out.push_str("… ");
     }
     out.push_str(&text[start_byte..end_byte]);
@@ -174,6 +178,7 @@ mod tests {
         a.session.record(Record::Msg { m: Message::user_text(prompt) }).unwrap();
         let o = a.recall_tool(&json!({"query": "needle"}));
         assert!(o.content.contains("needle constraint matters"), "{}", o.content);
+        assert!(o.content.contains("[m0]"), "{}", o.content);
     }
 
     #[tokio::test]

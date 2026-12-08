@@ -118,9 +118,11 @@ impl Agent {
         if let Some(names) = &role.tools {
             tools.retain(names);
         }
+        let session_dir = tempfile::Builder::new().prefix("eviq-subagent-session-").tempdir()?;
+        let session = Session::create(session_dir.path(), root)?;
         let mut sub = Agent {
             provider: self.provider.clone(),
-            session: Session::ephemeral(),
+            session,
             policy: Policy::new(worker_mode(self.policy.mode, role.writes), []),
             settings: Settings {
                 system,
@@ -150,6 +152,7 @@ impl Agent {
             adopted_check: false,
             adopted_check_incomplete: false,
             oracle_fast_failures: self.oracle_fast_failures,
+            completion_proof: false,
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {
@@ -315,6 +318,7 @@ mod tests {
         assert!(a.root().join("a.txt").exists());
         let seen = script(&a).seen.lock().unwrap();
         assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
+        assert!(seen[1].tools.iter().any(|t| t.name == "recall"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
     }
