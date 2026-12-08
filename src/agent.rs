@@ -171,6 +171,8 @@ pub struct Agent {
     pub scout: Option<Arc<crate::provider::Provider>>,
     /// Send simple questions to the scout.
     pub route: bool,
+    /// Whether `settings.check` was adopted from one prompt rather than configured for the project.
+    pub(crate) adopted_check: bool,
 }
 
 type Errors = Vec<(String, String)>;
@@ -242,6 +244,7 @@ impl Agent {
             typecheck: TypeCheck::default(),
             scout: None,
             route: false,
+            adopted_check: false,
         }
     }
 
@@ -371,6 +374,12 @@ impl Agent {
 
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
+        // A check inferred from one repair prompt is scoped to that repair. Configured checks
+        // persist, but an adopted one must not become a blocker for the next unrelated task.
+        if self.adopted_check {
+            self.settings.check = None;
+            self.adopted_check = false;
+        }
         let lower_prompt = text.to_ascii_lowercase();
         static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass|pytest|unittest|typecheck|lint)\b").unwrap()
@@ -1525,6 +1534,7 @@ impl Agent {
                         // check was run for the model, but later repair can build on the evidence
                         // it already produced.
                         self.settings.check = Some(cmd.to_string());
+                        self.adopted_check = true;
                         host.event(Event::Notice { text: format!("Adopted `{cmd}` as the project check for this repair.") });
                     }
                     if let Some(check) = self.settings.check.as_deref().or(check_hint) {
