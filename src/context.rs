@@ -286,10 +286,12 @@ fn ledger(msgs: &[Message], s: &Session) -> String {
     }
 
     let mut out = ledger_header(s, msgs);
-    let _ = writeln!(
-        out,
-        "Projection compressed deterministically; user instructions are exact, other details are evidence excerpts, and originals stay in the local session log.\n"
-    );
+    let compression_note = if s.dir.is_some() {
+        "Projection compressed deterministically; user instructions are exact, other details are evidence excerpts, and originals stay in the local session log."
+    } else {
+        "Projection compressed deterministically; user instructions are exact, and other details are evidence excerpts."
+    };
+    let _ = writeln!(out, "{compression_note}\n");
 
     for (i, text) in &users {
         let _ = writeln!(out, "- User [m{i}]: {}", text.replace('\n', "\n  "));
