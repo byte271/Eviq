@@ -13,7 +13,7 @@ use crate::cancel::Cancel;
 use crate::message::{Message, ToolSpec};
 use crate::policy::{Mode, Policy};
 use crate::role::Role as AgentRole;
-use crate::session::Session;
+use crate::session::{Record, Session};
 use crate::snapshot::Store;
 use crate::tools::{Ctx, Outcome, clip, spec};
 
@@ -162,7 +162,7 @@ impl Agent {
         let result = if sub.store.is_some() {
             sub.prompt(&brief, &mut Confined).await
         } else {
-            sub.session.messages.push(Message::user_text(brief));
+            sub.session.record(Record::Msg { m: Message::user_text(brief) })?;
             sub.run(&mut Silent, None, false, None).await
         };
         relay.abort();
@@ -321,6 +321,25 @@ mod tests {
         assert!(seen[1].tools.iter().any(|t| t.name == "recall"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn read_only_subagent_recall_finds_its_task_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
+                vec![tool("r", "recall", json!({"query": "inspect a.txt"}))],
+                vec![Block::Text { text: "brief found".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("investigate", &mut host).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let Block::ToolResult { content, .. } = &seen[2].messages.last().unwrap().blocks[0] else { panic!() };
+        assert!(content.contains("User [m0]: inspect a.txt"), "{content}");
     }
 
     #[tokio::test]
