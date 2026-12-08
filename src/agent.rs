@@ -3099,7 +3099,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                     .into_iter()
                     .filter(|path| test_evidence_path(path))
                     .filter_map(|path| std::fs::read_to_string(self.ctx.path(&path)).ok())
-                    .map(|source| test_expectation_excerpt(&source, &failing))
+                    .map(|source| test_expectation_excerpt(&redact::redact(&source), &failing))
                     .find(|excerpt| !excerpt.trim().is_empty())
                     .unwrap_or_default();
                 let expectation_section = if expectation.trim().is_empty() || failing.is_empty() {
