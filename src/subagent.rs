@@ -324,6 +324,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_role_tool_lists_control_recall() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "narrow", "description": "look", "prompt": "inspect a.txt"}))],
+                vec![Block::Text { text: "narrow report".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.roles.push(crate::role::Role {
+            name: "narrow".into(),
+            description: "read one file".into(),
+            prompt: "Use only read.".into(),
+            tools: Some(vec!["read".into()]),
+            writes: false,
+            steps: Vec::new(),
+            rounds: 0,
+        });
+        let mut host = Recorder::default();
+        a.prompt("investigate", &mut host).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[1].tools.iter().any(|t| t.name == "read"));
+        assert!(!seen[1].tools.iter().any(|t| t.name == "recall"));
+    }
+
+    #[tokio::test]
     async fn read_only_subagent_recall_finds_its_task_brief() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(

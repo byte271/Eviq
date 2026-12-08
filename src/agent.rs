@@ -275,8 +275,11 @@ impl Agent {
 
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
+        if self.session.dir.is_none() {
+            specs.retain(|t| t.name != "recall");
+        }
         if self.settings.small_model {
-            const CORE: &[&str] = &["read", "edit", "write", "shell"];
+            const CORE: &[&str] = &["read", "edit", "write", "shell", "recall"];
             specs.retain(|t| CORE.contains(&t.name.as_str()));
             return specs.into_iter().map(compact_spec).collect();
         }
@@ -330,9 +333,6 @@ impl Agent {
             _ => true,
         });
         specs.extend(self.workspace_specs());
-        if self.session.dir.is_some() {
-            specs.push(crate::recall::spec_for());
-        }
         specs.extend(self.task_spec());
         specs
     }
@@ -1710,7 +1710,7 @@ impl Agent {
             match name {
                 "changes" if self.store.is_some() => return self.changes_tool(&input),
                 "revert" if self.store.is_some() => return self.revert_tool(&input),
-                "recall" => return self.recall_tool(&input),
+                "recall" if self.session.dir.is_some() && self.tools.get("recall").is_some() => return self.recall_tool(&input),
                 _ => {}
             }
             let Some(tool) = self.tools.get(name) else {

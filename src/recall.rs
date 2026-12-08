@@ -4,12 +4,35 @@
 
 use std::fmt::Write;
 
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::agent::Agent;
 use crate::message::{Role, ToolSpec};
 use crate::session::{self, Session};
-use crate::tools::{Outcome, clip, spec};
+use crate::tools::{Ctx, Effect, Outcome, Tool, clip, spec};
+
+/// Toolbox entry for permission and tool-list filtering. The agent answers the call itself because
+/// it owns the live session; this implementation is only a fallback if construction bypassed it.
+pub(crate) struct RecallTool;
+
+impl Tool for RecallTool {
+    fn spec(&self) -> ToolSpec {
+        spec_for()
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Read
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("recall {}", input.get("query").and_then(Value::as_str).unwrap_or(""))
+    }
+
+    fn run<'a>(&'a self, _: Value, _: &'a Ctx) -> BoxFuture<'a, anyhow::Result<Outcome>> {
+        Box::pin(async move { Ok(Outcome::fail("`recall` is answered by the agent.")) })
+    }
+}
 
 /// Sessions searched per call, newest first.
 const SESSIONS: usize = 200;

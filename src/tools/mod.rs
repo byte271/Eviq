@@ -220,6 +220,7 @@ impl Toolbox {
                 Arc::new(search::Search),
                 Arc::new(fs::Grep),
                 Arc::new(outline::Outline),
+                Arc::new(crate::recall::RecallTool),
                 Arc::new(diag::Diagnostics),
                 Arc::new(fs::Edit),
                 Arc::new(patch::ApplyPatch),
@@ -240,7 +241,7 @@ impl Toolbox {
     pub fn for_worker(&self, writes: bool) -> Self {
         let mut tb = self.clone();
         tb.tools.retain(|t| match t.spec().name.as_str() {
-            "read" | "find" | "grep" | "search" | "outline" | "focus" | "note" => true,
+            "read" | "find" | "grep" | "search" | "outline" | "focus" | "note" | "recall" => true,
             "write" | "edit" | "apply_patch" | "shell" | "diagnostics" | "jobs" | "plan" | "tasks" => writes,
             _ => false,
         });
