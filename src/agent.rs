@@ -3866,14 +3866,22 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             let closings: Vec<usize> =
                 new_body.iter().enumerate().filter_map(|(pos, l)| (control_line(l) == ">>>").then_some(pos)).collect();
             let mut explicit_end = closings.last().copied();
-            let following_edit = new_body.iter().position(|l| {
-                control_line(l)
-                    .strip_prefix("ACTION:")
-                    .or_else(|| control_line(l).strip_prefix("ACTION "))
-                    .is_some_and(|name| name.trim() == "edit")
-            });
-            if let Some((edit, last)) = following_edit.zip(explicit_end).filter(|(edit, last)| edit < last) {
+            let following_edits: Vec<usize> = new_body
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, l)| {
+                    control_line(l)
+                        .strip_prefix("ACTION:")
+                        .or_else(|| control_line(l).strip_prefix("ACTION "))
+                        .is_some_and(|name| name.trim() == "edit")
+                        .then_some(pos)
+                })
+                .collect();
+            for edit in following_edits.into_iter().filter(|edit| explicit_end.is_some_and(|last| *edit < last)) {
+                let last = explicit_end.unwrap();
                 let after = &new_body[edit + 1..];
+                let has_edit_fields =
+                    after.iter().any(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<" | "NEW" | "NEW:" | "NEW <<<"));
                 let edit_close = after.iter().position(|l| control_line(l).starts_with("PATH:")).and_then(|path| {
                     let old = path + 1 + after[path + 1..].iter().position(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<"))?;
                     let old_close = old + 1 + after[old + 1..].iter().position(|l| control_line(l) == ">>>")?;
@@ -3883,21 +3891,19 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                     let new_close = new + 1 + after[new + 1..].iter().position(|l| control_line(l) == ">>>")?;
                     Some(edit + 1 + new_close)
                 });
-                if let Some(close) = edit_close {
-                    if close == last {
-                        // A complete edit immediately after a closed first edit is concatenated output;
-                        // apply the first. Otherwise the markers are quoted replacement text.
-                        let first = closings.iter().copied().rfind(|pos| *pos < edit)?;
-                        if new_body[first + 1..edit].iter().all(|l| l.trim().is_empty()) {
-                            explicit_end = Some(first);
+                if edit_close.is_some() || has_edit_fields {
+                    if let Some(first) = closings.iter().copied().find(|pos| *pos < edit) {
+                        // A real edit action after a closing marker is concatenated output, however
+                        // much diagnosis text sits between the two blocks. Only the first action is
+                        // valid in this protocol, so apply it and ignore the rest.
+                        explicit_end = Some(first);
+                    } else {
+                        let close = edit_close?;
+                        if close == last {
+                            return None;
                         }
                     }
-                } else {
-                    let has_edit_fields =
-                        after.iter().any(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<" | "NEW" | "NEW:" | "NEW <<<"));
-                    if has_edit_fields {
-                        return None;
-                    }
+                    break;
                 }
             }
             let recovered_end = new_body.iter().position(|l| {
@@ -6578,6 +6584,24 @@ def get(self, key):
     #[test]
     fn closed_plain_edit_is_not_confused_by_a_later_complete_edit() {
         let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\n>>>\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
+        assert_eq!(input["edits"][0]["new"], "new_a()");
+    }
+
+    #[test]
+    fn closed_plain_edit_ignores_a_later_edit_after_diagnosis_text() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\n>>>\nDiagnosis: fixed.\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>";
+        let (name, input) = displayed_plain_action(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["path"], "a.py");
+        assert_eq!(input["edits"][0]["new"], "new_a()");
+    }
+
+    #[test]
+    fn closed_plain_edit_ignores_two_later_complete_edits() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD <<<\nold_a()\n>>>\nNEW <<<\nnew_a()\n>>>\nACTION: edit\nPATH: b.py\nOLD <<<\nold_b()\n>>>\nNEW <<<\nnew_b()\n>>>\nACTION: edit\nPATH: c.py\nOLD <<<\nold_c()\n>>>\nNEW <<<\nnew_c()\n>>>";
         let (name, input) = displayed_plain_action(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["path"], "a.py");
