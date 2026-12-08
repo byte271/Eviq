@@ -73,6 +73,29 @@ fn semantic_delta(actual: &str, required: &str) -> Option<String> {
     None
 }
 
+/// Produced/required assertion operands in framework output, in failure order.
+pub(crate) fn assertion_pairs(out: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = out.lines().collect();
+    let mut pairs = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !(t.starts_with("FAIL: ") || t.starts_with("ERROR: ")) {
+            continue;
+        }
+        for l in lines.iter().skip(i + 1).take(16) {
+            let x = l.trim();
+            if x.starts_with("FAIL: ") || x.starts_with("ERROR: ") {
+                break;
+            }
+            if let Some(rest) = x.strip_prefix("AssertionError:").and_then(|r| r.trim().split_once(" != ")) {
+                pairs.push((rest.0.trim().to_string(), rest.1.trim().to_string()));
+                break;
+            }
+        }
+    }
+    pairs
+}
+
 /// Unsuccessful tests in framework output, when the format exposes them as explicit blocks.
 pub(crate) fn unsuccessful_count(out: &str) -> Option<usize> {
     use std::sync::LazyLock;

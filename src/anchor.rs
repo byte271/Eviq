@@ -435,6 +435,25 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 let last = &lines[b - 1];
                 let ends_with_eol = last.next > last.end;
                 let mut with = normalize(with, eol);
+                // Compact native tool calls often lose leading whitespace inside JSON strings.
+                // For a one-line range replacement, the indentation of the addressed line is the
+                // only unambiguous local indentation; restore it rather than manufacturing a
+                // top-level line inside a block.
+                if a == b {
+                    let original = &text[lines[a - 1].start..lines[a - 1].end];
+                    let indent_len = indent_width(original);
+                    let parts: Vec<&str> = with.lines().collect();
+                    if indent_len > 0
+                        && parts.len() == 1
+                        && !parts[0].trim().is_empty()
+                        && indent_width(parts[0]) == 0
+                        && !matches!(parts[0].trim_start().chars().next(), Some('}' | ')' | ']'))
+                    {
+                        let indent = original[..indent_len].to_string();
+                        with = format!("{indent}{with}");
+                        warnings.push(format!("Note: restored indentation from anchored line {a}; check the exact replacement."));
+                    }
+                }
                 if !with.is_empty() && ends_with_eol && !with.ends_with('\n') {
                     with.push_str(eol);
                 }
@@ -633,6 +652,14 @@ mod tests {
         assert_eq!(del.text, "fn main() {\n}\n");
         let top = apply(SRC, &[Op::Insert { after: "0".into(), text: "// head".into() }]).unwrap();
         assert!(top.text.starts_with("// head\nfn main"));
+    }
+
+    #[test]
+    fn single_line_range_replacement_restores_lost_indentation() {
+        let r =
+            apply(SRC, &[Op::Replace { range: [format!("{}|", a(SRC, 2)), format!("{}|", a(SRC, 2))], text: "uno();".into() }]).unwrap();
+        assert!(r.text.contains("\n    uno();\n"), "{}", r.text);
+        assert!(r.warnings.iter().any(|w| w.contains("restored indentation")), "{:?}", r.warnings);
     }
 
     #[test]

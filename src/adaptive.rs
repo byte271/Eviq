@@ -189,7 +189,7 @@ fn now_unix() -> u64 {
 fn behavior_path(config_dir: Option<&std::path::Path>, provider: &Provider, capability: Option<&Capability>) -> Option<std::path::PathBuf> {
     let dir = config_dir?;
     let model = provider.model_name()?;
-    let mut key = format!("v5\0{}\0{}\0{}", provider.endpoint(), provider.label(), model);
+    let mut key = format!("v6\0{}\0{}\0{}", provider.endpoint(), provider.label(), model);
     if let Some(c) = capability {
         key.push_str(&format!(
             "\0{}\0{}\0{}",
@@ -244,7 +244,7 @@ pub async fn probe_native_tool_behavior(
         },
         "required": ["path", "start_anchor", "end_anchor", "text"]
     });
-    let tools = vec![ToolSpec { name: "edit".into(), description: "Atomically edit a file with exact old/new text.".into(), schema }];
+    let tools = vec![ToolSpec { name: "edit".into(), description: "Replace one inclusive anchored line range in a file.".into(), schema }];
     let req = Request {
         system: "You are being fingerprinted for coding-agent tool behavior. Use exactly one native tool call and no prose.".into(),
         messages: vec![Message::user_text(
@@ -274,12 +274,13 @@ pub async fn probe_native_tool_behavior(
     }
     let text = done.message.text();
     let uses: Vec<_> = done.message.tool_uses().collect();
+    let probe_anchor = |v: Option<&str>| v.map(|s| s.trim().split('|').next().unwrap_or("").trim().to_string());
     let valid_canary = uses.len() == 1
         && uses[0].1 == "edit"
         && uses[0].2.get("path").and_then(serde_json::Value::as_str) == Some("src/calc.py")
-        && uses[0].2.get("start_anchor").and_then(serde_json::Value::as_str) == Some("12:abc")
-        && uses[0].2.get("end_anchor").and_then(serde_json::Value::as_str) == Some("12:abc")
-        && uses[0].2.get("text").and_then(serde_json::Value::as_str) == Some("    return left + right");
+        && probe_anchor(uses[0].2.get("start_anchor").and_then(serde_json::Value::as_str)).as_deref() == Some("12:abc")
+        && probe_anchor(uses[0].2.get("end_anchor").and_then(serde_json::Value::as_str)).as_deref() == Some("12:abc")
+        && uses[0].2.get("text").and_then(serde_json::Value::as_str).map(str::trim_start) == Some("return left + right");
     let probe = BehaviorProbe {
         tool_call: native_delta && valid_canary,
         clean: text.trim().is_empty(),

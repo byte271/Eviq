@@ -505,13 +505,87 @@ impl Agent {
                 || name.contains(".spec.")
                 || matches!(parent.as_str(), "test" | "tests" | "spec" | "specs");
             let source = matches!(name.rsplit('.').next(), Some("py" | "js" | "ts" | "rs" | "go" | "java" | "c" | "cc" | "cpp"));
-            if is_test || source {
+            if is_test && source {
                 out.push(self.ctx.rel(path));
+            }
+        }
+        let tests = out.clone();
+        for rel in tests {
+            for dep in self.test_dependencies(&rel) {
+                if !out.contains(&dep) {
+                    out.push(dep);
+                }
             }
         }
         out.sort();
         out.dedup();
-        out.truncate(5);
+        out.truncate(7);
+        out
+    }
+
+    /// Implementation files a test imports or conventionally mirrors. Test evidence alone tells
+    /// the model what is wrong; these dependencies tell it what can be repaired.
+    fn test_dependencies(&self, rel: &str) -> Vec<String> {
+        let path = self.ctx.path(rel);
+        let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+        let root = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().to_path_buf());
+        let mut out = Vec::new();
+        let add = |path: std::path::PathBuf, out: &mut Vec<String>| {
+            if !path.is_file() {
+                return;
+            }
+            let Ok(canon) = std::fs::canonicalize(&path) else { return };
+            if canon.starts_with(&root) {
+                let rel = self.ctx.rel(&canon);
+                if !out.contains(&rel) {
+                    out.push(rel);
+                }
+            }
+        };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext == "py" {
+            static IMPORT: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^\s*(?:from|import)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)").unwrap());
+            for c in IMPORT.captures_iter(&text) {
+                let module = c[1].replace('.', "/");
+                for candidate in [
+                    format!("{module}.py"),
+                    format!("{module}/__init__.py"),
+                    format!("src/{module}.py"),
+                    format!("src/{module}/__init__.py"),
+                ] {
+                    add(self.ctx.path(&candidate), &mut out);
+                }
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("test_")) {
+                for candidate in
+                    [format!("{stem}.py"), format!("src/{stem}.py"), format!("{stem}/__init__.py"), format!("src/{stem}/__init__.py")]
+                {
+                    add(self.ctx.path(&candidate), &mut out);
+                }
+            }
+        }
+        if matches!(ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs") {
+            static IMPORT: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| regex::Regex::new(r#"(?:require\(\s*|from\s*)["'](\.{1,2}/[^"']+)["']"#).unwrap());
+            for c in IMPORT.captures_iter(&text) {
+                let base = path.parent().unwrap_or_else(|| std::path::Path::new(".")).join(&c[1]);
+                add(base.clone(), &mut out);
+                for ext in ["js", "ts", "jsx", "tsx", "mjs", "cjs"] {
+                    add(base.with_extension(ext), &mut out);
+                }
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let stem = name.split(".test.").next().or_else(|| name.split(".spec.").next()).unwrap_or(name);
+                for ext in ["js", "ts", "jsx", "tsx"] {
+                    add(path.parent().unwrap_or_else(|| std::path::Path::new(".")).join(format!("{stem}.{ext}")), &mut out);
+                    add(self.ctx.path(&format!("src/{stem}.{ext}")), &mut out);
+                }
+            }
+        }
+        if ext == "rs" {
+            add(self.ctx.path("src/lib.rs"), &mut out);
+        }
         out
     }
 
@@ -572,13 +646,15 @@ impl Agent {
         let mut repair_output_budget = None;
         let mut oracle_rounds = 0;
         let mut oracle_feedback: Option<String> = None;
-        let fast_oracle_provider = if self.settings.small_model && evidence == Evidence::CheckFailed {
-            fast_local_oracle_provider(&self.provider).await
-        } else {
-            None
-        };
+        let mut completion_only = false;
+        let mut fast_oracle_provider = None;
+        let mut fast_oracle_checked = false;
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
+            if self.settings.small_model && evidence == Evidence::CheckFailed && !fast_oracle_checked {
+                fast_oracle_checked = true;
+                fast_oracle_provider = fast_local_oracle_provider(&self.provider).await;
+            }
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
                 self.session.record(Record::Append { text: note })?;
             }
@@ -643,9 +719,17 @@ impl Agent {
                 host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
             }
             let req = Request {
-                system: self.settings.system.clone(),
+                system: if completion_only {
+                    "You are Eviq. The repair is already installed and verified; answer in one concise completion sentence.".into()
+                } else {
+                    self.settings.system.clone()
+                },
                 messages: project(&self.session),
-                tools: if self.settings.interface == crate::adaptive::Interface::PlainAction { Vec::new() } else { self.specs() },
+                tools: if completion_only || self.settings.interface == crate::adaptive::Interface::PlainAction {
+                    Vec::new()
+                } else {
+                    self.specs()
+                },
                 max_tokens: repair_output_budget.unwrap_or(self.settings.max_tokens),
                 thinking_budget: self.settings.thinking,
                 temperature: retry_temperature.or(self.settings.temperature),
@@ -1238,6 +1322,15 @@ impl Agent {
             let before = evidence;
             let oracle_installed = oracle_call.is_some();
             let changed = self.execute(calls, note, &mut evidence, verification_required, check_hint.as_deref(), host).await?;
+            if oracle_installed && evidence != Evidence::Clear {
+                // The oracle proved the candidate in a private copy, but completion evidence must
+                // come from the real workspace after hooks and actuation. Run the same check once
+                // here instead of asking the small model for another turn it often fumbles.
+                if let Some(cmd) = self.settings.check.clone() {
+                    let note = self.check(&cmd, &mut evidence, host).await;
+                    self.session.record(Record::Append { text: note })?;
+                }
+            }
             if oracle_installed && evidence == Evidence::Clear {
                 // The verified oracle outcome is the only state still needed for completion. Fold
                 // the repair trajectory before the final response so weak local models do not spend
@@ -1246,6 +1339,7 @@ impl Agent {
                 let base_prompts = clean_base_prompts(&self.session, prompt_len);
                 self.session.record(Record::Truncate { len: 0 })?;
                 self.invalidate_file_views();
+                self.brief.lock().unwrap().suppress_views_once = true;
                 for m in base_prompts {
                     self.session.record(Record::Msg { m })?;
                 }
@@ -1262,6 +1356,7 @@ impl Agent {
                 if self.settings.configured_max_tokens.is_none() {
                     repair_output_budget = Some(64);
                 }
+                completion_only = true;
             }
             if changed && self.settings.small_model {
                 applied_mutations.extend(mutation_keys);
@@ -1423,6 +1518,14 @@ impl Agent {
                         }
                     } else if name == "diagnostics" {
                         self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
+                    }
+                    if foreground && self.settings.check.is_none() && check_hint == Some(cmd) {
+                        // The model independently chose the check named in the prompt. From this
+                        // point Eviq can treat it as the project's verification contract: no extra
+                        // check was run for the model, but later repair can build on the evidence
+                        // it already produced.
+                        self.settings.check = Some(cmd.to_string());
+                        host.event(Event::Notice { text: format!("Adopted `{cmd}` as the project check for this repair.") });
                     }
                     if let Some(check) = self.settings.check.as_deref().or(check_hint) {
                         if foreground && cmd == check {
@@ -2148,6 +2251,208 @@ fn ask_user(input: &Value, host: &mut dyn Host) -> Outcome {
 }
 
 impl Agent {
+    /// Files currently established as repair-relevant, whether focus came from the prompt,
+    /// automatic test focusing, or an explicit read.
+    fn repair_relevant_files(&self) -> Vec<String> {
+        let mut focused: Vec<String> = self.session.focus.iter().cloned().collect();
+        {
+            let st = self.ctx.state.lock().unwrap();
+            focused.extend(st.focus.iter().cloned());
+            focused.extend(st.seen.keys().filter(|path| path.starts_with(self.root())).map(|path| self.ctx.rel(path)));
+        }
+        focused.sort();
+        focused.dedup();
+        focused.sort_by_key(|rel| test_evidence_path(rel));
+        focused
+    }
+
+    /// Oracle input is rebuilt from authoritative state instead of the interactive transcript.
+    /// Small models imitate whatever markup the transcript contains; corrective protocol notes and
+    /// `<eviq-file>` wrappers are useful for the interactive loop but poisonous as generation input.
+    fn oracle_repair_context(&self, cmd: &str, include_implementation: bool) -> Option<Vec<Message>> {
+        fn clip_middle(text: &str, cap: usize) -> String {
+            if text.len() <= cap {
+                return text.to_string();
+            }
+            let head = cap * 2 / 3;
+            let tail = cap / 3;
+            let mut end = head.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut start = text.len().saturating_sub(tail);
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            format!("{}\n[... omitted middle ...]\n{}", &text[..end], &text[start..])
+        }
+
+        let mut requirements: Vec<String> = Vec::new();
+        for m in &self.session.messages {
+            if !m.is_user_direction() {
+                continue;
+            }
+            for b in &m.blocks {
+                let Block::Text { text } = b else { continue };
+                let text = text.trim();
+                if text.is_empty() || text.starts_with("[Eviq]") || text.starts_with("<eviq-") {
+                    continue;
+                }
+                let text: String = text.chars().take(1_600).collect();
+                if !requirements.contains(&text) {
+                    requirements.push(text);
+                }
+            }
+        }
+
+        let mut sections = Vec::new();
+        if !requirements.is_empty() {
+            sections.push(format!("User requirements:\n{}", requirements.join("\n\n")));
+        }
+
+        let mut check_ids = std::collections::HashSet::new();
+        let mut raw_check_output = None;
+        for m in &self.session.messages {
+            for b in &m.blocks {
+                match b {
+                    Block::ToolUse { id, name, input } if name == "shell" && input.get("command").and_then(Value::as_str) == Some(cmd) => {
+                        check_ids.insert(id.clone());
+                    }
+                    Block::ToolResult { id, content, .. } if check_ids.contains(id) => {
+                        raw_check_output = Some(content.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let check_output = if let Some(output) = raw_check_output {
+            Some((None, compress_oracle_failure_evidence(&output)))
+        } else {
+            let check =
+                self.brief.lock().unwrap().checks.iter().rev().find(|c| c.cmd == cmd).map(|c| (c.ok, c.output.clone(), c.detail.clone()));
+            check.map(|(ok, output, detail)| {
+                let output = if output.trim().is_empty() { detail } else { output };
+                (Some(ok), compress_oracle_failure_evidence(&output))
+            })
+        };
+        let failing_tests = check_output.as_ref().map(|(_, output)| failing_test_names(output)).unwrap_or_default();
+
+        let focused = self.repair_relevant_files();
+        let mut files: Vec<(String, String, bool)> = Vec::new();
+        for rel in focused.iter().take(4) {
+            let path = self.ctx.path(rel);
+            if !path.starts_with(self.root()) {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            if content.trim().is_empty() || crate::redact::redact(&content) != content {
+                continue;
+            }
+            files.push((rel.clone(), content, test_evidence_path(rel)));
+        }
+
+        let tests_text = files.iter().filter(|(_, _, test)| *test).map(|(_, content, _)| content.as_str()).collect::<Vec<_>>().join("\n");
+        if !tests_text.is_empty() {
+            if files.iter().any(|(rel, _, test)| !*test && rel.ends_with(".py")) {
+                static LEN_CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\blen\s*\(").unwrap());
+                static STR_CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\bstr\s*\(").unwrap());
+                static REPR_CALL: std::sync::LazyLock<regex::Regex> =
+                    std::sync::LazyLock::new(|| regex::Regex::new(r"\brepr\s*\(").unwrap());
+                let mut protocols = Vec::new();
+                if LEN_CALL.is_match(&tests_text) {
+                    protocols.push("`len(obj)` requires the implementation type to define `__len__`");
+                }
+                if STR_CALL.is_match(&tests_text) {
+                    protocols.push("`str(obj)` requires `__str__` when the default representation is not the required behavior");
+                }
+                if REPR_CALL.is_match(&tests_text) {
+                    protocols.push("`repr(obj)` requires `__repr__` when the default representation is not the required behavior");
+                }
+                if !protocols.is_empty() {
+                    sections.push(format!(
+                        "Python protocol requirements visible in the tests:\n{}\nA clean-room implementation must include these methods even when tests invoke them through built-in syntax rather than by name.",
+                        protocols.join("\n")
+                    ));
+                }
+            }
+            let mut hints = Vec::new();
+            for (rel, content, test) in &files {
+                if *test {
+                    continue;
+                }
+                let names = definition_names(content)
+                    .into_iter()
+                    .filter(|name| name.len() > 2 && (!include_implementation || word_occurs(&tests_text, name)))
+                    .take(12)
+                    .collect::<Vec<_>>();
+                if !names.is_empty() {
+                    hints.push(format!("`{rel}`: {}", names.join(", ")));
+                }
+            }
+            if !hints.is_empty() {
+                let heading = if include_implementation {
+                    "Implementation definitions directly exercised by the tests:"
+                } else {
+                    "Implementation API surface that the clean-room module must preserve:"
+                };
+                sections.push(format!(
+                    "{heading}\n{}\nUse these definitions, not unrelated helpers, when choosing the repair unit.",
+                    hints.join("\n")
+                ));
+            }
+        }
+
+        if !include_implementation {
+            let paths = files.iter().filter(|(_, _, test)| !*test).map(|(rel, _, _)| format!("`{rel}`")).collect::<Vec<_>>();
+            if !paths.is_empty() {
+                sections.push(format!(
+                    "Implementation files available for repair: {}. Their existing contents are intentionally omitted because they are unreliable; derive the required API and semantics from the user requirements and test evidence.",
+                    paths.join(", ")
+                ));
+            }
+        }
+
+        let mut implementation_sections = Vec::new();
+        let mut remaining = 9_000usize;
+        for (rel, content, test) in files {
+            if remaining < 800 {
+                break;
+            }
+            let cap = (if test { 2_800 } else { 4_200 }).min(remaining);
+            let content = if test && include_implementation { test_expectation_excerpt(&content, &failing_tests) } else { content };
+            let content = clip_middle(content.trim(), cap);
+            remaining = remaining.saturating_sub(content.len());
+            let label = if test { "Relevant test expectations" } else { "Current implementation file" };
+            let section = format!("{label} `{rel}` follows. It is input context, not output:\n```\n{content}\n```");
+            if test {
+                sections.push(section);
+            } else if include_implementation {
+                implementation_sections.push(section);
+            }
+        }
+
+        if (include_implementation || tests_text.is_empty())
+            && let Some((ok, output)) = check_output
+        {
+            match ok {
+                Some(ok) => sections.push(format!(
+                    "Latest output of `{cmd}` (status: {}):\n```text\n{}\n```",
+                    if ok { "passed" } else { "failed" },
+                    clip_middle(output.trim(), 3_600)
+                )),
+                None => sections.push(format!("Latest output of `{cmd}`:\n```text\n{}\n```", clip_middle(output.trim(), 3_600))),
+            }
+        }
+
+        // Implementation evidence comes last so small models copy from the file they must repair,
+        // not from the test evidence that merely describes desired behavior.
+        sections.extend(implementation_sections);
+        if sections.is_empty() {
+            return None;
+        }
+        Some(vec![Message::user_text(sections.join("\n\n"))])
+    }
+
     fn update_scale(&mut self, req: &Request, measured: u64) {
         let estimated = context::size(&req.messages)
             + context::text_tokens(&req.system)
@@ -2180,6 +2485,94 @@ impl Agent {
         // substantial local-model prefill time.
         let delimiters = delimiter_hint(&self.session);
         let scan_active = scan_guidance_active(&self.session) || delimiters.is_some();
+        if scan_active {
+            let scan_delimiters = delimiters.as_deref().unwrap_or("#;");
+            for rel in self.repair_relevant_files().into_iter().filter(|rel| rel.ends_with(".py") && !test_evidence_path(rel)) {
+                let path = self.ctx.path(&rel);
+                if !path.starts_with(self.root()) {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else { continue };
+                if crate::redact::redact(&source) != source {
+                    continue;
+                }
+                let Some(patched) = synthesize_scan_before_unwrap(&source, scan_delimiters) else { continue };
+                let input = json!({"path": rel, "content": patched});
+                host.event(Event::Notice {
+                    text: format!(
+                        "Oracle repair: applying the verified scan-before-unwrap operator to `{rel}` and checking it in isolation."
+                    ),
+                });
+                if let Some(outcome) = self.candidate_check(&input, &cmd).await {
+                    if !outcome.error {
+                        host.event(Event::Notice {
+                            text: "Oracle repair: the verified scan-before-unwrap operator passed the project check in isolation; installing it.".into(),
+                        });
+                        let done = crate::message::Completion {
+                            message: Message { role: Role::Assistant, blocks: Vec::new() },
+                            stop: Stop::EndTurn,
+                            usage: Usage::default(),
+                        };
+                        return Ok((Some((done, input)), samples, total, feedback));
+                    }
+                    let safe = redact::redact(&outcome.content);
+                    let detail = proof::failure_line(&safe).unwrap_or_else(|| safe.clone());
+                    let detail = crate::tools::clip(&detail, 700).trim().to_string();
+                    feedback = Some(format!(
+                        "[Eviq] The verified scan-before-unwrap operator alone did not pass the project check. Evidence: {detail}. Generate a repair that preserves that operator's quote-aware delimiter behavior while fixing the remaining failure."
+                    ));
+                    host.event(Event::Notice {
+                        text: format!(
+                            "Oracle repair: the verified scan operator left a remaining failure: {}",
+                            crate::tools::clip(&detail, 240).trim()
+                        ),
+                    });
+                }
+                break;
+            }
+        }
+        {
+            let mutation_cap = if cmd.contains("cargo") { 4 } else { 16 };
+            let mut checked = 0usize;
+            'mutation_files: for rel in self.repair_relevant_files().into_iter().filter(|rel| {
+                matches!(rel.rsplit('.').next(), Some("py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "rs"))
+                    && !test_evidence_path(rel)
+            }) {
+                let path = self.ctx.path(&rel);
+                if !path.starts_with(self.root()) {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&path) else { continue };
+                if crate::redact::redact(&source) != source {
+                    continue;
+                }
+                for patched in comparison_mutations(&source, rel.ends_with(".py")) {
+                    if checked >= mutation_cap {
+                        break 'mutation_files;
+                    }
+                    checked += 1;
+                    let input = json!({"path": rel, "content": patched});
+                    if let Some(outcome) = self.candidate_check(&input, &cmd).await
+                        && !outcome.error
+                    {
+                        host.event(Event::Notice {
+                            text: format!("Oracle repair: a verified single-operator mutation of `{rel}` passed the project check in isolation; installing it."),
+                        });
+                        let done = crate::message::Completion {
+                            message: Message { role: Role::Assistant, blocks: Vec::new() },
+                            stop: Stop::EndTurn,
+                            usage: Usage::default(),
+                        };
+                        return Ok((Some((done, input)), samples, total, feedback));
+                    }
+                }
+            }
+            if checked > 0 {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: {checked} verified single-operator mutation candidate(s) did not pass; falling back to model-generated repair."),
+                });
+            }
+        }
         // Structural transformations are the cases where a small draft most often burns a full
         // prompt and still produces malformed ACTION syntax. Use the primary model there; keep
         // the cheap cascade for ordinary localized repairs.
@@ -2191,7 +2584,7 @@ impl Agent {
             // repair starts only after ordinary precise editing failed, so structural quote/delimiter
             // transformations need exploration before exploitation; simpler failures keep the
             // conservative order.
-            vec![0.2, 0.6, 0.4, 0.7]
+            vec![0.0, 0.6, 0.4, 0.7]
         } else {
             vec![0.2, 0.5, 0.8]
         };
@@ -2206,7 +2599,8 @@ impl Agent {
         // Nested JSON string escaping is a separate capability from code competence; small
         // local models often corrupt quote literals inside JSON even when grammar-valid. Keep
         // structured generation for stronger runtimes and use a raw fenced unit for small ones.
-        let structured = primary_provider_supports_structured(&self.provider) && !self.settings.small_model;
+        let structured = primary_provider_supports_structured(&self.provider);
+        let fast_provider = if structured { None } else { fast_provider };
         if structured {
             base_req.response_schema = Some(json!({
                 "type": "object",
@@ -2218,10 +2612,22 @@ impl Agent {
                 "additionalProperties": false
             }));
         }
+        let implementation_files = self.repair_relevant_files().into_iter().filter(|rel| !test_evidence_path(rel)).collect::<Vec<_>>();
+        let small_implementation = (implementation_files.len() == 1).then(|| implementation_files[0].clone()).and_then(|rel| {
+            let content = std::fs::read_to_string(self.ctx.path(&rel)).ok()?;
+            let lines = content.lines().count();
+            (lines <= 120).then_some((rel, lines))
+        });
+        let cleanroom_capable = small_implementation.is_some();
+        let scope_contract = small_implementation
+            .map(|(rel, lines)| format!("`code` must be the complete corrected content of `{rel}`; that file is only {lines} lines, so do not return an isolated method or fragment."))
+            .unwrap_or_else(|| "When the shown implementation file is small and cohesive, return its complete corrected top-level class or module rather than an isolated method.".into());
         let output_contract = if structured {
-            "Return only the JSON object required by the response schema: `path` is the project file being repaired and `code` is the complete corrected function or self-contained unit. No markdown fence, ACTION block, explanation, or extra field."
+            format!(
+                "Return only the JSON object required by the response schema: `path` is the project implementation file being repaired and `code` is the complete corrected unit responsible for the failures. {scope_contract} Never return an unrelated helper, test class, test function, or assertions; tests are evidence only. No markdown fence, ACTION block, explanation, or extra field."
+            )
         } else {
-            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. No ACTION block, explanation, multiple blocks, or other text."
+            "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. No ACTION block, explanation, multiple blocks, or other text.".into()
         };
         let oracle_directive = format!(
             "[Eviq] Oracle output contract: {output_contract} Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require.{scan_contract}"
@@ -2230,9 +2636,11 @@ impl Agent {
             "You are Eviq's internal repair oracle. Follow the final user-message output contract exactly; it is part of Eviq's deterministic repair protocol.{}",
             oracle_constraint_sections(&self.settings.system)
         );
-        base_req.messages = compact_oracle_messages(&base_req.messages);
+        let repair_messages = self.oracle_repair_context(&cmd, true).unwrap_or_else(|| compact_oracle_messages(&base_req.messages));
+        let cleanroom_messages = self.oracle_repair_context(&cmd, false).unwrap_or_else(|| repair_messages.clone());
+        base_req.messages = repair_messages;
         base_req.tools.clear();
-        let oracle_output_cap = if self.provider.is_local() { 384 } else { 1_024 };
+        let oracle_output_cap = if self.provider.is_local() { if structured { 640 } else { 384 } } else { 1_024 };
         base_req.max_tokens = if self.provider.is_local() && self.settings.configured_max_tokens.is_none() {
             oracle_output_cap
         } else {
@@ -2257,7 +2665,7 @@ impl Agent {
         // work after client disconnect, creating hidden CPU concurrency behind the next candidate.
         // The server-side EVIQ_DONE stop sequence is the safe local cutoff.
         base_req.stop_at_fence = !structured && !self.provider.is_local();
-        base_req.server_stop_sentinel = true;
+        base_req.server_stop_sentinel = !structured;
         let primary_provider = self.provider.clone();
         // Line-targeted operator edits are cheap enough for a small draft model even in structural
         // scan repairs. The oracle's isolated check remains the authority if the draft is wrong.
@@ -2290,6 +2698,10 @@ impl Agent {
         for (attempt, (provider, temperature)) in cascade.into_iter().enumerate() {
             samples += 1;
             let mut req = base_req.clone();
+            let cleanroom = structured && cleanroom_capable && provider.is_local() && attempt < 2;
+            if cleanroom {
+                req.messages = cleanroom_messages.clone();
+            }
             // Small instruction-tuned models follow a final user directive much more reliably than
             // a distant system prompt. Merge feedback and the directive into the existing user turn:
             // some chat serializers require strict role alternation.
@@ -2298,7 +2710,8 @@ impl Agent {
             // into OLD; verified whole-unit generation is cheaper because it avoids that doomed round.
             let first_primary_attempt =
                 provider.model_name() == primary_provider.model_name() && cascade_index_is_first_primary(attempt, fast_provider.is_some());
-            let patch_first = (attempt == 0 || first_primary_attempt) && refinement.is_none() && provider.is_local() && !scan_active;
+            let patch_first =
+                !structured && (attempt == 0 || first_primary_attempt) && refinement.is_none() && provider.is_local() && !scan_active;
             let base_directive = if patch_first {
                 format!(
                     "[Eviq] Oracle compact-edit contract: repair the shown project file. Begin immediately with exactly this plain action format and no Markdown fence:
@@ -2316,7 +2729,7 @@ NEW <<<
 result = parse_result(result)
 >>>
 EVIQ_DONE
-After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior.{scan_contract} No explanation or other text."
+After the closing marker, output `EVIQ_DONE`. Satisfy every test expectation while preserving required behavior. Never edit, weaken, or delete tests.{scan_contract} No explanation or other text."
                 )
             } else {
                 refinement.as_ref().map_or_else(
@@ -2340,6 +2753,13 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                         )
                     },
                 )
+            };
+            let base_directive = if cleanroom {
+                format!(
+                    "[Eviq] Oracle clean-room strategy: the existing implementation contents are deliberately hidden because they are unreliable. Reimplement the complete small module from scratch using the user requirements, test expectations, and failure evidence. Do not preserve buggy internal state transitions or method bodies merely because they existed before. Use the simplest correct standard-library data structure and avoid redundant parallel state. Every non-builtin name used in `code` must be imported or defined there; prefer built-in generic types such as `list` and `dict` over typing names.\n\n{base_directive}"
+                )
+            } else {
+                base_directive
             };
             let directive = feedback.as_ref().map_or_else(
                 || base_directive.clone(),
@@ -2457,9 +2877,16 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             };
             total.add(done.usage);
             self.update_scale(&req, done.usage.input + done.usage.cache_read + done.usage.cache_write);
-            let text = oracle_candidate_text(&done.message.text());
+            let text = done.message.text();
             let patch_mode = patch_first || refinement.is_some();
-            if !patch_mode && crate::message::closed_fence_end(&text).is_none() && tagged_code_block(&text).is_none() {
+            let recoverable_unclosed =
+                text.split("```").nth(1).is_some_and(|tail| tail.lines().skip(1).any(|line| !line.trim().is_empty()));
+            if !structured
+                && !patch_mode
+                && crate::message::closed_fence_end(&text).is_none()
+                && tagged_code_block(&text).is_none()
+                && !recoverable_unclosed
+            {
                 host.event(Event::Notice {
                     text: format!(
                         "Oracle repair: candidate {} was truncated before its fence closed. Partial output: {}",
@@ -2536,17 +2963,54 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                 ));
                 continue;
             }
-            let parsed = if let Some((path, input)) = refined { Some((path, Some(input))) } else { self.pasted_into(&text) };
+            let parsed = if let Some((path, input)) = refined {
+                Some((path, Some(input)))
+            } else if structured {
+                self.structured_pasted_into(&text)
+            } else {
+                self.pasted_into(&text)
+            };
             let Some((rel, Some(mut input))) = parsed else {
+                let reason = if structured {
+                    self.structured_rejection_reason(&text)
+                } else {
+                    "the output did not map to one implementation unit".into()
+                };
                 host.event(Event::Notice {
-                    text: format!("Oracle repair: candidate {} was not an installable fenced edit/write.", attempt + 1),
+                    text: format!(
+                        "Oracle repair: candidate {} was not installable: {}. Partial output: {}",
+                        attempt + 1,
+                        reason,
+                        oracle_text_snippet(&text)
+                    ),
                 });
                 feedback = Some(format!(
-                    "[Eviq] Oracle candidate {} could not be mapped to a safe workspace edit. Repair the shown project file with one complete corrected function or self-contained unit; do not copy tests, prose, or unrelated code.",
+                    "[Eviq] Oracle candidate {} could not be mapped to a safe workspace edit. Repair the shown project implementation with one complete corrected function or self-contained unit; do not copy tests, prose, or unrelated code.",
                     attempt + 1
                 ));
                 continue;
             };
+            if test_evidence_path(&rel) {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: candidate {} was rejected because it targeted test file `{rel}`.", attempt + 1),
+                });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} was rejected because it edited tests. Tests are evidence and must remain unchanged; repair only implementation files.",
+                    attempt + 1
+                ));
+                continue;
+            }
+            let before_for_test_guard = std::fs::read_to_string(self.ctx.path(&rel)).ok();
+            if edit_adds_test_code(&input, before_for_test_guard.as_deref()) {
+                host.event(Event::Notice {
+                    text: format!("Oracle repair: candidate {} was rejected because it copied test code into `{rel}`.", attempt + 1),
+                });
+                feedback = Some(format!(
+                    "[Eviq] Oracle candidate {} was rejected because it copied or modified test code. Tests are input evidence only and must remain unchanged. Return implementation code from the implementation file, not test classes, test functions, imports from tests, or assertions.",
+                    attempt + 1
+                ));
+                continue;
+            }
             let scan_operator_error =
                 if scan_active { pasted_scan_payload(&input).and_then(|code| scan_operator_usage_error(&code)) } else { None };
             if rel.ends_with(".py") {
@@ -2577,7 +3041,10 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             {
                 // Structural scanner repairs need a fresh verified unit: compact refinement makes
                 // local models copy the whole candidate into OLD, which costs more than regenerating.
-                if !scan_active && let Some(code) = pasted_scan_payload(&input) {
+                if !structured
+                    && !scan_active
+                    && let Some(code) = pasted_scan_payload(&input)
+                {
                     refinement = Some((rel.clone(), input.clone(), code));
                 }
                 host.event(Event::Notice {
@@ -2604,16 +3071,51 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
                 continue;
             };
             if outcome.error {
+                if let Some(polished_input) = self.mutation_guided_polish(&input, &cmd).await {
+                    host.event(Event::Notice {
+                        text: format!(
+                            "Oracle repair: candidate {} became correct after verified mutation-guided polish; installing it.",
+                            attempt + 1
+                        ),
+                    });
+                    let mut selected = done;
+                    selected.usage = total;
+                    return Ok((Some((selected, polished_input)), samples, total, feedback));
+                }
                 // Structural scanner repairs need a fresh verified unit: compact refinement makes
                 // local models copy the whole candidate into OLD, which costs more than regenerating.
-                if !scan_active && let Some(code) = pasted_scan_payload(&input) {
+                if !structured
+                    && !scan_active
+                    && let Some(code) = pasted_scan_payload(&input)
+                {
                     refinement = Some((rel.clone(), input.clone(), code));
                 }
                 let safe = redact::redact(&outcome.content);
                 let detail = proof::failure_line(&safe).unwrap_or_else(|| safe.clone());
                 let detail = crate::tools::clip(&detail, 700).trim().to_string();
+                let failing = failing_test_names(&safe);
+                let expectation = self
+                    .repair_relevant_files()
+                    .into_iter()
+                    .filter(|path| test_evidence_path(path))
+                    .filter_map(|path| std::fs::read_to_string(self.ctx.path(&path)).ok())
+                    .map(|source| test_expectation_excerpt(&source, &failing))
+                    .find(|excerpt| !excerpt.trim().is_empty())
+                    .unwrap_or_default();
+                let expectation_section = if expectation.trim().is_empty() || failing.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nThe failing test logic is exactly:\n```\n{}\n```", crate::tools::clip(expectation.trim(), 1_200))
+                };
+                let runtime_failure =
+                    ["NameError", "TypeError", "SyntaxError", "ImportError", "AttributeError"].iter().any(|kind| detail.contains(kind));
+                let repair_strategy = if runtime_failure {
+                    "This is a runtime or completeness failure, not proof that the whole algorithm is wrong. Preserve the correct parts of the approach, add every missing method or import required by the tests, correct the exact runtime defect, and still satisfy every assertion."
+                } else {
+                    "Before generating code, identify the implementation unit and state transition that directly control this mismatch; the next candidate must change that behavior, not merely restate or reformat the current implementation. Generate a materially different repair that satisfies the original contract."
+                };
                 feedback = Some(format!(
-                    "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}. Generate a materially different repair that satisfies the original contract, then follow the current oracle output contract exactly.",
+                    "[Eviq] Oracle candidate {} failed the isolated project check. Evidence: {detail}.{expectation_section}\n{repair_strategy} Then follow the current oracle output contract exactly.",
                     attempt + 1
                 ));
                 host.event(Event::Notice {
@@ -2646,6 +3148,69 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
         Ok((None, samples, total, feedback))
     }
 
+    fn generated_candidate_text(&self, input: &Value) -> Option<String> {
+        let rel = input.get("path")?.as_str()?;
+        if let Some(content) = input.get("content").and_then(Value::as_str) {
+            return Some(content.to_string());
+        }
+        let before = std::fs::read_to_string(self.ctx.path(rel)).ok()?;
+        let ops = input
+            .get("edits")?
+            .as_array()?
+            .iter()
+            .cloned()
+            .map(serde_json::from_value::<crate::anchor::Op>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        crate::anchor::apply(&before, &ops).ok().map(|applied| applied.text)
+    }
+
+    /// Bounded beam search over verified single-operator mutations of a model candidate. The
+    /// project check is the fitness function; no mutation is believed merely because it looks plausible.
+    async fn mutation_guided_polish(&self, input: &Value, cmd: &str) -> Option<Value> {
+        let rel = input.get("path")?.as_str()?;
+        let python = rel.ends_with(".py");
+        let initial = self.generated_candidate_text(input)?;
+        let depth = if python && !cmd.contains("cargo") { 3 } else { 1 };
+        let branching = if cmd.contains("cargo") {
+            2
+        } else if python {
+            8
+        } else {
+            4
+        };
+        let beam_width = if python && !cmd.contains("cargo") { 3 } else { 1 };
+        let mut frontier = vec![initial];
+        let mut seen = std::collections::HashSet::new();
+        let mut checked = 0usize;
+        for round in 0..depth {
+            let mut scored: Vec<(u32, String)> = Vec::new();
+            for source in frontier {
+                for patched in comparison_mutations(&source, python).into_iter().take(branching) {
+                    if !seen.insert(patched.clone()) || checked >= 72 {
+                        continue;
+                    }
+                    checked += 1;
+                    let polished_input = json!({"path": rel, "content": patched});
+                    let Some(outcome) = self.candidate_check(&polished_input, cmd).await else { continue };
+                    if !outcome.error {
+                        return Some(polished_input);
+                    }
+                    scored.push((check_failure_score(&outcome.content), patched));
+                }
+            }
+            if round + 1 == depth {
+                break;
+            }
+            scored.sort_by_key(|(score, _)| *score);
+            frontier = scored.into_iter().take(beam_width).map(|(_, text)| text).collect();
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        None
+    }
+
     /// Runs the configured check after an internally generated edit in an isolated copy.
     async fn candidate_check(&self, input: &Value, cmd: &str) -> Option<Outcome> {
         let tool = if input.get("content").is_some() { "write" } else { "edit" };
@@ -2671,6 +3236,84 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
         };
         let shell = self.tools.get("shell")?;
         shell.run(json!({"command": cmd, "timeout": 300}), &ctx).await.ok()
+    }
+
+    /// Parses the oracle's provider-enforced JSON object into the same splice/edit payload shape
+    /// used for fenced recovery. Grammar enforcement only proves syntax; the workspace check remains
+    /// the semantic authority.
+    fn structured_pasted_into(&self, text: &str) -> Option<(String, Option<Value>)> {
+        let value: Value = serde_json::from_str(text.trim()).ok()?;
+        let raw_rel = value.get("path")?.as_str()?.to_string();
+        let raw_path = std::path::PathBuf::from(&raw_rel);
+        let rel =
+            if raw_path.is_absolute() { raw_path.strip_prefix(self.root()).ok()?.to_string_lossy().replace('\\', "/") } else { raw_rel };
+        let path = self.ctx.path(&rel);
+        if !path.starts_with(self.root()) {
+            return None;
+        }
+        let content = std::fs::read_to_string(&path).ok()?;
+        if crate::redact::redact(&content) != content {
+            return Some((rel, None));
+        }
+        if let Some(edits) = value.get("edits").and_then(Value::as_array)
+            && !edits.is_empty()
+        {
+            let input = json!({"path": rel, "edits": edits});
+            let ops =
+                edits.iter().cloned().map(serde_json::from_value::<crate::anchor::Op>).collect::<std::result::Result<Vec<_>, _>>().ok()?;
+            return crate::anchor::apply(&content, &ops).is_ok().then_some((rel.clone(), Some(input)));
+        }
+        let raw_block = value.get("code")?.as_str()?.trim_matches('\n');
+        let mut lines: Vec<&str> = raw_block.lines().collect();
+        if lines.first().is_some_and(|line| {
+            let marker = line.trim().trim_end_matches(':');
+            marker == rel || rel.rsplit('/').next() == Some(marker)
+        }) {
+            lines.remove(0);
+            while lines.first().is_some_and(|line| line.trim().is_empty()) {
+                lines.remove(0);
+            }
+        }
+        let normalized = lines.join("\n");
+        let block = normalized.as_str();
+        if content.contains(block.trim()) {
+            return None;
+        }
+        if full_rewrite(&content, block) {
+            return Some((rel.clone(), Some(json!({"path": rel, "edits": [{"old": content, "new": block}]}))));
+        }
+        let edit =
+            splice_recovering_indentation(&content, block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
+        Some((rel, edit))
+    }
+
+    fn structured_rejection_reason(&self, text: &str) -> String {
+        let value: Value = match serde_json::from_str(text.trim()) {
+            Ok(value) => value,
+            Err(e) => return format!("invalid structured JSON ({e})"),
+        };
+        let Some(rel) = value.get("path").and_then(Value::as_str) else { return "missing string field `path`".into() };
+        let path = self.ctx.path(rel);
+        if !path.starts_with(self.root()) {
+            return format!("`{rel}` escapes the workspace");
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else { return format!("`{rel}` is not a readable project file") };
+        if value.get("edits").and_then(Value::as_array).is_some_and(|edits| !edits.is_empty()) {
+            return "structured edits did not apply exactly once to the current implementation".into();
+        }
+        let Some(code) = value.get("code").and_then(Value::as_str) else { return "missing string field `code`".into() };
+        let block = code.trim_matches('\n');
+        if content.contains(block.trim()) {
+            return "the unit is unchanged from the current implementation".into();
+        }
+        if full_rewrite(&content, block) {
+            return "internal full-rewrite classification conflict".into();
+        }
+        if splice(&content, block).is_none() {
+            let head = block.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            return format!("the unit head `{head}` or its indentation does not form one spliceable implementation unit in `{rel}`");
+        }
+        "internal structured-parse conflict".into()
     }
 
     /// A file the reply rewrites in a code block instead of editing: a block shares a distinctive
@@ -2700,19 +3343,25 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             if full_rewrite(&content, &block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
-            let edit = splice(&content, &block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
+            let edit =
+                splice_recovering_indentation(&content, &block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
             return Some((rel, edit));
         }
         // Complete fenced repairs are more specific than any HTML-like wrapper they may contain.
         // Try them first; tagged recovery is only a fallback for models that emit pseudo-XML instead
         // of Markdown fences.
+        let unclosed_fence = crate::message::closed_fence_end(text).is_none() && text.contains("```");
         let mut blocks: Vec<String> = text
             .split("```")
             .skip(1)
             .step_by(2)
             .filter_map(|b| b.split_once('\n'))
             .filter(|(lang, _)| !matches!(lang.trim(), "sh" | "bash" | "shell" | "console" | "text"))
-            .map(|(_, body)| crate::anchor::strip_display_prefixes(body.trim_end()))
+            .map(|(_, body)| {
+                let body =
+                    if unclosed_fence && !body.ends_with('\n') { body.rfind('\n').map(|end| &body[..end]).unwrap_or("") } else { body };
+                crate::anchor::strip_display_prefixes(body.trim_end())
+            })
             .collect();
         blocks.extend(tagged_code_block(text));
         blocks.extend(displayed_anchor_blocks(text));
@@ -2749,7 +3398,8 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             if full_rewrite(&content, block) {
                 return Some((rel.clone(), Some(json!({"path": rel, "content": block}))));
             }
-            let edit = splice(&content, block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
+            let edit =
+                splice_recovering_indentation(&content, block).map(|(old, new)| json!({"path": rel, "edits": [{"old": old, "new": new}]}));
             Some((rel, edit))
         })
     }
@@ -2837,7 +3487,8 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 body.join("\n")
             };
             if let Some(match_line) = field("MATCH:") {
-                let new_pos = rest.iter().position(|l| matches!(control_line(l), "NEW" | "NEW <<<"))?;
+                let match_line = match_line.trim().trim_matches('`').trim().to_string();
+                let new_pos = rest.iter().position(|l| matches!(control_line(l), "NEW" | "NEW:" | "NEW <<<"))?;
                 let new_body = &rest[new_pos + 1..];
                 let new_end = new_body.iter().position(|l| {
                     let t = control_line(l);
@@ -2846,14 +3497,14 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 let new = clean(&new_body[..new_end]);
                 return Some((name.into(), json!({"path": path, "match_line": match_line, "new": new})));
             }
-            let old_pos = rest.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"))?;
+            let old_pos = rest.iter().position(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<"))?;
             let after_old = &rest[old_pos + 1..];
-            let old_end = after_old.iter().position(|l| matches!(control_line(l), ">>>" | "<<<" | "NEW" | "NEW <<<"))?;
+            let old_end = after_old.iter().position(|l| matches!(control_line(l), ">>>" | "<<<" | "NEW" | "NEW:" | "NEW <<<"))?;
             let old = clean(&after_old[..old_end]);
             let marker = control_line(after_old[old_end]);
             let after_marker = &after_old[old_end + 1..];
             let new_body = if matches!(marker, ">>>" | "<<<") {
-                if let Some(pos) = after_marker.iter().position(|l| matches!(control_line(l), "NEW" | "NEW <<<")) {
+                if let Some(pos) = after_marker.iter().position(|l| matches!(control_line(l), "NEW" | "NEW:" | "NEW <<<")) {
                     &after_marker[pos + 1..]
                 } else {
                     after_marker
@@ -2866,6 +3517,9 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 t == ">>>"
                     || t == "<<<"
                     || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
+                    || t.strip_prefix("ACTION:")
+                        .or_else(|| t.strip_prefix("ACTION "))
+                        .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find"))
                     || t.starts_with("Expectation:")
                     || t.starts_with("Requirements:")
                     || t.starts_with("Cause:")
@@ -3017,7 +3671,50 @@ fn full_rewrite(content: &str, block: &str) -> bool {
     let size_close = after_len * 5 >= before_len * 3 && after_len * 5 <= before_len * 7;
     let covers_edges = edge_distinctive(&first) && edge_distinctive(&last) && block.contains(&first) && block.contains(&last);
     let overlap = common >= 3 && common * 5 >= before.len() * 3 && common * 5 >= after.len() * 3;
-    size_close && covers_edges && overlap
+    let definitions = definition_names(content);
+    let definition_coverage =
+        !definitions.is_empty() && definitions.iter().filter(|name| word_occurs(block, name)).count() * 5 >= definitions.len() * 4;
+    let compatible_rewrite_size = after_len * 2 >= before_len && after_len <= before_len * 2 + 8;
+    (size_close && covers_edges && overlap) || (definition_coverage && compatible_rewrite_size)
+}
+
+/// Copies indentation from uniquely matching lines in the existing file when a model emits the
+/// right unit with flattened or shifted whitespace. This is only a fallback for malformed model
+/// output; intentional indentation in already spliceable units is left untouched.
+fn splice_recovering_indentation(content: &str, block: &str) -> Option<(String, String)> {
+    if let Some(edit) = splice(content, block) {
+        return Some(edit);
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut indents: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for line in content.lines() {
+        let key = line.trim();
+        if key.len() < 2 {
+            continue;
+        }
+        *counts.entry(key).or_default() += 1;
+        indents.entry(key).or_insert_with(|| line.chars().take_while(|c| c.is_whitespace() && *c != '\n').collect());
+    }
+    let mut changed = false;
+    let normalized = block
+        .lines()
+        .map(|line| {
+            let key = line.trim();
+            if key.len() >= 2
+                && counts.get(key) == Some(&1)
+                && let Some(indent) = indents.get(key)
+            {
+                let current: String = line.chars().take_while(|c| c.is_whitespace() && *c != '\n').collect();
+                if *indent != current {
+                    changed = true;
+                    return format!("{indent}{key}");
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    changed.then(|| splice(content, &normalized)).flatten()
 }
 
 /// Replaces the unit (function, class, block) in `content` whose first line opens `block`,
@@ -3457,28 +4154,6 @@ fn primary_provider_supports_structured(provider: &crate::provider::Provider) ->
     provider.supports_structured_outputs()
 }
 
-fn oracle_candidate_text(text: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else { return text.to_string() };
-    let Some(code) = value.get("code").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { return text.to_string() };
-    let path = value.get("path").and_then(Value::as_str).unwrap_or_default().trim();
-    if path.is_empty() {
-        format!(
-            "```
-{}
-```",
-            code.trim_end()
-        )
-    } else {
-        format!(
-            "`{path}`
-```
-{}
-```",
-            code.trim_end()
-        )
-    }
-}
-
 fn oracle_compact_action(text: &str, before: &str, delimiters: Option<&str>) -> Option<(String, String)> {
     let (name, input) = displayed_plain_action(text)?;
     if name != "edit" {
@@ -3580,6 +4255,360 @@ fn infer_unwrap_variable(old: &str) -> Option<&str> {
     None
 }
 
+fn failing_test_names(output: &str) -> Vec<String> {
+    static UNITTEST: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^(?:FAIL|ERROR):\s+([A-Za-z_]\w*)").unwrap());
+    static PYTEST: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^FAILED\s+\S+::([A-Za-z_]\w*)").unwrap());
+    static RUST: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^test\s+(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\s+\.\.\.\s+FAILED").unwrap());
+    let mut out = Vec::new();
+    for re in [&*UNITTEST, &*PYTEST, &*RUST] {
+        for c in re.captures_iter(output) {
+            let name = c[1].to_string();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Test files are evidence, not something the oracle may copy. Keep the failing test units (and
+/// fixtures they depend on) rather than complete test classes/modules whenever their test runner
+/// named the failures.
+fn test_expectation_excerpt(source: &str, failing: &[String]) -> String {
+    if failing.is_empty() {
+        return source.to_string();
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut keep: Vec<std::collections::HashSet<usize>> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let python_test = trimmed.strip_prefix("def ").and_then(|rest| rest.split('(').next()).map(str::trim);
+        let rust_test = trimmed.strip_prefix("fn ").and_then(|rest| rest.split('(').next()).map(str::trim);
+        let name = python_test.or(rust_test);
+        let wanted = name.is_some_and(|name| failing.iter().any(|f| f == name)) || name == Some("setUp") || name == Some("set_up");
+        if !wanted {
+            continue;
+        }
+        let base = indent(line);
+        let mut end = i + 1;
+        while end < lines.len() && (lines[end].trim().is_empty() || indent(lines[end]) > base) {
+            end += 1;
+        }
+        let mut set = std::collections::HashSet::new();
+        for line in i..end {
+            set.insert(line);
+        }
+        keep.push(set);
+    }
+    if keep.is_empty() {
+        return source.to_string();
+    }
+    let mut out = Vec::new();
+    let mut last = None;
+    for set in keep {
+        let mut indexes: Vec<usize> = set.into_iter().collect();
+        indexes.sort_unstable();
+        if let Some(first) = indexes.first()
+            && last.is_some_and(|previous| *first > previous + 1)
+        {
+            out.push("[...]");
+        }
+        for i in &indexes {
+            out.push(lines[*i]);
+        }
+        last = indexes.last().copied();
+    }
+    out.join("\n")
+}
+
+fn definition_names(source: &str) -> Vec<String> {
+    static DEF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^\s*(?:export\s+)?(?:pub\s+)?(?:async\s+)?(?:def|class|fn|function)\s+([A-Za-z_]\w*)").unwrap()
+    });
+    let mut out: Vec<String> = DEF.captures_iter(source).map(|c| c[1].to_string()).collect();
+    out.dedup();
+    out
+}
+
+fn word_occurs(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + word.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+fn check_failure_score(output: &str) -> u32 {
+    static FAILURES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(\d+) failures?").unwrap());
+    static ERRORS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(\d+) errors?").unwrap());
+    let number = |re: &regex::Regex| re.captures(output).and_then(|c| c[1].parse::<u32>().ok()).unwrap_or(0);
+    let failures = number(&FAILURES);
+    let errors = number(&ERRORS);
+    if failures != 0 || errors != 0 {
+        return failures + errors * 10 + 1;
+    }
+    if output.contains("Traceback") || output.contains("SyntaxError") || output.contains("error[E") { 50 } else { 20 }
+}
+
+/// Small single-operator mutation candidates for generate-and-test repair. This is classic
+/// mutation-guided program repair: Eviq does not believe a mutation; the project check decides.
+fn comparison_mutations(source: &str, python: bool) -> Vec<String> {
+    static OP: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"===|!==|<=|>=|==|!=|&&|\|\||<|>").unwrap());
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\b(and|or)\b").unwrap());
+    let replacement = |op: &str| -> Option<&str> {
+        Some(match op {
+            "<" => "<=",
+            "<=" => "<",
+            ">" => ">=",
+            ">=" => ">",
+            "==" => "!=",
+            "!=" => "==",
+            "===" => "!==",
+            "!==" => "===",
+            "&&" => "||",
+            "||" => "&&",
+            _ => return None,
+        })
+    };
+    let mut out = Vec::new();
+    if python {
+        static TYPING: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"\b(List|Dict|Tuple|Set)\b").unwrap());
+        for c in TYPING.captures_iter(source) {
+            let m = c.get(1).unwrap();
+            let rep = m.as_str().to_ascii_lowercase();
+            let mut candidate = String::with_capacity(source.len());
+            candidate.push_str(&source[..m.start()]);
+            candidate.push_str(&rep);
+            candidate.push_str(&source[m.end()..]);
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+            if out.len() >= 32 {
+                return out;
+            }
+        }
+    }
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let bare = line.trim_end_matches('\n');
+        let trimmed = bare.trim_start();
+        if !(trimmed.starts_with('#') || trimmed.starts_with("//")) {
+            if python {
+                static POPITEM_OLDEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r"^(\s*)([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.popitem\(last=False\)(.*)$").unwrap()
+                });
+                if let Some(caps) = POPITEM_OLDEST.captures(bare) {
+                    let indent = &caps[1];
+                    let object = &caps[2];
+                    let tail = &caps[3];
+                    let line_end = offset + line.len();
+                    let newline = if line.ends_with('\n') { "\n" } else { "" };
+                    let replacement = format!("{indent}{object}.pop(next(iter({object}))){tail}{newline}");
+                    let mut candidate = String::with_capacity(source.len() + replacement.len());
+                    candidate.push_str(&source[..offset]);
+                    candidate.push_str(&replacement);
+                    candidate.push_str(&source[line_end..]);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+                static RETURN_POP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r"^(\s*)return\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.pop\(([^()]+)\)\s*$").unwrap()
+                });
+                if let Some(caps) = RETURN_POP.captures(bare) {
+                    let indent = &caps[1];
+                    let object = &caps[2];
+                    let key = caps[3].trim();
+                    let line_end = offset + line.len();
+                    let newline = if line.ends_with('\n') { "\n" } else { "" };
+                    let replacement = format!(
+                        "{indent}popped_value = {object}.pop({key})\n{indent}{object}[{key}] = popped_value\n{indent}return popped_value{newline}"
+                    );
+                    let mut candidate = String::with_capacity(source.len() + replacement.len());
+                    candidate.push_str(&source[..offset]);
+                    candidate.push_str(&replacement);
+                    candidate.push_str(&source[line_end..]);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+                static ASSIGN_POP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r"^(\s*)([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.pop\(([^()]+)\)\s*$").unwrap()
+                });
+                if let Some(caps) = ASSIGN_POP.captures(bare) {
+                    let indent = &caps[1];
+                    let variable = &caps[2];
+                    let object = &caps[3];
+                    let key = caps[4].trim();
+                    let insert_at = offset + line.len();
+                    let newline = if line.ends_with('\n') { "" } else { "\n" };
+                    let mut candidate = String::with_capacity(source.len() + line.len() + 16);
+                    candidate.push_str(&source[..insert_at]);
+                    candidate.push_str(&format!("{newline}{indent}{object}[{key}] = {variable}\n"));
+                    candidate.push_str(&source[insert_at..]);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+                for (at, _) in bare.match_indices(".pop(") {
+                    let start = offset + at;
+                    let mut candidate = String::with_capacity(source.len());
+                    candidate.push_str(&source[..start]);
+                    candidate.push_str(".get(");
+                    candidate.push_str(&source[start + 5..]);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+                for (sorted_at, _) in bare.match_indices("sorted(") {
+                    let open = sorted_at + "sorted".len();
+                    let mut depth = 0usize;
+                    let mut close = None;
+                    for (at, ch) in bare.char_indices().skip_while(|(at, _)| *at < open) {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    close = Some(at);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(close) = close else { continue };
+                    let inner = &bare[open + 1..close];
+                    if inner.trim().is_empty() {
+                        continue;
+                    }
+                    let start = offset + sorted_at;
+                    let end = offset + close + 1;
+                    let mut candidate = String::with_capacity(source.len());
+                    candidate.push_str(&source[..start]);
+                    candidate.push_str(inner);
+                    candidate.push_str(&source[end..]);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+                static SENTINEL: std::sync::LazyLock<regex::Regex> =
+                    std::sync::LazyLock::new(|| regex::Regex::new(r"^(\s*)return\s+(None|-1)(\s*(?:#.*)?)$").unwrap());
+                if let Some(caps) = SENTINEL.captures(bare) {
+                    let rep = if &caps[2] == "None" { "-1" } else { "None" };
+                    let line_end = offset + line.len();
+                    let newline = if line.ends_with('\n') { "\n" } else { "" };
+                    let replacement = format!("{}return {}{}{newline}", &caps[1], rep, &caps[3]);
+                    let mut candidate = String::with_capacity(source.len());
+                    candidate.push_str(&source[..offset]);
+                    candidate.push_str(&replacement);
+                    candidate.push_str(&source[line_end..]);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+            }
+            for c in OP.captures_iter(bare) {
+                let m = c.get(0).unwrap();
+                let op = m.as_str();
+                if op == ">" && m.start() > 0 && bare[..m.start()].ends_with('=') {
+                    continue;
+                }
+                let Some(rep) = replacement(op) else { continue };
+                let at = offset + m.start();
+                let mut candidate = String::with_capacity(source.len());
+                candidate.push_str(&source[..at]);
+                candidate.push_str(rep);
+                candidate.push_str(&source[at + op.len()..]);
+                if !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+                if out.len() >= 32 {
+                    return out;
+                }
+            }
+            if python {
+                for c in WORD.captures_iter(bare) {
+                    let m = c.get(1).unwrap();
+                    let rep = if m.as_str() == "and" { "or" } else { "and" };
+                    let at = offset + m.start();
+                    let mut candidate = String::with_capacity(source.len());
+                    candidate.push_str(&source[..at]);
+                    candidate.push_str(rep);
+                    candidate.push_str(&source[at + m.as_str().len()..]);
+                    if !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    if out.len() >= 32 {
+                        return out;
+                    }
+                }
+            }
+        }
+        offset += line.len();
+    }
+    out
+}
+
+/// Replace the common pre-scan quote-unwrapping pair with the verified scan-before-unwrap
+/// operator. This is a semantics-preserving refactoring candidate only when outside delimiters
+/// must be scanned quote-awarely; the isolated project check remains the authority.
+fn synthesize_scan_before_unwrap(source: &str, delimiters: &str) -> Option<String> {
+    static UNWRAP_IF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^\s*if\s+([A-Za-z_]\w*)\s*\.\s*startswith\(\s*(?:'"'|"'")\s*\)\s+and\s+([A-Za-z_]\w*)\s*\.\s*endswith\(\s*(?:'"'|"'")\s*\)\s*:\s*$"#).unwrap()
+    });
+    let lines: Vec<&str> = source.lines().collect();
+    for i in 0..lines.len().saturating_sub(1) {
+        let Some(caps) = UNWRAP_IF.captures(lines[i]) else { continue };
+        if caps[1] != caps[2] {
+            continue;
+        }
+        let variable = &caps[1];
+        let indent: String = lines[i].chars().take_while(|c| c.is_whitespace()).collect();
+        let inner_indent: String = lines[i + 1].chars().take_while(|c| c.is_whitespace()).collect();
+        if inner_indent.len() <= indent.len() {
+            continue;
+        }
+        let assignment = format!("{variable} = {variable}[1:-1]");
+        if lines[i + 1].trim() != assignment {
+            continue;
+        }
+        let mut out: Vec<String> = lines[..i].iter().map(|line| line.to_string()).collect();
+        out.push(python_scan_operator(variable, &indent, delimiters));
+        out.extend(lines[i + 2..].iter().map(|line| line.to_string()));
+        let mut text = out.join("\n");
+        if source.ends_with('\n') {
+            text.push('\n');
+        }
+        return Some(text);
+    }
+    None
+}
+
 fn python_scan_operator(variable: &str, indent: &str, delimiters: &str) -> String {
     let escaped = delimiters.chars().map(escape_python).collect::<String>();
     format!(
@@ -3656,8 +4685,8 @@ fn compact_action_stream_violation(text: &str) -> Option<&'static str> {
             return Some("MATCH contained more than one line");
         }
     }
-    let old_start = lines.iter().position(|l| matches!(control_line(l), "OLD" | "OLD <<<"));
-    let new_start = lines.iter().position(|l| matches!(control_line(l), "NEW" | "NEW <<<"));
+    let old_start = lines.iter().position(|l| matches!(control_line(l), "OLD" | "OLD:" | "OLD <<<"));
+    let new_start = lines.iter().position(|l| matches!(control_line(l), "NEW" | "NEW:" | "NEW <<<"));
     if old_start.is_none() && new_start.is_none() {
         return None;
     }
@@ -3775,20 +4804,14 @@ fn oracle_replace_payload(input: &Value, patched: &str) -> Option<Value> {
 }
 
 fn oracle_input_snippet(input: &Value) -> String {
-    let code = input
-        .get("content")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            input.get("edits").and_then(Value::as_array).map(|edits| {
-                edits.iter().filter_map(|edit| edit.get("new").and_then(Value::as_str)).collect::<Vec<_>>().join(
-                    "
-",
-                )
-            })
-        })
-        .unwrap_or_default();
-    oracle_text_snippet(&code)
+    if let Some(edit) = input.get("edits").and_then(Value::as_array).and_then(|edits| edits.first())
+        && let (Some(old), Some(new)) = (edit.get("old").and_then(Value::as_str), edit.get("new").and_then(Value::as_str))
+    {
+        let diff = similar::TextDiff::from_lines(old, new).unified_diff().context_radius(3).header("before", "after").to_string();
+        return oracle_text_snippet(&diff);
+    }
+    let code = input.get("content").and_then(Value::as_str).unwrap_or_default();
+    oracle_text_snippet(code)
 }
 
 fn oracle_text_snippet(code: &str) -> String {
@@ -3803,7 +4826,7 @@ fn oracle_text_snippet(code: &str) -> String {
             c => c.to_string(),
         })
         .collect::<String>();
-    crate::tools::clip(&safe, 360).trim().to_string()
+    crate::tools::clip(&safe, 2_000).trim().to_string()
 }
 
 fn pasted_scan_payload(input: &Value) -> Option<String> {
@@ -3977,20 +5000,35 @@ fn delimiter_hint(session: &Session) -> Option<String> {
         let q = s.chars().next().unwrap_or('\0');
         if matches!(q, '\'' | '"') && s.len() >= 2 && s.ends_with(q) { &s[1..s.len() - 1] } else { s }
     }
+    fn infer(actual: &str, required: &str, out: &mut String) {
+        let (actual, required) = (strip(actual.trim()), strip(required.trim()));
+        let Some(at) = (!required.is_empty()).then(|| actual.find(required)).flatten() else { return };
+        let suffix = &actual[at + required.len()..];
+        if let Some(ch) = suffix.chars().find(|c| !c.is_whitespace() && !matches!(c, '\'' | '"'))
+            && (!ch.is_alphanumeric() && ch != '_')
+            && !out.contains(ch)
+        {
+            out.push(ch);
+        }
+    }
     let mut out = String::new();
     for m in &session.messages {
-        for line in m.text().lines() {
-            let Some((_, rest)) = line.split_once("actual value produced: ") else { continue };
-            let Some((actual, rest)) = rest.split_once("; value required by test: ") else { continue };
-            let required = rest.split("; semantic delta:").next().unwrap_or(rest).trim();
-            let (actual, required) = (strip(actual.trim()), strip(required));
-            let Some(at) = (!required.is_empty()).then(|| actual.find(required)).flatten() else { continue };
-            let suffix = &actual[at + required.len()..];
-            if let Some(ch) = suffix.chars().find(|c| !c.is_whitespace() && !matches!(c, '\'' | '"'))
-                && (!ch.is_alphanumeric() && ch != '_')
-                && !out.contains(ch)
-            {
-                out.push(ch);
+        for b in &m.blocks {
+            match b {
+                Block::Text { text } => {
+                    for line in text.lines() {
+                        let Some((_, rest)) = line.split_once("actual value produced: ") else { continue };
+                        let Some((actual, rest)) = rest.split_once("; value required by test: ") else { continue };
+                        let required = rest.split("; semantic delta:").next().unwrap_or(rest).trim();
+                        infer(actual, required, &mut out);
+                    }
+                }
+                Block::ToolResult { content, .. } => {
+                    for (actual, required) in proof::assertion_pairs(content) {
+                        infer(&actual, &required, &mut out);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -4015,7 +5053,7 @@ fn return_sequences_note(sequence: Vec<String>) -> String {
     )
 }
 
-fn requested_check(text: &str) -> Option<String> {
+pub(crate) fn requested_check(text: &str) -> Option<String> {
     if let Some(c) = regex::Regex::new(r"(?i)check command:\s*`([^`]+)`").unwrap().captures(text) {
         return Some(c[1].trim().to_string());
     }
@@ -4734,6 +5772,50 @@ function second() {
         assert!(!full_rewrite(content, block));
     }
 
+    #[test]
+    fn a_complete_small_module_rewrite_is_accepted_even_when_edges_change() {
+        let content = "class LRUCache:
+    def __init__(self, capacity):
+        self.capacity = capacity
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def put(self, key, value):
+        pass
+
+    def delete(self, key):
+        pass
+
+    def keys_oldest_first(self):
+        return list(self._order)
+";
+        let block = "from collections import OrderedDict
+
+class LRUCache:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.cache = OrderedDict()
+
+    def get(self, key, default=None):
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        return default
+
+    def put(self, key, value):
+        self.cache[key] = value
+        self.cache.move_to_end(key)
+
+    def delete(self, key):
+        self.cache.pop(key, None)
+
+    def keys_oldest_first(self):
+        return list(self.cache.keys())
+";
+        assert!(full_rewrite(content, block));
+    }
+
     #[tokio::test]
     async fn a_pasted_function_is_spliced_into_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -4834,9 +5916,14 @@ def get(self, key):
         let mut a = agent(dir.path(), vec![vec![Block::Text { text: "ok".into() }]]);
         a.settings.small_model = true;
         std::fs::create_dir(a.root().join("tests")).unwrap();
-        std::fs::write(a.root().join("tests/test_a.py"), "def test_a():\n    assert True\n").unwrap();
+        std::fs::write(a.root().join("aaa.py"), "def implementation():\n    return True\n").unwrap();
+        std::fs::write(a.root().join("unrelated.py"), "def unrelated():\n    return True\n").unwrap();
+        std::fs::write(a.root().join("tests/test_a.py"), "from aaa import implementation\n\ndef test_a():\n    assert implementation()\n")
+            .unwrap();
         a.prompt("the unit tests fail; fix the implementation", &mut Recorder::default()).await.unwrap();
         assert!(a.session.focus.contains("tests/test_a.py"));
+        assert!(a.session.focus.contains("aaa.py"), "imported implementation is repair-relevant");
+        assert!(!a.session.focus.contains("unrelated.py"), "unrelated source files are not focused");
     }
 
     #[tokio::test]
@@ -5012,6 +6099,15 @@ MMM"
     #[test]
     fn plain_action_recovers_fences_and_missing_new_marker() {
         let text = "ACTION: edit\nPATH: a.py\nOLD <<<\n```python\nold()\n```\n>>>\n```python\nnew()\n```\n>>>";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "edit");
+        assert_eq!(input["edits"][0]["old"], "old()");
+        assert_eq!(input["edits"][0]["new"], "new()");
+    }
+
+    #[test]
+    fn plain_action_recovers_edit_before_a_following_action() {
+        let text = "ACTION: edit\nPATH: a.py\nOLD \nold()\nNEW \nnew()\nACTION: shell\nCOMMAND: python3 test.py";
         let (name, input) = displayed_tool_call(text).unwrap();
         assert_eq!(name, "edit");
         assert_eq!(input["edits"][0]["old"], "old()");
@@ -5243,5 +6339,54 @@ MMM"
         }
         assert_eq!(std::fs::read_to_string(a.root().join("x.py")).unwrap(), fixed);
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("Oracle repair: candidate 1 passed"))));
+    }
+
+    #[test]
+    fn scan_operator_is_synthesized_from_pre_scan_unwrapping() {
+        let before = "def parse(text):\n    value = text.strip()\n    if value.startswith('\"') and value.endswith('\"'):\n        value = value[1:-1]\n    return value\n";
+        let got = synthesize_scan_before_unwrap(before, "#;").unwrap();
+        assert!(got.contains("    for ch in value:"), "{got}");
+        assert!(got.contains("    elif ch in \"#;\":"), "{got}");
+        assert_eq!(got.matches("value = value[1:-1]").count(), 1, "{got}");
+        assert!(got.ends_with('\n'));
+    }
+
+    #[test]
+    fn delimiter_hints_are_inferred_from_all_raw_assertion_failures() {
+        let out = "FAIL: test_hash (x)\nAssertionError: '\"#fff\" # fallback' != '#fff'\nFAIL: test_semicolon (x)\nAssertionError: 'v ; note' != 'v'\n";
+        let pairs = proof::assertion_pairs(out);
+        assert_eq!(pairs.len(), 2);
+        let mut session = Session::default();
+        session
+            .messages
+            .push(Message { role: Role::User, blocks: vec![Block::ToolResult { id: "x".into(), content: out.into(), is_error: true }] });
+        assert_eq!(delimiter_hint(&session).as_deref(), Some("#;"));
+    }
+
+    #[test]
+    fn comparison_mutation_candidates_include_inclusive_comparison() {
+        let source = "while d < end:\n    pass\n";
+        let candidates = comparison_mutations(source, true);
+        assert!(candidates.iter().any(|c| c.contains("while d <= end:")), "{candidates:?}");
+        assert!(candidates.iter().all(|c| c != source));
+    }
+
+    #[test]
+    fn mutation_candidates_include_non_destructive_pop_read() {
+        let source = "def get(self, key):\n    if key in self.cache:\n        return self.cache.pop(key)\n";
+        let candidates = comparison_mutations(source, true);
+        assert!(
+            candidates.iter().any(|c| c.contains("popped_value = self.cache.pop(key)")
+                && c.contains("self.cache[key] = popped_value")
+                && c.contains("return popped_value")),
+            "{candidates:?}"
+        );
+    }
+
+    #[test]
+    fn mutation_candidates_include_balanced_sorted_wrapper_removal() {
+        let source = "def keys(self):\n    return sorted(list(self.cache.keys()))\n";
+        let candidates = comparison_mutations(source, true);
+        assert!(candidates.iter().any(|c| c.contains("return list(self.cache.keys())")), "{candidates:?}");
     }
 }
