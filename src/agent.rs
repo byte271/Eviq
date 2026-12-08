@@ -835,7 +835,10 @@ impl Agent {
                 };
                 // Deterministic verified mutations use no model samples; counting them against
                 // the model-repair round limit would stop productive zero-cost hill climbing.
-                if samples > 0 || oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write + oracle_usage.output > 0 {
+                if samples > 0
+                    || oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write + oracle_usage.output > 0
+                    || next_oracle_feedback.is_some()
+                {
                     oracle_rounds += 1;
                 }
                 oracle_feedback = next_oracle_feedback;
