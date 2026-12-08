@@ -3184,9 +3184,15 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
         let mut seen = std::collections::HashSet::new();
         let mut checked = 0usize;
         for round in 0..depth {
+            if self.ctx.cancel.is_fired() {
+                return None;
+            }
             let mut scored: Vec<(u32, String)> = Vec::new();
             for source in frontier {
                 for patched in comparison_mutations(&source, python).into_iter().take(branching) {
+                    if self.ctx.cancel.is_fired() {
+                        return None;
+                    }
                     if !seen.insert(patched.clone()) || checked >= 72 {
                         continue;
                     }
