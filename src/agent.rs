@@ -2294,7 +2294,10 @@ impl Agent {
             }
             for b in &m.blocks {
                 let Block::Text { text } = b else { continue };
-                let text = text.trim();
+                let mut text = text.trim();
+                if let Some(followup) = text.strip_prefix("[Eviq] The user added while you worked: ") {
+                    text = followup.trim();
+                }
                 if text.is_empty() || text.starts_with("[Eviq]") || text.starts_with("<eviq-") {
                     continue;
                 }
