@@ -203,24 +203,31 @@ impl Agent {
             let mut b = self.brief.lock().unwrap();
             std::mem::replace(&mut b.suppress_views_once, false)
         };
-        let mut out = if suppress_views { Vec::new() } else { self.file_views() };
-        // File evidence is appended after the prompt in the same user message. Small models are
-        // strongly recency-biased, so restate the task after that evidence on the first turn;
-        // otherwise they often treat the pasted file itself as the thing to explain or re-read.
-        if self.settings.small_model
+        let initial_task = if self.settings.small_model
             && self.session.messages.len() == 1
             && let Some(i) = self.session.messages.iter().rposition(Message::is_human_prompt)
         {
             let request = self.session.messages[i].words();
             let request: String = request.chars().take(1_000).collect();
-            let check = crate::agent::requested_check(&request);
+            {
+                let check = crate::agent::requested_check(&request);
+                Some((request, check))
+            }
+        } else {
+            None
+        };
+        // Decide deferral before reading views: file_views records what it emits, so discarded
+        // first views must not poison the shown digest cache.
+        let deferred_views =
+            initial_task.as_ref().is_some_and(|(_, check)| check.is_some()) && !self.ctx.state.lock().unwrap().focus.is_empty();
+        let mut out = if suppress_views || deferred_views { Vec::new() } else { self.file_views() };
+        // File evidence is appended after the prompt in the same user message. Small models are
+        // strongly recency-biased, so restate the task after that evidence on the first turn;
+        // otherwise they often treat the pasted file itself as the thing to explain or re-read.
+        if let Some((request, check)) = initial_task {
             // When the user names a verification command, running it is the first evidence-gathering
             // step. Keep the focus set for repair, but do not pay a large first prefill for file
             // contents that may be irrelevant until the failure is known.
-            let deferred_views = check.is_some() && !out.is_empty();
-            if deferred_views {
-                out.clear();
-            }
             let first = check.map_or_else(
                 || "Act on this task now.".into(),
                 |cmd| match self.settings.interface {
