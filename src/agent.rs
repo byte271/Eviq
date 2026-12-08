@@ -789,6 +789,9 @@ impl Agent {
             let max_oracle_rounds = if implementation_files > 1 { 4 } else { 2 };
             let mut oracle_call = None;
             let mut oracle_samples = 1;
+            if completion_only && self.settings.small_model {
+                host.event(Event::Text { text: "Fixed the implementation; the project check passes.".into() });
+            }
             let done = if completion_only && self.settings.small_model {
                 // A verified deterministic repair does not need another sampled inference merely
                 // to phrase its receipt. Keeping completion synthetic avoids loading the local
@@ -832,9 +835,7 @@ impl Agent {
                 };
                 // Deterministic verified mutations use no model samples; counting them against
                 // the model-repair round limit would stop productive zero-cost hill climbing.
-                if oracle_usage.input + oracle_usage.cache_read + oracle_usage.cache_write + oracle_usage.output > 0 {
-                    oracle_rounds += 1;
-                }
+                oracle_rounds += 1;
                 oracle_feedback = next_oracle_feedback;
                 oracle_samples = samples.max(1);
                 match oracle {
@@ -926,7 +927,7 @@ impl Agent {
                 && let Some((raw_name, raw_input)) = displayed_tool_call(&text)
             {
                 let (name, input, notes) = self.tools.repair(&raw_name, raw_input);
-                if !calls.iter().any(|(_, n, i)| *n == name && *i == input) {
+                if !calls.iter().any(|(_, n, i)| *n == *name && *i == input) {
                     let repaired = if notes.is_empty() { String::new() } else { format!(" Repaired: {}.", notes.join(", ")) };
                     host.event(Event::Notice {
                         text: format!("The model wrote a {name} call as text; running it as the first action.{repaired}"),
@@ -4759,7 +4760,11 @@ fn python_parameter_shape(params: &str) -> Option<Vec<ParameterShape>> {
     let mut out = Vec::new();
     for raw in parts {
         let raw = raw.trim();
-        if raw.is_empty() || raw == "*" || raw == "/" {
+        if raw.is_empty() || raw == "/" {
+            continue;
+        }
+        if raw == "*" {
+            out.push(("*".to_string(), false, false));
             continue;
         }
         let mut depth = 0usize;
@@ -4807,8 +4812,8 @@ fn javascript_function_shapes(source: &str) -> FunctionShapes {
 fn javascript_api_regression(before: &str, after: &str) -> Option<String> {
     let before_defs = javascript_function_shapes(before);
     let after_defs = javascript_function_shapes(after);
-    for (name, before_params) in before_defs {
-        let Some((_, after_params)) = after_defs.iter().find(|(after_name, _)| *after_name == name) else {
+    for (name, before_params) in &before_defs {
+        let Some((_, after_params)) = after_defs.iter().find(|(after_name, _)| *after_name == *name) else {
             return Some(format!("exported function `{name}` is missing"));
         };
         if after_params.len() < before_params.len() {
@@ -4858,8 +4863,14 @@ fn implementation_language_violation(rel: &str, source: &str) -> Option<&'static
 fn python_api_regression(before: &str, after: &str) -> Option<String> {
     let before_defs = python_function_shapes(before);
     let after_defs = python_function_shapes(after);
-    for (name, before_params) in before_defs {
-        let Some((_, after_params)) = after_defs.iter().find(|(after_name, _)| *after_name == name) else {
+    for (name, before_params) in &before_defs {
+        // Methods in different classes can share a name (`__init__` especially). The flat
+        // shape map cannot attribute them reliably, so comparing duplicates would produce
+        // false regressions; leave those APIs to the real check.
+        if before_defs.iter().filter(|(n, _)| *n == *name).count() != 1 || after_defs.iter().filter(|(n, _)| *n == *name).count() != 1 {
+            continue;
+        }
+        let Some((_, after_params)) = after_defs.iter().find(|(after_name, _)| *after_name == *name) else {
             return Some(format!("public function `{name}` is missing"));
         };
         for (index, (param, had_default, _)) in before_params.iter().enumerate() {
@@ -5151,8 +5162,12 @@ fn test_evidence_path(path: &str) -> bool {
         || file.ends_with("_tests.rs")
         || file.ends_with(".test.js")
         || file.ends_with(".test.ts")
+        || file.ends_with(".test.mjs")
+        || file.ends_with(".test.cjs")
         || file.ends_with(".spec.js")
         || file.ends_with(".spec.ts")
+        || file.ends_with(".spec.mjs")
+        || file.ends_with(".spec.cjs")
 }
 
 fn oracle_replace_payload(input: &Value, patched: &str) -> Option<Value> {

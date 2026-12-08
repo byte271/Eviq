@@ -7,7 +7,12 @@
 pub(crate) fn check_failure_score(output: &str) -> u32 {
     // A parse/load failure is not partial test progress even when the runner reports it as a
     // small number of failing test files: it prevents every assertion in that module from running.
-    if output.contains("SyntaxError") || output.contains("error[E") || output.contains("Cannot use import statement") {
+    if output.contains("SyntaxError")
+        || output.contains("error[E")
+        || output.contains("Cannot use import statement")
+        || output.contains("ModuleNotFoundError")
+        || output.contains("ImportError")
+    {
         return 50;
     }
     static FAILURES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -569,6 +574,7 @@ fn first_delimiter_split_mutations(source: &str) -> Vec<String> {
 /// stringifying as one comma-joined value. Generate both as small verified mutations.
 fn collection_semantic_mutations(source: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let max_candidates = 32usize;
     static ASSIGN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(\s*)([A-Za-z_$][\w$]*)\[([A-Za-z_$][\w$]*)\]\s*=\s*([A-Za-z_$][\w$]*);?\s*$").unwrap()
     });
@@ -589,6 +595,9 @@ fn collection_semantic_mutations(source: &str) -> Vec<String> {
         candidate.push_str(&source[at + line.len()..]);
         if !out.contains(&candidate) {
             out.push(candidate);
+            if out.len() >= max_candidates {
+                return out;
+            }
         }
     }
     static ENTRIES: std::sync::LazyLock<regex::Regex> =
