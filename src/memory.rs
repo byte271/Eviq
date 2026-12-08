@@ -13,6 +13,48 @@ pub struct Memory {
     path: PathBuf,
 }
 
+fn clean(kind: &str, note: &str) -> Result<(String, String)> {
+    if !KINDS.contains(&kind) {
+        bail!("kind must be one of {}", KINDS.join(", "));
+    }
+    let note = crate::redact::redact(&note.split_whitespace().collect::<Vec<_>>().join(" "));
+    if note.is_empty() {
+        bail!("the note is empty");
+    }
+    Ok((kind.to_string(), note))
+}
+
+/// Deterministically extract memory entries from an Eviq export or a Markdown memory file.
+///
+/// Eviq entries keep their explicit kind. Other Markdown files only contribute bullets from
+/// `User preferences` sections, imported verbatim as facts; procedural memory and generated
+/// summaries are not treated as user facts.
+pub fn importable_entries(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut preferences = false;
+    for line in text.lines() {
+        if let Some((kind, note)) = line.strip_prefix("- [").and_then(|l| l.split_once("] "))
+            && KINDS.contains(&kind)
+        {
+            out.push((kind.to_string(), note.trim().to_string()));
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            preferences = heading == "user preferences";
+            continue;
+        }
+        if preferences && let Some(note) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let note = note.trim();
+            if !note.is_empty() {
+                out.push(("fact".to_string(), note.to_string()));
+            }
+        }
+    }
+    out
+}
+
 impl Memory {
     pub fn new(config_dir: &Path) -> Self {
         Self { path: config_dir.join("memory.md") }
@@ -24,35 +66,58 @@ impl Memory {
 
     /// Entries as `(kind, note)`, in the order they were added.
     pub fn entries(&self) -> Vec<(String, String)> {
-        let text = fs::read_to_string(&self.path).unwrap_or_default();
-        text.lines()
+        self.read_entries().unwrap_or_default()
+    }
+
+    fn read_entries(&self) -> Result<Vec<(String, String)>> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+        };
+        Ok(text
+            .lines()
             .filter_map(|l| {
                 let (kind, note) = l.strip_prefix("- [")?.split_once("] ")?;
                 Some((kind.to_string(), note.trim().to_string()))
             })
-            .collect()
+            .collect())
     }
 
     pub fn add(&self, kind: &str, note: &str) -> Result<bool> {
-        if !KINDS.contains(&kind) {
-            bail!("kind must be one of {}", KINDS.join(", "));
-        }
-        let note = crate::redact::redact(&note.split_whitespace().collect::<Vec<_>>().join(" "));
-        if note.is_empty() {
-            bail!("the note is empty");
-        }
-        let mut all = self.entries();
-        if all.iter().any(|(k, n)| k == kind && n.eq_ignore_ascii_case(&note)) {
+        let (kind, note) = clean(kind, note)?;
+        let mut all = self.read_entries()?;
+        if all.iter().any(|(k, n)| *k == kind && n.eq_ignore_ascii_case(&note)) {
             return Ok(false);
         }
-        all.push((kind.to_string(), note));
+        all.push((kind, note));
         self.save(&all)?;
         Ok(true)
     }
 
+    /// Add imported entries in one write. Returns `(added, duplicates)`.
+    pub fn extend(&self, entries: Vec<(String, String)>) -> Result<(usize, usize)> {
+        let mut all = self.read_entries()?;
+        let mut added = 0;
+        let mut duplicates = 0;
+        for (kind, note) in entries {
+            let (kind, note) = clean(&kind, &note)?;
+            if all.iter().any(|(k, n)| *k == kind && n.eq_ignore_ascii_case(&note)) {
+                duplicates += 1;
+                continue;
+            }
+            all.push((kind, note));
+            added += 1;
+        }
+        if added > 0 {
+            self.save(&all)?;
+        }
+        Ok((added, duplicates))
+    }
+
     /// Removes entry `n` (1-based, as listed); returns it.
     pub fn remove(&self, n: usize) -> Result<(String, String)> {
-        let mut all = self.entries();
+        let mut all = self.read_entries()?;
         if n == 0 || n > all.len() {
             bail!("no entry {n}; there are {}", all.len());
         }
@@ -111,5 +176,72 @@ mod tests {
         let m = Memory::new(dir.path());
         m.add("fact", "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789").unwrap();
         assert!(!m.render().contains("abcdefghijklmnop"), "{}", m.render());
+    }
+
+    #[test]
+    fn imports_eviq_entries_and_codex_user_preferences_verbatim() {
+        let text = r#"# memory
+
+- [habit] run tests after repairs
+
+# Task Group: repo work
+scope: x
+applies_to: cwd=/repo; reuse_rule=x
+
+## Task 1: fix
+
+### keywords
+
+- rust, tests
+
+## User preferences
+
+- when repairs finish, the user corrected: "run the tests" -> verify before claiming success [Task 1]
+- keep UI stable [Task 1][Task 2]
+
+## Reusable knowledge
+
+- not a user preference
+
+## User preference
+
+- singular heading is not the Codex memory section
+"#;
+        assert_eq!(
+            importable_entries(text),
+            vec![
+                ("habit".into(), "run tests after repairs".into()),
+                (
+                    "fact".into(),
+                    "when repairs finish, the user corrected: \"run the tests\" -> verify before claiming success [Task 1]".into()
+                ),
+                ("fact".into(), "keep UI stable [Task 1][Task 2]".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unreadable_memory_is_not_replaced_by_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Memory::new(dir.path());
+        std::fs::write(m.path(), [0xff, 0xfe, b'x']).unwrap();
+        assert!(m.extend(vec![("fact".into(), "new".into())]).is_err());
+        assert_eq!(std::fs::read(m.path()).unwrap(), [0xff, 0xfe, b'x']);
+    }
+
+    #[test]
+    fn extend_imports_once_and_counts_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Memory::new(dir.path());
+        m.add("fact", "keep UI stable").unwrap();
+        let (added, duplicates) = m
+            .extend(vec![
+                ("fact".into(), "keep UI stable".into()),
+                ("fact".into(), "use small help output".into()),
+                ("fact".into(), "use small help output".into()),
+            ])
+            .unwrap();
+        assert_eq!((added, duplicates), (1, 2));
+        assert_eq!(m.entries().len(), 2);
     }
 }

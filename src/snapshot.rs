@@ -411,6 +411,25 @@ pub fn durable_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()>
     Ok(())
 }
 
+/// Like `durable_write`, but publishes the file only when `path` does not already exist.
+pub fn durable_write_new(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    let dir = path.parent().context("missing parent directory")?;
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(bytes)?;
+    if let Some(mode) = mode {
+        f.as_file().set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    f.as_file().sync_all()?;
+    match f.persist_noclobber(path) {
+        Ok(_) => {
+            sync_dir(dir);
+            Ok(())
+        }
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => bail!("{} already exists", path.display()),
+        Err(e) => Err(e.error).with_context(|| format!("writing {}", path.display())),
+    }
+}
+
 /// Flushes a directory entry change (a rename or a new file) to disk; best effort.
 pub fn sync_dir(dir: &Path) {
     if let Ok(d) = fs::File::open(dir) {
@@ -624,6 +643,19 @@ mod tests {
         fs::write(&file, "still mine").unwrap();
         assert!(store.restore(&saved).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "still mine");
+    }
+
+    #[test]
+    fn durable_write_new_refuses_existing_files_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("memory.md");
+        durable_write_new(&file, b"one", Some(0o600)).unwrap();
+        assert!(durable_write_new(&file, b"two", Some(0o600)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"one");
+        let link = dir.path().join("link.md");
+        symlink("missing-target", &link).unwrap();
+        assert!(durable_write_new(&link, b"two", Some(0o600)).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("missing-target"));
     }
 
     #[test]

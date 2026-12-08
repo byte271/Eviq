@@ -99,11 +99,17 @@ servers and databases, so "turn this PDF into a spreadsheet" just works. Say "fr
 and Eviq remembers it (`/memory` to see or forget). With a `scout` model set, Eviq answers simple
 questions quickly and suggests habits it noticed. Nothing is saved until you press **y**.
 
+Memory is portable: `eviq memory export memory.md` writes it, and `eviq memory import memory.md`
+restores it after confirmation. To bring user preferences from Codex, run `eviq memory import codex`;
+Eviq asks before reading the Codex memory file and copies the preference bullets verbatim rather than
+letting a model reinterpret them.
+
 ## 9. Sessions
 
 `eviq -c` continues the last session, `/name payments-fix` names this one, and
 `eviq --resume payments-fix` picks it up later. `/fork` branches the conversation, `/export` writes
-it as Markdown, `/new` starts fresh.
+it as Markdown, `/new` starts fresh. `eviq import latest` brings the newest Claude Code or Codex
+session for this workspace into Eviq after you approve reading that session log.
 
 ## 10. Make it yours
 

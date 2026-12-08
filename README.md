@@ -106,6 +106,13 @@ When your machine runs short of memory or is badly overloaded while Eviq works, 
 If Eviq stops abruptly (a crash, a power cut, a closed terminal), the next start offers to resume.
 When a long task finishes or Eviq needs an answer, your terminal shows a notification.
 
+Memory moves only when you ask: `eviq memory export memory.md` writes a portable copy, and
+`eviq memory import memory.md` restores it after confirmation. `eviq memory import codex` uses
+`~/.codex/memories/MEMORY.md` (or `$CODEX_HOME/memories/MEMORY.md`) only after you approve reading
+it; user-preference bullets are copied verbatim as facts, not reinterpreted by a model.
+`eviq import latest` imports the newest Claude Code or Codex session recorded for the workspace after
+you approve reading that session log (`--yes` is the explicit non-interactive consent).
+
 Keys are configurable; `/keys` lists them. `/help` is a short command map, `/help COMMAND`
 explains one feature, and `/help all` lists every command.
 

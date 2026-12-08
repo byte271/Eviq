@@ -46,7 +46,7 @@ mod ui;
 mod watch;
 mod workspace;
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -123,8 +123,13 @@ enum Command {
     /// Sign out of ChatGPT: revoke the session at OpenAI and delete it here.
     Logout,
     /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
-    Import { source: Option<String> },
-    /// Show what Eviq remembers about you (~/.config/eviq/memory.md), or remove entries.
+    Import {
+        source: Option<String>,
+        /// Confirm that Eviq may read the source session log. Required in non-interactive use.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show, export, import or remove what Eviq remembers about you (~/.config/eviq/memory.md).
     Memory {
         #[command(subcommand)]
         action: Option<MemoryAction>,
@@ -176,6 +181,15 @@ enum MemoryAction {
     Rm { n: usize },
     /// Delete the whole memory file.
     Clear,
+    /// Export memory as Markdown to FILE, or stdout when FILE is omitted.
+    Export { file: Option<PathBuf> },
+    /// Import memory entries from an Eviq export, a Markdown memory file, or `codex`.
+    Import {
+        source: String,
+        /// Confirm that Eviq may read the source memory file. Required in non-interactive use.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -228,6 +242,48 @@ enum SkillAction {
 fn project_dir(root: &Path) -> Result<PathBuf> {
     let key = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
     Ok(config::data_dir()?.join("projects").join(&key[..16]))
+}
+
+fn confirm_latest_import(yes: bool) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("latest session import needs explicit consent; pass --yes to inspect and import it");
+    }
+    eprint!("inspect Claude Code/Codex session logs and import the newest session for this workspace? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        bail!("import cancelled before session logs were inspected")
+    }
+}
+
+fn confirm_import_read(label: &str, path: &Path, yes: bool) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("import needs explicit consent; review {} and pass --yes", path.display());
+    }
+    eprint!("read {label} at {} for import into Eviq? [y/N] ", path.display());
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        bail!("import cancelled before anything was copied")
+    }
+}
+
+fn codex_memory_path() -> Option<PathBuf> {
+    let base = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".codex")))?;
+    let path = base.join("memories").join("MEMORY.md");
+    path.is_file().then_some(path)
 }
 
 fn workspace(dir: Option<&Path>) -> Result<PathBuf> {
@@ -394,10 +450,49 @@ async fn run(cli: Cli) -> Result<()> {
                 m.clear()?;
                 println!("memory cleared");
             }
+            Some(MemoryAction::Export { file }) => {
+                let text = match std::fs::read_to_string(m.path()) {
+                    Ok(text) => text,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(e).with_context(|| format!("reading {}", m.path().display())),
+                };
+                match file {
+                    None => print!("{text}"),
+                    Some(path) => {
+                        if path.exists() {
+                            bail!("{} already exists; memory export only writes new files", path.display());
+                        }
+                        crate::snapshot::durable_write_new(path, text.as_bytes(), Some(0o600))?;
+                        println!("exported memory to {}", path.display());
+                    }
+                }
+            }
+            Some(MemoryAction::Import { source, yes }) => {
+                let (label, path) = if source == "codex" {
+                    (
+                        "Codex memory",
+                        codex_memory_path()
+                            .context("no Codex memory found; expected $CODEX_HOME/memories/MEMORY.md or ~/.codex/memories/MEMORY.md")?,
+                    )
+                } else {
+                    ("memory file", PathBuf::from(source))
+                };
+                if !path.is_file() {
+                    bail!("{} does not exist", path.display());
+                }
+                confirm_import_read(label, &path, *yes)?;
+                let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+                let entries = memory::importable_entries(&text);
+                if entries.is_empty() {
+                    bail!("{} has no Eviq entries or User preferences bullets to import", path.display());
+                }
+                let (added, duplicates) = m.extend(entries)?;
+                println!("imported {added} memories from {label}; {duplicates} duplicates already present");
+            }
         }
         return Ok(());
     }
-    if let Some(Command::Import { source }) = &cli.command {
+    if let Some(Command::Import { source, yes }) = &cli.command {
         let path = match source.as_deref() {
             None => {
                 let found = import::discover(&root);
@@ -409,8 +504,15 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 return Ok(());
             }
-            Some("latest") => import::discover(&root).into_iter().next().context("no importable session in this workspace")?.path,
-            Some(p) => PathBuf::from(p),
+            Some("latest") => {
+                confirm_latest_import(*yes)?;
+                import::discover(&root).into_iter().next().context("no importable session in this workspace")?.path
+            }
+            Some(p) => {
+                let path = PathBuf::from(p);
+                confirm_import_read("session log", &path, *yes)?;
+                path
+            }
         };
         let (app, messages, hash) = import::load(&path)?;
         for p in session::list(&sessions) {
