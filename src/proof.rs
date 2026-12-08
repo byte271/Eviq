@@ -44,23 +44,93 @@ pub(crate) fn failure_line(out: &str) -> Option<String> {
     })
 }
 
+fn unrepr(s: &str) -> &str {
+    let q = s.chars().next().unwrap_or('\0');
+    if matches!(q, '\'' | '"') && s.len() >= 2 && s.ends_with(q) { &s[1..s.len() - 1] } else { s }
+}
+
+fn semantic_delta(actual: &str, required: &str) -> Option<String> {
+    let (a, r) = (unrepr(actual), unrepr(required));
+    let quoted = |s: &str| s.len() >= 2 && (s.starts_with('\'') && s.ends_with('\'') || s.starts_with('"') && s.ends_with('"'));
+    if !quoted(actual) && !quoted(required) {
+        return None;
+    }
+    if a == format!("\"{r}\"") || a == format!("'{r}'") || r == format!("\"{a}\"") || r == format!("'{a}'") {
+        return Some(
+            "one operand is exactly the other still wrapped in quote characters; use the test source to identify the produced value, and remove wrappers only after quote-aware scanning".into(),
+        );
+    }
+    if !r.is_empty()
+        && a.len() > r.len()
+        && let Some(at) = a.find(r)
+    {
+        let prefix = &a[..at];
+        let suffix = &a[at + r.len()..];
+        return Some(format!(
+            "the required operand appears inside the actual operand; extra prefix `{prefix}` and suffix `{suffix}` are not part of the required result"
+        ));
+    }
+    None
+}
+
+/// Produced/required assertion operands in framework output, in failure order.
+pub(crate) fn assertion_pairs(out: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = out.lines().collect();
+    let mut pairs = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !(t.starts_with("FAIL: ") || t.starts_with("ERROR: ")) {
+            continue;
+        }
+        for l in lines.iter().skip(i + 1).take(16) {
+            let x = l.trim();
+            if x.starts_with("FAIL: ") || x.starts_with("ERROR: ") {
+                break;
+            }
+            if let Some(rest) = x.strip_prefix("AssertionError:").and_then(|r| r.trim().split_once(" != ")) {
+                pairs.push((rest.0.trim().to_string(), rest.1.trim().to_string()));
+                break;
+            }
+        }
+    }
+    pairs
+}
+
+/// Unsuccessful tests in framework output, when the format exposes them as explicit blocks.
+pub(crate) fn unsuccessful_count(out: &str) -> Option<usize> {
+    use std::sync::LazyLock;
+    static HEADER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^(?:FAIL|ERROR): (?:\S+ \([^)]*\)(?: \([^)]*\))?|/[^\s]+)$").unwrap());
+    let count = out.lines().map(str::trim_start).filter(|l| HEADER.is_match(l)).count();
+    (count > 0).then_some(count)
+}
+
 /// Machine-actionable failures in common test output, compacted for small models.
 fn first_failure(out: &str) -> Option<String> {
     let lines: Vec<&str> = out.lines().collect();
     let mut blocks: Vec<(String, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim();
-        let Some(raw_name) = t.strip_prefix("FAIL: ") else { continue };
+        let Some(raw_name) = t.strip_prefix("FAIL: ").or_else(|| t.strip_prefix("ERROR: ")) else { continue };
         let name = raw_name.split_whitespace().next().unwrap_or(raw_name).to_string();
         let mut detail = String::new();
         for l in lines.iter().skip(i + 1).take(16) {
             let x = l.trim();
+            if x.starts_with("FAIL: ") || x.starts_with("ERROR: ") {
+                break;
+            }
             if x.starts_with("AssertionError") || x.starts_with("assertion") || x.starts_with("panicked") {
                 detail = x.chars().take(160).collect::<String>();
                 if let Some(rest) = x.strip_prefix("AssertionError:").and_then(|r| r.trim().split_once(" != ")) {
-                    detail = format!("observed (left): {}; expected (right): {}", rest.0.trim(), rest.1.trim());
+                    let delta = semantic_delta(rest.0.trim(), rest.1.trim()).map(|d| format!("; semantic delta: {d}")).unwrap_or_default();
+                    detail = format!("actual value produced: {}; value required by test: {}{delta}", rest.0.trim(), rest.1.trim());
                 }
                 break;
+            }
+            if x.split([':', '(']).next().and_then(|name| name.rsplit('.').next()).is_some_and(|name| {
+                name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && (name.ends_with("Error") || name.ends_with("Exception"))
+            }) {
+                detail = x.chars().take(160).collect::<String>();
             }
         }
         if detail.is_empty() {
@@ -89,6 +159,37 @@ fn first_failure(out: &str) -> Option<String> {
     None
 }
 
+fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
+    let lines: Vec<&str> = out.lines().collect();
+    let fail = lines.iter().position(|l| l.trim().starts_with("FAIL: "))?;
+    let end = lines.iter().skip(fail + 1).position(|l| l.trim().starts_with("FAIL: ")).map(|n| fail + 1 + n).unwrap_or(lines.len());
+    for line in &lines[fail..end] {
+        let t = line.trim();
+        if !t.starts_with("File \"") {
+            continue;
+        }
+        let path_end = t[6..].find('"')? + 6;
+        let path = std::path::Path::new(&t[6..path_end]);
+        let line_no = t.split("line ").nth(1)?.split(',').next()?.trim().parse::<usize>().ok()?;
+        let path = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        if !path.starts_with(root) {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let lines: Vec<&str> = text.lines().collect();
+        let start = line_no.saturating_sub(5).max(1);
+        let end = (line_no + 3).min(lines.len());
+        let mut excerpt = String::from("Failing test source:");
+        for n in start..=end {
+            if let Some(src) = lines.get(n - 1) {
+                excerpt.push_str(&format!("\n{n}: {}", crate::redact::redact(src)));
+            }
+        }
+        return Some(excerpt);
+    }
+    None
+}
+
 impl Agent {
     pub(crate) async fn check(&self, cmd: &str, evidence: &mut Evidence, host: &mut dyn Host) -> String {
         let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
@@ -101,7 +202,15 @@ impl Agent {
             (true, false) => {
                 let body = clip(&o.content, if self.settings.small_model { 2_000 } else { 12_000 });
                 match (self.settings.small_model, first_failure(&o.content)) {
-                    (true, Some(first)) => format!("failed. {first}\nRaw output:\n{body}"),
+                    (true, Some(first)) if first.contains("actual value produced") => {
+                        let source = failure_source(&o.content, self.root()).map(|s| format!("\n{s}")).unwrap_or_default();
+                        format!("failed. {first}{source}")
+                    }
+                    (true, Some(first)) => format!(
+                        "failed. {first}
+Raw output:
+{body}"
+                    ),
                     _ => format!("failed:\n{body}"),
                 }
             }
@@ -145,6 +254,8 @@ impl Agent {
             cancel: self.ctx.cancel.clone(),
             jobs: Default::default(),
             small: false,
+            home: None,
+            project: None,
         };
         let shell = self.tools.get("shell").ok_or_else(|| anyhow::anyhow!("no shell tool"))?;
         let input = json!({"command": cmd, "timeout": 300});
@@ -307,6 +418,14 @@ mod tests {
         let out = "FAIL: test_one (t.T)\n----\nAssertionError: 'a' != 'b'\n\nFAIL: test_two (t.T)\n----\nAssertionError: 'c' != 'd'\n";
         let got = super::first_failure(out).unwrap();
         assert!(got.contains("First failing test: test_one"), "{got}");
-        assert!(got.contains("test_two: observed (left): 'c'; expected (right): 'd'"), "{got}");
+        assert!(got.contains("test_two: actual value produced: 'c'; value required by test: 'd'"), "{got}");
+    }
+
+    #[test]
+    fn unittest_assertions_become_oracle_ready_values() {
+        let out = "======================================================================\nFAIL: test_hash_inside_quotes_is_kept (test_ini.TestIni.test_hash_inside_quotes_is_kept)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/x/tests/test_ini.py\", line 25, in test_hash_inside_quotes_is_kept\n    self.assertEqual(doc[\"a\"][\"color\"], \"#fff\")\nAssertionError: '\"#fff\" # fallback' != '#fff'\n\nFAIL: test_inline_comments_are_stripped (test_ini.TestIni.test_inline_comments_are_stripped)\n----------------------------------------------------------------------\nTraceback (most recent call last):\nAssertionError: 'v  # the real comment' != 'v'\n";
+        let got = super::failure_line(out).unwrap();
+        assert!(got.contains("actual value produced: '\"#fff\" # fallback'; value required by test: '#fff'"), "{got}");
+        assert!(!got.contains("======================================================================"), "{got}");
     }
 }

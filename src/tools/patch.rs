@@ -67,6 +67,33 @@ pub fn patch_paths(text: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Apply one update-file patch to an in-memory text. Used by oracle refinement, where the
+/// candidate exists only in memory until the real project check proves it.
+pub fn apply_update_text(path: &str, before: &str, patch: &str) -> Result<String> {
+    let ops = parse(patch)?;
+    if ops.len() != 1 {
+        bail!("the refinement patch must update exactly one file");
+    }
+    match &ops[0] {
+        Op::Update { path: p, to: None, hunks } if p.trim_start_matches("./") == path.trim_start_matches("./") => {
+            let lines: Vec<&str> = before.lines().collect();
+            let mut cursor = 0;
+            for h in hunks {
+                if h.old.len() > lines.len()
+                    || !(cursor..=lines.len().saturating_sub(h.old.len()))
+                        .any(|at| h.old.iter().enumerate().all(|(k, w)| lines.get(at + k).copied() == Some(w.as_str())))
+                {
+                    bail!("oracle refinement patch context must match exactly");
+                }
+                cursor += h.old.len();
+            }
+            apply_hunks(path, before, hunks)
+        }
+        Op::Update { .. } => bail!("the refinement patch path does not match the candidate"),
+        _ => bail!("the refinement patch must be an update, not an add or delete"),
+    }
+}
+
 fn parse(text: &str) -> Result<Vec<Op>> {
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut i = lines.iter().position(|l| l.trim() == "*** Begin Patch").context("the patch must start with `*** Begin Patch`")? + 1;
@@ -306,6 +333,7 @@ impl Tool for ApplyPatch {
                 }
                 let mode = fs::metadata(abs).ok().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()));
                 crate::snapshot::durable_write(abs, text.as_bytes(), mode.or(Some(0o644)))?;
+                super::fs::invalidate_python_cache(abs);
                 let mut st = cx.state.lock().unwrap();
                 let was_seen = before.as_ref().is_some_and(|b| st.seen.get(abs) == Some(&Digest::of(b.as_bytes())));
                 if before.is_none() || was_seen {
@@ -316,6 +344,7 @@ impl Tool for ApplyPatch {
             }
             for abs in &deletes {
                 fs::remove_file(abs)?;
+                super::fs::invalidate_python_cache(abs);
                 cx.state.lock().unwrap().seen.remove(abs);
             }
             let mut out = String::from("Applied:\n");

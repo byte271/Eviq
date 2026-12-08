@@ -53,6 +53,13 @@ before the task is reported done. A fix counts as proven only when the check fai
 fix reverted in a private copy. `changes`, `revert` and `check` let the model work from evidence. A
 final reply that claims a pass Eviq never saw, or names files that do not exist, goes back once.
 
+**Repair oracle** (`agent.rs`, `repair_mutation.rs`). Generated repairs are unverified
+candidates, never facts. A candidate is evaluated in a private workspace copy and must satisfy
+the project check there before it can affect the real workspace. Evaluation uses generic
+correctness and compatibility constraints rather than task-specific hints, and syntax or load
+failures are never treated as test progress. Faster models may assist with proposals, but
+acceptance remains tied to observed project behavior rather than model confidence.
+
 **Policy and sandbox** (`policy.rs`, `tools/readonly.rs`, `sandbox.rs`, `trust.rs`). Every tool call
 has an effect: read, write or exec. Commands run under Landlock or Seatbelt. `.git` and agent
 configuration are read-only through a private mount namespace on Linux and the profile on macOS.
@@ -71,6 +78,26 @@ questions a deterministic check calls simple; its answer joins the history as pl
 tool calls or reasoning blocks that the main model could not verify, and it can hand any question
 to the main model. A habit it suggests must quote the user's own words and is saved only after the
 user confirms it.
+
+**Adaptive models** (`adaptive.rs`). The connected model is fingerprinted from facts first —
+provider, endpoint, server-reported context, native-tool capability, architecture, parameter size
+and quantization — and only then from conservative name markers. Eviq turns that fingerprint into
+one of four execution contracts (`native-full`, `native-compact`, `hybrid-compact`, `plain-action`)
+with concrete budgets, temperatures, step limits and tool protocols. Explicit user settings always
+override inference. Runtime token usage calibrates the content-aware estimator, so adaptation is
+measured rather than prompt decoration.
+
+**Evidence web research** (`tools/web.rs`). Search results are canonicalized, deduplicated and
+classified by source type. The strongest pages are fetched in parallel, but only short query-relevant
+passages enter the model context, with URLs beside them. Community and blog results are leads, not
+authority; the model can fetch surrounding context when evidence is insufficient.
+
+**Skills and tasks** (`skill.rs`, `tasks.rs`). Installing a skill is a security decision, not a copy
+operation. The installer scans executable content, network destinations, credential access,
+persistence changes, download execution, obfuscation and escaping symlinks, then researches network
+destinations through RDAP, their public homepages and the configured search backend before asking
+for confirmation. Persistent tasks live in one local JSON file per workspace and can reference the
+session/checkpoint where work is happening; `plan` remains the ephemeral checklist inside one task.
 
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted

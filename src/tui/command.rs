@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use super::{Bridge, ShellOut, ToUi, Tone};
 use crate::agent::Agent;
 use crate::policy::Mode;
+use crate::prompt;
 use crate::session::timestamp;
 use crate::snapshot::{self, ChangeKind};
 use crate::tools::{is_binary, render_plan};
@@ -141,7 +142,7 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
 
 async fn prompt(agent: &mut Agent, line: &str, io: &mut Io) -> Result<()> {
     let cancel = arm(agent, io);
-    let ran: Vec<String> = io.ran.drain(..).collect();
+    let ran: Vec<String> = std::mem::take(&mut io.ran);
     // Simple questions go to the scout first; it passes on anything it cannot answer well.
     if agent.route && agent.scout.is_some() && ran.is_empty() && crate::scout::simple(line) {
         let before = agent.session.messages.len();
@@ -558,8 +559,16 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
         "check" => {
             match args.join(" ").trim() {
                 "" => {}
-                "off" => agent.settings.check = None,
-                cmd => agent.settings.check = Some(cmd.to_string()),
+                "off" => {
+                    agent.settings.check = None;
+                    agent.adopted_check = false;
+                    agent.adopted_check_incomplete = false;
+                }
+                cmd => {
+                    agent.settings.check = Some(cmd.to_string());
+                    agent.adopted_check = false;
+                    agent.adopted_check_incomplete = false;
+                }
             }
             ui.note(Tone::Info, format!("check: {}", agent.settings.check.as_deref().unwrap_or("off")));
         }
@@ -590,7 +599,27 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
         "model" => {
             let m = args.first().ok_or_else(|| anyhow!("usage: /model NAME"))?;
             std::sync::Arc::get_mut(&mut agent.provider).ok_or_else(|| anyhow!("the model is busy; try again in a moment"))?.set_model(m);
-            ui.note(Tone::Info, format!("model: {}", agent.provider.label()));
+            // Rebuild the runtime contract for the new model. Server facts are unavailable in this
+            // synchronous command path, so unknown local capabilities deliberately choose the safest
+            // compact/plain contract instead of retaining schemas from the previous model.
+            let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, None);
+            let runtime =
+                crate::adaptive::RuntimeProfile::build(&fingerprint, agent.provider.default_max_tokens(), agent.settings.forced_small);
+            agent.settings.max_tokens = agent.settings.configured_max_tokens.unwrap_or(runtime.max_tokens);
+            agent.settings.temperature = agent.settings.configured_temperature.or(runtime.temperature);
+            agent.settings.context = agent.settings.configured_context.unwrap_or(runtime.context);
+            agent.settings.max_steps = agent.settings.configured_max_steps.unwrap_or(runtime.max_steps);
+            agent.settings.small_model = runtime.small_model;
+            agent.settings.interface = runtime.interface;
+            agent.settings.system = prompt::system(
+                &agent.ctx.root,
+                crate::config::config_dir().as_deref(),
+                agent.settings.system_custom.as_deref(),
+                agent.settings.system_replace,
+                runtime.interface,
+            ) + &agent.settings.system_extra.clone();
+            agent.ctx.small = runtime.small_model;
+            ui.note(Tone::Info, format!("model: {} ({})", agent.provider.label(), runtime.describe(&fingerprint)));
         }
         "think" => {
             if let Some(level) = args.first() {

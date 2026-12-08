@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 
 use crate::agent::Agent;
-use crate::message::Message;
+use crate::message::{Block, Message};
 use crate::redact;
 use crate::snapshot::{self, ChangeKind, Digest};
 use crate::tools::render_plan;
@@ -36,8 +36,12 @@ pub(crate) struct CheckRun {
     pub ok: bool,
     /// One line: the first failure, or the end of the output.
     pub detail: String,
+    /// Explicitly reported unsuccessful tests, when the framework format exposes them.
+    pub failures: Option<usize>,
     /// The workspace change count when it ran; a later change makes the result stale.
     pub at: u64,
+    /// Bounded raw output for repair orchestration; the one-line detail is for display.
+    pub output: String,
 }
 
 /// The task as the brief sees it, sent to the interface after each step.
@@ -71,21 +75,44 @@ pub(crate) struct Brief {
     pub changes: u64,
     /// Digest of each focused file as last shown.
     shown: HashMap<PathBuf, Digest>,
+    /// A verified repair needs a compact final turn, not another full paste of every focused file.
+    pub suppress_views_once: bool,
     last: Option<Digest>,
     last_at: usize,
 }
 
 impl Brief {
     pub fn record_check(&mut self, cmd: &str, ok: bool, output: &str) {
+        self.record_check_at(cmd, ok, output, self.changes);
+    }
+
+    /// A check that ran after a mutation in the same tool batch belongs to the mutation
+    /// generation recorded when that edit completed.
+    pub fn record_check_after_mutation(&mut self, cmd: &str, ok: bool, output: &str) {
+        self.record_check_at(cmd, ok, output, self.changes);
+    }
+
+    fn record_check_at(&mut self, cmd: &str, ok: bool, output: &str, at: u64) {
         let detail = crate::proof::failure_line(output).unwrap_or_else(|| {
             let last = output.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("[exit")).unwrap_or("");
             last.chars().take(160).collect()
         });
         self.checks.retain(|c| c.cmd != cmd);
-        self.checks.push(CheckRun { cmd: cmd.to_string(), ok, detail, at: self.changes });
+        self.checks.push(CheckRun {
+            cmd: cmd.to_string(),
+            ok,
+            detail,
+            failures: crate::proof::unsuccessful_count(output),
+            at,
+            output: crate::tools::clip(output, 4_000).to_string(),
+        });
         if self.checks.len() > 4 {
             self.checks.remove(0);
         }
+    }
+
+    pub fn invalidate_views(&mut self) {
+        self.shown.clear();
     }
 
     pub fn record_decline(&mut self, title: &str, why: &str) {
@@ -133,13 +160,21 @@ pub(crate) fn verifies(cmd: &str) -> bool {
 }
 
 impl Agent {
+    pub(crate) fn invalidate_file_views(&self) {
+        let mut state = self.ctx.state.lock().unwrap();
+        let paths: Vec<_> = state.seen.keys().cloned().collect();
+        state.force_view.extend(paths);
+        drop(state);
+        self.brief.lock().unwrap().invalidate_views();
+    }
+
     /// Sends the current task state to the interface (main agent only).
     pub(crate) fn emit_state(&self, host: &mut dyn crate::agent::Host) {
         if self.depth > 0 {
             return;
         }
         let msgs = &self.session.messages;
-        let request = msgs.iter().rposition(Message::is_prompt).map(|i| msgs[i].words()).unwrap_or_default();
+        let request = msgs.iter().rposition(Message::is_human_prompt).map(|i| msgs[i].words()).unwrap_or_default();
         let (plan, notes) = {
             let st = self.ctx.state.lock().unwrap();
             (st.plan.clone(), st.notes.clone())
@@ -164,7 +199,51 @@ impl Agent {
 
     /// Text blocks to append to the conversation before the next request.
     pub(crate) fn context_update(&self) -> Result<Vec<String>> {
-        let mut out = self.file_views();
+        let suppress_views = {
+            let mut b = self.brief.lock().unwrap();
+            std::mem::replace(&mut b.suppress_views_once, false)
+        };
+        let initial_task = if self.settings.small_model
+            && self.session.messages.len() == 1
+            && let Some(i) = self.session.messages.iter().rposition(Message::is_human_prompt)
+        {
+            let request = self.session.messages[i].words();
+            let request: String = request.chars().take(1_000).collect();
+            {
+                let check = crate::agent::requested_check(&request);
+                Some((request, check))
+            }
+        } else {
+            None
+        };
+        // Decide deferral before reading views: file_views records what it emits, so discarded
+        // first views must not poison the shown digest cache.
+        let deferred_views =
+            initial_task.as_ref().is_some_and(|(_, check)| check.is_some()) && !self.ctx.state.lock().unwrap().focus.is_empty();
+        let mut out = if suppress_views || deferred_views { Vec::new() } else { self.file_views() };
+        // File evidence is appended after the prompt in the same user message. Small models are
+        // strongly recency-biased, so restate the task after that evidence on the first turn;
+        // otherwise they often treat the pasted file itself as the thing to explain or re-read.
+        if let Some((request, check)) = initial_task {
+            // When the user names a verification command, running it is the first evidence-gathering
+            // step. Keep the focus set for repair, but do not pay a large first prefill for file
+            // contents that may be irrelevant until the failure is known.
+            let first = check.map_or_else(
+                || "Act on this task now.".into(),
+                |cmd| match self.settings.interface {
+                    crate::adaptive::Interface::PlainAction => {
+                        format!("Your first action is exactly `ACTION: shell` with `COMMAND: {cmd}`. Do not read, edit, or explain first.")
+                    }
+                    _ => format!("Your first action is exactly one native `shell` tool call with command `{cmd}`. Do not read, edit, or explain first."),
+                },
+            );
+            let evidence = if deferred_views {
+                "The relevant files are already focused for repair; do not read them before this first check."
+            } else {
+                "The file views above are current; do not re-read them."
+            };
+            out.push(format!("[Eviq] Task reminder (the user's words): {request}\n{first} {evidence}"));
+        }
         if let Some(brief) = self.render_brief()? {
             let digest = Digest::of(brief.as_bytes());
             let mut b = self.brief.lock().unwrap();
@@ -199,15 +278,18 @@ impl Agent {
                     out.push(format!("<eviq-file path=\"{rel}\">\nUnreadable ({e}); dropped from focus.\n</eviq-file>"));
                     st.focus.remove(&rel);
                     st.seen.remove(&path);
+                    st.force_view.remove(&path);
                     b.shown.remove(&path);
                     continue;
                 }
             };
             remaining -= raw.len() as u64;
             let digest = Digest::of(raw.as_bytes());
-            if st.seen.get(&path) == Some(&digest) || b.shown.get(&path) == Some(&digest) {
+            let forced = st.force_view.contains(&path);
+            if !forced && (st.seen.get(&path) == Some(&digest) || b.shown.get(&path) == Some(&digest)) {
                 continue;
             }
+            st.force_view.remove(&path);
             b.shown.insert(path.clone(), digest);
             let text = redact::redact(&raw);
             let lines = text.lines().count();
@@ -217,7 +299,7 @@ impl Agent {
                 continue;
             }
             st.seen.insert(path, digest);
-            let body = if self.settings.small_model { text } else { crate::anchor::render(1, text.lines()) };
+            let body = crate::anchor::render(1, text.lines());
             out.push(format!("<eviq-file path=\"{rel}\" lines=\"{lines}\">\n{}\n</eviq-file>", body.trim_end()));
         }
         out
@@ -226,13 +308,20 @@ impl Agent {
     fn render_brief(&self) -> Result<Option<String>> {
         let mut s = String::new();
         let msgs = &self.session.messages;
-        if let Some(i) = msgs.iter().rposition(Message::is_prompt)
+        if let Some(i) = msgs.iter().rposition(Message::is_human_prompt)
             && msgs.len() - i > PIN_TASK_AFTER
         {
             let _ = writeln!(s, "Request (the user's words): {}", msgs[i].words().trim());
             let added: Vec<String> = msgs[i + 1..]
                 .iter()
-                .filter_map(|m| m.text().split_once("[Eviq] The user added while you worked: ").map(|(_, t)| t.trim().to_string()))
+                .flat_map(|m| {
+                    m.blocks.iter().filter_map(|b| match b {
+                        Block::Text { text } => {
+                            text.strip_prefix("[Eviq] The user added while you worked: ").map(str::trim).map(str::to_string)
+                        }
+                        _ => None,
+                    })
+                })
                 .collect();
             if !added.is_empty() {
                 let _ = writeln!(s, "Added while you worked: {}", added.join(" / "));

@@ -149,6 +149,22 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Comm
         .env("EVIQ", "1")
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(home) = &cx.home {
+        if let Some(real) = dirs::home_dir() {
+            // Rustup shims resolve toolchains relative to the real user installation. Keep those
+            // toolchain roots while replacing HOME so agent files and credentials stay isolated.
+            for (var, rel) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+                let path = real.join(rel);
+                if path.is_dir() && std::env::var_os(var).is_none() {
+                    c.env(var, path);
+                }
+            }
+        }
+        c.env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"));
+    }
     c
 }
 

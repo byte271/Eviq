@@ -1,11 +1,12 @@
 //! OpenAI-compatible Chat Completions (OpenAI, OpenRouter, Ollama, vLLM, LM Studio, ...).
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::{events, send, tool_input};
 use crate::cancel::Cancel;
-use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
+use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage, closed_fence_end};
 
 pub struct OpenAi {
     pub http: reqwest::Client,
@@ -16,8 +17,21 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
+    /// Ask Ollama to unload this model after a client-side deadline. Merely dropping the HTTP
+    /// stream can leave llama.cpp generating on CPU in the background.
+    pub(super) async fn stop_ollama_model(&self) {
+        let root = self.base.trim_end_matches('/').trim_end_matches("/v1");
+        let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build() else { return };
+        let _ =
+            client.post(format!("{root}/api/generate")).json(&json!({"model": self.model, "keep_alive": 0, "stream": false})).send().await;
+    }
+
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        if super::is_ollama_endpoint(&self.base) {
+            return self.complete_ollama(req, on, cancel).await;
+        }
         let official = reqwest::Url::parse(&self.base).is_ok_and(|u| u.host_str() == Some("api.openai.com"));
+        let local = super::local_endpoint(&self.base);
         let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
             &self.model,
             req,
@@ -25,6 +39,7 @@ impl OpenAi {
             // applies there only when the config already sends one.
             super::effort().filter(|_| official || self.effort.is_some()).map(super::Effort::openai).or(self.effort.as_deref()),
             official,
+            local,
         ));
         if let Some(key) = &self.key {
             builder = builder.bearer_auth(key);
@@ -36,6 +51,7 @@ impl OpenAi {
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
         let mut finished = false;
+        let mut fence_stopped = false;
         let mut gate = super::Gate::new(&req.tools);
         events(resp, cancel, |ev| {
             if ev.data.trim() == "[DONE]" {
@@ -62,6 +78,16 @@ impl OpenAi {
                 let shown = gate.push(s);
                 if !shown.is_empty() {
                     on(Delta::Text(shown));
+                }
+                if req.stop_at_fence
+                    && !super::is_ollama_endpoint(&self.base)
+                    && let Some(end) = closed_fence_end(&text)
+                {
+                    text.truncate(end);
+                    finished = true;
+                    fence_stopped = true;
+                    stop = Stop::EndTurn;
+                    return Ok(false);
                 }
             }
             for call in d["tool_calls"].as_array().into_iter().flatten() {
@@ -102,31 +128,247 @@ impl OpenAi {
             on(Delta::Text(tail));
         }
 
-        if tools.is_empty() {
-            let (calls, rest) = super::calls_in_text(&text, &req.tools);
-            if !calls.is_empty() {
-                text = rest;
-                tools = calls.into_iter().map(|(name, args)| (String::new(), name, args.to_string())).collect();
+        if fence_stopped && usage.output == 0 {
+            usage.output = crate::context::text_tokens(&text) as u64;
+        }
+        Ok(finish_completion(text, tools, usage, stop, req))
+    }
+
+    /// Ollama's OpenAI-compatible route ignores `options`; its native chat route is the only
+    /// per-request way to pin `num_ctx`, so local Ollama endpoints use that route instead.
+    async fn complete_ollama(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        let root = self.base.trim_end_matches('/').trim_end_matches("/v1");
+        let effort = super::effort().or_else(|| self.effort.as_deref().and_then(super::Effort::parse));
+        let think = effort.map(|e| match e {
+            super::Effort::Xhigh | super::Effort::Max => "high",
+            e => e.name(),
+        });
+        let reasoning_model = ["reasoning", "r1", "qwq", "gpt-oss", "deepseek"].iter().any(|m| self.model.to_ascii_lowercase().contains(m));
+        let builder = self.http.post(format!("{root}/api/chat")).json(&ollama_body(&self.model, req, think.filter(|_| reasoning_model)));
+        let resp = send(builder, cancel).await?;
+
+        let mut text = String::new();
+        let mut tools: Vec<(String, String, String)> = Vec::new();
+        let mut usage = Usage::default();
+        let mut stop = Stop::Other;
+        let mut finished = false;
+        let mut gate = super::Gate::new(&req.tools);
+        ndjson_events(resp, cancel, |v| {
+            if let Some(msg) = v["error"].as_str() {
+                anyhow::bail!(super::Transient(msg.to_string()));
+            }
+            let message = &v["message"];
+            if let Some(s) = message["thinking"].as_str().filter(|s| !s.is_empty()) {
+                on(Delta::Thinking(s.to_string()));
+            }
+            if let Some(s) = message["content"].as_str().filter(|s| !s.is_empty()) {
+                text.push_str(s);
+                let shown = gate.push(s);
+                if !shown.is_empty() {
+                    on(Delta::Text(shown));
+                }
+            }
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                let name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or_default().to_string();
+                let args = match call.pointer("/function/arguments") {
+                    Some(Value::String(raw)) => raw.clone(),
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                let id = call["id"].as_str().unwrap_or_default().to_string();
+                if !name.is_empty() {
+                    on(Delta::ToolStart { id: id.clone(), name: name.clone() });
+                    tools.push((id, name, args));
+                }
+            }
+            if v["done"].as_bool() == Some(true) {
+                finished = true;
+                usage.input = v["prompt_eval_count"].as_u64().unwrap_or(usage.input);
+                usage.output = v["eval_count"].as_u64().unwrap_or(usage.output);
+                stop = match v["done_reason"].as_str() {
+                    Some("stop") | None => Stop::EndTurn,
+                    Some("length") => Stop::MaxTokens,
+                    _ => Stop::Other,
+                };
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .await?;
+        if !finished && req.response_schema.is_some() && serde_json::from_str::<Value>(text.trim()).is_ok() {
+            // Some Ollama/llama.cpp versions end a grammar-constrained JSON stream after the
+            // closing object without a terminal `done` record. The complete JSON value is the
+            // completion; discarding and regenerating it wastes the full local inference cost.
+            finished = true;
+            stop = Stop::EndTurn;
+            if usage.output == 0 {
+                usage.output = crate::context::text_tokens(&text) as u64;
             }
         }
-        let mut blocks = Vec::new();
-        if !text.is_empty() {
-            blocks.push(Block::Text { text });
+        if !finished {
+            anyhow::bail!(super::Transient("the response stream ended before it completed".into()));
         }
-        for (i, (id, name, args)) in tools.into_iter().enumerate() {
-            let id = if id.is_empty() { format!("call_{i}") } else { id };
-            blocks.push(Block::ToolUse { id, name, input: tool_input(&args) });
+        let tail = gate.finish();
+        if !tail.is_empty() {
+            on(Delta::Text(tail));
         }
-        if stop == Stop::EndTurn && blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
-            stop = Stop::ToolUse;
-        }
-        Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })
+        Ok(finish_completion(text, tools, usage, stop, req))
     }
+}
+
+fn finish_completion(
+    mut text: String,
+    mut tools: Vec<(String, String, String)>,
+    usage: Usage,
+    mut stop: Stop,
+    req: &Request,
+) -> Completion {
+    if tools.is_empty() {
+        let (calls, rest) = super::calls_in_text(&text, &req.tools);
+        if !calls.is_empty() {
+            text = rest;
+            tools = calls.into_iter().map(|(name, args)| (String::new(), name, args.to_string())).collect();
+        }
+    }
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(Block::Text { text });
+    }
+    for (i, (id, name, args)) in tools.into_iter().enumerate() {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = if id.is_empty() { format!("call_{}_{}", i, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) } else { id };
+        blocks.push(Block::ToolUse { id, name, input: tool_input(&args) });
+    }
+    if stop == Stop::EndTurn && blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) {
+        stop = Stop::ToolUse;
+    }
+    Completion { message: Message { role: Role::Assistant, blocks }, stop, usage }
+}
+
+async fn ndjson_events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(Value) -> Result<bool>) -> Result<()> {
+    let mut stream = resp.bytes_stream();
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            c = stream.next() => c,
+            _ = cancel.fired() => return Err(anyhow!("cancelled")),
+        };
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|e| anyhow!(super::Transient(format!("stream interrupted: {e}"))))?;
+        pending.extend_from_slice(&chunk);
+        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=pos).collect();
+            let line = String::from_utf8(line).map_err(|_| anyhow!("invalid UTF-8 in Ollama stream"))?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(line).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
+            if !f(v)? {
+                return Ok(());
+            }
+        }
+    }
+    if !pending.iter().all(|b| b.is_ascii_whitespace()) {
+        let line = String::from_utf8(pending).map_err(|_| anyhow!("invalid UTF-8 in Ollama stream"))?;
+        let v: Value = serde_json::from_str(line.trim()).map_err(|e| anyhow!("invalid Ollama stream item: {e}"))?;
+        let _ = f(v)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Value {
+    let mut body = body(model, req, None, false, true);
+    let obj = body.as_object_mut().expect("chat body object");
+    let max_tokens = obj.remove("max_tokens").and_then(|v| v.as_u64()).unwrap_or(req.max_tokens as u64);
+    let temperature = obj.remove("temperature");
+    obj.remove("stream_options");
+    obj.remove("tool_choice");
+    obj.remove("reasoning_effort");
+    if let Some(format) = obj.remove("response_format").and_then(|v| v.pointer("/json_schema/schema").cloned()) {
+        obj.insert("format".into(), format);
+    }
+
+    let mut options = json!({"num_predict": max_tokens});
+    if req.server_stop_sentinel && req.tools.is_empty() {
+        // Internal oracle repairs end their closing fence with an explicit sentinel. Server-side
+        // stop avoids hidden generation without confusing opening and closing fences.
+        options["stop"] = json!(["EVIQ_DONE"]);
+    }
+    if let Some(context) = req.context_window {
+        options["num_ctx"] = json!(context);
+    }
+    if let Some(t) = temperature.and_then(|v| v.as_f64()) {
+        options["temperature"] = json!(t);
+    }
+    obj.insert("options".into(), options);
+    // Silent truncation would make Eviq's deterministic context accounting meaningless. Surface
+    // overflow as an error so the normal fold-and-retry path handles it explicitly.
+    obj.insert("truncate".into(), json!(false));
+    obj.insert("shift".into(), json!(false));
+    if let Some(think) = think {
+        obj.insert("think".into(), json!(think));
+    }
+
+    if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+        let mut tool_names = std::collections::HashMap::new();
+        for msg in messages.iter() {
+            if msg["role"] != "assistant" {
+                continue;
+            }
+            for call in msg["tool_calls"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) = (call["id"].as_str(), call.pointer("/function/name").and_then(Value::as_str)) {
+                    tool_names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+        for msg in messages {
+            if msg["role"] == "assistant" {
+                if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                    for call in calls {
+                        if let Some(raw) = call.pointer("/function/arguments").and_then(Value::as_str).map(str::to_string) {
+                            call["function"]["arguments"] = serde_json::from_str(&raw).unwrap_or_else(|_| json!({"_invalid_json": raw}));
+                        }
+                        if let Some(index) = call["index"].as_u64().or(Some(0)) {
+                            call["function"]["index"] = json!(index);
+                        }
+                        call.as_object_mut().unwrap().remove("type");
+                    }
+                }
+            } else if msg["role"] == "tool" {
+                if let Some(name) = msg["tool_call_id"].as_str().and_then(|id| tool_names.get(id)) {
+                    msg["tool_name"] = json!(name);
+                }
+            } else if msg["role"] == "user"
+                && let Some(parts) = msg.get("content").and_then(Value::as_array).cloned()
+            {
+                let mut texts = Vec::new();
+                let mut images = Vec::new();
+                for part in parts {
+                    match part["type"].as_str() {
+                        Some("text") => texts.push(part["text"].as_str().unwrap_or_default().to_string()),
+                        Some("image_url") => {
+                            let url = part.pointer("/image_url/url").and_then(Value::as_str).unwrap_or_default();
+                            if let Some((_, data)) = url.split_once(";base64,") {
+                                images.push(json!(data));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                msg["content"] = json!(texts.join("\n\n"));
+                if !images.is_empty() {
+                    msg["images"] = json!(images);
+                }
+            }
+        }
+    }
+    body
 }
 
 /// `official` is OpenAI's own endpoint, whose reasoning models take `max_completion_tokens` and
 /// reject `max_tokens`; compatible servers expect `max_tokens`.
-pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool) -> Value {
+pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool, local: bool) -> Value {
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
         match m.role {
@@ -180,6 +422,9 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: b
         "stream_options": {"include_usage": true},
     });
     body[if official { "max_completion_tokens" } else { "max_tokens" }] = json!(req.max_tokens);
+    if local && let Some(context) = req.context_window {
+        body["options"] = json!({"num_ctx": context});
+    }
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
     }
@@ -188,6 +433,12 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: b
     }
     if let Some(e) = effort {
         body["reasoning_effort"] = json!(e);
+    }
+    if let Some(schema) = &req.response_schema {
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": {"name": "eviq_structured_output", "strict": true, "schema": schema}
+        });
     }
     body
 }

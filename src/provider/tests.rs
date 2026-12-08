@@ -36,7 +36,7 @@ async fn serve(responses: Vec<(u16, String)>) -> (String, tokio::task::JoinHandl
                 format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
             // Dribble the body to exercise chunk boundaries.
             for piece in resp.as_bytes().chunks(7) {
-                sock.write_all(piece).await.unwrap();
+                let _ = sock.write_all(piece).await;
             }
         }
         bodies
@@ -57,6 +57,10 @@ fn request() -> Request {
         thinking_budget: None,
         temperature: None,
         require_tool: false,
+        stop_at_fence: false,
+        server_stop_sentinel: false,
+        context_window: None,
+        response_schema: None,
     }
 }
 
@@ -181,6 +185,64 @@ fn bare_json_tool_calls_are_recovered() {
 }
 
 #[test]
+fn multiline_whole_reply_tool_calls_are_recovered() {
+    let tools = vec![crate::tools::spec("write", "", serde_json::json!({}))];
+    let text = r#"{"arguments": {
+  "path": "hello.txt",
+  "content": "hello world"
+},
+ "name": "write"}"#;
+    let (calls, rest) = super::calls_in_text(text, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"hello.txt","content":"hello world"}))]);
+    assert!(rest.is_empty());
+    let (calls, _) = super::calls_in_text(r#"{"input":{"path":"a.txt"},"name":"write"}"#, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
+    let malformed = r#"{"arguments": {"content": "hello world", "path": "hello.txt"}, "name: "write"}"#;
+    let (calls, _) = super::calls_in_text(malformed, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"hello world","path":"hello.txt"}))]);
+    let with_prose = r#"Before.
+{"name":"write","arguments":"{\"path\":\"a.txt\"}"}"#;
+    let (calls, _) = super::calls_in_text(with_prose, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
+    let trailing = r#"{"arguments": {
+  "content": "hello world",
+  "path": "hello.txt"
+}, "name: "write"}
+Done."#;
+    let (calls, rest) = super::calls_in_text(trailing, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"hello world","path":"hello.txt"}))]);
+    assert_eq!(rest, "Done.");
+    let quoted_brace = r#"{"arguments": {"content": "}", "path": "hello.txt"}, "name: "write"}"#;
+    let (calls, _) = super::calls_in_text(quoted_brace, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"content":"}","path":"hello.txt"}))]);
+    let indented = "  {\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}}";
+    let (calls, _) = super::calls_in_text(indented, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
+    let array_example = "Example:\n```json\n[\n{\n\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}}\n}\n]\n```";
+    let (calls, _) = super::calls_in_text(array_example, &tools);
+    assert!(calls.is_empty(), "objects inside JSON array examples are not calls");
+    let after_comma_prose = "First, inspect it.\n{\"name\":\"write\",\"arguments\":{\"path\":\"a.txt\"}}";
+    let (calls, _) = super::calls_in_text(after_comma_prose, &tools);
+    assert_eq!(calls, [("write".to_string(), serde_json::json!({"path":"a.txt"}))]);
+}
+
+#[test]
+fn bare_json_arguments_without_a_tool_name_are_not_calls() {
+    let tools = vec![crate::tools::spec(
+        "write",
+        "",
+        serde_json::json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+    )];
+    let (calls, rest) = super::calls_in_text(
+        r#"Here is the call.
+{"content":"hello world","path":"hello.txt"}"#,
+        &tools,
+    );
+    assert!(calls.is_empty(), "schema-shaped JSON examples must not trigger workspace writes");
+    assert!(rest.contains("hello world"));
+}
+
+#[test]
 fn gate_hides_text_tool_calls_and_streams_the_rest() {
     let tools = vec![crate::tools::spec("read", "", serde_json::json!({}))];
     let run = |chunks: &[&str]| {
@@ -194,6 +256,21 @@ fn gate_hides_text_tool_calls_and_streams_the_rest() {
     assert_eq!(run(&["ok\n```json\n{\"a\": 1}\n```"]), "ok\n```json\n{\"a\": 1}\n```", "JSON that is not a call is shown");
     assert_eq!(run(&["Fix:\n```python\n{\"name\": \"read\", \"arguments\": {}}\n```\n"]), "Fix:\n", "a call under any fence tag");
     assert_eq!(run(&["<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"a\"}}</tool_call>"]), "");
+    assert_eq!(
+        run(&["{\"arguments\": {\n", "  \"path\": \"a\"\n", "}, \"name\": \"read\"}"]),
+        "",
+        "a bare multiline call is held until complete and hidden"
+    );
+    assert_eq!(
+        run(&[r#"{"name": "read", "arguments": {"path": "}\n"}}"#, ".more"]),
+        ".more",
+        "a brace inside a quoted argument does not end the object"
+    );
+    assert_eq!(
+        run(&["{\"arguments\": {\"path\": \"a\"}, \"name: \"read\"}\n", "Done."]),
+        "Done.",
+        "a malformed multiline call is hidden without buffering trailing prose"
+    );
 }
 
 #[test]
@@ -212,7 +289,7 @@ fn images_serialize_for_both_wire_formats() {
     req.messages[0].blocks.push(Block::Image { media_type: "image/png".into(), data: "AAAA".into() });
     let a = anthropic::body("m", &req, None, false);
     assert_eq!(a["messages"][0]["content"][1]["source"]["data"], "AAAA");
-    let o = openai::body("m", &req, None, false);
+    let o = openai::body("m", &req, None, false, false);
     let parts = &o["messages"][1]["content"];
     assert_eq!(parts[0]["text"], "hi");
     assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
@@ -335,4 +412,129 @@ async fn chatgpt_failed_response_is_an_error() {
     let p = Responses { http: http(), base, model: "m".into(), effort: None, auth: Auth::ChatGpt };
     let err = p.complete_as("t", &request(), &mut |_| {}, &Cancel::default()).await.unwrap_err();
     assert!(err.to_string().starts_with("subscription_sharing_usage_limit_exceeded"), "{err}");
+}
+
+#[tokio::test]
+async fn openai_fence_contract_ends_stream_without_waiting_for_trailing_text() {
+    let chunks = [
+        json!({"choices": [{"index": 0, "delta": {"content": "```python\n"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "def value():\n    return 1\n"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "```\nEXTRA TEXT THAT SHOULD NOT STREAM"}}]}),
+    ];
+    let mut stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    stream.push_str("data: [DONE]\n\n");
+    let (base, _server) = serve(vec![(200, stream)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let mut req = request();
+    req.tools.clear();
+    req.stop_at_fence = true;
+    let done = p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+    assert_eq!(done.stop, Stop::EndTurn);
+    assert_eq!(done.message.text(), "```python\ndef value():\n    return 1\n```\n");
+    assert!(!done.message.text().contains("EXTRA"));
+}
+
+#[test]
+fn local_openai_requests_carry_the_budgeted_context_window() {
+    let mut req = request();
+    req.context_window = Some(12_000);
+    let local = openai::body("m", &req, None, false, true);
+    assert_eq!(local["options"]["num_ctx"], 12_000);
+    let hosted = openai::body("m", &req, None, false, false);
+    assert!(hosted.get("options").is_none());
+}
+
+#[test]
+fn indented_fence_is_complete() {
+    assert_eq!(crate::message::closed_fence_end("  ```python\n  x = 1\n  ```\n"), Some("  ```python\n  x = 1\n  ```\n".len()));
+}
+
+#[test]
+fn ollama_native_body_uses_real_context_options() {
+    let mut req = request();
+    req.context_window = Some(12_000);
+    req.max_tokens = 256;
+    req.temperature = Some(0.2);
+    let body = openai::ollama_body("m", &req, None);
+    assert_eq!(body["options"]["num_ctx"], 12_000);
+    assert_eq!(body["options"]["num_predict"], 256);
+    assert!((body["options"]["temperature"].as_f64().unwrap() - 0.2).abs() < 0.0001);
+    assert_eq!(body["truncate"], false);
+    assert_eq!(body["shift"], false);
+    assert!(body.get("max_tokens").is_none());
+    assert!(body.get("stream_options").is_none());
+}
+
+#[test]
+fn ollama_native_body_uses_structured_output_schema() {
+    let mut req = request();
+    req.response_schema = Some(json!({"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}));
+    let body = openai::ollama_body("m", &req, None);
+    assert_eq!(body["format"]["type"], "object");
+    assert_eq!(body["format"]["required"], json!(["code"]));
+    assert!(body.get("response_format").is_none());
+}
+
+#[test]
+fn openai_body_uses_json_schema_response_format() {
+    let mut req = request();
+    req.response_schema = Some(json!({"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}));
+    let body = openai::body("m", &req, None, true, false);
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["response_format"]["json_schema"]["schema"]["required"], json!(["code"]));
+}
+
+#[tokio::test]
+async fn ollama_native_stream_preserves_split_unicode() {
+    let lines = [
+        json!({"message": {"role": "assistant", "content": "hé🙂"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 2}),
+    ];
+    let body = lines.iter().map(|v| v.to_string() + "\n").collect::<String>();
+    let (base, server) = serve(vec![(200, body)]).await;
+    mark_ollama_endpoint(&base);
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let (done, text) = run(p).await;
+    server.await.unwrap();
+    assert_eq!(text, "hé🙂");
+    assert_eq!(done.message.text(), "hé🙂");
+    assert_eq!(done.usage.input, 3);
+    assert_eq!(done.usage.output, 2);
+}
+
+#[tokio::test]
+async fn ollama_structured_stream_without_done_accepts_complete_json() {
+    let lines = [
+        json!({"message": {"role": "assistant", "content": "{\"path\":\"x.py\","}, "done": false}),
+        json!({"message": {"role": "assistant", "content": "\"code\":\"ok\"}"}, "done": false}),
+    ];
+    let body = lines.iter().map(|v| v.to_string() + "\n").collect::<String>();
+    let (base, server) = serve(vec![(200, body)]).await;
+    mark_ollama_endpoint(&base);
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "m".into(), effort: None });
+    let mut req = request();
+    req.response_schema = Some(
+        json!({"type": "object", "properties": {"path": {"type": "string"}, "code": {"type": "string"}}, "required": ["path", "code"]}),
+    );
+    let done = p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(done.stop, Stop::EndTurn);
+    assert_eq!(done.message.text(), "{\"path\":\"x.py\",\"code\":\"ok\"}");
+    assert!(done.usage.output > 0);
+}
+
+#[test]
+fn ollama_native_body_preserves_tool_names_and_think() {
+    let mut req = request();
+    req.messages = vec![
+        Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolUse { id: "call_1".into(), name: "read".into(), input: json!({"path": "x"}) }],
+        },
+        Message { role: Role::User, blocks: vec![Block::ToolResult { id: "call_1".into(), content: "ok".into(), is_error: false }] },
+    ];
+    let body = openai::ollama_body("m", &req, Some("high"));
+    assert_eq!(body["think"], "high");
+    let tool = body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(tool["tool_name"], "read");
 }

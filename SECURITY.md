@@ -36,7 +36,7 @@ These are trusted: you, your user account, your config directory and the model e
 |---|---|---|
 | A command writes outside the project | Landlock (Linux) or Seatbelt (macOS) let commands write only the workspace, temp directories and package download caches. Program directories in your home (`~/.cargo/bin`, `~/go/bin`, `~/.local/bin`) stay read-only. | `sandbox.rs` |
 | A command plants a git hook or edits agent config | `.git`, `.eviq`, `.claude` and `.agents` are read-only for commands, through a private mount namespace or the Seatbelt profile. `git_write` lifts this for `.git` only and always asks. | `sandbox.rs` |
-| A command exfiltrates data | Commands get no TCP network unless the call sets `network`, which you see and approve. | `sandbox.rs` |
+| A command exfiltrates data | Commands get no TCP network unless the call sets `network`, which you see and approve. Network approval is namespaced: allowing a command locally never allows its network form. | `sandbox.rs`, `policy.rs` |
 | "Read-only" commands that are not | Commands run without asking only when every program and flag is known to read the workspace. `rg --pre`, `sort -o`, `git --output`, `$VAR`, and paths outside the workspace all ask. | `tools/readonly.rs` |
 | The model reads secrets outside the project | `read`, `grep`, `find` and `outline` ask before leaving the workspace. Recognized credentials are masked in output. | `agent.rs`, `redact.rs` |
 | A repository steers the model | Project skills and roles load only after `eviq trust add`, and they can never replace built-in or user roles. Writing agent config files asks. | `trust.rs`, `role.rs`, `skill.rs` |
@@ -44,8 +44,9 @@ These are trusted: you, your user account, your config directory and the model e
 | Another program drives Eviq's browser | Chrome is controlled through a pipe; no debugging port is opened. Its profile is separate from yours. | `browser.rs` |
 | Fetch reaches local services | `fetch` refuses loopback, private, link-local and metadata addresses, and it follows no redirects without a new approval. | `tools/web.rs` |
 | Prompt injection in fetched or MCP content | That content is fenced as untrusted data. It cannot grant permissions; only you can. | `agent.rs` |
-| Subagents escalate | Read-only subagents keep your mode. Writing subagents work in private copies and run commands without asking only while the sandbox is on. | `subagent.rs` |
+| Subagents escalate | Read-only subagents keep your mode. Writing subagents work in private workspace copies with a private HOME and run commands without asking only while the sandbox is on. | `subagent.rs` |
 | Configuration hijacked by the workspace | The provider, keys, mode, allow-lists and hooks come only from your config directory and environment. A project's slash commands load only after `eviq trust add`. | `config.rs`, `hook.rs`, `template.rs` |
+| A malicious skill installs a backdoor | Installed skills are statically scanned before copying for executable content, network destinations, credential access, persistence changes, download execution, obfuscation and escaping symlinks. High-risk results block installation unless explicitly overridden. The scan is evidence for review, not a guarantee. | `skill.rs` |
 | Someone else's comment steers Eviq | Watch mode acts only on comments that appear while it watches. Comments already in a file, committed ones (from a pull or a checkout), ones Eviq wrote and ones restored by `/undo` never count. One Eviq watches a folder at a time. | `watch.rs`, `tui/mod.rs` |
 | Changes you cannot undo | Snapshots of the whole tree are taken before each prompt and after each step. Restores refuse to overwrite untracked files. | `snapshot.rs` |
 

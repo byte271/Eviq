@@ -100,14 +100,7 @@ impl Tool for Read {
             for (i, line) in lines[start - 1..end].iter().enumerate() {
                 let line = line.trim_end_matches('\r');
                 let tag = anchor::tag(line);
-                if cx.small {
-                    if line.len() > LINE_CHARS {
-                        let cut = (0..=LINE_CHARS).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
-                        let _ = writeln!(out, "{}… [+{} chars]", &line[..cut], line.len() - cut);
-                    } else {
-                        let _ = writeln!(out, "{line}");
-                    }
-                } else if line.len() > LINE_CHARS {
+                if line.len() > LINE_CHARS {
                     let cut = (0..=LINE_CHARS).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
                     let _ = writeln!(out, "{}:{tag}|{}… [+{} chars]", start + i, &line[..cut], line.len() - cut);
                 } else {
@@ -311,6 +304,49 @@ impl Tool for Grep {
     }
 }
 
+fn comment_marks(path: &std::path::Path) -> &'static [&'static str] {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "py" | "sh" | "bash" | "yaml" | "yml" | "toml" | "ini" | "rb" | "pl" => &["#"],
+        "rs" | "js" | "jsx" | "ts" | "tsx" | "go" | "c" | "cc" | "cpp" | "h" | "hpp" | "java" | "cs" => &["//"],
+        "md" | "markdown" | "txt" => &[],
+        _ => &["#", "//"],
+    }
+}
+
+fn uncommented<'a>(line: &'a str, marks: &[&str]) -> &'a str {
+    let line = line.trim_start();
+    for mark in marks {
+        if let Some(rest) = line.strip_prefix(mark) {
+            return rest.trim_start();
+        }
+    }
+    line
+}
+
+fn comments_code_out(path: &std::path::Path, old: &str, new: &str) -> bool {
+    let marks = comment_marks(path);
+    if marks.is_empty() {
+        return false;
+    }
+    let before: Vec<&str> = old.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let after: Vec<&str> = new.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if before.is_empty() || after.len() > before.len() {
+        return false;
+    }
+    let mut commented = 0;
+    for line in &after {
+        let plain = uncommented(line, marks);
+        let exact = before.iter().any(|old| old.trim_start() == *line);
+        if !exact && !before.iter().any(|old| old.trim_start() == plain) {
+            return false;
+        }
+        if !exact && plain != *line {
+            commented += 1;
+        }
+    }
+    commented > 0
+}
+
 pub struct Edit;
 
 #[derive(Deserialize)]
@@ -383,6 +419,21 @@ impl Tool for Edit {
                 bail!("{rel} is binary");
             }
             let before = String::from_utf8(bytes).with_context(|| format!("{rel} is not valid UTF-8"))?;
+            for op in &a.edits {
+                let comments_out = match op {
+                    anchor::Op::Exact { old, new, .. } => {
+                        let old = anchor::canonical_exact_old(&before, old);
+                        comments_code_out(&path, &old, new)
+                    }
+                    anchor::Op::Replace { range, text } => {
+                        anchor::range_text(&before, range).ok().is_some_and(|old| comments_code_out(&path, &old, text))
+                    }
+                    anchor::Op::Insert { .. } => false,
+                };
+                if comments_out {
+                    bail!("the edit only comments out executable code; change the logic instead of disabling it");
+                }
+            }
             let applied = anchor::apply(&before, &a.edits)?;
             if applied.text.len() as u64 > MAX_FILE {
                 bail!("the edited file would exceed the snapshot size limit");
@@ -393,6 +444,7 @@ impl Tool for Edit {
                 );
             }
             replace_file(&path, applied.text.as_bytes())?;
+            invalidate_python_cache(&path);
             {
                 let mut st = cx.state.lock().unwrap();
                 if st.seen.remove(&path) == Some(Digest::of(before.as_bytes())) {
@@ -400,8 +452,7 @@ impl Tool for Edit {
                 }
             }
             let (add, del) = line_delta(&before, &applied.text);
-            let echo =
-                if cx.small { anchor::echo_plain(&applied.text, &applied.touched) } else { anchor::echo(&applied.text, &applied.touched) };
+            let echo = anchor::echo(&applied.text, &applied.touched);
             let mut warn: String = applied.warnings.iter().map(|w| format!("\n{w}")).collect();
             let broken = super::syntax::check(&path).await;
             if let Some(e) = &broken {
@@ -492,6 +543,7 @@ impl Tool for Write {
                 }
                 "Created"
             };
+            invalidate_python_cache(&path);
             let broken = super::syntax::check(&path).await;
             cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
             let lines = a.content.lines().count();
@@ -505,6 +557,28 @@ impl Tool for Write {
                 image: None,
             })
         })
+    }
+}
+
+pub(super) fn invalidate_python_cache(path: &std::path::Path) {
+    if path.extension().and_then(|e| e.to_str()) != Some("py") {
+        return;
+    }
+    let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else { return };
+    let cache = parent.join("__pycache__");
+    let Ok(meta) = stdfs::symlink_metadata(&cache) else { return };
+    if !meta.is_dir() {
+        return;
+    }
+    let prefix = format!("{stem}.cpython-");
+    if let Ok(entries) = stdfs::read_dir(cache) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(&prefix) && name.ends_with(".pyc") {
+                let _ = stdfs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -526,6 +600,23 @@ pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
+
+    #[test]
+    fn python_cache_cleanup_does_not_follow_a_symlinked_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source = dir.path().join("x.py");
+        stdfs::write(
+            &source, "x = 1
+",
+        )
+        .unwrap();
+        let cached = outside.path().join("x.cpython-312.pyc");
+        stdfs::write(&cached, "bytecode").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("__pycache__")).unwrap();
+        invalidate_python_cache(&source);
+        assert!(cached.exists());
+    }
 
     async fn run(tool: &dyn Tool, cx: &Ctx, input: Value) -> Outcome {
         match tool.run(input, cx).await {
@@ -551,13 +642,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn small_read_returns_plain_file_text() {
+    async fn small_read_returns_anchored_file_text() {
         let dir = tempfile::tempdir().unwrap();
         let mut cx = test_ctx(dir.path());
         cx.small = true;
         stdfs::write(dir.path().join("a.py"), "def f():\n    return 1\n").unwrap();
         let r = run(&Read, &cx, json!({"path": "a.py"})).await;
-        assert_eq!(r.content, "def f():\n    return 1\n");
+        assert!(r.content.starts_with("1:"), "{}", r.content);
+        assert!(r.content.contains("|def f():"), "{}", r.content);
+        assert!(r.content.contains("|    return 1"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn anchored_comment_only_edit_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let original = "def f():\n    run()\n";
+        stdfs::write(dir.path().join("a.py"), original).unwrap();
+        let read = run(&Read, &cx, json!({"path":"a.py"})).await;
+        let anchor = read.content.lines().nth(1).unwrap().split('|').next().unwrap();
+        let r = run(&Edit, &cx, json!({"path":"a.py","edits":[{"range":[anchor,anchor],"text":"    # run()"}]})).await;
+        assert!(r.error && r.content.contains("comments out"), "{}", r.content);
+        assert_eq!(stdfs::read_to_string(dir.path().join("a.py")).unwrap(), original);
     }
 
     #[tokio::test]

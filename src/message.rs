@@ -47,9 +47,6 @@ pub enum Block {
     },
 }
 
-/// Budget charged for one image: providers bill roughly 1.5k tokens for a typical screenshot.
-pub const IMAGE_CHARS: usize = 6_000;
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -100,18 +97,15 @@ impl Message {
             && !self.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }))
     }
 
-    pub fn chars(&self) -> usize {
-        self.blocks
-            .iter()
-            .map(|b| match b {
-                Block::Text { text } => text.len(),
-                Block::Thinking { text, .. } => text.len(),
-                Block::Reasoning { summary, .. } => summary.iter().map(String::len).sum(),
-                Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
-                Block::ToolResult { content, .. } => content.len(),
-                Block::Image { .. } => IMAGE_CHARS,
-            })
-            .sum()
+    /// A prompt typed by the person, not an internal control or recovery message.
+    pub fn is_human_prompt(&self) -> bool {
+        self.is_prompt()
+            && (!self.text().starts_with("[Eviq]") || self.text().starts_with("[Eviq] The user wrote instructions for you as comments"))
+    }
+
+    /// A prompt carrying directions typed by the person, including live follow-ups relayed by Eviq.
+    pub fn is_user_direction(&self) -> bool {
+        self.is_human_prompt() || (self.is_prompt() && self.text().starts_with("[Eviq] The user added while you worked"))
     }
 }
 
@@ -150,6 +144,33 @@ pub struct Request {
     pub temperature: Option<f32>,
     /// Require one tool call because the current evidence state means prose cannot finish the task.
     pub require_tool: bool,
+    /// End the stream as soon as one complete fenced code block has arrived.
+    pub stop_at_fence: bool,
+    /// Ask local providers to stop server-side at Eviq's explicit completion sentinel.
+    pub server_stop_sentinel: bool,
+    /// Total model context window the runtime budgeted for this request, when known.
+    pub context_window: Option<usize>,
+    /// Provider-enforced JSON schema for internal structured generation, when supported.
+    pub response_schema: Option<Value>,
+}
+
+/// Byte end of the first complete fenced code block, if one has closed.
+pub fn closed_fence_end(text: &str) -> Option<usize> {
+    let mut open = false;
+    let mut content = false;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !open && trimmed.starts_with("```") {
+            open = true;
+        } else if open && trimmed.starts_with("```") {
+            return content.then_some(offset + line.len());
+        } else if open && !trimmed.trim().is_empty() {
+            content = true;
+        }
+        offset += line.len();
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq)]

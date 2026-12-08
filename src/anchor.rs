@@ -144,9 +144,63 @@ fn context(text: &str, lines: &[Line], around: usize) -> String {
     render(lo, lines[lo - 1..hi].iter().map(|l| &text[l.start..l.end]))
 }
 
+fn partial_candidates(text: &str, lines: &[Line], anchor: &str) -> Option<Vec<usize>> {
+    if anchor.split_once(':').is_some_and(|(num, _)| num.trim().parse::<usize>().is_ok()) {
+        return None;
+    }
+    let (ident, shown) = anchor.trim().split_once('|')?;
+    let ident = ident.trim();
+    let shown = shown.trim();
+    let tag_matches: Vec<usize> =
+        lines.iter().enumerate().filter_map(|(i, l)| (tag(&text[l.start..l.end]) == ident).then_some(i + 1)).collect();
+    let mut matches = Vec::new();
+    match tag_matches.as_slice() {
+        [n] => {
+            if !shown.is_empty() && text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown {
+                matches.push(*n);
+            }
+        }
+        many if many.len() > 1 => matches
+            .extend(many.iter().copied().filter(|n| !shown.is_empty() && text[lines[*n - 1].start..lines[*n - 1].end].trim() == shown)),
+        _ => {}
+    }
+    if matches.is_empty()
+        && tag_matches.is_empty()
+        && let Ok(n) = ident.parse::<usize>()
+        && n >= 1
+        && n <= lines.len()
+        && text[lines[n - 1].start..lines[n - 1].end].trim() == shown
+    {
+        matches.push(n);
+    }
+    Some(matches)
+}
+
+fn resolve_range_bound(text: &str, lines: &[Line], anchor: &str, other: usize, start: bool, original: anyhow::Error) -> Result<usize> {
+    let candidates = partial_candidates(text, lines, anchor).unwrap_or_default();
+    let valid: Vec<usize> = candidates.into_iter().filter(|n| if start { *n <= other } else { *n >= other }).collect();
+    if valid.len() == 1 { Ok(valid[0]) } else { Err(original) }
+}
+
 fn resolve(text: &str, lines: &[Line], anchor: &str) -> Result<usize> {
     let anchor = anchor.trim();
-    let (num, want) = anchor.split_once(':').ok_or_else(|| anyhow!("anchor {anchor:?} must look like LINE:TAG, e.g. \"12:a3f\""))?;
+    let full = anchor.split_once(':').filter(|(num, _)| num.trim().parse::<usize>().is_ok());
+    let Some((num, want)) = full else {
+        // A copied line number plus visible text (`12|text`) is a safe partial form. A bare
+        // tag is not sufficient by itself because repeated identical lines have repeated tags;
+        // range resolution may still use the opposite endpoint to disambiguate it.
+        if let Some(matches) = partial_candidates(text, lines, anchor) {
+            match matches.as_slice() {
+                // A matching tag plus exact visible text is a strong compact-model recovery
+                // signal when it identifies one line. Repeated lines stay ambiguous here and
+                // can still be disambiguated by the opposite endpoint of a range.
+                [n] => return Ok(*n),
+                [] => bail!("partial anchor {anchor:?} does not match the current file; copy the full LINE:TAG anchor"),
+                _ => bail!("partial anchor {anchor:?} is ambiguous; copy the full LINE:TAG anchor"),
+            }
+        }
+        bail!("partial anchor {anchor:?} is incomplete; copy the full LINE:TAG anchor");
+    };
     let n: usize = num.trim().parse().map_err(|_| anyhow!("anchor {anchor:?} has no line number"))?;
     let want = want.split('|').next().unwrap_or("").trim();
     if n == 0 || n > lines.len() {
@@ -287,6 +341,22 @@ fn duplicate_definition(text: &str, hit: usize, old: &str, new: &str) -> Option<
     new_counts.iter().find_map(|(key, _)| (!old_counts.contains_key(key) && outside_counts.contains_key(key)).then(|| key.clone()))
 }
 
+fn line_sequence_matches(text: &str, lines: &[Line], old: &str) -> usize {
+    let old_lines = split_lines_exact(old);
+    if old_lines.is_empty() || old_lines.len() > lines.len() || old_lines.iter().all(|l| l.trim().is_empty()) {
+        return 0;
+    }
+    let width = old_lines.len();
+    (0..=lines.len() - width)
+        .filter(|start| {
+            old_lines.iter().enumerate().all(|(off, want)| {
+                let line = &lines[start + off];
+                text[line.start..line.end].trim() == want.trim()
+            })
+        })
+        .count()
+}
+
 fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option<(Splice, String)> {
     let old_lines = split_lines_exact(old);
     if old_lines.is_empty() || old_lines.len() > lines.len() || old_lines.iter().all(|l| l.trim().is_empty()) {
@@ -318,6 +388,36 @@ fn flexible_line_hit(text: &str, lines: &[Line], old: &str, new: &str) -> Option
     ))
 }
 
+/// Select the effective exact-match text for a copied edit. Literal file content always wins;
+/// display prefixes are removed only when the unprefixed literal form is absent.
+pub(crate) fn canonical_exact_old<'a>(text: &str, old: &'a str) -> std::borrow::Cow<'a, str> {
+    if text.contains(old) || line_sequence_matches(text, &index(text), old) > 0 {
+        return std::borrow::Cow::Borrowed(old);
+    }
+    let stripped = strip_display_prefixes(old);
+    if stripped != old { std::borrow::Cow::Owned(stripped) } else { std::borrow::Cow::Borrowed(old) }
+}
+
+fn resolve_range(text: &str, lines: &[Line], range: &[String; 2]) -> Result<(usize, usize)> {
+    let [from, to] = range;
+    match (resolve(text, lines, from), resolve(text, lines, to)) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Ok(a), Err(berr)) => Ok((a, resolve_range_bound(text, lines, to, a, false, berr)?)),
+        (Err(aerr), Ok(b)) => Ok((resolve_range_bound(text, lines, from, b, true, aerr)?, b)),
+        (Err(aerr), Err(_)) => Err(aerr),
+    }
+}
+
+/// The exact inclusive text addressed by an anchored range, using the same freshness checks as edit.
+pub(crate) fn range_text(text: &str, range: &[String; 2]) -> Result<String> {
+    let lines = index(text);
+    let (a, b) = resolve_range(text, &lines, range)?;
+    if b < a {
+        anyhow::bail!("range {}..{} is reversed", range[0], range[1]);
+    }
+    Ok(text[lines[a - 1].start..lines[b - 1].next].to_string())
+}
+
 /// Applies all operations atomically against the *original* text.
 pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
     let lines = index(text);
@@ -327,7 +427,7 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
     for op in ops {
         match op {
             Op::Replace { range: [from, to], text: with } => {
-                let (a, b) = (resolve(text, &lines, from)?, resolve(text, &lines, to)?);
+                let (a, b) = resolve_range(text, &lines, &[from.clone(), to.clone()])?;
                 if b < a {
                     bail!("range {from}..{to} is reversed");
                 }
@@ -335,6 +435,25 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 let last = &lines[b - 1];
                 let ends_with_eol = last.next > last.end;
                 let mut with = normalize(with, eol);
+                // Compact native tool calls often lose leading whitespace inside JSON strings.
+                // For a one-line range replacement, the indentation of the addressed line is the
+                // only unambiguous local indentation; restore it rather than manufacturing a
+                // top-level line inside a block.
+                if a == b {
+                    let original = &text[lines[a - 1].start..lines[a - 1].end];
+                    let indent_len = indent_width(original);
+                    let parts: Vec<&str> = with.lines().collect();
+                    if indent_len > 0
+                        && parts.len() == 1
+                        && !parts[0].trim().is_empty()
+                        && indent_width(parts[0]) == 0
+                        && !matches!(parts[0].trim_start().chars().next(), Some('}' | ')' | ']'))
+                    {
+                        let indent = original[..indent_len].to_string();
+                        with = format!("{indent}{with}");
+                        warnings.push(format!("Note: restored indentation from anchored line {a}; check the exact replacement."));
+                    }
+                }
                 if !with.is_empty() && ends_with_eol && !with.ends_with('\n') {
                     with.push_str(eol);
                 }
@@ -367,10 +486,12 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                 }
             }
             Op::Exact { old, new, all } => {
+                let canonical_old = canonical_exact_old(text, old);
+                let old = canonical_old.as_ref();
                 if old.is_empty() {
                     bail!("`old` must not be empty; use an insert to add text");
                 }
-                if !new.is_empty() && old != new && new.contains(old.as_str()) {
+                if !new.is_empty() && old != new && new.contains(old) {
                     let unindented = |s: &str| s.lines().map(str::trim_start).collect::<Vec<_>>().join("\n");
                     if text.contains(new.as_str()) || unindented(text).contains(&unindented(new)) {
                         bail!(
@@ -378,7 +499,7 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
                         );
                     }
                 }
-                let hits: Vec<usize> = text.match_indices(old.as_str()).map(|(i, _)| i).collect();
+                let hits: Vec<usize> = text.match_indices(old).map(|(i, _)| i).collect();
                 if only_comments_out(old, new) {
                     bail!("this edit only comments out executable code. Fix the logic instead; do not disable code");
                 }
@@ -437,36 +558,6 @@ pub fn apply(text: &str, ops: &[Op]) -> Result<Applied> {
 }
 
 /// Anchored view of the touched regions of `text` with a little context, merged when close.
-pub fn echo_plain(text: &str, touched: &[(usize, usize)]) -> String {
-    let all: Vec<&str> = text.lines().collect();
-    if all.is_empty() {
-        return "(file is now empty)\n".into();
-    }
-    let mut spans: Vec<(usize, usize)> = touched.iter().map(|&(a, b)| (a.saturating_sub(2).max(1), (b + 2).min(all.len()))).collect();
-    spans.sort();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (a, b) in spans {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
-        }
-    }
-    let mut out = String::new();
-    for (i, (a, b)) in merged.into_iter().enumerate() {
-        if a > b {
-            continue;
-        }
-        if i > 0 {
-            out.push_str("…\n");
-        }
-        for line in &all[a - 1..b] {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 pub fn echo(text: &str, touched: &[(usize, usize)]) -> String {
     let all: Vec<&str> = text.lines().collect();
     if all.is_empty() {
@@ -517,6 +608,16 @@ pub fn strip_display_prefixes(text: &str) -> String {
 mod tests {
 
     #[test]
+    fn partial_tag_anchor_resolves_only_with_matching_content() {
+        let text = "def f():\n    return 1\n";
+        let lines = index(text);
+        let line = "    return 1";
+        let partial = format!("{}|{}", tag(line), line);
+        assert_eq!(resolve(text, &lines, &partial).unwrap(), 2);
+        assert!(resolve(text, &lines, &format!("{}|wrong", tag(line))).is_err());
+    }
+
+    #[test]
     fn warns_when_a_replacement_overruns_its_range() {
         let text = "def add(a, b):\n    return a - b\n\nx = 1\n";
         let a1 = format!("1:{}", tag("def add(a, b):"));
@@ -551,6 +652,14 @@ mod tests {
         assert_eq!(del.text, "fn main() {\n}\n");
         let top = apply(SRC, &[Op::Insert { after: "0".into(), text: "// head".into() }]).unwrap();
         assert!(top.text.starts_with("// head\nfn main"));
+    }
+
+    #[test]
+    fn single_line_range_replacement_restores_lost_indentation() {
+        let r =
+            apply(SRC, &[Op::Replace { range: [format!("{}|", a(SRC, 2)), format!("{}|", a(SRC, 2))], text: "uno();".into() }]).unwrap();
+        assert!(r.text.contains("\n    uno();\n"), "{}", r.text);
+        assert!(r.warnings.iter().any(|w| w.contains("restored indentation")), "{:?}", r.warnings);
     }
 
     #[test]
@@ -673,6 +782,40 @@ def f():
             Err(e) => e.to_string(),
         };
         assert!(err.contains("duplicate existing definition"), "{err}");
+    }
+
+    #[test]
+    fn numeric_blank_line_tag_does_not_become_a_line_number() {
+        let before = "a\n\n\nb\n";
+        let lines = index(before);
+        let blank_tag = tag("");
+        let partial = format!("{blank_tag}|");
+        if blank_tag.parse::<usize>().is_ok() {
+            assert!(resolve(before, &lines, &partial).is_err());
+        }
+    }
+
+    #[test]
+    fn range_end_disambiguates_repeated_partial_anchor() {
+        let before = "def parse(text):\n    for line in text.splitlines():\n        if not line.strip():\n            continue\n        if line.startswith(\"#\"):\n            continue\n        print(line)\n";
+        let lines = index(before);
+        let repeated = &before[lines[3].start..lines[3].end];
+        assert_eq!(repeated, &before[lines[5].start..lines[5].end]);
+        let partial = format!("{}|{}", tag(repeated), repeated);
+        assert!(resolve(before, &lines, &partial).is_err());
+        let end = format!("4:{}", tag(repeated));
+        let op = Op::Replace { range: [partial, end], text: "            pass".into() };
+        let out = apply(before, &[op]).unwrap();
+        assert!(out.text.lines().nth(3).is_some_and(|l| l.trim() == "pass"), "{}", out.text);
+        assert!(out.text.lines().nth(5).is_some_and(|l| l.trim() == "continue"), "{}", out.text);
+    }
+
+    #[test]
+    fn literal_anchor_like_text_wins_over_prefix_stripping() {
+        let before = "12:abc|value\n";
+        let op = Op::Exact { old: "12:abc|value".into(), new: "replacement".into(), all: false };
+        let out = apply(before, &[op]).unwrap();
+        assert_eq!(out.text, "replacement\n");
     }
 
     #[test]

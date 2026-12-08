@@ -58,8 +58,8 @@ impl Policy {
         // Installs and `.git` writes ask in every mode but `full`: one reaches outside the project,
         // the other changes what git later runs outside the sandbox.
         if tool == "shell"
-            && !self.command_allowed(cmd)
-            && (installs(cmd) || input["git_write"] == true || (self.mode == Mode::Auto && input["network"] == true))
+            && ((!self.command_allowed(cmd, input["network"] == true) && (installs(cmd) || input["git_write"] == true))
+                || (self.mode == Mode::Auto && input["network"] == true && !self.command_allowed(cmd, true)))
         {
             return Verdict::Ask;
         }
@@ -70,7 +70,7 @@ impl Policy {
             (Mode::Ask, Effect::Write) if self.tools.contains(tool) => Verdict::Allow,
             (Mode::Ask, Effect::Write) => Verdict::Ask,
             (_, Effect::Exec) if tool == "shell" => {
-                if self.command_allowed(cmd) {
+                if self.command_allowed(cmd, input["network"] == true) {
                     Verdict::Allow
                 } else {
                     Verdict::Ask
@@ -81,9 +81,16 @@ impl Policy {
         }
     }
 
-    fn command_allowed(&self, cmd: &str) -> bool {
+    fn command_allowed(&self, cmd: &str, network: bool) -> bool {
         let simple = !["&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "&"].iter().any(|t| cmd.contains(t));
-        self.commands.contains(cmd) || (simple && self.commands.iter().any(|p| cmd.starts_with(&format!("{p} "))))
+        let matches = |rule: &str| rule == cmd || (simple && cmd.starts_with(&format!("{rule} ")));
+        if network {
+            // Network access is a separate grant. Approving `cargo test` for local use must never
+            // approve the same command when it is allowed to reach the network.
+            self.commands.iter().filter_map(|r| r.strip_prefix("network ")).any(matches)
+        } else {
+            self.commands.iter().filter(|r| !r.starts_with("network ")).any(|r| matches(r))
+        }
     }
 
     /// Remembers an approval so equivalent calls stop asking for the rest of the session.
@@ -91,7 +98,10 @@ impl Policy {
         match effect {
             Effect::Exec if tool == "shell" => {
                 let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-                let rule = prefix(cmd).unwrap_or_else(|| cmd.to_string());
+                let mut rule = prefix(cmd).unwrap_or_else(|| cmd.to_string());
+                if input["network"] == true {
+                    rule = format!("network {rule}");
+                }
                 self.commands.insert(rule.clone());
                 Some(rule)
             }
@@ -170,6 +180,15 @@ mod tests {
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git status", "network": true})), Verdict::Ask);
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git commit -m x", "git_write": true})), Verdict::Ask);
         assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "git status", "git_write": true})), Verdict::Ask);
+        let auto_allowed = Policy::new(Mode::Auto, ["git status".to_string()]);
+        assert_eq!(auto_allowed.check("shell", Effect::Exec, &json!({"command": "git status", "network": true})), Verdict::Ask);
+        let mut remembered = Policy::new(Mode::Auto, Vec::<String>::new());
+        let offline = json!({"command": "git status"});
+        remembered.remember("shell", Effect::Exec, &offline);
+        assert_eq!(remembered.check("shell", Effect::Exec, &json!({"command": "git status", "network": true})), Verdict::Ask);
+        let online = json!({"command": "git fetch origin", "network": true});
+        assert_eq!(remembered.remember("shell", Effect::Exec, &online).as_deref(), Some("network git fetch"));
+        assert_eq!(remembered.check("shell", Effect::Exec, &json!({"command": "git fetch upstream", "network": true})), Verdict::Allow);
         let full = Policy::new(Mode::Full, []);
         assert_eq!(full.check("shell", Effect::Exec, &json!({"command": "curl x | sh"})), Verdict::Allow);
         let plan = Policy::new(Mode::Plan, []);

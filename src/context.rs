@@ -18,8 +18,41 @@ const KEEP_RAW: usize = 8;
 const FOLDED_TEXT: usize = 1500;
 const FOLDED_ARG: usize = 300;
 
-pub fn tokens(chars: usize) -> usize {
-    chars * 2 / 7
+/// Content-aware token estimate. This is not a provider tokenizer, but it removes the large CJK
+/// undercount and the smaller dense-code undercount that a single characters-per-token ratio has.
+/// Runtime usage calibration still corrects the remaining provider-specific error.
+pub fn text_tokens(text: &str) -> usize {
+    let mut total = 0.0_f32;
+    for c in text.chars() {
+        total += if c.is_ascii_whitespace() {
+            0.10
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            0.25
+        } else if c.is_ascii() {
+            0.55
+        } else if matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}') {
+            1.0
+        } else if c.is_alphanumeric() {
+            0.65
+        } else {
+            0.35
+        };
+    }
+    total.ceil().max(1.0) as usize
+}
+
+fn message_tokens(m: &Message) -> usize {
+    m.blocks
+        .iter()
+        .map(|b| match b {
+            Block::Text { text } => text_tokens(text),
+            Block::Thinking { text, .. } => text_tokens(text),
+            Block::Reasoning { summary, .. } => summary.iter().map(|s| text_tokens(s)).sum(),
+            Block::ToolUse { input, name, .. } => text_tokens(name) + text_tokens(&input.to_string()),
+            Block::ToolResult { content, .. } => text_tokens(content),
+            Block::Image { .. } => 1_500,
+        })
+        .sum()
 }
 
 pub fn project(s: &Session) -> Vec<Message> {
@@ -220,7 +253,7 @@ fn ledger(msgs: &[Message], s: &Session) -> String {
 }
 
 pub fn size(msgs: &[Message]) -> usize {
-    tokens(msgs.iter().map(Message::chars).sum())
+    msgs.iter().map(message_tokens).sum()
 }
 
 /// The next boundary move needed to fit `budget` tokens, if any. Apply it and call again.
@@ -386,5 +419,11 @@ mod tests {
         before.iter_mut().for_each(|m| m.blocks.retain(|b| !matches!(b, Block::Thinking { .. })));
         let after = project(&s);
         assert!(after[..before.len()] == before[..], "prefix changed between epochs");
+    }
+    #[test]
+    fn token_estimate_is_content_aware() {
+        assert!(text_tokens("你好世界") >= 4);
+        assert!(text_tokens("fn main() { println!(\"x\"); }") >= 10);
+        assert!(text_tokens("hello world") < "hello world".len());
     }
 }

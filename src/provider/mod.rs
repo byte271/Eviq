@@ -26,6 +26,15 @@ pub struct Capability {
     pub context: Option<usize>,
     pub native_tools: Option<bool>,
     pub quantization: Option<String>,
+    pub family: Option<String>,
+    pub parameter_size: Option<String>,
+    pub template: Option<String>,
+}
+
+pub(crate) fn local_endpoint(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
 }
 
 pub enum Provider {
@@ -97,6 +106,20 @@ impl Effort {
 }
 
 static EFFORT: std::sync::Mutex<Option<Effort>> = std::sync::Mutex::new(None);
+static OLLAMA_ENDPOINTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn endpoint_key(base: &str) -> String {
+    base.trim_end_matches('/').trim_end_matches("/v1").to_ascii_lowercase()
+}
+
+pub(crate) fn mark_ollama_endpoint(base: &str) {
+    OLLAMA_ENDPOINTS.lock().unwrap_or_else(|p| p.into_inner()).insert(endpoint_key(base));
+}
+
+pub(crate) fn is_ollama_endpoint(base: &str) -> bool {
+    OLLAMA_ENDPOINTS.lock().unwrap_or_else(|p| p.into_inner()).contains(&endpoint_key(base))
+}
 
 pub fn set_effort(e: Effort) {
     *EFFORT.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
@@ -204,12 +227,51 @@ impl Provider {
         }
     }
 
+    /// Clone an OpenAI-compatible provider with another model on the same endpoint.
+    /// Used for local generator cascades where a small draft model proposes candidates and
+    /// deterministic project checks decide truth.
+    pub fn clone_with_model(&self, model: &str) -> Option<Self> {
+        match self {
+            Provider::OpenAi(p) => Some(Provider::OpenAi(openai::OpenAi {
+                http: p.http.clone(),
+                base: p.base.clone(),
+                key: p.key.clone(),
+                model: model.into(),
+                effort: p.effort.clone(),
+            })),
+            _ => None,
+        }
+    }
+
+    /// Stable endpoint identity used by local behavioral caches.
+    pub fn endpoint(&self) -> String {
+        self.base().trim_end_matches('/').to_string()
+    }
+
     /// Whether this endpoint is on the same machine, where small local models are the common case.
     pub fn is_local(&self) -> bool {
         let Provider::OpenAi(p) = self else { return false };
-        let Ok(url) = reqwest::Url::parse(&p.base) else { return false };
-        let Some(host) = url.host_str() else { return false };
-        host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+        local_endpoint(&p.base)
+    }
+
+    /// Whether the wire protocol can enforce a JSON schema for internal structured generation.
+    pub fn supports_structured_outputs(&self) -> bool {
+        match self {
+            // Ollama's structured-output behavior is verified locally. OpenAI-hosted support is
+            // model-dependent, so host alone is not enough evidence to select a hard schema.
+            Provider::OpenAi(p) => is_ollama_endpoint(&p.base),
+            _ => false,
+        }
+    }
+
+    /// Best-effort cancellation of server-side local generation after a client deadline.
+    /// This is meaningful for Ollama, where closing the response stream does not necessarily
+    /// stop llama.cpp from continuing to consume CPU.
+    pub async fn stop_local_model(&self) {
+        let Provider::OpenAi(p) = self else { return };
+        if self.is_local() && is_ollama_endpoint(&p.base) {
+            p.stop_ollama_model().await;
+        }
     }
 
     pub fn model_name(&self) -> Option<&str> {
@@ -231,7 +293,17 @@ impl Provider {
         let root = p.base.trim_end_matches('/').trim_end_matches("/v1");
         let url = format!("{root}/api/show");
         let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
-        let v: serde_json::Value = client.post(url).json(&serde_json::json!({"model": p.model})).send().await.ok()?.json().await.ok()?;
+        // Partial Ollama-compatibility layers may implement `/api/show` while still serving
+        // OpenAI-shaped chat. Require the version endpoint before selecting the native wire format.
+        let native = match client.get(format!("{root}/api/version")).send().await {
+            Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_string)),
+            Err(_) => None,
+        };
+        let v: serde_json::Value =
+            client.post(url).json(&serde_json::json!({"model": p.model, "verbose": true})).send().await.ok()?.json().await.ok()?;
+        if native.is_some() {
+            mark_ollama_endpoint(&p.base);
+        }
         let mut context = None;
         if let Some(info) = v.get("model_info").and_then(serde_json::Value::as_object) {
             for (k, value) in info {
@@ -244,7 +316,14 @@ impl Provider {
         let native_tools =
             v.get("capabilities").and_then(serde_json::Value::as_array).map(|caps| caps.iter().any(|c| c.as_str() == Some("tools")));
         let quantization = v.pointer("/details/quantization_level").and_then(serde_json::Value::as_str).map(str::to_string);
-        Some(Capability { context, native_tools, quantization })
+        let family = v
+            .pointer("/details/family")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| v.pointer("/model_info/general.architecture").and_then(serde_json::Value::as_str))
+            .map(str::to_string);
+        let parameter_size = v.pointer("/details/parameter_size").and_then(serde_json::Value::as_str).map(str::to_string);
+        let template = v.get("template").and_then(serde_json::Value::as_str).map(str::to_string);
+        Some(Capability { context, native_tools, quantization, family, parameter_size, template })
     }
 
     /// Streams one completion. If the endpoint rejects this protocol's route before anything was
@@ -285,10 +364,11 @@ impl Provider {
             };
             match result {
                 Err(e) if e.downcast_ref::<Transient>().is_some() && !cancel.is_fired() => {
+                    let max_stream_restarts = if self.is_local() && req.response_schema.is_some() { 0 } else { 2 };
                     let wait = if !streamed && attempt + 1 < ATTEMPTS {
                         attempt += 1;
                         Duration::from_millis(500 * 2u64.pow(attempt))
-                    } else if streamed && restarts < 2 {
+                    } else if streamed && restarts < max_stream_restarts {
                         restarts += 1;
                         on(Delta::Notice(format!("The response was cut off ({e}); asking again.")));
                         Duration::from_secs(1)
@@ -413,6 +493,118 @@ pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
 /// Tool calls some local models write into their text instead of the tool-call channel:
 /// `<tool_call>{...}</tool_call>` or a JSON object naming a known tool, fenced under any language tag. Returns the calls
 /// and the text with them removed.
+fn parse_call_json(raw: &str) -> Option<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str(raw) {
+        return Some(v);
+    }
+    use std::sync::LazyLock;
+    static NAME_TYPOS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""name:\s*"([A-Za-z_][A-Za-z0-9_]*)""#).unwrap());
+    let fixed = NAME_TYPOS.replace_all(raw, r#""name": "$1""#);
+    serde_json::from_str(fixed.as_ref()).ok()
+}
+
+fn malformed_name_end(slice: &str, pos: usize) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    if !slice.get(pos..)?.starts_with("\"name:") {
+        return None;
+    }
+    let mut i = pos + "\"name:".len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i] != b'"' {
+        i += 1;
+    }
+    (i < bytes.len()).then_some(i + 1)
+}
+
+fn object_end(text: &str, start: usize) -> Option<usize> {
+    let slice = text.get(start..)?;
+    let bytes = slice.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_string && let Some(end) = malformed_name_end(slice, i) {
+            i = end;
+            continue;
+        }
+        let ch = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn call_parts(v: &serde_json::Value, tools: &[crate::message::ToolSpec]) -> Option<(String, serde_json::Value)> {
+    let name = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n))?;
+    let mut args =
+        v.get("arguments").or_else(|| v.get("parameters")).or_else(|| v.get("input")).cloned().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(s) = args.as_str() {
+        args = tool_input(s);
+    }
+    Some((name.to_string(), args))
+}
+
+fn inside_array(text: &str, end: usize) -> bool {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut in_code = false;
+    let mut escaped = false;
+    for ch in text[..end].chars() {
+        if ch == '`' && !in_string {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
 pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (Vec<(String, serde_json::Value)>, String) {
     use std::sync::LazyLock;
     static CALL: LazyLock<regex::Regex> =
@@ -422,32 +614,52 @@ pub(crate) fn calls_in_text(text: &str, tools: &[crate::message::ToolSpec]) -> (
     let mut last = 0;
     for c in CALL.captures_iter(text) {
         let json = c.get(1).or_else(|| c.get(2)).unwrap().as_str();
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { continue };
-        let Some(name) = v["name"].as_str().filter(|n| tools.iter().any(|t| t.name == *n)) else { continue };
-        let mut args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
-        if let Some(s) = args.as_str() {
-            args = tool_input(s);
-        }
+        let Some(v) = parse_call_json(json) else { continue };
+        let Some((name, args)) = call_parts(&v, tools) else { continue };
         let m = c.get(0).unwrap();
         rest.push_str(&text[last..m.start()]);
         last = m.end();
-        calls.push((name.to_string(), args));
+        calls.push((name, args));
     }
     rest.push_str(&text[last..]);
     if calls.is_empty() {
-        // Bare JSON objects, one per line or the whole reply.
-        let mut kept = Vec::new();
-        for line in text.lines() {
-            match serde_json::from_str::<serde_json::Value>(line.trim()) {
-                Ok(v) if v["name"].as_str().is_some_and(|n| tools.iter().any(|t| t.name == n)) => {
-                    let args = v.get("arguments").or_else(|| v.get("parameters")).cloned().unwrap_or_else(|| serde_json::json!({}));
-                    calls.push((v["name"].as_str().unwrap().to_string(), args));
-                }
-                _ => kept.push(line),
+        // Bare JSON objects, including multiline objects embedded in prose. Extraction is balanced,
+        // so a trailing explanation cannot make the call unrecoverable.
+        let mut kept = String::new();
+        let mut copied = 0;
+        let mut scan = 0;
+        while scan < text.len() {
+            let Some(rel) = text[scan..].find('{') else { break };
+            let start = scan + rel;
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            if !text[line_start..start].trim().is_empty() {
+                scan = start + 1;
+                continue;
             }
+            let in_fence = text[..start].lines().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1;
+            if in_fence || inside_array(text, start) {
+                scan = start + 1;
+                continue;
+            }
+            let Some(end) = object_end(text, start) else {
+                scan = start + 1;
+                continue;
+            };
+            let parsed = parse_call_json(text[start..end].trim()).ok_or(()).ok();
+            if let Some(v) = parsed
+                && let Some((name, args)) = call_parts(&v, tools)
+            {
+                kept.push_str(&text[copied..start]);
+                copied = end;
+                calls.push((name, args));
+                scan = end;
+                continue;
+            }
+            scan = start + 1;
         }
         if !calls.is_empty() {
-            rest = kept.join("\n");
+            kept.push_str(&text[copied..]);
+            rest = kept;
         }
     }
     (calls, rest.trim().to_string())
@@ -476,7 +688,7 @@ impl<'a> Gate<'a> {
                 continue;
             }
             if self.held.is_empty() {
-                if self.line_start && matches!(ch, '{' | '<' | '`') {
+                if !self.tools.is_empty() && self.line_start && matches!(ch, '{' | '<' | '`') {
                     self.held.push(ch);
                     continue;
                 }
@@ -528,6 +740,9 @@ impl<'a> Gate<'a> {
                 Some(_) => return Some(false),
             }
             return rest[nl..].contains("```").then_some(true);
+        }
+        if h.starts_with('{') {
+            return object_end(h, 0).map(|_| true).or(None);
         }
         h.ends_with('\n').then_some(true)
     }

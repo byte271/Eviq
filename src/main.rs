@@ -1,5 +1,6 @@
 //! Eviq: a coding agent with an exact workspace time machine and a deterministic context.
 
+mod adaptive;
 mod agent;
 mod anchor;
 mod brief;
@@ -26,6 +27,7 @@ mod race;
 mod reaper;
 mod recall;
 mod redact;
+mod repair_mutation;
 mod role;
 mod sandbox;
 mod scout;
@@ -35,6 +37,7 @@ mod skill;
 mod snapshot;
 mod sse;
 mod subagent;
+mod tasks;
 mod template;
 mod tools;
 mod trust;
@@ -131,6 +134,11 @@ enum Command {
         #[command(subcommand)]
         action: SkillAction,
     },
+    /// Manage this workspace's persistent task queue.
+    Task {
+        #[command(subcommand)]
+        action: Option<TaskAction>,
+    },
     /// Trust a workspace to load its project skills and roles (.eviq/agents, .eviq/skills, ...).
     Trust {
         #[command(subcommand)]
@@ -171,9 +179,44 @@ enum MemoryAction {
 }
 
 #[derive(Subcommand)]
+enum TaskAction {
+    /// Add a task; `--blocked-by N` may repeat.
+    Add {
+        title: String,
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<usize>,
+    },
+    /// Mark a task active, blocked, done or cancelled.
+    Status { id: usize, status: String },
+    /// Attach the session/checkpoint where work is happening.
+    Attach {
+        id: usize,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        checkpoint: Option<usize>,
+    },
+    /// Remove a task.
+    #[command(alias = "remove")]
+    Rm { id: usize },
+}
+
+#[derive(Subcommand)]
 enum SkillAction {
     /// Install every skill (directory with a SKILL.md) found in a local directory or git URL.
-    Add { source: String },
+    Add {
+        source: String,
+        /// Install even when the audit finds high-risk behavior. The audit is still printed.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Audit a local skill directory or git URL without installing it.
+    Audit {
+        source: String,
+        /// Query RDAP, destination homepages and the configured search backend for reputation evidence.
+        #[arg(long)]
+        research: bool,
+    },
     /// List skills available in this workspace.
     List,
     /// Remove an installed skill.
@@ -217,6 +260,19 @@ fn main() {
     }
 }
 
+fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
+    if Path::new(source).exists() {
+        return Ok((None, PathBuf::from(source)));
+    }
+    let tmp = tempfile::tempdir()?;
+    let to = tmp.path().join("repo");
+    let ok = std::process::Command::new("git").args(["clone", "--depth", "1", "--quiet", source]).arg(&to).status()?.success();
+    if !ok {
+        bail!("git clone {source} failed");
+    }
+    Ok((Some(tmp), to))
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let root = workspace(cli.dir.as_deref())?;
     let data = project_dir(&root)?;
@@ -224,9 +280,36 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Skill { action }) = &cli.command {
         let dest = config::config_dir().context("no config directory")?.join("skills");
         match action {
-            SkillAction::Add { source } => {
-                for name in skill::install(source, &dest)? {
-                    println!("installed {name}");
+            SkillAction::Add { source, yes } => {
+                let (_tmp, dir) = skill_source(source)?;
+                let preflight = skill::audit(&dir)?;
+                let mut confirmed = *yes;
+                if preflight.risk() != "low" && !confirmed {
+                    print!("{}", preflight.markdown(source));
+                    if !preflight.network.is_empty() {
+                        print!("{}", skill::research_network(&preflight).await);
+                    }
+                    if std::io::stdin().is_terminal() {
+                        eprint!("install this skill despite {} risk? [y/N] ", preflight.risk());
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer)?;
+                        confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                    }
+                    if !confirmed {
+                        bail!("skill not installed; review the audit and pass --yes only if you trust it");
+                    }
+                }
+                for (name, report) in skill::install_dir(&dir, &dest, confirmed)? {
+                    println!("{}", report.markdown(&name));
+                    println!("installed {name} ({} risk)", report.risk());
+                }
+            }
+            SkillAction::Audit { source, research } => {
+                let (_tmp, dir) = skill_source(source)?;
+                let report = skill::audit(&dir)?;
+                print!("{}", report.markdown(source));
+                if *research {
+                    print!("{}", skill::research_network(&report).await);
                 }
             }
             SkillAction::List => {
@@ -236,6 +319,37 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             SkillAction::Rm { name } => skill::remove(name, &dest)?,
+        }
+        return Ok(());
+    }
+    if let Some(Command::Task { action }) = &cli.command {
+        let mut tasks = tasks::Tasks::open(&data)?;
+        match action {
+            None => println!("{}", tasks.render()),
+            Some(TaskAction::Add { title, blocked_by }) => {
+                let id = tasks.add(title, blocked_by.clone())?;
+                println!("task {id} added");
+            }
+            Some(TaskAction::Status { id, status }) => {
+                let status = match status.as_str() {
+                    "queued" => tasks::Status::Queued,
+                    "active" => tasks::Status::Active,
+                    "blocked" => tasks::Status::Blocked,
+                    "done" => tasks::Status::Done,
+                    "cancelled" => tasks::Status::Cancelled,
+                    other => bail!("status must be queued, active, blocked, done or cancelled, not `{other}`"),
+                };
+                tasks.set_status(*id, status)?;
+                println!("task {id} {}", status.name());
+            }
+            Some(TaskAction::Attach { id, session, checkpoint }) => {
+                tasks.attach(*id, session.clone(), *checkpoint)?;
+                println!("task {id} attached");
+            }
+            Some(TaskAction::Rm { id }) => {
+                tasks.remove(*id)?;
+                println!("task {id} removed");
+            }
         }
         return Ok(());
     }
@@ -319,8 +433,13 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Session { action: Some(SessionAction::Rm { id, all }) }) = &cli.command {
         if *all {
             let n = session::list(&sessions).len();
+            let tasks = std::fs::read(data.join("tasks.json")).ok();
             std::fs::remove_dir_all(&data).with_context(|| format!("deleting {}", data.display()))?;
-            println!("deleted {n} sessions and every snapshot for {}", root.display());
+            if let Some(bytes) = tasks {
+                std::fs::create_dir_all(&data)?;
+                std::fs::write(data.join("tasks.json"), bytes)?;
+            }
+            println!("deleted {n} sessions and every snapshot for {}; persistent tasks were kept", root.display());
             return Ok(());
         }
         let id = id.as_deref().context("give a session id, or --all")?;
@@ -394,16 +513,29 @@ async fn run(cli: Cli) -> Result<()> {
             c.quantization.as_deref().unwrap_or("unknown")
         );
     }
-    let probe_context = capability.as_ref().and_then(|c| c.context);
-    let small_model = std::env::var("EVIQ_SMALL_MODEL")
+    let forced_small = std::env::var("EVIQ_SMALL_MODEL")
         .ok()
         .and_then(|v| match v.as_str() {
             "1" | "true" | "yes" => Some(true),
             "0" | "false" | "no" => Some(false),
             _ => None,
         })
-        .or(cfg.small_model)
-        .unwrap_or_else(|| provider.is_local() || probe_context.is_some_and(|c| c <= 32_768));
+        .or(cfg.small_model);
+    let mut fingerprint = adaptive::Fingerprint::detect(&provider, capability.as_ref());
+    fingerprint.behavioral_native_tools =
+        adaptive::cached_native_tool_behavior(&provider, capability.as_ref(), config::config_dir().as_deref());
+    if fingerprint.behavioral_native_tools.is_none()
+        && std::env::var("EVIQ_BEHAVIOR_PROBE").is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+    {
+        fingerprint.behavioral_native_tools =
+            adaptive::probe_native_tool_behavior(&provider, capability.as_ref(), config::config_dir().as_deref()).await;
+    }
+    if let Some(clean) = fingerprint.behavioral_native_tools {
+        fingerprint.evidence.push(format!("behavioral native-tool probe {}", if clean { "clean" } else { "not clean" }));
+    }
+    let runtime = adaptive::RuntimeProfile::build(&fingerprint, provider.default_max_tokens(), forced_small);
+    let small_model = runtime.small_model;
+    eprintln!("eviq: adaptive runtime: {}", runtime.describe(&fingerprint));
     let interactive = !cli.print && cli.script.is_none() && !matches!(cli.command, Some(Command::Prompt));
     let keys = tui::keys::KeyMap::new(&cfg.key_map()).context("config [keys]")?;
     let trusted = trust::decide(&root, interactive);
@@ -411,13 +543,13 @@ async fn run(cli: Cli) -> Result<()> {
     let custom = cfg.custom_prompt()?;
     let replace = cfg.system_prompt_replace.unwrap_or(false);
     let voice = match cfg.personality.as_deref() {
-        None | Some("warm") if !replace && !small_model => prompt::VOICE,
+        None | Some("warm") if !replace && runtime.use_voice => prompt::VOICE,
         None | Some("warm" | "plain") => "",
         Some(other) => bail!("personality must be `warm` or `plain`, not `{other}`"),
     };
-    let system = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, small_model)
-        + voice
-        + &skill::prompt_section(&found);
+    let system_base = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface);
+    let system_extra = voice.to_string() + &skill::prompt_section(&found);
+    let system = system_base + &system_extra;
     if let Some(Command::Prompt) = cli.command {
         println!("{system}");
         return Ok(());
@@ -447,22 +579,28 @@ async fn run(cli: Cli) -> Result<()> {
     let store = Store::open(&root, &data)?;
     let settings = Settings {
         system,
-        max_tokens: cfg.max_tokens.unwrap_or(if small_model { 768 } else { provider.default_max_tokens() }),
+        max_tokens: cfg.max_tokens.unwrap_or(runtime.max_tokens),
         thinking: cfg.thinking.filter(|&t| t > 0),
-        temperature: cfg.temperature.or(if small_model { Some(0.2) } else { None }),
-        context: cfg.context.unwrap_or(if small_model {
-            probe_context.map_or(16_000, |c| (c * 3 / 4).clamp(2_048, 16_000))
-        } else {
-            120_000
-        }),
-        max_steps: cfg.max_steps.unwrap_or(if small_model { 60 } else { 200 }),
+        temperature: cfg.temperature.or(runtime.temperature),
+        context: cfg.context.unwrap_or(runtime.context),
+        max_steps: cfg.max_steps.unwrap_or(runtime.max_steps),
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),
         small_model,
+        interface: runtime.interface,
+        system_custom: custom.clone(),
+        system_replace: replace,
+        system_extra,
+        forced_small,
+        configured_max_tokens: cfg.max_tokens,
+        configured_temperature: cfg.temperature,
+        configured_context: cfg.context,
+        configured_max_steps: cfg.max_steps,
         hooks: cfg.hooks.clone(),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
-    if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !m.is_empty() && !small_model) {
+    agent.ctx.project = Some(data.clone());
+    if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !m.is_empty() && runtime.scout_allowed) {
         let mut p = cfg.provider(cli.script.as_deref())?;
         p.set_model(model);
         agent.scout = Some(Arc::new(p));
