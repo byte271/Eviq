@@ -48,7 +48,7 @@ Community
 - [x] Static skill-install audit for network, credential, persistence, execution and symlink risks
 - [x] Persistent per-workspace task queue, exposed both as `eviq task` and the `tasks` tool
 - [x] Private HOME and workspace copies for writing subagents
-- [x] Verified generate-and-test repair oracle: isolated candidate execution, progressive failure-count fitness, parallel mutation search, language/API guards, and adaptive fast-model fallback
+- [x] Verified repair execution: isolated candidate validation, compatibility checks, and adaptive model fallback
 - [x] External reputation research for skill domains (RDAP ownership/registration, service evidence, search/community reports)
 - [ ] Isolated browser profiles and virtual desktops per long-lived agent
 - [ ] Model-written scripts that call tools (code mode)
