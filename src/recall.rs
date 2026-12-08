@@ -33,13 +33,42 @@ pub(crate) fn spec_for() -> ToolSpec {
     )
 }
 
+/// Returns an excerpt centered on the first matching term, so a hit deep in a long record is
+/// visible instead of returning an unrelated prefix.
+fn excerpt_around(text: &str, terms: &[&str], max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let lower = text.to_lowercase();
+    let hit = terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0);
+    let hit_char = lower[..hit].chars().count();
+    let start = hit_char.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(total);
+    let start_byte = text.char_indices().nth(start).map(|(i, _)| i).unwrap_or(text.len());
+    let end_byte = if end == total { text.len() } else { text.char_indices().nth(end).map(|(i, _)| i).unwrap_or(text.len()) };
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("… ");
+    }
+    out.push_str(&text[start_byte..end_byte]);
+    if end < total {
+        out.push_str(" …");
+    }
+    out
+}
+
 /// The searchable lines of a session: what was asked, answered, done and noted.
 fn lines(s: &Session) -> Vec<String> {
     let mut out = Vec::new();
     for (i, m) in s.messages.iter().enumerate() {
         match m.role {
-            Role::User if m.is_prompt() => out.push(format!("User [m{i}]: {}", m.words().trim())),
-            Role::User => {}
+            Role::User => {
+                let words = m.words();
+                if !words.trim().is_empty() {
+                    out.push(format!("User [m{i}]: {}", words.trim()));
+                }
+            }
             Role::Assistant => {
                 let text = m.text();
                 if !text.trim().is_empty() {
@@ -74,7 +103,7 @@ impl Agent {
                 .filter_map(|l| {
                     let lower = l.to_lowercase();
                     let n = terms.iter().filter(|t| lower.contains(**t)).count();
-                    (n > 0).then(|| (n, l.chars().take(LINE_CHARS).collect::<String>()))
+                    (n > 0).then(|| (n, excerpt_around(&l, &terms, LINE_CHARS)))
                 })
                 .collect();
             if matched.is_empty() {
@@ -135,5 +164,34 @@ mod tests {
         a.session.record(Record::Msg { m: Message::user_text("Remember the exact constraint: never overwrite user memory.") }).unwrap();
         let o = a.recall_tool(&json!({"query": "exact constraint overwrite"}));
         assert!(!o.error && o.content.contains("User [m0]: Remember the exact constraint: never overwrite user memory."), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn deep_matches_are_in_the_returned_passage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        let prompt = format!("{} the needle constraint matters", "x".repeat(2_000));
+        a.session.record(Record::Msg { m: Message::user_text(prompt) }).unwrap();
+        let o = a.recall_tool(&json!({"query": "needle"}));
+        assert!(o.content.contains("needle constraint matters"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn live_followups_saved_with_tool_results_are_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        a.session
+            .record(Record::Msg {
+                m: Message {
+                    role: Role::User,
+                    blocks: vec![
+                        crate::message::Block::ToolResult { id: "tool".into(), content: "done".into(), is_error: false },
+                        crate::message::Block::Text { text: "while you work, preserve the existing API".into() },
+                    ],
+                },
+            })
+            .unwrap();
+        let o = a.recall_tool(&json!({"query": "preserve existing API"}));
+        assert!(o.content.contains("while you work, preserve the existing API"), "{}", o.content);
     }
 }
