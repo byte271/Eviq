@@ -2761,7 +2761,7 @@ impl Agent {
             "Begin immediately with exactly one fenced code block containing the complete corrected function or self-contained unit, close that fence, then output `EVIQ_DONE`. No ACTION block, explanation, multiple blocks, or other text.".into()
         };
         let oracle_directive = format!(
-            "[Eviq] Oracle output contract: {output_contract} Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require. Model each public method as part of the observable state machine: when the specification concerns access, order, recency or expiry, both reads and replacements are accesses, while inserting a new item can differ from replacing an existing one. Do not expose a mutable internal container unless the required API is explicitly a live view.{scan_contract}"
+            "[Eviq] Oracle output contract: {output_contract} Keep the unit as small as possible, normally under 80 lines. Satisfy every test expectation while preserving behavior the tests require. Preserve observable behavior that is not implicated by the failures: existing return values, error types, object ownership, encapsulation, and use of public operations should not change without evidence. Model each public method as part of the observable state machine: when the specification concerns access, order, recency or expiry, both reads and replacements are accesses, while inserting a new item can differ from replacing an existing one. Do not expose a mutable internal container unless the required API is explicitly a live view.{scan_contract}"
         );
         base_req.system = format!(
             "You are Eviq's internal repair oracle. Follow the final user-message output contract exactly; it is part of Eviq's deterministic repair protocol.{}",
@@ -3638,18 +3638,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
         }
         let Some(code) = value.get("code").and_then(Value::as_str) else { return "missing string field `code`".into() };
         let block = code.trim_matches('\n');
-        if !test_evidence_path(rel)
-            && block.lines().any(|line| {
-                let line = line.trim_start();
-                line.starts_with("def test_")
-                    || line.starts_with("class Test")
-                    || line.starts_with("test(")
-                    || line.starts_with("it(")
-                    || line.starts_with("import unittest")
-                    || line.starts_with("import pytest")
-                    || line.contains("@pytest")
-            })
-        {
+        if !test_evidence_path(rel) && block.lines().any(test_scaffolding_line) {
             return format!(
                 "the `code` field copies test scaffolding into implementation file `{rel}`; implementation code must implement the behavior, not restate tests"
             );
@@ -4135,15 +4124,32 @@ fn mutation_signature(name: &str, input: &Value) -> String {
     format!("{name} {input}")
 }
 
+fn test_scaffolding_line(line: &str) -> bool {
+    static SELF_ASSERT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"self\.assert[A-Z]").unwrap());
+    let line = line.trim_start();
+    line.starts_with("def test_")
+        || line.starts_with("fn test_")
+        || line.starts_with("#[test]")
+        || line.starts_with("#[cfg(test)]")
+        || line.starts_with("class Test")
+        || line.starts_with("test(")
+        || line.starts_with("test(\"")
+        || line.starts_with("it(")
+        || line.starts_with("it(\"")
+        || line.starts_with("describe(")
+        || line.starts_with("import unittest")
+        || line.starts_with("from unittest")
+        || line.starts_with("import pytest")
+        || line.starts_with("from pytest")
+        || line.contains("@pytest")
+        || SELF_ASSERT.is_match(line)
+        || line.contains("(TestCase")
+        || line.contains("unittest.")
+        || line.contains("pytest.")
+}
+
 fn edit_adds_test_code(input: &Value, before: Option<&str>) -> bool {
-    let test_line = |line: &str| {
-        let t = line.trim_start();
-        t.starts_with("def test_")
-            || t.starts_with("fn test_")
-            || t.starts_with("#[test]")
-            || t.starts_with("test(\"")
-            || t.starts_with("it(\"")
-    };
+    let test_line = test_scaffolding_line;
     if let Some(content) = input.get("content").and_then(Value::as_str) {
         return content.lines().any(test_line);
     }
@@ -6078,6 +6084,14 @@ pub(crate) mod tests {
         let input = json!({"path":"x.py","edits":[{"range":["1:abc","1:abc"],"text":"def test_x():\n    pass"}]});
         assert!(mutation_signature("edit", &input).contains("def test_x"));
         assert!(edit_adds_test_code(&input, None));
+        for scaffolding in
+            ["from unittest import TestCase", "with self.assertRaises(ValueError):", "class Wallet(TestCase):", "import pytest"]
+        {
+            let input = json!({"path":"x.py","content":scaffolding});
+            assert!(edit_adds_test_code(&input, None), "{scaffolding}");
+        }
+        let production = json!({"path":"x.py","content":"def compare(self, expected):\n    return self.value == expected"});
+        assert!(!edit_adds_test_code(&production, None));
     }
 
     #[test]
