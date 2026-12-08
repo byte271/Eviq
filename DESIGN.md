@@ -35,9 +35,9 @@ mention what changed.
 appends `<eviq-file>` views of focused files that changed, and an `<eviq-brief>` whenever its content
 changes. The brief is also appended again when the last one has drifted far back. Old tool output
 folds to one-line summaries in halving epochs, so the prefix stays byte-identical in between. The
-user's own words are never model-summarized: if even the ledger becomes too large, it degrades to
-bounded deterministic excerpts with message references, and `recall` can search the exact current
-session log on demand. Before sending, Eviq repairs the projection: every tool call gets exactly
+user's own words stay exact even when the ledger becomes large: compression applies to actions,
+tool output and assistant text, while `recall` can search exact current-session records on demand.
+Before sending, Eviq repairs the projection: every tool call gets exactly
 one result, and roles alternate. Reasoning blocks are kept only where their history is unchanged.
 
 **Edits** (`anchor.rs`, `tools/patch.rs`). Lines carry content-hash anchors (`12:a3f|text`), so an

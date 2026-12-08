@@ -4,8 +4,8 @@
 //! - Messages before `fold` keep their structure but tool output shrinks to one-line summaries.
 //! - Boundaries only move when the budget is exceeded, and then by half the remaining span, so
 //!   the request prefix stays byte-identical for long stretches and provider caches keep hitting.
-//! - User prompts are never model-summarized; when a detailed ledger is too large, bounded
-//!   deterministic excerpts point back to exact records searchable with `recall`.
+//! - User prompts stay exact; compression applies to tool output, actions and assistant text,
+//!   never to the person's instructions.
 
 use std::fmt::Write;
 
@@ -226,13 +226,11 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}… [{} chars elided]", &s[..cut], s.len() - cut)
 }
 
-/// The compressed history inserted into a request is evidence, not a model-written summary. When
-/// the detailed ledger would itself become a context problem, it degrades to bounded deterministic
-/// excerpts plus message references; exact originals stay in the append-only session log and are
-/// searchable with `recall`.
+/// The compressed history inserted into a request is evidence, not a model-written summary. User
+/// instructions stay exact even when the detailed ledger is too large; actions and assistant text
+/// degrade to bounded deterministic excerpts plus message references. Exact originals stay in the
+/// append-only session log and are searchable with `recall` where tools are available.
 const LEDGER_CHARS: usize = 6_000;
-const COMPACT_USER_EXCERPT: usize = 180;
-const USER_SECTION_CHARS: usize = 2_600;
 const COMPACT_ACTIONS: usize = 12;
 const COMPACT_ACTION_EXCERPT: usize = 120;
 const COMPACT_ANSWERS: usize = 6;
@@ -240,52 +238,6 @@ const COMPACT_ANSWER_EXCERPT: usize = 120;
 
 fn one_line(text: &str, max: usize) -> String {
     truncate(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
-}
-
-fn spread_positions(len: usize, cap: usize) -> Vec<usize> {
-    if len <= cap {
-        return (0..len).collect();
-    }
-    let cap = cap.max(2);
-    let mut out = std::collections::BTreeSet::new();
-    for k in 0..cap {
-        out.insert((k * (len - 1)).div_ceil(cap - 1).min(len - 1));
-    }
-    let mut pos = 0;
-    while out.len() < cap {
-        out.insert(pos);
-        pos += 1;
-    }
-    out.into_iter().collect()
-}
-
-fn compact_user_section(users: &[(usize, String)]) -> String {
-    for (width, cap) in [(COMPACT_USER_EXCERPT, 12), (100, 18), (70, 24), (45, 32)] {
-        let positions = spread_positions(users.len(), cap);
-        let mut out = String::new();
-        for pos in &positions {
-            let (i, text) = &users[*pos];
-            let _ = writeln!(out, "- User [m{i}]: {}", one_line(text, width));
-        }
-        if positions.len() < users.len() {
-            let _ = writeln!(
-                out,
-                "- … {} further user messages are only in the exact log (recall by their words).",
-                users.len() - positions.len()
-            );
-        }
-        if out.len() <= USER_SECTION_CHARS {
-            return out;
-        }
-    }
-    let positions = spread_positions(users.len(), 8);
-    let mut out = String::new();
-    for pos in positions {
-        let (i, text) = &users[pos];
-        let _ = writeln!(out, "- User [m{i}]: {}", one_line(text, 40));
-    }
-    let _ = writeln!(out, "- … {} further user messages are only in the exact log (recall by their words).", users.len().saturating_sub(8));
-    out
 }
 
 fn ledger_header(s: &Session, msgs: &[Message]) -> String {
@@ -311,7 +263,7 @@ fn ledger(msgs: &[Message], s: &Session) -> String {
                         && !text.starts_with("<eviq-")
                     {
                         users.push((i, text.clone()));
-                        let _ = writeln!(detailed, "- User [m{i}]: {}", truncate(text, FOLDED_TEXT).replace('\n', "\n  "));
+                        let _ = writeln!(detailed, "- User [m{i}]: {}", text.replace('\n', "\n  "));
                     }
                 }
             }
@@ -336,11 +288,12 @@ fn ledger(msgs: &[Message], s: &Session) -> String {
     let mut out = ledger_header(s, msgs);
     let _ = writeln!(
         out,
-        "Projection compressed deterministically; shown details are excerpts, and exact originals stay in the local session log.\n"
+        "Projection compressed deterministically; user instructions are exact, other details are evidence excerpts, and originals stay in the local session log.\n"
     );
 
-    let user_section = compact_user_section(&users);
-    out.push_str(&user_section);
+    for (i, text) in &users {
+        let _ = writeln!(out, "- User [m{i}]: {}", text.replace('\n', "\n  "));
+    }
 
     let action_start = actions.len().saturating_sub(COMPACT_ACTIONS);
     let recent_actions = &actions[action_start..];
@@ -566,8 +519,13 @@ mod tests {
         assert!(text.contains("deterministic condensed evidence"), "{text}");
         assert!(text.contains("use `recall`"), "{text}");
         assert!(text.contains("- User [m0]: prompt 0"), "{text}");
+        assert!(text.contains("- User [m320]: prompt 80"), "{text}");
         assert!(text.contains("- User [m636]: prompt 159"), "{text}");
-        assert!(text.contains("further user messages"), "{text}");
+
+        let ephemeral = session(160, 100);
+        let without_recall = ledger(&ephemeral.messages, &ephemeral);
+        assert!(without_recall.contains("- User [m320]: prompt 80"), "{without_recall}");
+        assert!(without_recall.contains("- User [m636]: prompt 159"), "{without_recall}");
     }
 
     #[test]
