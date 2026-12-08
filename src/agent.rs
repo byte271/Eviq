@@ -3887,11 +3887,8 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             {
                 // A closing marker after the nested edit makes the outer replacement unambiguous;
                 // without one the action is unsafe because the model may have concatenated two edits.
-                if let Some(end) = closings.iter().copied().find(|pos| *pos > close) {
-                    explicit_end = Some(end);
-                } else {
-                    return None;
-                }
+                let end = closings.iter().copied().find(|pos| *pos > close)?;
+                explicit_end = Some(end);
             }
             let recovered_end = new_body.iter().position(|l| {
                 let t = control_line(l);
