@@ -128,7 +128,7 @@ pub struct Settings {
     pub check: Option<String>,
     /// Ask before every subagent starts (config `subagents = "ask"`, the default).
     pub ask_subagents: bool,
-    /// Use compact recovery discipline: fewer tools, one action per reply, short outputs.
+    /// Use compact recovery discipline: fewer tools, usually one action per reply, short outputs.
     pub small_model: bool,
     /// The concrete tool/protocol contract selected by model fingerprinting.
     pub interface: crate::adaptive::Interface,
@@ -186,6 +186,8 @@ pub struct Agent {
     pub(crate) artifact_base: Option<std::path::PathBuf>,
     /// The parallel queue task this worker must prove complete, captured once from its process env.
     pub(crate) parallel_task: Option<usize>,
+    /// Serializes private-copy merges run by parallel writing subagents in this agent.
+    pub(crate) merge_lock: Arc<Mutex<()>>,
 }
 
 enum CompletionReview {
@@ -278,6 +280,7 @@ impl Agent {
             completion_proof: true,
             artifact_base: None,
             parallel_task: std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse().ok()),
+            merge_lock: Arc::default(),
         }
     }
 
@@ -993,6 +996,26 @@ impl Agent {
                     (*name, *input) = (n, v);
                 }
             }
+            let mut subagent_confusion = 0;
+            for b in &mut message.blocks {
+                if let Block::ToolUse { name, input, .. } = b
+                    && name == "tasks"
+                    && input.get("description").and_then(Value::as_str).is_some()
+                    && input.get("prompt").and_then(Value::as_str).is_some()
+                    && input.get("title").is_none()
+                {
+                    if let Some(object) = input.as_object_mut() {
+                        object.remove("action");
+                    }
+                    *name = "task".into();
+                    subagent_confusion += 1;
+                }
+            }
+            if subagent_confusion > 0 {
+                host.event(Event::Notice {
+                    text: format!("The model used the persistent `tasks` queue for {subagent_confusion} subagent-shaped call(s); running them as `task`."),
+                });
+            }
             let mut calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
             let text = message.text();
@@ -1011,7 +1034,8 @@ impl Agent {
                     calls.insert(0, (id, name, input));
                 }
             }
-            if self.settings.small_model && calls.len() > 1 {
+            let independent_tasks = calls.len() > 1 && calls.iter().all(|(_, name, _)| name == "task");
+            if self.settings.small_model && calls.len() > 1 && !independent_tasks {
                 let keep = calls[0].0.clone();
                 let dropped = calls.len() - 1;
                 message.blocks.retain(|b| !matches!(b, Block::ToolUse { id, .. } if *id != keep));
@@ -1597,6 +1621,65 @@ impl Agent {
                 break;
             }
             let (id, name, input) = &calls[i];
+            if name == "task" && self.role(input).is_some_and(|r| r.writes) {
+                let end = (i..calls.len())
+                    .find(|&j| !(calls[j].1 == "task" && self.role(&calls[j].2).is_some_and(|r| r.writes)))
+                    .unwrap_or(calls.len());
+                if end - i > 1 {
+                    let batch = &calls[i..end];
+                    let mut permitted = Vec::with_capacity(batch.len());
+                    for (id, name, input) in batch {
+                        let title = self.title(name, input);
+                        host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
+                        let effect = self.effect(name, input);
+                        let verdict = match self.guard(name, input, host).await {
+                            Some(o) => Verdict::Deny(o.content),
+                            None => self.policy.check(name, effect, input),
+                        };
+                        let allowed = match verdict {
+                            Verdict::Allow => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
+                            Verdict::Deny(why) => Err(Outcome::fail(why)),
+                            Verdict::Ask => match host.approve(name, &title, input) {
+                                Approval::Once => Ok(()),
+                                Approval::Always => {
+                                    self.settings.ask_subagents = false;
+                                    if let Some(rule) = self.policy.remember(name, effect, input) {
+                                        host.event(Event::Notice { text: format!("Allowed for this session: {rule}") });
+                                    }
+                                    Ok(())
+                                }
+                                Approval::Deny(why) => {
+                                    self.brief.lock().unwrap().record_decline(&title, &why);
+                                    if why.trim().is_empty() {
+                                        Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                                    } else {
+                                        Err(Outcome::fail(format!("The user declined this call: {why}")))
+                                    }
+                                }
+                            },
+                        };
+                        permitted.push(allowed);
+                    }
+                    let this = &*self;
+                    let outs = join_all(batch.iter().zip(permitted).map(|((_, name, input), allowed)| async move {
+                        match allowed {
+                            Ok(()) => this.call(name, input.clone()).await,
+                            Err(o) => o,
+                        }
+                    }))
+                    .await;
+                    let mut any_success = false;
+                    for ((id, name, input), outcome) in batch.iter().zip(outs) {
+                        any_success |= !outcome.error;
+                        let title = self.title(name, input);
+                        host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
+                        results.push((id.clone(), title, outcome));
+                    }
+                    changed |= any_success;
+                    i = end;
+                    continue;
+                }
+            }
             if self.effect(name, input) == Effect::Read {
                 let end = (i..calls.len()).find(|&j| self.effect(&calls[j].1, &calls[j].2) != Effect::Read).unwrap_or(calls.len());
                 let batch = &calls[i..end];
