@@ -76,11 +76,35 @@ struct Claim {
     id: usize,
     instructions: String,
     session: String,
+    writes: Option<Vec<String>>,
+    checks: Option<crate::tasks::Checks>,
 }
 
 fn instructions(task: &crate::tasks::Task) -> String {
     let brief = task.brief.trim();
     if brief.is_empty() || brief == task.title.trim() { task.title.clone() } else { format!("{}\n\n{brief}", task.title) }
+}
+
+fn enforcement_instructions(work: &Claim) -> String {
+    let mut out = String::new();
+    if let Some(writes) = &work.writes {
+        let scope = if writes.is_empty() { "(read-only: no workspace writes)".into() } else { writes.join(", ") };
+        out.push_str(&format!(
+            "\n\nDeclared write scope: {scope}. Do not write outside it. In an isolated copy, the runner rejects any merged file or directory change outside this scope, including deletions."
+        ));
+    }
+    if let Some(checks) = &work.checks
+        && !checks.is_empty()
+    {
+        out.push_str("\n\nDeterministic acceptance checks validate the result:");
+        for file in &checks.files {
+            out.push_str(&format!("\n- exact {} = {:?}", file.path, file.exact));
+        }
+        if !checks.shell.trim().is_empty() {
+            out.push_str(&format!("\n- shell `{}`", checks.shell.trim()));
+        }
+    }
+    out
 }
 
 /// Claims one ready task and gives it a durable session while the queue lock is still held.
@@ -91,12 +115,14 @@ fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize], busy_session
     let Some(id) = tasks.next_ready_excluding(skip, &busy) else { return Ok(None) };
     let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
     let instructions = instructions(task);
+    let writes = task.writes.clone();
+    let checks = task.checks.clone();
     let session = match &task.session {
         Some(s) => s.clone(),
         None => Session::create(sessions, root)?.id,
     };
     tasks.claim(id, &session)?;
-    Ok(Some(Claim { id, instructions, session }))
+    Ok(Some(Claim { id, instructions, session, writes, checks }))
 }
 
 /// Claims one specific queued task for a serialized conflict retry. Unlike ordinary scheduling,
@@ -115,12 +141,14 @@ fn claim_specific(data: &Path, sessions: &Path, root: &Path, id: usize) -> Resul
     }
     let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
     let instructions = instructions(task);
+    let writes = task.writes.clone();
+    let checks = task.checks.clone();
     let session = match &task.session {
         Some(s) => s.clone(),
         None => Session::create(sessions, root)?.id,
     };
     tasks.claim(id, &session)?;
-    Ok(Some(Claim { id, instructions, session }))
+    Ok(Some(Claim { id, instructions, session, writes, checks }))
 }
 
 /// Requeue runner-owned active tasks whose worker session stopped without closing cleanly, and
@@ -195,10 +223,11 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
         let Some(work) = claim(data, sessions, root, &attempted, &[])? else { break };
         attempted.push(work.id);
         println!("task {} started in session {}", work.id, work.session);
-        let prompt = format!(
+        let mut prompt = format!(
             "Task #{}: {}\n\nThis is persistent workspace task #{}. When the task is fully complete, use the `tasks` tool to mark task {} done before your final answer. If it is not complete, leave it active and explain why.",
             work.id, work.instructions, work.id, work.id
         );
+        prompt.push_str(&enforcement_instructions(&work));
         // The prompt travels on stdin rather than argv: task titles can be private, while process
         // command lines are visible to other local users on many systems.
         let mut cmd = worker.command(root, &work.session);
@@ -291,10 +320,11 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     let store = Store::open(&copy, data)?;
     let (_, before) = store.snapshot()?;
     let dirs_before = workspace_directories(&copy)?;
-    let prompt = format!(
+    let mut prompt = format!(
         "Task #{}: {}\n\nThis is persistent workspace task #{} running in an isolated parallel copy. The runner owns the central queue, but the `tasks` tool is safe here: marking task {} done records completion proof in this private copy instead of changing the central queue. This copy is fresh when the run starts; if you worked on this task before, earlier isolated changes may have been discarded, so inspect the current files and reconcile them instead of assuming your previous edits are present. When the task is fully complete, use the `tasks` tool to mark task {} done before your final answer. If it is not complete, do not mark it done; leave it active and explain why.",
         work.id, work.instructions, work.id, work.id, work.id
     );
+    prompt.push_str(&enforcement_instructions(&work));
     let logs = data.join("worker-logs");
     fs::create_dir_all(&logs)?;
     let session_log: String =
@@ -366,15 +396,53 @@ enum ParallelOutcome {
     Stopped,
 }
 
-/// Runs the configured project check against the live root after an isolated diff has merged.
-/// Worker-private checks prove the candidate in isolation; this second run catches two otherwise
-/// disjoint changes that only fail when combined. Output goes to a file because pipe buffers can
-/// deadlock a synchronous timeout loop.
-fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> Result<(bool, String)> {
-    let Some(command) = worker.check.as_deref() else { return Ok((true, String::new())) };
+/// Exact file acceptance evidence approved with a task. Reads are limited to one byte beyond the
+/// expected content and symlinks are rejected, so a malicious workspace cannot turn validation
+/// into an arbitrary file read.
+fn exact_file_failure(root: &Path, check: &crate::tasks::FileCheck) -> Result<Option<String>> {
+    let rel = match crate::tasks::normalize_workspace_path(&check.path, "exact file check path") {
+        Ok(rel) if rel != "." => rel,
+        Ok(_) => return Ok(Some("exact file check path cannot be the workspace root".into())),
+        Err(e) => return Ok(Some(format!("exact file check path is invalid: {e:#}"))),
+    };
+    let path = root.join(&rel);
+    if let Err(e) = crate::snapshot::reject_link_parents(root, &path) {
+        return Ok(Some(format!("exact file check `{rel}` cannot be read safely: {e:#}")));
+    }
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) => return Ok(Some(format!("exact file check `{rel}` failed: {e}"))),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(Some(format!("exact file check `{rel}` failed: not a regular file")));
+    }
+    let expected = check.exact.as_bytes();
+    let mut bytes = Vec::new();
+    let read = fs::File::open(&path).and_then(|file| {
+        use std::io::Read as _;
+        file.take(expected.len() as u64 + 1).read_to_end(&mut bytes)
+    });
+    if let Err(e) = read {
+        return Ok(Some(format!("exact file check `{rel}` failed while reading: {e}")));
+    }
+    if bytes == expected {
+        return Ok(None);
+    }
+    let detail = if bytes.len() != expected.len() {
+        format!("expected {} bytes, found {} bytes", expected.len(), bytes.len())
+    } else {
+        let at = bytes.iter().zip(expected.iter()).position(|(a, b)| a != b).unwrap_or(0);
+        format!("byte {at} differs")
+    };
+    Ok(Some(format!("exact file check `{rel}` failed: {detail}")))
+}
+
+/// Runs one sandboxed validation command against the live root. Output goes to a file because
+/// pipe buffers can deadlock a synchronous timeout loop.
+fn shell_check(root: &Path, data: &Path, task: usize, kind: &str, command: &str) -> Result<(bool, String)> {
     let logs = data.join("worker-logs");
     fs::create_dir_all(&logs)?;
-    let path = logs.join(format!("{task}-integration-check.log"));
+    let path = logs.join(format!("{task}-{kind}-check.log"));
     let out = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&path)?;
     let err = out.try_clone()?;
     let mut cmd = crate::sandbox::command_blocking(root, command, crate::sandbox::Grant::default());
@@ -391,7 +459,7 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().with_context(|| format!("could not start project check `{command}`"))?;
+    let mut child = cmd.spawn().with_context(|| format!("could not start {kind} check `{command}`"))?;
     let pgid = child.id();
     let _tracked = crate::reaper::Tracked::new(Some(pgid));
     let started = Instant::now();
@@ -417,6 +485,109 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
     let output = fs::read_to_string(&path).unwrap_or_default();
     let tail = output.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>();
     Ok((ok, tail))
+}
+
+/// Materializes a disposable post-merge validation workspace. Planner-approved shell evidence is
+/// less trusted than the user's configured project check, so it must not be able to mutate the
+/// live workspace while validating it.
+fn validation_copy(root: &Path, data: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
+    let workspaces = data.join(crate::snapshot::INTERNAL_WORKSPACES);
+    fs::create_dir_all(&workspaces)?;
+    let dir = tempfile::Builder::new().prefix("eviq-task-validation-").tempdir_in(workspaces)?;
+    let copy = dir.path().join("ws");
+    fs::create_dir(&copy)?;
+    crate::race::copy_tree_blocking(root, &copy)?;
+    Ok((dir, copy))
+}
+
+/// Runs a task shell check in a disposable copy and rejects validation commands that change
+/// snapshot-visible files. Ignored build artifacts may be produced; implementation output may not.
+fn isolated_task_shell_failure(root: &Path, data: &Path, task: usize, command: &str) -> Result<Option<String>> {
+    let (_dir, copy) = validation_copy(root, data)?;
+    let store = Store::open(&copy, data)?;
+    let (_, before) = store.snapshot()?;
+    let (ok, output) = shell_check(&copy, data, task, "task", command)?;
+    let (_, after) = store.snapshot()?;
+    let side_effects = crate::snapshot::changes(&before, &after);
+    if !side_effects.is_empty() {
+        return Ok(Some(format!(
+            "task shell check changed {} workspace file(s); validation commands must not implement or alter task output",
+            side_effects.len()
+        )));
+    }
+    if !ok {
+        return Ok(Some(output));
+    }
+    Ok(None)
+}
+
+/// Runs deterministic task evidence against the post-merge workspace. Exact reads inspect the
+/// live merge; shell evidence runs in a disposable copy so validation cannot mutate live files.
+fn postmerge_deterministic_failure(root: &Path, data: &Path, task: usize, checks: &crate::tasks::Checks) -> Result<Option<String>> {
+    for file in &checks.files {
+        if let Some(failure) = exact_file_failure(root, file)? {
+            return Ok(Some(failure));
+        }
+    }
+    if !checks.shell.trim().is_empty()
+        && let Some(failure) = isolated_task_shell_failure(root, data, task, checks.shell.trim())?
+    {
+        return Ok(Some(failure));
+    }
+    Ok(None)
+}
+
+/// Validates a worker copy without letting the validation command become an implementation
+/// channel. Exact reads are naturally side-effect free; a shell check must leave the snapshot
+/// unchanged, otherwise its writes are restored and the candidate is rejected.
+fn premerge_deterministic_failure(store: &Store, data: &Path, task: usize, checks: &crate::tasks::Checks) -> Result<Option<String>> {
+    for file in &checks.files {
+        if let Some(failure) = exact_file_failure(store.root(), file)? {
+            return Ok(Some(failure));
+        }
+    }
+    if checks.shell.trim().is_empty() {
+        return Ok(None);
+    }
+    let (_, before) = store.snapshot()?;
+    let (ok, output) = shell_check(store.root(), data, task, "premerge-task", checks.shell.trim())?;
+    let (_, after) = store.snapshot()?;
+    let side_effects = crate::snapshot::changes(&before, &after);
+    if !side_effects.is_empty() {
+        store.restore(&before).with_context(|| "restoring worker copy after a mutating validation command")?;
+        return Ok(Some(format!(
+            "task shell check changed {} workspace file(s); validation commands must not implement or alter task output",
+            side_effects.len()
+        )));
+    }
+    if !ok {
+        return Ok(Some(output));
+    }
+    Ok(None)
+}
+
+/// Runs deterministic task evidence and then the configured project check against the live root
+/// after an isolated diff has merged. Worker-private checks prove the candidate in isolation; this
+/// second run catches two otherwise disjoint changes that only fail when combined.
+fn integration_check(
+    root: &Path,
+    data: &Path,
+    worker: &Worker,
+    task: usize,
+    checks: Option<&crate::tasks::Checks>,
+) -> Result<(bool, String)> {
+    if let Some(checks) = checks
+        && let Some(failure) = postmerge_deterministic_failure(root, data, task, checks)?
+    {
+        return Ok((false, failure));
+    }
+    if let Some(command) = worker.check.as_deref() {
+        let (ok, output) = shell_check(root, data, task, "integration", command)?;
+        if !ok {
+            return Ok((false, output));
+        }
+    }
+    Ok((true, String::new()))
 }
 
 pub(crate) const MERGE_CRITICAL: &str = "post-merge-critical";
@@ -895,7 +1066,37 @@ fn finish_parallel(
     if run.marker.exists() {
         let _ = fs::remove_file(&run.marker);
     }
-    let completed = status.success() && proof.as_deref().map(str::trim) == Some("done");
+    let proof_completed = status.success() && proof.as_deref().map(str::trim) == Some("done");
+    let tasks = Tasks::open(data)?;
+    let still_owned = tasks
+        .list
+        .iter()
+        .any(|t| t.id == run.work.id && t.status == Status::Active && t.runner && t.session.as_deref() == Some(run.work.session.as_str()));
+    if !still_owned {
+        println!("task {} finished detached; its isolated workspace was not merged", run.work.id);
+        return Ok(ParallelOutcome::Detached);
+    }
+    // Deterministic validation can run a bounded but slow shell command. Do not hold the queue
+    // lock across it; ownership is checked again before the merge decision.
+    drop(tasks);
+    let mut deterministic_failure = None;
+    let deterministic_completed = if !proof_completed && run.work.checks.as_ref().is_some_and(|checks| !checks.is_empty()) {
+        match premerge_deterministic_failure(&run.store, data, run.work.id, run.work.checks.as_ref().expect("nonempty checks"))? {
+            None => {
+                // The approved acceptance evidence is stronger than a weak worker's ability to perform
+                // queue bookkeeping. It can complete the candidate even when the worker process ended in
+                // Eviq's unverified-completion guard; write ownership and post-merge validation still gate it.
+                println!("task {} passed deterministic checks without worker completion proof", run.work.id);
+                true
+            }
+            Some(failure) => {
+                deterministic_failure = Some(failure);
+                false
+            }
+        }
+    } else {
+        false
+    };
     let mut tasks = Tasks::open(data)?;
     let still_owned = tasks
         .list
@@ -905,8 +1106,12 @@ fn finish_parallel(
         println!("task {} finished detached; its isolated workspace was not merged", run.work.id);
         return Ok(ParallelOutcome::Detached);
     }
+    let completed = proof_completed || deterministic_completed;
     if !completed {
-        let note = note_for_status(status);
+        let mut note = note_for_status(status);
+        if let Some(failure) = deterministic_failure {
+            note.push_str(&format!("; pre-merge deterministic checks did not pass: {}", failure.trim()));
+        }
         let requeued = tasks.finish_active(run.work.id, Status::Queued, &note)?;
         if requeued {
             eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
@@ -941,6 +1146,28 @@ fn finish_parallel(
     // another parallel task changed them after the copy was made.
     let leaf_dirs = workspace_leaf_directories(run.store.root())?;
     let created_dirs: Vec<String> = leaf_dirs.difference(&run.dirs_before).cloned().collect();
+    if let Some(scopes) = &run.work.writes {
+        let mut touched: std::collections::BTreeSet<String> = changes.iter().map(|change| change.path.clone()).collect();
+        touched.extend(directory_replacements.iter().map(|(rel, _)| rel.clone()));
+        touched.extend(created_dirs.iter().cloned());
+        let violations: Vec<String> = touched
+            .into_iter()
+            .filter(|path| {
+                let directory = created_dirs.iter().any(|dir| dir == path) || directory_replacements.iter().any(|(dir, _)| dir == path);
+                if directory { !crate::tasks::dir_in_write_scope(path, scopes) } else { !crate::tasks::path_in_write_scope(path, scopes) }
+            })
+            .collect();
+        if !violations.is_empty() {
+            let shown = violations.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+            let more = if violations.len() > 4 { format!(" and {} more", violations.len() - 4) } else { String::new() };
+            let scope = if scopes.is_empty() { "(read-only)".into() } else { scopes.join(", ") };
+            let note = format!("write scope violation: {shown}{more} outside declared scope ({scope}); no isolated changes were merged");
+            if tasks.finish_active(run.work.id, Status::Queued, &note)? {
+                eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+            }
+            return Ok(ParallelOutcome::WorkerFailed);
+        }
+    }
     // Deleting a directory's last tracked file makes restore prune the directory even when the
     // worker deliberately left that directory in place. Preserve only pre-existing leaves affected
     // by this worker's own deletions; unrelated parallel deletions still win because unchanged
@@ -964,7 +1191,8 @@ fn finish_parallel(
     rollback_dirs.extend(preserved_dirs);
     rollback_dirs.sort();
     rollback_dirs.dedup();
-    let rollback = if worker.check.is_some() || !empty_dirs.is_empty() {
+    let validates = worker.check.is_some() || run.work.checks.as_ref().is_some_and(|checks| !checks.is_empty());
+    let rollback = if validates || !empty_dirs.is_empty() {
         match RollbackPlan::capture(root_store.root(), data, &after, &changes, &rollback_dirs) {
             Ok(plan) => Some(plan),
             Err(e) => {
@@ -1024,7 +1252,7 @@ fn finish_parallel(
             // Do not hold the queue lock for a potentially slow test suite. The task remains active,
             // so nobody else can claim it; reopening the queue still honors a user's manual decision.
             drop(tasks);
-            let (checked, output) = integration_check(root_store.root(), data, worker, run.work.id)?;
+            let (checked, output) = integration_check(root_store.root(), data, worker, run.work.id, run.work.checks.as_ref())?;
             let mut tasks = Tasks::open(data)?;
             if !checked {
                 let mut rollback_note = String::new();
@@ -1036,16 +1264,17 @@ fn finish_parallel(
                     }
                 }
                 let detail = if output.trim().is_empty() {
-                    format!("the post-merge project check failed{rollback_note}")
+                    format!("the post-merge deterministic validation failed{rollback_note}")
                 } else {
-                    format!("the post-merge project check failed: {}{rollback_note}", output.trim())
+                    format!("the post-merge deterministic validation failed: {}{rollback_note}", output.trim())
                 };
                 if tasks.finish_active(run.work.id, Status::Queued, &detail)? {
                     eprintln!("task {} requeued: {detail} (log: {})", run.work.id, run.log.display());
                 }
                 return Ok(ParallelOutcome::MergeConflict);
             }
-            let note = format!("completed in an isolated workspace; merged {} changed file(s)", changes.len());
+            let basis = if deterministic_completed { "deterministic checks" } else { "worker proof" };
+            let note = format!("completed in an isolated workspace by {basis}; merged {} changed file(s)", changes.len());
             if tasks.finish_active(run.work.id, Status::Done, &note)? {
                 println!("task {} done and merged", run.work.id);
             }
@@ -1194,9 +1423,17 @@ mod tests {
                 brief: "Complete self-contained brief.
 Verification: the focused test passes."
                     .into(),
+                writes: vec![],
+                checks: crate::tasks::Checks::default(),
                 depends_on: vec![],
             },
-            crate::task_plan::PlannedTask { title: "plain".into(), brief: String::new(), depends_on: vec![] },
+            crate::task_plan::PlannedTask {
+                title: "plain".into(),
+                brief: String::new(),
+                writes: vec![],
+                checks: crate::tasks::Checks::default(),
+                depends_on: vec![],
+            },
         ];
         tasks.add_graph(&planned).unwrap();
         assert_eq!(
@@ -1488,7 +1725,7 @@ Verification: the focused test passes."
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\nexec python3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'slow':\n    open(os.path.join(root, 'slow-started.txt'), 'w').write('started')\n    time.sleep(10)\nelif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_link_target_dir':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    os.mkdir(os.path.join(root, 'linked-target', 'child.txt'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(root, 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_real_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(os.path.realpath(root), 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_empty_link':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink(os.path.join(root, 'linked-target'), os.path.join(root, 'replace.txt'))\nelif mode == 'fill_link_target':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'), exist_ok=True)\nelif mode == 'empty_existing_target':\n    os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\nelif mode == 'oversized_target_tree':\n    os.makedirs(os.path.join(root, 'linked-target'))\n    with open(os.path.join(root, 'linked-target', 'big.bin'), 'wb') as f:\n        f.truncate(16777217)\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_empty_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_parent_link':\n    os.makedirs(os.path.join(root, 'real', 'inner'))\n    open(os.path.join(root, 'real', 'foo.txt'), 'w').write('correct')\n    open(os.path.join(root, 'foo.txt'), 'w').write('wrong')\n    os.symlink('real/inner', os.path.join(root, 'dir'))\n    os.symlink(os.path.join(root, 'dir', '..', 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'link_to_existing_empty_target':\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'ignored_link_target_tree':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored/\\n')\n    os.makedirs(os.path.join(root, 'linked-target', 'ignored'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'tree_delete_race':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, str(task_id) + '.start'), 'w').write('started')\n    peer = os.path.join(barrier, str(3 - task_id) + '.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if task_id == 1:\n        os.remove(os.path.join(root, 'replace.txt'))\n        os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\n        os.rmdir(os.path.join(root, 'linked-target'))\n        open(os.path.join(root, 'first.txt'), 'w').write('first')\n    else:\n        time.sleep(0.3)\n        open(os.path.join(root, 'second.txt'), 'w').write('second')\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'link_to_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('new child')\nelif mode == 'replace_with_empty_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\nelif mode == 'fifo':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkfifo(os.path.join(root, 'replace.txt'))\nelif mode == 'empty_parent_file':\n    os.makedirs(os.path.join(root, 'emptydir'), exist_ok=True)\n    open(os.path.join(root, 'emptydir', 'new.txt'), 'w').write('new')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
+                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\nexec python3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'slow':\n    open(os.path.join(root, 'slow-started.txt'), 'w').write('started')\n    time.sleep(10)\nelif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_link_target_dir':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    os.mkdir(os.path.join(root, 'linked-target', 'child.txt'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(root, 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_real_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(os.path.realpath(root), 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_empty_link':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink(os.path.join(root, 'linked-target'), os.path.join(root, 'replace.txt'))\nelif mode == 'fill_link_target':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'), exist_ok=True)\nelif mode == 'empty_existing_target':\n    os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\nelif mode == 'oversized_target_tree':\n    os.makedirs(os.path.join(root, 'linked-target'))\n    with open(os.path.join(root, 'linked-target', 'big.bin'), 'wb') as f:\n        f.truncate(16777217)\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_empty_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_parent_link':\n    os.makedirs(os.path.join(root, 'real', 'inner'))\n    open(os.path.join(root, 'real', 'foo.txt'), 'w').write('correct')\n    open(os.path.join(root, 'foo.txt'), 'w').write('wrong')\n    os.symlink('real/inner', os.path.join(root, 'dir'))\n    os.symlink(os.path.join(root, 'dir', '..', 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'link_to_existing_empty_target':\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'ignored_link_target_tree':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored/\\n')\n    os.makedirs(os.path.join(root, 'linked-target', 'ignored'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'tree_delete_race':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, str(task_id) + '.start'), 'w').write('started')\n    peer = os.path.join(barrier, str(3 - task_id) + '.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if task_id == 1:\n        os.remove(os.path.join(root, 'replace.txt'))\n        os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\n        os.rmdir(os.path.join(root, 'linked-target'))\n        open(os.path.join(root, 'first.txt'), 'w').write('first')\n    else:\n        time.sleep(0.3)\n        open(os.path.join(root, 'second.txt'), 'w').write('second')\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'link_to_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('new child')\nelif mode == 'replace_with_empty_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\nelif mode == 'fifo':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkfifo(os.path.join(root, 'replace.txt'))\nelif mode == 'empty_parent_file':\n    os.makedirs(os.path.join(root, 'emptydir'), exist_ok=True)\n    open(os.path.join(root, 'emptydir', 'new.txt'), 'w').write('new')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'no_proof':\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\n    sys.exit(1)\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
                 dir.display(),
                 log.display(),
                 mode = mode,
@@ -1696,6 +1933,190 @@ PY
         let tasks = Tasks::open(data.path()).unwrap();
         assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, Status::Queued);
         assert!(!log.exists(), "no worker may resume a session another process is using");
+    }
+
+    fn planned_worker_task(title: &str, writes: Vec<String>, checks: crate::tasks::Checks) -> crate::task_plan::PlannedTask {
+        crate::task_plan::PlannedTask {
+            title: title.into(),
+            brief: format!("Complete {title}.\nVerification: deterministic checks pass"),
+            writes,
+            checks,
+            depends_on: vec![],
+        }
+    }
+
+    #[test]
+    fn write_scope_violation_is_not_merged() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "owned output",
+                vec!["owned.txt".into()],
+                crate::tasks::Checks { files: vec![], shell: "true".into() },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert!(!root.path().join("task-1.txt").exists(), "out-of-scope worker output must not merge");
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
+        assert!(task.note.contains("write scope violation"), "{}", task.note);
+        assert!(task.note.contains("task-1.txt"), "{}", task.note);
+    }
+
+    #[test]
+    fn deterministic_task_checks_pass_after_merge() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "exact output",
+                vec!["task-1.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "task 1".into() }],
+                    shell: "test \"$(cat task-1.txt)\" = 'task 1'".into(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "task 1");
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, Status::Done);
+        let prompts = std::fs::read_to_string(log).unwrap();
+        assert!(prompts.contains("Declared write scope: task-1.txt"), "{prompts}");
+        assert!(prompts.contains("exact task-1.txt = \"task 1\""), "{prompts}");
+    }
+
+    #[test]
+    fn deterministic_checks_can_complete_when_worker_proof_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "exact output",
+                vec!["task-1.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "task 1".into() }],
+                    shell: "test \"$(cat task-1.txt)\" = 'task 1'".into(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "no_proof");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "task 1");
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Done);
+        assert!(task.note.contains("deterministic checks"), "{}", task.note);
+    }
+
+    #[test]
+    fn mutating_premerge_validation_cannot_complete_the_task() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "exact output",
+                vec!["task-1.txt".into(), "forged.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "task 1".into() }],
+                    shell: "echo forged > forged.txt".into(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "no_proof");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert!(!root.path().join("task-1.txt").exists());
+        assert!(!root.path().join("forged.txt").exists());
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn failed_exact_file_check_rolls_back_the_merge() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "wrong output",
+                vec!["task-1.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "correct".into() }],
+                    shell: String::new(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert!(!root.path().join("task-1.txt").exists(), "rejected merged output must be rolled back");
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
+        assert!(task.note.contains("exact file check `task-1.txt` failed"), "{}", task.note);
+        assert!(task.note.contains("rolled back"), "{}", task.note);
+    }
+
+    #[test]
+    fn mutating_postmerge_validation_is_rejected_without_touching_live_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "exact output",
+                vec!["task-1.txt".into(), "forged.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "task 1".into() }],
+                    shell: "echo forged > forged.txt".into(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert!(!root.path().join("task-1.txt").exists(), "rejected merge is rolled back");
+        assert!(!root.path().join("forged.txt").exists(), "validation copy side effects never reach live workspace");
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
+        assert!(task.note.contains("validation commands must not implement"), "{}", task.note);
     }
 
     #[test]

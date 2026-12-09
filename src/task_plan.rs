@@ -17,11 +17,20 @@ pub(crate) const MAX_PLANNED_TASKS: usize = 8;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_BRIEF_CHARS: usize = 2_400;
 const MAX_FILES: usize = 120;
+const MAX_WRITES: usize = 24;
+const MAX_WRITE_CHARS: usize = 240;
+const MAX_CHECK_FILES: usize = 24;
+const MAX_EXACT_CHARS: usize = 8_192;
+const MAX_SHELL_CHARS: usize = 600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlannedTask {
     pub title: String,
     pub brief: String,
+    /// Workspace-relative paths this task owns. File entries are exact; directory entries end in `/` and cover descendants; empty means read-only.
+    pub writes: Vec<String>,
+    /// Deterministic evidence executed by the runner, independent of worker or reviewer judgment.
+    pub checks: crate::tasks::Checks,
     /// 1-based positions of earlier tasks in this proposed list.
     pub depends_on: Vec<usize>,
 }
@@ -39,7 +48,36 @@ fn schema() -> Value {
                     "properties": {
                         "title": {"type": "string", "maxLength": MAX_TITLE_CHARS, "description": "Short user-facing label, at most 120 characters"},
                         "brief": {"type": "string", "maxLength": MAX_BRIEF_CHARS, "description": "Complete self-contained worker instruction without the verification line"},
-                        "verification": {"type": "string", "maxLength": 600, "description": "Concrete evidence the worker must produce, such as exact output, inspection result, or passing test"},
+                        "verification": {"type": "string", "maxLength": 600, "description": "Human-readable concrete evidence the worker must produce"},
+                        "writes": {
+                            "type": "array",
+                            "maxItems": MAX_WRITES,
+                            "uniqueItems": true,
+                            "items": {"type": "string", "maxLength": MAX_WRITE_CHARS},
+                            "description": "Narrowest workspace-relative write ownership; file entries are exact, directory entries end in / and cover descendants, [] means read-only"
+                        },
+                        "checks": {
+                            "type": "object",
+                            "properties": {
+                                "files": {
+                                    "type": "array",
+                                    "maxItems": MAX_CHECK_FILES,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "path": {"type": "string", "maxLength": MAX_WRITE_CHARS},
+                                            "exact": {"type": "string", "maxLength": MAX_EXACT_CHARS}
+                                        },
+                                        "required": ["path", "exact"],
+                                        "additionalProperties": false
+                                    },
+                                    "description": "Exact expected file contents compared byte-for-byte after merge"
+                                },
+                                "shell": {"type": "string", "maxLength": MAX_SHELL_CHARS, "description": "Sandboxed shell command that must exit zero after merge only when exact file checks are insufficient; empty string when exact checks suffice"}
+                            },
+                            "required": ["files", "shell"],
+                            "additionalProperties": false
+                        },
                         "depends_on": {
                             "type": "array",
                             "items": {"type": "integer", "minimum": 1},
@@ -47,7 +85,7 @@ fn schema() -> Value {
                             "description": "1-based positions of earlier tasks in this same list; use [] when independent"
                         }
                     },
-                    "required": ["title", "brief", "verification", "depends_on"],
+                    "required": ["title", "brief", "verification", "writes", "checks", "depends_on"],
                     "additionalProperties": false
                 }
             }
@@ -106,6 +144,138 @@ fn normalized_brief(raw: &str, index: usize, field: &str) -> Result<String> {
     Ok(brief)
 }
 
+fn normalized_writes(value: &Value, position: usize) -> Result<Vec<String>> {
+    let items = value.as_array().with_context(|| format!("task {position} field `writes` is not an array"))?;
+    if items.len() > MAX_WRITES {
+        bail!("task {position} declares more than {MAX_WRITES} write paths");
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let raw = item.as_str().with_context(|| format!("task {position} has a non-string write path"))?;
+        if raw.chars().count() > MAX_WRITE_CHARS {
+            bail!("task {position} write path is longer than {MAX_WRITE_CHARS} characters");
+        }
+        let path = crate::tasks::normalize_write_scope(raw, &format!("task {position} write path"))?;
+        if out.contains(&path) {
+            bail!("task {position} duplicates write path `{path}`");
+        }
+        out.push(path);
+    }
+    Ok(out)
+}
+
+fn normalized_exact(raw: &str, position: usize) -> Result<String> {
+    if raw.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')) {
+        bail!("task {position} exact file check contains control characters");
+    }
+    if raw.chars().count() > MAX_EXACT_CHARS {
+        bail!("task {position} exact file check is longer than {MAX_EXACT_CHARS} characters");
+    }
+    Ok(raw.to_string())
+}
+
+fn normalized_shell(raw: &str, position: usize) -> Result<String> {
+    if raw.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')) {
+        bail!("task {position} shell check contains control characters");
+    }
+    let shell = raw.replace("\r\n", "\n").replace('\r', "\n").trim().to_string();
+    if shell.chars().count() > MAX_SHELL_CHARS {
+        bail!("task {position} shell check is longer than {MAX_SHELL_CHARS} characters");
+    }
+    Ok(shell)
+}
+
+fn normalized_checks(value: &Value, position: usize) -> Result<crate::tasks::Checks> {
+    let object = value.as_object().with_context(|| format!("task {position} field `checks` is not an object"))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "files" | "shell") {
+            bail!("task {position} checks has unexpected field `{key}`");
+        }
+    }
+    let raw_files = object.get("files").with_context(|| format!("task {position} checks is missing array field `files`"))?;
+    let raw_files = raw_files.as_array().with_context(|| format!("task {position} checks field `files` is not an array"))?;
+    if raw_files.len() > MAX_CHECK_FILES {
+        bail!("task {position} declares more than {MAX_CHECK_FILES} exact file checks");
+    }
+    let mut files = Vec::new();
+    for item in raw_files {
+        let object = item.as_object().with_context(|| format!("task {position} has a non-object exact file check"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "path" | "exact") {
+                bail!("task {position} exact file check has unexpected field `{key}`");
+            }
+        }
+        let raw_path = object
+            .get("path")
+            .and_then(Value::as_str)
+            .with_context(|| format!("task {position} exact file check is missing string field `path`"))?;
+        if raw_path.trim_end().ends_with('/') {
+            bail!("task {position} exact file check path must be a file, not a directory");
+        }
+        let path = crate::tasks::normalize_workspace_path(raw_path, &format!("task {position} exact file check path"))?;
+        if path == "." {
+            bail!("task {position} exact file check path cannot be the workspace root");
+        }
+        let exact = normalized_exact(
+            object
+                .get("exact")
+                .and_then(Value::as_str)
+                .with_context(|| format!("task {position} exact file check is missing string field `exact`"))?,
+            position,
+        )?;
+        if files.iter().any(|file: &crate::tasks::FileCheck| file.path == path) {
+            bail!("task {position} duplicates exact file check `{path}`");
+        }
+        files.push(crate::tasks::FileCheck { path, exact });
+    }
+    let shell = normalized_shell(
+        object.get("shell").and_then(Value::as_str).with_context(|| format!("task {position} checks is missing string field `shell`"))?,
+        position,
+    )?;
+    Ok(crate::tasks::Checks { files, shell })
+}
+
+fn scope_covers_scope(scope: &str, other: &str) -> bool {
+    scope == "." || if scope.ends_with('/') { other.starts_with(scope) } else { scope == other }
+}
+
+fn scopes_overlap(a: &str, b: &str) -> bool {
+    scope_covers_scope(a, b)
+        || scope_covers_scope(b, a)
+        // A file and directory cannot coexist at the same filesystem path even though neither
+        // scope textually contains the other.
+        || a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+fn depends_transitively(tasks: &[PlannedTask], task: usize, dependency: usize) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut stack = vec![task];
+    while let Some(at) = stack.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        for dep in &tasks[at].depends_on {
+            if *dep == dependency {
+                return true;
+            }
+            stack.push(*dep - 1);
+        }
+    }
+    false
+}
+
+fn validate_write_ownership(tasks: &[PlannedTask]) -> Result<()> {
+    for later in 0..tasks.len() {
+        for earlier in 0..later {
+            let overlap = tasks[later].writes.iter().any(|a| tasks[earlier].writes.iter().any(|b| scopes_overlap(a, b)));
+            if overlap && !depends_transitively(tasks, later, earlier + 1) {
+                bail!("tasks {} and {} have overlapping write scopes but no dependency ordering", earlier + 1, later + 1);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate(value: Value) -> Result<Vec<PlannedTask>> {
     if let Some(object) = value.as_object()
         && let Some(key) = object.keys().find(|key| key.as_str() != "tasks")
@@ -144,13 +314,27 @@ fn validate(value: Value) -> Result<Vec<PlannedTask>> {
         if verification.trim().chars().count() < 8 {
             bail!("task {position} verification is too vague");
         }
+        let writes =
+            normalized_writes(object.get("writes").with_context(|| format!("task {position} is missing array field `writes`"))?, position)?;
+        let checks = normalized_checks(
+            object.get("checks").with_context(|| format!("task {position} is missing object field `checks`"))?,
+            position,
+        )?;
+        if !writes.is_empty() && checks.is_empty() {
+            bail!("task {position} writes files but declares no deterministic check");
+        }
+        if !writes.is_empty()
+            && let Some(file) = checks.files.iter().find(|file| !crate::tasks::path_in_write_scope(&file.path, &writes))
+        {
+            bail!("task {position} exact file check `{}` is outside its approved write scope", file.path);
+        }
         let brief = format!("{brief}\nVerification: {}", verification.trim().replace('\n', " "));
         let brief = normalized_brief(&brief, position, "brief")?;
         if !titles.insert(title.to_ascii_lowercase()) {
             bail!("duplicate planned task title `{title}`");
         }
         for key in object.keys() {
-            if !matches!(key.as_str(), "title" | "brief" | "verification" | "depends_on") {
+            if !matches!(key.as_str(), "title" | "brief" | "verification" | "writes" | "checks" | "depends_on") {
                 bail!("task {position} has unexpected field `{key}`");
             }
         }
@@ -175,8 +359,9 @@ fn validate(value: Value) -> Result<Vec<PlannedTask>> {
             }
         }
         depends_on.sort_unstable();
-        out.push(PlannedTask { title, brief, depends_on });
+        out.push(PlannedTask { title, brief, writes, checks, depends_on });
     }
+    validate_write_ownership(&out)?;
     Ok(out)
 }
 
@@ -244,10 +429,10 @@ fn prompt(
     });
     format!(
         "Decompose the objective into a durable execution graph for isolated worker sessions. Project and configured instructions constrain the plan.\n\
-         Each worker sees only its own task brief, not this planning conversation, so `brief` must be self-contained for an agent with file and shell tools: goal, relevant files or areas, constraints, and execution steps, not human GUI or editor actions; normally one to three sentences and under 600 characters. Put concrete acceptance evidence in the separate `verification` field, preserving exact requirements instead of weakening words like `exactly` into `contains`; if no executable check exists, state the exact inspection evidence there. A dependent worker does not see earlier worker replies, only the merged workspace, so any needed dependency output must be a named workspace artifact or restated in the dependent brief.\n\
+         Each worker sees only its own task brief, not this planning conversation, so `brief` must be self-contained for an agent with file and shell tools: goal, relevant files or areas, constraints, and execution steps, not human GUI or editor actions; normally one to three sentences and under 600 characters. Put concrete acceptance evidence in the separate `verification` field, preserving exact requirements instead of weakening words like `exactly` into `contains`. Declare the narrowest `writes` ownership as workspace-relative paths: file entries are exact files, directory entries must end in `/` and cover only descendants, and `[]` means read-only. Every task that writes files must also declare deterministic `checks`: use exact file contents for files the task must produce and a short read-only shell command only for behavior/tests when exact contents are not enough. When a task creates exactly one file, use that same file path in `writes` and the exact file check; when `writes` is a directory ending in `/`, exact check paths must include filenames below it. If exact file checks fully verify the output, `shell` must be the empty string; never invent a shell command merely to fill the field. Shell checks are validation only: they may produce ignored build artifacts but must not create, edit, delete or repair task output. A dependent worker does not see earlier worker replies, only the merged workspace, so any needed dependency output must be a named workspace artifact or restated in the dependent brief.\n\
          Split work only when ownership is genuinely separable; use one task for a small or tightly coupled objective. Prefer independent tasks that can run in parallel. Never create overlapping write ownership. Dependencies use 1-based positions of earlier tasks in the same returned list; the first task always has `depends_on: []`. Return at most {MAX_PLANNED_TASKS} tasks.\n\
          Input JSON:\n```json\n{}\n```\n\
-         Output shape exactly: `{{\"tasks\":[{{\"title\":\"short label\",\"brief\":\"complete worker instruction\",\"verification\":\"concrete evidence\",\"depends_on\":[]}}]}}`. Every task object must include `title`, `brief`, `verification` and `depends_on`; no other fields. Replace every placeholder string with task-specific content. Return only that JSON object. No markdown, explanation, or extra text.",
+         Output shape exactly: `{{\"tasks\":[{{\"title\":\"short label\",\"brief\":\"complete worker instruction\",\"verification\":\"concrete evidence\",\"writes\":[\"owned/path\"],\"checks\":{{\"files\":[{{\"path\":\"owned/path\",\"exact\":\"expected bytes\"}}],\"shell\":\"\"}},\"depends_on\":[]}}]}}`. Every task object must include `title`, `brief`, `verification`, `writes`, `checks` and `depends_on`; no other fields. Replace every placeholder string with task-specific content. Return only that JSON object. No markdown, explanation, or extra text.",
         serde_json::to_string_pretty(&input).unwrap_or_else(|_| input.to_string())
     )
 }
@@ -309,6 +494,14 @@ pub(crate) fn render(tasks: &[PlannedTask]) -> String {
             format!(" after {}", task.depends_on.iter().map(usize::to_string).collect::<Vec<_>>().join(","))
         };
         let _ = writeln!(out, "{}. {}{}", index + 1, task.title, deps);
+        let writes = if task.writes.is_empty() { "(read-only)".into() } else { task.writes.join(", ") };
+        let _ = writeln!(out, "   writes: {writes}");
+        for file in &task.checks.files {
+            let _ = writeln!(out, "   check: exact {} = {:?}", file.path, file.exact);
+        }
+        if !task.checks.shell.trim().is_empty() {
+            let _ = writeln!(out, "   check: shell `{}`", task.checks.shell.trim());
+        }
         for line in task.brief.lines() {
             let _ = writeln!(out, "   {line}");
         }
@@ -324,51 +517,104 @@ mod tests {
     fn parses_a_valid_dependency_graph() {
         let tasks = parse(
             r#"{"tasks":[
-              {"title":"inspect api","brief":"Inspect the API and report exact ownership.","verification":"exact ownership is reported","depends_on":[]},
-              {"title":"implement client","brief":"Implement the client after the API report.","verification":"tests pass","depends_on":[1]}
+              {"title":"inspect api","brief":"Inspect the API and report exact ownership.","verification":"exact ownership is reported","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]},
+              {"title":"implement client","brief":"Implement the client after the API report.","verification":"tests pass","writes":["src/client.rs"],"checks":{"files":[],"shell":"cargo test client"},"depends_on":[1]}
             ]}"#,
         )
         .unwrap();
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[1].depends_on, vec![1]);
-        assert!(render(&tasks).contains("2. implement client after 1"));
-        assert!(render(&tasks).contains("Verification: tests pass"));
+        assert_eq!(tasks[1].writes, vec!["src/client.rs"]);
+        assert_eq!(tasks[1].checks.shell, "cargo test client");
+        let shown = render(&tasks);
+        assert!(shown.contains("2. implement client after 1"), "{shown}");
+        assert!(shown.contains("Verification: tests pass"), "{shown}");
+        assert!(shown.contains("writes: src/client.rs"), "{shown}");
+        assert!(shown.contains("check: shell `cargo test client`"), "{shown}");
     }
 
     #[test]
     fn extracts_json_from_a_fence_but_rejects_bad_dependencies() {
-        let text = "Here is the plan:\n```json\n{\"tasks\":[{\"title\":\"one\",\"brief\":\"do one\",\"verification\":\"one is done\",\"depends_on\":[]}]}\n```";
+        let text = "Here is the plan:\n```json\n{\"tasks\":[{\"title\":\"one\",\"brief\":\"do one\",\"verification\":\"one is done\",\"writes\":[],\"checks\":{\"files\":[],\"shell\":\"\"},\"depends_on\":[]}]}\n```";
         assert_eq!(parse(text).unwrap()[0].title, "one");
         for bad in [
-            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","depends_on":[0]}]}"#,
-            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","depends_on":[1]}]}"#,
-            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","depends_on":[2]}]}"#,
-            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done"}]}"#,
-            r#"{"tasks":[{"title":"one","brief":"do one","depends_on":[]}]}"#,
-            r#"{"tasks":[{"title":"one","brief":"do one","verification":"done","depends_on":[]}]}"#,
-            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","depends_on":[]}],"note":"extra"}"#,
-            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","depends_on":[]},{"title":"one","brief":"duplicate","verification":"duplicate is done","depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","writes":[],"checks":{"files":[],"shell":""},"depends_on":[0]}]}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","writes":[],"checks":{"files":[],"shell":""},"depends_on":[1]}]}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","writes":[],"checks":{"files":[],"shell":""},"depends_on":[2]}]}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","writes":[],"checks":{"files":[],"shell":""}}]}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","verification":"done","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]}],"note":"extra"}"#,
+            r#"{"tasks":[{"title":"one","brief":"do one","verification":"one is done","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]},{"title":"one","brief":"duplicate","verification":"duplicate is done","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]}]}"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }
 
     #[test]
+    fn validates_write_scope_and_deterministic_checks() {
+        let good = r#"{"tasks":[{"title":"write beta","brief":"Write beta exactly.","verification":"beta.txt is exactly beta","writes":["beta.txt"],"checks":{"files":[{"path":"beta.txt","exact":"beta"}],"shell":""},"depends_on":[]}]}"#;
+        let tasks = parse(good).unwrap();
+        assert_eq!(tasks[0].checks.files[0].exact, "beta");
+        assert!(render(&tasks).contains("check: exact beta.txt = \"beta\""));
+
+        for bad in [
+            r#"{"tasks":[{"title":"write","brief":"write output","verification":"output is checked","writes":["../x"],"checks":{"files":[],"shell":"true"},"depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"write","brief":"write output","verification":"output is checked","writes":["/tmp/x"],"checks":{"files":[],"shell":"true"},"depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"write","brief":"write output","verification":"output is checked","writes":["x.txt"],"checks":{"files":[],"shell":""},"depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"write","brief":"write output","verification":"output is checked","writes":["x.txt"],"checks":{"files":[{"path":"../x","exact":"x"}],"shell":""},"depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"write","brief":"write output","verification":"output is checked","writes":["x.txt"],"checks":{"files":[{"path":"dir/","exact":"x"}],"shell":""},"depends_on":[]}]}"#,
+            r#"{"tasks":[{"title":"write","brief":"write output","verification":"output is checked","writes":["x.txt"],"checks":{"files":[{"path":"z.txt","exact":"x"}],"shell":""},"depends_on":[]}]}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn overlapping_independent_write_scopes_are_rejected() {
+        let overlap = r#"{"tasks":[
+          {"title":"write a","brief":"write a","verification":"a is exact","writes":["src/"],"checks":{"files":[],"shell":"test -f src/a"},"depends_on":[]},
+          {"title":"write b","brief":"write b","verification":"b is exact","writes":["src/b.txt"],"checks":{"files":[],"shell":"test -f src/b.txt"},"depends_on":[]}
+        ]}"#;
+        assert!(parse(overlap).is_err());
+        let type_conflict = r#"{"tasks":[
+          {"title":"write file","brief":"write file","verification":"file is exact","writes":["src"],"checks":{"files":[],"shell":"test -f src"},"depends_on":[]},
+          {"title":"write child","brief":"write child","verification":"child is exact","writes":["src/"],"checks":{"files":[],"shell":"test -d src"},"depends_on":[]}
+        ]}"#;
+        assert!(parse(type_conflict).is_err());
+        let ordered = r#"{"tasks":[
+          {"title":"write a","brief":"write a","verification":"a is exact","writes":["src/"],"checks":{"files":[],"shell":"test -f src/a"},"depends_on":[]},
+          {"title":"write b","brief":"write b","verification":"b is exact","writes":["src/b.txt"],"checks":{"files":[],"shell":"test -f src/b.txt"},"depends_on":[1]}
+        ]}"#;
+        assert!(parse(ordered).is_ok(), "{}", parse(ordered).unwrap_err());
+        let transitive = r#"{"tasks":[
+          {"title":"write a","brief":"write a","verification":"a is exact","writes":["src/"],"checks":{"files":[],"shell":"test -f src/a"},"depends_on":[]},
+          {"title":"prepare b","brief":"prepare b","verification":"b is prepared","writes":["build/"],"checks":{"files":[],"shell":"test -d build"},"depends_on":[1]},
+          {"title":"write c","brief":"write c","verification":"c is exact","writes":["src/c.txt"],"checks":{"files":[],"shell":"test -f src/c.txt"},"depends_on":[2]}
+        ]}"#;
+        assert!(parse(transitive).is_ok(), "{}", parse(transitive).unwrap_err());
+    }
+
+    #[test]
     fn bounds_count_and_control_characters() {
         let many = (1..=9)
-            .map(|i| format!(r#"{{"title":"task {i}","brief":"brief {i}","verification":"task {i} is checked","depends_on":[]}}"#))
+            .map(|i| {
+                format!(
+                    r#"{{"title":"task {i}","brief":"brief {i}","verification":"task {i} is checked","writes":[],"checks":{{"files":[],"shell":""}},"depends_on":[]}}"#
+                )
+            })
             .collect::<Vec<_>>()
             .join(",");
         assert!(parse(&format!(r#"{{"tasks":[{many}]}}"#)).is_err());
         assert!(
             parse(
-                "{\"tasks\":[{\"title\":\"bad\\u0000title\",\"brief\":\"brief\",\"verification\":\"checked output\",\"depends_on\":[]}]}"
+                "{\"tasks\":[{\"title\":\"bad\\u0000title\",\"brief\":\"brief\",\"verification\":\"checked output\",\"writes\":[],\"checks\":{\"files\":[],\"shell\":\"\"},\"depends_on\":[]}]}"
             )
             .is_err()
         );
         assert!(
             parse(
-                "{\"tasks\":[{\"title\":\"title\",\"brief\":\"bad\\u0000brief\",\"verification\":\"checked output\",\"depends_on\":[]}]}"
+                "{\"tasks\":[{\"title\":\"title\",\"brief\":\"bad\\u0000brief\",\"verification\":\"checked output\",\"writes\":[],\"checks\":{\"files\":[],\"shell\":\"\"},\"depends_on\":[]}]}"
             )
             .is_err()
         );

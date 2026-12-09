@@ -218,7 +218,7 @@ enum TaskAction {
         #[arg(long)]
         checkpoint: Option<usize>,
     },
-    /// Run ready tasks in durable sessions; `--parallel N` uses isolated workspaces.
+    /// Run ready tasks in durable sessions; scoped tasks always use isolated workspaces, and `--parallel N` sets worker count.
     Run {
         /// Stop after N tasks.
         #[arg(long)]
@@ -450,6 +450,13 @@ async fn run(cli: Cli) -> Result<()> {
                         "--max requires --parallel so completion proof merges through an isolated worker copy; use --parallel 1 for serial execution"
                     );
                 }
+                // Planner-approved write scopes can only be enforced before merge in an isolated
+                // copy, so a scoped queue upgrades the legacy serial runner to one isolated worker.
+                let requires_isolation = tasks.list.iter().any(|task| {
+                    matches!(task.status, crate::tasks::Status::Queued | crate::tasks::Status::Active | crate::tasks::Status::Blocked)
+                        && (task.writes.is_some() || task.checks.is_some())
+                });
+                let parallel = if parallel.is_none() && requires_isolation { Some(1) } else { *parallel };
                 // Worker processes must be able to claim the queue.
                 drop(tasks);
                 let cfg = Config::load()?;
@@ -477,7 +484,7 @@ async fn run(cli: Cli) -> Result<()> {
                     max: *max,
                 };
                 let (ran, failed) = match parallel {
-                    Some(n) => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,
+                    Some(n) => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, n)?,
                     None => orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?,
                 };
                 if ran == 0 {
