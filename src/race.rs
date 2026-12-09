@@ -32,8 +32,12 @@ impl ProtectedCopy {
         for sequence in 0..100 {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let key = format!("{kind}-{pid}-{nanos}-{sequence}");
-            let lock_path = sessions.join("pending-locks").join(format!("workspace-{key}.lock"));
-            let Ok(lock) = FileLock::try_acquire(&lock_path, "preparing a protected workspace copy") else { continue };
+            let lock_key = format!("workspace-{key}");
+            let lock_path = sessions.join("pending-locks").join(format!("{lock_key}.lock"));
+            // Publish the canonical path only after its inode is locked. A concurrent startup
+            // cleaner must never be able to unlink the path first and leave this copy locked on an
+            // invisible inode while a replacement lock makes it look crash-dead.
+            let Ok(lock) = lock_staging(sessions, &lock_key) else { continue };
             let path = base.join(&key);
             if path.exists() {
                 // Holding the lock proves no live worker owns this key; anything left here is
