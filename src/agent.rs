@@ -1286,13 +1286,12 @@ impl Agent {
                 if self.depth == 0
                     && let Ok(id) = std::env::var("EVIQ_PARALLEL_TASK")
                     && textual_parallel_completion(&text, &id)
+                    && let Ok(task_id) = id.parse::<usize>()
                 {
-                    if let Ok(task_id) = id.parse::<usize>() {
-                        crate::tasks::record_parallel_completion(&self.root(), Some(task_id))?;
-                        host.event(Event::Notice { text: "Recorded the worker's exact textual completion command.".into() });
-                        self.emit_state(host);
-                        return Ok(());
-                    }
+                    crate::tasks::record_parallel_completion(self.root(), Some(task_id))?;
+                    host.event(Event::Notice { text: "Recorded the worker's exact textual completion command.".into() });
+                    self.emit_state(host);
+                    return Ok(());
                 }
                 if self.depth == 0
                     && task_completion_nudges < 2

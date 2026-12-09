@@ -62,10 +62,11 @@ pub(crate) fn queue_dir(project: &std::path::Path) -> std::path::PathBuf {
 /// Records completion proof for the one parallel task owning this process. Returns false when
 /// the caller named another task, so a wrong model action cannot become proof.
 pub(crate) fn record_parallel_completion(root: &std::path::Path, id: Option<usize>) -> Result<bool> {
-    if let Ok(expected) = std::env::var("EVIQ_PARALLEL_TASK")
-        && let Ok(expected) = expected.parse::<usize>()
-        && id != Some(expected)
-    {
+    let expected = std::env::var("EVIQ_PARALLEL_TASK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .context("parallel task identity is unavailable")?;
+    if id != Some(expected) {
         return Ok(false);
     }
     crate::snapshot::durable_write(&root.join(crate::snapshot::COMPLETION_MARKER), b"done\n", None)?;

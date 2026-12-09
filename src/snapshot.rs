@@ -131,7 +131,7 @@ fn index_path(data_dir: &Path, root: &Path) -> PathBuf {
     // The scan cache cannot share that namespace: paths are workspace-relative and mtimes from one
     // copy say nothing about another, so each physical root gets its own cache file.
     let key = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex().to_string();
-    data_dir.join(format!("index-{}.json", &key[..16]))
+    data_dir.join(format!("index-{key}.json"))
 }
 
 impl Store {
