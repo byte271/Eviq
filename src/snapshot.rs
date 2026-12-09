@@ -404,7 +404,7 @@ pub(crate) const COMPLETION_MARKER: &str = ".eviq-task-complete";
 
 /// Generated dependency/build/cache directories and runner protocol files are never part of
 /// Eviq snapshots. They are reproducible, often huge, or meaningless as workspace content.
-fn generated_artifact(path: &Path) -> bool {
+pub(crate) fn generated_artifact(path: &Path) -> bool {
     const DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".pytest_cache", ".venv", "venv"];
     path.file_name().is_some_and(|n| n == COMPLETION_MARKER)
         || path.components().any(|c| matches!(c, Component::Normal(n) if DIRS.iter().any(|d| n == *d)))

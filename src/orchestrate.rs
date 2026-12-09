@@ -315,6 +315,9 @@ fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after
         if meta.file_type().is_dir() {
             continue;
         }
+        if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            bail!("{rel} is a special file, which isolated workspace snapshots cannot merge safely");
+        }
         // A base child can still be reachable through a replacement symlinked directory. It is
         // not an unchanged file in the worker's tree, so retaining it would conflict with the
         // ancestor link during restore.
@@ -355,6 +358,26 @@ fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after
         adjusted.insert(rel.clone(), entry);
     }
     Ok(adjusted)
+}
+
+/// Special files cannot be content-addressed or restored by the snapshot engine. Workers cannot
+/// receive them in their initial copy, so any one present afterward was created by the worker and
+/// must be rejected explicitly instead of being silently dropped or blocking a file read.
+fn worker_special_files(root: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .add_custom_ignore_filename(".eviqignore")
+        .filter_entry(|e| e.file_name() != ".git" && !crate::snapshot::generated_artifact(e.path()))
+        .build()
+    {
+        let entry = entry?;
+        if entry.file_type().is_some_and(|kind| !kind.is_file() && !kind.is_symlink() && !kind.is_dir()) {
+            out.push(entry.path().strip_prefix(root)?.to_str().context("workspace path is not UTF-8")?.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 fn note_for_status(status: std::process::ExitStatus) -> String {
@@ -429,33 +452,258 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
     Ok((ok, tail))
 }
 
-/// Returns the live workspace entries belonging to a rejected merge when they are still exactly
-/// as the merge left them. Files changed independently during the check are left alone rather
-/// than overwritten.
-fn rollback_merged_changes(
-    store: &Store,
-    premerge: &Manifest,
-    merged: &Manifest,
-    changes: &[crate::snapshot::Change],
-    removable_additions: &std::collections::HashSet<String>,
-) -> Result<bool> {
-    let (_, now) = store.snapshot()?;
-    let mut target = now.clone();
-    for change in changes {
-        if now.get(&change.path) != merged.get(&change.path) {
-            continue;
+/// A filesystem state captured immediately before a parallel merge. Snapshot manifests cannot
+/// represent empty directories or files hidden by a newly merged ignore rule, so rollback keeps
+/// its own small backup of only the paths the merge will touch.
+enum PreMergeState {
+    Absent { nearest_existing: Option<String> },
+    File { backup: PathBuf, mode: u32 },
+    Link { target: PathBuf },
+    Dir,
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedState {
+    Absent,
+    Entry(crate::snapshot::Entry),
+    Dir,
+}
+
+struct RollbackPlan {
+    root: PathBuf,
+    _backup_dir: tempfile::TempDir,
+    entries: std::collections::BTreeMap<String, PreMergeState>,
+    expected: std::collections::BTreeMap<String, ExpectedState>,
+}
+
+fn nearest_existing_ancestor(root: &Path, rel: &str) -> Option<String> {
+    let mut dir = Path::new(rel).parent();
+    while let Some(path) = dir {
+        if path.as_os_str().is_empty() {
+            break;
         }
-        if let Some(entry) = premerge.get(&change.path) {
-            target.insert(change.path.clone(), *entry);
-        } else if removable_additions.contains(&change.path) {
-            target.remove(&change.path);
+        if fs::symlink_metadata(root.join(path)).is_ok() {
+            return path.to_str().map(str::to_owned);
         }
+        dir = path.parent();
     }
-    if target == now {
+    None
+}
+
+fn capture_pre_merge_state(root: &Path, backup: &Path, rel: &str) -> Result<PreMergeState> {
+    let path = root.join(rel);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            return Ok(PreMergeState::Absent { nearest_existing: nearest_existing_ancestor(root, rel) });
+        }
+        Err(e) => return Err(e).with_context(|| format!("capturing pre-merge state for {rel}")),
+    };
+    if meta.file_type().is_dir() {
+        return Ok(PreMergeState::Dir);
+    }
+    if meta.file_type().is_symlink() {
+        return Ok(PreMergeState::Link { target: fs::read_link(&path)? });
+    }
+    if !meta.file_type().is_file() {
+        bail!("{rel} is a special file and cannot be rolled back safely");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let name = blake3::hash(rel.as_bytes()).to_hex().to_string();
+    let backup = backup.join(name);
+    fs::copy(&path, &backup).with_context(|| format!("backing up {rel} before merge"))?;
+    Ok(PreMergeState::File { backup, mode: meta.permissions().mode() & 0o777 })
+}
+
+impl RollbackPlan {
+    fn capture(root: &Path, data: &Path, after: &Manifest, changes: &[crate::snapshot::Change], dirs: &[String]) -> Result<Self> {
+        let workspaces = data.join("workspaces");
+        fs::create_dir_all(&workspaces)?;
+        let backup_dir = tempfile::Builder::new().prefix("eviq-merge-rollback-").tempdir_in(workspaces)?;
+        let mut paths: std::collections::BTreeSet<String> = changes.iter().map(|c| c.path.clone()).collect();
+        paths.extend(dirs.iter().cloned());
+        let mut entries = std::collections::BTreeMap::new();
+        let mut expected = std::collections::BTreeMap::new();
+        for rel in paths {
+            entries.insert(rel.clone(), capture_pre_merge_state(root, backup_dir.path(), &rel)?);
+            let state = if dirs.iter().any(|dir| dir == &rel) {
+                ExpectedState::Dir
+            } else if let Some(entry) = after.get(&rel) {
+                ExpectedState::Entry(*entry)
+            } else {
+                ExpectedState::Absent
+            };
+            expected.insert(rel, state);
+        }
+        Ok(Self { root: root.to_path_buf(), _backup_dir: backup_dir, entries, expected })
+    }
+
+    fn rollback(&self) -> Result<bool> {
+        let mut done = std::collections::HashSet::new();
+        let mut errors = Vec::new();
+        let mut rolled = false;
+        // Type replacements can make a child temporarily unreachable through a symlinked parent.
+        // Re-scan after each shallow rollback so those children become safe to restore.
+        for _ in 0..=self.entries.len() {
+            let mut progress = false;
+            for (rel, pre) in &self.entries {
+                if done.contains(rel) {
+                    continue;
+                }
+                let expected = self.expected.get(rel).copied().unwrap_or(ExpectedState::Absent);
+                match physical_matches_expected(&self.root, rel, expected) {
+                    Ok(true) => match rollback_one(&self.root, rel, pre) {
+                        Ok(()) => {
+                            done.insert(rel.clone());
+                            progress = true;
+                            rolled = true;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{rel}: {e:#}"));
+                            done.insert(rel.clone());
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(e) => {
+                        errors.push(format!("{rel}: {e:#}"));
+                        done.insert(rel.clone());
+                    }
+                }
+            }
+            if !progress || done.len() == self.entries.len() {
+                break;
+            }
+        }
+        if errors.is_empty() { Ok(rolled) } else { bail!(errors.join("; ")) }
+    }
+}
+
+fn physical_matches_expected(root: &Path, rel: &str, expected: ExpectedState) -> Result<bool> {
+    let path = root.join(rel);
+    if crate::snapshot::reject_link_parents(root, &path).is_err() {
         return Ok(false);
     }
-    store.restore_from(&now, &target)?;
-    Ok(true)
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(matches!(expected, ExpectedState::Absent)),
+        Err(e) => return Err(e).with_context(|| format!("inspecting merged path {rel}")),
+    };
+    match expected {
+        ExpectedState::Absent => Ok(false),
+        ExpectedState::Dir => Ok(meta.file_type().is_dir() && fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none())),
+        ExpectedState::Entry(entry) => {
+            let kind = if meta.file_type().is_symlink() {
+                crate::snapshot::Kind::Link
+            } else if meta.file_type().is_file() && {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            } {
+                crate::snapshot::Kind::Exec
+            } else if meta.file_type().is_file() {
+                crate::snapshot::Kind::File
+            } else {
+                return Ok(false);
+            };
+            if kind != entry.kind || meta.len() != entry.size {
+                return Ok(false);
+            }
+            if kind != crate::snapshot::Kind::Link {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o777 != entry.permissions() {
+                    return Ok(false);
+                }
+            }
+            let bytes = if kind == crate::snapshot::Kind::Link {
+                fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes())
+            } else {
+                fs::read(&path)
+            };
+            Ok(bytes.is_ok_and(|bytes| crate::snapshot::Digest::of(&bytes) == entry.hash))
+        }
+    }
+}
+
+fn remove_current_path(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir(path).with_context(|| format!("removing directory {}", path.display())),
+        Ok(_) => fs::remove_file(path).with_context(|| format!("removing {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+fn prune_created_parents(root: &Path, rel: &str, nearest_existing: &Option<String>) {
+    let mut dir = Path::new(rel).parent();
+    while let Some(path) = dir {
+        if path.as_os_str().is_empty() {
+            break;
+        }
+        if nearest_existing.as_deref() == path.to_str() {
+            break;
+        }
+        if fs::remove_dir(root.join(path)).is_err() {
+            break;
+        }
+        dir = path.parent();
+    }
+}
+
+fn rollback_one(root: &Path, rel: &str, pre: &PreMergeState) -> Result<()> {
+    let path = root.join(rel);
+    crate::snapshot::reject_link_parents(root, &path)?;
+    remove_current_path(&path)?;
+    match pre {
+        PreMergeState::Absent { nearest_existing } => prune_created_parents(root, rel, nearest_existing),
+        PreMergeState::File { backup, mode } => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let bytes = fs::read(backup)?;
+            crate::snapshot::atomic_write(&path, &bytes, Some(*mode))?;
+        }
+        PreMergeState::Link { target } => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            std::os::unix::fs::symlink(target, &path)?;
+        }
+        PreMergeState::Dir => {
+            fs::create_dir(&path).or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })?
+        }
+    }
+    Ok(())
+}
+
+/// A file replaced by a directory has no snapshot entry for the directory itself. Record that
+/// structural replacement for rollback; directories without tracked children must also be created
+/// explicitly because no child write creates them during the merge.
+fn directory_replacements(store: &Store, before: &Manifest, after: &Manifest) -> Result<Vec<(String, bool)>> {
+    let mut out = Vec::new();
+    for rel in before.keys().filter(|rel| !after.contains_key(*rel)) {
+        let path = store.root().join(rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let prefix = format!("{rel}/");
+        let has_tracked_child = after.range(prefix.clone()..).next().is_some_and(|(path, _)| path.starts_with(&prefix));
+        out.push((rel.clone(), has_tracked_child));
+    }
+    Ok(out)
+}
+
+fn install_empty_directories(root: &Path, dirs: &[String]) -> Result<()> {
+    for rel in dirs {
+        let path = root.join(rel);
+        crate::snapshot::reject_link_parents(root, &path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => bail!("cannot create directory {rel}: another file occupies that path"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(&path)?,
+            Err(e) => return Err(e).with_context(|| format!("creating directory {rel}")),
+        }
+    }
+    Ok(())
 }
 
 /// Finishes one isolated worker. The queue lock is held across the merge decision so a user
@@ -490,6 +738,14 @@ fn finish_parallel(
         return Ok(ParallelOutcome::WorkerFailed);
     }
 
+    let special_files = worker_special_files(run.store.root())?;
+    if let Some(path) = special_files.first() {
+        let note = format!("isolated workspace created special file `{path}`, which snapshots cannot merge safely");
+        if tasks.finish_active(run.work.id, Status::Queued, &note)? {
+            eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+        }
+        return Ok(ParallelOutcome::MergeConflict);
+    }
     let (_, after) = run.store.snapshot()?;
     let after = match manifest_preserving_untouched_ignored(&run.store, &run.before, &after) {
         Ok(after) => after,
@@ -501,21 +757,42 @@ fn finish_parallel(
             return Ok(ParallelOutcome::MergeConflict);
         }
     };
-    let premerge = if worker.check.is_some() { Some(root_store.snapshot()?.1) } else { None };
-    let removable_additions: std::collections::HashSet<String> = premerge
-        .as_ref()
-        .map(|premerge| {
-            crate::snapshot::changes(&run.before, &after)
-                .iter()
-                .filter(|change| {
-                    !premerge.contains_key(&change.path) && fs::symlink_metadata(root_store.root().join(&change.path)).is_err()
-                })
-                .map(|change| change.path.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let changes = crate::snapshot::changes(&run.before, &after);
+    let directory_replacements = directory_replacements(&run.store, &run.before, &after)?;
+    let empty_dirs: Vec<String> =
+        directory_replacements.iter().filter(|(_, has_tracked_child)| !has_tracked_child).map(|(rel, _)| rel.clone()).collect();
+    let rollback_dirs: Vec<String> = directory_replacements.iter().map(|(rel, _)| rel.clone()).collect();
+    let rollback = if worker.check.is_some() || !empty_dirs.is_empty() {
+        match RollbackPlan::capture(root_store.root(), data, &after, &changes, &rollback_dirs) {
+            Ok(plan) => Some(plan),
+            Err(e) => {
+                let note = format!("isolated workspace could not be merged safely: {e:#}");
+                if tasks.finish_active(run.work.id, Status::Queued, &note)? {
+                    eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+                }
+                return Ok(ParallelOutcome::MergeConflict);
+            }
+        }
+    } else {
+        None
+    };
     match root_store.merge(&run.store, &run.before, &after) {
         Ok(changes) => {
+            if let Err(e) = install_empty_directories(root_store.root(), &empty_dirs) {
+                let mut rollback_note = String::new();
+                if let Some(plan) = &rollback {
+                    match plan.rollback() {
+                        Ok(true) => rollback_note.push_str("; partial merged changes were rolled back"),
+                        Ok(false) => {}
+                        Err(e) => rollback_note.push_str(&format!("; rollback was unsafe or incomplete: {e:#}")),
+                    }
+                }
+                let note = format!("isolated workspace structure could not be installed: {e:#}{rollback_note}");
+                if tasks.finish_active(run.work.id, Status::Queued, &note)? {
+                    eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+                }
+                return Ok(ParallelOutcome::MergeConflict);
+            }
             // Do not hold the queue lock for a potentially slow test suite. The task remains active,
             // so nobody else can claim it; reopening the queue still honors a user's manual decision.
             drop(tasks);
@@ -523,16 +800,8 @@ fn finish_parallel(
             let mut tasks = Tasks::open(data)?;
             if !checked {
                 let mut rollback_note = String::new();
-                if let Some(premerge) = &premerge {
-                    let mut merged = premerge.clone();
-                    for change in &changes {
-                        if let Some(entry) = after.get(&change.path) {
-                            merged.insert(change.path.clone(), *entry);
-                        } else {
-                            merged.remove(&change.path);
-                        }
-                    }
-                    match rollback_merged_changes(root_store, premerge, &merged, &changes, &removable_additions) {
+                if let Some(plan) = &rollback {
+                    match plan.rollback() {
                         Ok(true) => rollback_note.push_str("; rejected merged changes were rolled back"),
                         Ok(false) => {}
                         Err(e) => rollback_note.push_str(&format!("; rollback was unsafe or incomplete: {e:#}")),
@@ -555,7 +824,15 @@ fn finish_parallel(
             Ok(ParallelOutcome::Done)
         }
         Err(e) => {
-            let note = format!("isolated workspace conflicted with the live workspace: {e:#}");
+            let mut rollback_note = String::new();
+            if let Some(plan) = &rollback {
+                match plan.rollback() {
+                    Ok(true) => rollback_note.push_str("; partial merged changes were rolled back"),
+                    Ok(false) => {}
+                    Err(e) => rollback_note.push_str(&format!("; rollback was unsafe or incomplete: {e:#}")),
+                }
+            }
+            let note = format!("isolated workspace conflicted with the live workspace: {e:#}{rollback_note}");
             if tasks.finish_active(run.work.id, Status::Queued, &note)? {
                 eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
             }
@@ -922,7 +1199,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
+                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'replace_with_empty_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\nelif mode == 'fifo':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkfifo(os.path.join(root, 'replace.txt'))\nelif mode == 'empty_parent_file':\n    os.makedirs(os.path.join(root, 'emptydir'), exist_ok=True)\n    open(os.path.join(root, 'emptydir', 'new.txt'), 'w').write('new')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
                 dir.display(),
                 log.display(),
                 mode = mode,
@@ -1043,6 +1320,121 @@ mod tests {
         assert_eq!(ran, (1, 0));
         assert!(root.path().join("replace.txt").is_dir());
         assert_eq!(std::fs::read_to_string(root.path().join("replace.txt/child.txt")).unwrap(), "child");
+    }
+
+    #[test]
+    fn rejected_directory_swaps_are_rolled_back() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("replace.txt")).unwrap();
+        std::fs::write(root.path().join("replace.txt/child.txt"), "old child").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("replace directory with symlink", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "dir_to_link");
+        worker.check = Some("exit 1".into());
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert!(root.path().join("replace.txt").is_dir());
+        assert!(!root.path().join("replace.txt").is_symlink());
+        assert_eq!(std::fs::read_to_string(root.path().join("replace.txt/child.txt")).unwrap(), "old child");
+    }
+
+    #[test]
+    fn rejected_permission_changes_on_hidden_files_are_rolled_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let ignored = root.path().join("ignored.txt");
+        std::fs::write(&ignored, "keep me").unwrap();
+        std::fs::set_permissions(&ignored, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("hide and chmod a file", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "ignore_chmod");
+        worker.check = Some("exit 1".into());
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert_eq!(std::fs::metadata(&ignored).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn file_replaced_by_empty_directory_merges() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("replace.txt"), "file").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("replace file with empty directory", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "replace_with_empty_dir");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert!(root.path().join("replace.txt").is_dir());
+        assert!(std::fs::read_dir(root.path().join("replace.txt")).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn rejected_file_to_directory_swaps_are_rolled_back() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("replace.txt"), "file").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("replace file with directory", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "replace_with_dir");
+        worker.check = Some("exit 1".into());
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert_eq!(std::fs::read_to_string(root.path().join("replace.txt")).unwrap(), "file");
+    }
+
+    #[test]
+    fn special_file_replacements_are_rejected_without_stalling() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("replace.txt"), "file").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("replace file with a pipe", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "fifo");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert_eq!(std::fs::read_to_string(root.path().join("replace.txt")).unwrap(), "file");
+    }
+
+    #[test]
+    fn rollback_preserves_preexisting_empty_parent_directories() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("emptydir")).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("add a file below an empty directory", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "empty_parent_file");
+        worker.check = Some("exit 1".into());
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert!(root.path().join("emptydir").is_dir());
+        assert!(!root.path().join("emptydir/new.txt").exists());
     }
 
     #[test]
