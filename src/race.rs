@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::agent::Agent;
 use crate::cancel::Cancel;
@@ -92,6 +92,25 @@ impl Attempt {
     }
 }
 
+fn staging_lock(sessions: &Path, key: &str) -> PathBuf {
+    sessions.join("pending-locks").join(format!("{key}.lock"))
+}
+
+/// Locks a staging key before its canonical lock path becomes visible. Cleaners only scan the
+/// canonical path, so they can never win the creation race, unlink the path, and leave a live
+/// attempt holding a lock on an unlinked inode.
+fn lock_staging(sessions: &Path, key: &str) -> Result<FileLock> {
+    let lock = staging_lock(sessions, key);
+    let tmp = lock.with_file_name(format!(".{}.{}.tmp", lock.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let guard = FileLock::try_acquire(&tmp, "preparing race artifacts")?;
+    if let Err(e) = fs::hard_link(&tmp, &lock) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("publishing {}", lock.display()));
+    }
+    let _ = fs::remove_file(&tmp);
+    Ok(guard)
+}
+
 /// Removes interrupted race staging. A live attempt holds its lock, so concurrent Eviq processes
 /// are left alone; after a terminal closes or a process crashes, the kernel releases the lock and
 /// the next Eviq command can reclaim the temporary transcripts.
@@ -100,13 +119,26 @@ pub(crate) fn clean_staging(sessions: &Path) {
         return;
     }
     let pending = sessions.join("pending-subagents");
-    for entry in fs::read_dir(pending).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(&pending).into_iter().flatten().flatten() {
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
-        if let Ok(_guard) = FileLock::try_acquire(&path.join("lock"), "cleaning interrupted race artifacts") {
+        let key = entry.file_name().to_string_lossy().into_owned();
+        let lock = staging_lock(sessions, &key);
+        if let Ok(_guard) = FileLock::try_acquire(&lock, "cleaning interrupted race artifacts") {
             let _ = fs::remove_dir_all(&path);
+            let _ = fs::remove_file(&lock);
+        }
+    }
+    for entry in fs::read_dir(sessions.join("pending-locks")).into_iter().flatten().flatten() {
+        let lock = entry.path();
+        let Some(key) = lock.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        if pending.join(&key).exists() {
+            continue;
+        }
+        if let Ok(_guard) = FileLock::try_acquire(&lock, "cleaning interrupted race artifact locks") {
+            let _ = fs::remove_file(&lock);
         }
     }
 }
@@ -223,7 +255,16 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
     let session = Session::create(&dir.path().join("sessions"), &ws)?;
     let staging = main.session.dir.as_ref().map(|sessions| sessions.join("pending-subagents").join(format!("{}-{n}", session.id)));
-    let artifact_lock = staging.as_ref().map(|dir| FileLock::try_acquire(&dir.join("lock"), "preparing race artifacts")).transpose()?;
+    let artifact_lock = match (&staging, &main.session.dir) {
+        (Some(dir), Some(sessions)) => {
+            let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            Some(lock_staging(sessions, &key)?)
+        }
+        _ => None,
+    };
+    if let Some(dir) = &staging {
+        fs::create_dir_all(dir)?;
+    }
     let artifact_base = staging.as_ref().map(|dir| dir.join("artifacts"));
     let mut agent =
         Agent::new(main.provider.clone(), store, session, Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []), settings);
@@ -394,7 +435,8 @@ mod tests {
 
         let live = sessions.path().join("pending-subagents/live");
         fs::create_dir_all(live.join("artifacts")).unwrap();
-        let guard = FileLock::try_acquire(&live.join("lock"), "testing live staging").unwrap();
+        let guard = lock_staging(sessions.path(), "live").unwrap();
+        assert!(lock_staging(sessions.path(), "live").is_err(), "publishing never replaces a live lock");
         clean_staging(sessions.path());
         assert!(live.exists(), "a locked staging directory belongs to a live attempt");
         drop(guard);
