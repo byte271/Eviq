@@ -684,6 +684,7 @@ async fn team(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
         io.ui.note(Tone::Info, "Cancelled.");
         return Ok(());
     }
+    io.routed = None;
     let label = format!("/team {role_name} {prompt}");
     agent.begin_direct_change(&label)?;
     let cancel = arm(agent, io);
@@ -1190,11 +1191,12 @@ mod tests {
         let mut io = Io {
             ui: Bridge { tx, steer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) },
             ran: Vec::new(),
-            routed: None,
+            routed: Some((0, "scout question".into())),
             templates: Vec::new(),
             watch: Err("off".into()),
         };
         team(&mut agent, "create the team smoke file", &mut io).await.unwrap();
+        assert!(io.routed.is_none(), "a recorded team turn supersedes the scout retry state");
         assert!(agent.session.messages.iter().any(|m| m.words() == "/team fix create the team smoke file"));
         drop(io);
         consumer.join().unwrap();
