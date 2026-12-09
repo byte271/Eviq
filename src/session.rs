@@ -24,6 +24,9 @@ pub struct Checkpoint {
     /// Taken right before a user prompt (a natural rewind target).
     pub prompt: bool,
     pub time: u64,
+    /// Whether this snapshot describes an isolated parallel worker copy rather than the live root.
+    #[serde(default)]
+    pub isolated_workspace: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -343,7 +346,15 @@ impl Session {
 
     pub fn checkpoint(&mut self, snap: Digest, label: String, prompt: bool) -> Result<usize> {
         let n = self.checkpoints.last().map_or(1, |c| c.n + 1);
-        let c = Checkpoint { n, snap, at_msg: self.messages.len(), label, prompt, time: now() };
+        let c = Checkpoint {
+            n,
+            snap,
+            at_msg: self.messages.len(),
+            label,
+            prompt,
+            time: now(),
+            isolated_workspace: std::env::var_os("EVIQ_PARALLEL_TASK").is_some(),
+        };
         self.record(Record::Checkpoint { c })?;
         Ok(n)
     }

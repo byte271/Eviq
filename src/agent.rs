@@ -184,6 +184,8 @@ pub struct Agent {
     /// Where subagent transcript artifacts are staged. Race attempts override this to protected
     /// central storage because commands may write their temporary workspace directories.
     pub(crate) artifact_base: Option<std::path::PathBuf>,
+    /// The parallel queue task this worker must prove complete, captured once from its process env.
+    pub(crate) parallel_task: Option<usize>,
 }
 
 type Errors = Vec<(String, String)>;
@@ -260,6 +262,7 @@ impl Agent {
             oracle_fast_failures: 0,
             completion_proof: true,
             artifact_base: None,
+            parallel_task: std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse().ok()),
         }
     }
 
@@ -1284,18 +1287,24 @@ impl Agent {
                 }
                 let completion_claimed = claims_task_completion(&text);
                 if self.depth == 0
-                    && let Ok(id) = std::env::var("EVIQ_PARALLEL_TASK")
-                    && textual_parallel_completion(&text, &id)
-                    && let Ok(task_id) = id.parse::<usize>()
+                    && let Some(task_id) = self.parallel_task
+                    && textual_parallel_completion(&text, &task_id.to_string())
                 {
-                    crate::tasks::record_parallel_completion(self.root(), Some(task_id))?;
-                    host.event(Event::Notice { text: "Recorded the worker's exact textual completion command.".into() });
+                    let input = json!({"action": "status", "id": task_id, "status": "done"});
+                    if self.policy.check("tasks", Effect::Write, &input) == Verdict::Allow {
+                        crate::tasks::record_parallel_completion_for(self.root(), Some(task_id), task_id)?;
+                        host.event(Event::Notice { text: "Recorded the worker's exact textual completion command.".into() });
+                    } else {
+                        host.event(Event::Notice {
+                            text: "The worker's exact textual completion command was not permitted in this mode.".into(),
+                        });
+                    }
                     self.emit_state(host);
                     return Ok(());
                 }
                 if self.depth == 0
                     && task_completion_nudges < 2
-                    && let Ok(id) = std::env::var("EVIQ_PARALLEL_TASK")
+                    && let Some(id) = self.parallel_task
                     && !self.root().join(crate::snapshot::COMPLETION_MARKER).exists()
                 {
                     task_completion_nudges += 1;
@@ -1924,6 +1933,9 @@ impl Agent {
         let c = self.session.checkpoints.iter().find(|c| c.n == n).cloned().ok_or_else(|| anyhow!("no checkpoint #{n}"))?;
         let mut undone = Undone { snap: None, messages: Vec::new() };
         if code {
+            if c.isolated_workspace && std::env::var_os("EVIQ_PARALLEL_TASK").is_none() {
+                bail!("checkpoints from an isolated parallel worker cannot restore the live workspace");
+            }
             let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
             let (now, _) = store.snapshot()?;
             if now != c.snap {
@@ -5881,6 +5893,49 @@ pub(crate) mod tests {
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[tokio::test]
+    async fn textual_parallel_completion_requires_write_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = || vec![vec![Block::Text { text: "tasks status 2 done".into() }]];
+        let mut denied = agent(dir.path(), text());
+        denied.parallel_task = Some(2);
+        denied.policy = Policy::new(Mode::Plan, []);
+        let mut host = Recorder::default();
+        denied.prompt("finish", &mut host).await.unwrap();
+        assert!(!denied.root().join(crate::snapshot::COMPLETION_MARKER).exists());
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut allowed = agent(dir2.path(), text());
+        allowed.parallel_task = Some(2);
+        allowed.policy = Policy::new(Mode::Guarded, []);
+        let mut host = Recorder::default();
+        allowed.prompt("finish", &mut host).await.unwrap();
+        assert!(allowed.root().join(crate::snapshot::COMPLETION_MARKER).exists());
+    }
+
+    #[test]
+    fn isolated_parallel_checkpoints_do_not_restore_the_live_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let (snap, _) = a.store.as_ref().unwrap().snapshot().unwrap();
+        let checkpoint = a.session.checkpoint(snap, "isolated copy".into(), false).unwrap();
+        let last = a.session.checkpoints.len() - 1;
+        a.session.checkpoints[last].isolated_workspace = true;
+        std::fs::write(
+            dir.path().join("ws/a.txt"),
+            "changed
+",
+        )
+        .unwrap();
+        let err = a.rewind(checkpoint, true, false).unwrap_err().to_string();
+        assert!(err.contains("isolated parallel worker"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ws/a.txt")).unwrap(),
+            "changed
+"
+        );
     }
 
     #[test]

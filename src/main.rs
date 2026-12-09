@@ -437,11 +437,16 @@ async fn run(cli: Cli) -> Result<()> {
                 // Worker processes must be able to claim the queue.
                 drop(tasks);
                 let cfg = Config::load()?;
+                let mode = mode.or(cli.mode).or(cfg.mode).unwrap_or(Mode::Guarded);
+                sandbox::full_access(mode == Mode::Full);
+                let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
+                let protect = enabled && sandbox::can_protect();
+                sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
                 let worker = orchestrate::Worker {
                     program: std::env::current_exe()?,
-                    mode: mode.or(cli.mode).or(cfg.mode).or(Some(Mode::Guarded)),
+                    mode: Some(mode),
                     model: cli.model.clone(),
-                    check: check.clone().or_else(|| cli.check.clone()),
+                    check: check.clone().or_else(|| cli.check.clone()).or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
                     script: cli.script.clone(),
                     no_sandbox: cli.no_sandbox,
                     sandbox: cfg.sandbox.unwrap_or(true),

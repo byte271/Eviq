@@ -199,9 +199,11 @@ copies and merges completed disjoint changes back one at a time. Overlapping edi
 or force-merged: the later task is retried after the parallel wave, when its copy includes the
 winning work. Workers must explicitly mark the task done through the `tasks` tool. In a parallel
 copy that action records private completion proof instead of closing the central task; the runner
-marks the central task done only after the copy's diff merges. Otherwise the task is requeued
-instead of guessed complete. If a sequential worker then fails, its completion is rolled back,
-while a direct `eviq task status ... done` decision remains authoritative. Parallel worker output
+marks the central task done only after the copy's diff merges. If a project check is configured,
+it is also rerun against the merged live workspace; a post-merge failure keeps the task open for a
+serialized retry. Otherwise the task is requeued instead of guessed complete. If a sequential
+worker then fails, its completion is rolled back, while a direct `eviq task status ... done`
+decision remains authoritative. Parallel worker output
 is kept under the project's local data directory rather than interleaving on the terminal. Use
 `--mode auto` for unattended shell verification.
 

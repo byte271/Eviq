@@ -8,8 +8,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::policy::Mode;
 use crate::session::Session;
@@ -69,9 +70,9 @@ struct Claim {
 }
 
 /// Claims one ready task and gives it a durable session while the queue lock is still held.
-fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize]) -> Result<Option<Claim>> {
+fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize], busy_sessions: &[String]) -> Result<Option<Claim>> {
     let mut tasks = Tasks::open(data)?;
-    let Some(id) = tasks.next_ready_excluding(skip) else { return Ok(None) };
+    let Some(id) = tasks.next_ready_excluding(skip, busy_sessions) else { return Ok(None) };
     let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
     let title = task.title.clone();
     let session = match &task.session {
@@ -172,7 +173,7 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
     let mut failed = 0;
     let mut attempted = Vec::new();
     while limit.is_none_or(|n| ran < n) {
-        let Some(work) = claim(data, sessions, root, &attempted)? else { break };
+        let Some(work) = claim(data, sessions, root, &attempted, &[])? else { break };
         attempted.push(work.id);
         println!("task {} started in session {}", work.id, work.session);
         let prompt = format!(
@@ -299,6 +300,40 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     Ok(ParallelRunning { work, child, store, before, marker, log, _dir: dir })
 }
 
+/// Ignore-rule changes must not look like deletions. A file that still exists unchanged keeps its
+/// base entry in the merge input; if it changed while disappearing from the snapshot, the merge is
+/// unsafe and the task must be retried instead of deleting or silently losing that content.
+fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after: &Manifest) -> Result<Manifest> {
+    let mut adjusted = after.clone();
+    for (rel, base) in before {
+        if after.contains_key(rel) {
+            continue;
+        }
+        let path = store.root().join(rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        use std::os::unix::fs::PermissionsExt;
+        let kind = if meta.file_type().is_symlink() {
+            crate::snapshot::Kind::Link
+        } else if meta.permissions().mode() & 0o111 != 0 {
+            crate::snapshot::Kind::Exec
+        } else {
+            crate::snapshot::Kind::File
+        };
+        let unchanged = kind == base.kind
+            && meta.len() == base.size
+            && match kind {
+                crate::snapshot::Kind::Link => fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes()),
+                _ => fs::read(&path),
+            }
+            .is_ok_and(|bytes| crate::snapshot::Digest::of(&bytes) == base.hash);
+        if !unchanged {
+            bail!("{rel} changed but is no longer tracked by the isolated snapshot");
+        }
+        adjusted.insert(rel.clone(), *base);
+    }
+    Ok(adjusted)
+}
+
 fn note_for_status(status: std::process::ExitStatus) -> String {
     if status.success() {
         "worker exited without proving completion".into()
@@ -318,9 +353,62 @@ enum ParallelOutcome {
     Detached,
 }
 
+/// Runs the configured project check against the live root after an isolated diff has merged.
+/// Worker-private checks prove the candidate in isolation; this second run catches two otherwise
+/// disjoint changes that only fail when combined. Output goes to a file because pipe buffers can
+/// deadlock a synchronous timeout loop.
+fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> Result<(bool, String)> {
+    let Some(command) = worker.check.as_deref() else { return Ok((true, String::new())) };
+    let logs = data.join("worker-logs");
+    fs::create_dir_all(&logs)?;
+    let path = logs.join(format!("{task}-integration-check.log"));
+    let out = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&path)?;
+    let err = out.try_clone()?;
+    let mut cmd = crate::sandbox::command_blocking(root, command, crate::sandbox::Grant::default());
+    cmd.current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err))
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("EVIQ", "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().with_context(|| format!("could not start project check `{command}`"))?;
+    let started = Instant::now();
+    let ok = loop {
+        if let Some(status) = child.try_wait()? {
+            break status.success();
+        }
+        if started.elapsed() > Duration::from_secs(300) {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = fs::read_to_string(&path).unwrap_or_default();
+    let tail = output.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>();
+    Ok((ok, tail))
+}
+
 /// Finishes one isolated worker. The queue lock is held across the merge decision so a user
 /// cancellation or manual completion cannot race the application of the worker's diff.
-fn finish_parallel(run: &ParallelRunning, status: std::process::ExitStatus, data: &Path, root_store: &Store) -> Result<ParallelOutcome> {
+fn finish_parallel(
+    run: &ParallelRunning,
+    status: std::process::ExitStatus,
+    data: &Path,
+    root_store: &Store,
+    worker: &Worker,
+) -> Result<ParallelOutcome> {
     let proof = fs::read_to_string(&run.marker).ok();
     if run.marker.exists() {
         let _ = fs::remove_file(&run.marker);
@@ -345,8 +433,34 @@ fn finish_parallel(run: &ParallelRunning, status: std::process::ExitStatus, data
     }
 
     let (_, after) = run.store.snapshot()?;
+    let after = match manifest_preserving_untouched_ignored(&run.store, &run.before, &after) {
+        Ok(after) => after,
+        Err(e) => {
+            let note = format!("isolated workspace could not be merged safely: {e:#}");
+            if tasks.finish_active(run.work.id, Status::Queued, &note)? {
+                eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+            }
+            return Ok(ParallelOutcome::MergeConflict);
+        }
+    };
     match root_store.merge(&run.store, &run.before, &after) {
         Ok(changes) => {
+            // Do not hold the queue lock for a potentially slow test suite. The task remains active,
+            // so nobody else can claim it; reopening the queue still honors a user's manual decision.
+            drop(tasks);
+            let (checked, output) = integration_check(root_store.root(), data, worker, run.work.id)?;
+            let mut tasks = Tasks::open(data)?;
+            if !checked {
+                let detail = if output.trim().is_empty() {
+                    "the post-merge project check failed".to_string()
+                } else {
+                    format!("the post-merge project check failed: {}", output.trim())
+                };
+                if tasks.finish_active(run.work.id, Status::Queued, &detail)? {
+                    eprintln!("task {} requeued: {detail} (log: {})", run.work.id, run.log.display());
+                }
+                return Ok(ParallelOutcome::MergeConflict);
+            }
             let note = format!("completed in an isolated workspace; merged {} changed file(s)", changes.len());
             if tasks.finish_active(run.work.id, Status::Done, &note)? {
                 println!("task {} done and merged", run.work.id);
@@ -407,7 +521,8 @@ pub(crate) fn run_ready_parallel(
                 retryable.remove(0);
                 work
             } else {
-                let Some(work) = claim(data, sessions, root, &attempted)? else { break };
+                let busy_sessions: Vec<String> = running.iter().map(|run| run.work.session.clone()).collect();
+                let Some(work) = claim(data, sessions, root, &attempted, &busy_sessions)? else { break };
                 attempted.push(work.id);
                 work
             };
@@ -440,7 +555,7 @@ pub(crate) fn run_ready_parallel(
                 continue;
             };
             let run = running.remove(i);
-            match finish_parallel(&run, status, data, &root_store)? {
+            match finish_parallel(&run, status, data, &root_store, worker)? {
                 ParallelOutcome::Done | ParallelOutcome::Detached => {}
                 ParallelOutcome::WorkerFailed => failed += 1,
                 ParallelOutcome::MergeConflict => {
@@ -720,7 +835,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    name = f'task-{{task_id}}.txt'\nelse:\n    name = 'shared.txt'\nopen(os.path.join(root, name), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
+                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
                 dir.display(),
                 log.display(),
                 mode = mode,
@@ -747,7 +862,8 @@ mod tests {
         tasks.add("second isolated task", vec![]).unwrap();
         drop(tasks);
 
-        let worker = isolated_worker(data.path(), &log, "barrier");
+        let mut worker = isolated_worker(data.path(), &log, "barrier");
+        worker.check = Some("exit 0".into());
         let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
         assert_eq!(ran, (2, 0));
         assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "task 1");
@@ -767,6 +883,77 @@ mod tests {
         let prompts = std::fs::read_to_string(log).unwrap();
         assert!(prompts.contains("isolated parallel copy"), "{prompts}");
         assert!(prompts.contains("use the `tasks` tool to mark task"), "{prompts}");
+    }
+
+    #[test]
+    fn post_merge_check_failure_keeps_task_open() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("checked task", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "file");
+        worker.check = Some("exit 1".into());
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 1));
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert_eq!(tasks.list[0].status, Status::Queued);
+    }
+
+    #[test]
+    fn parallel_tasks_sharing_one_session_are_serialized() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let shared = Session::create(&sessions, root.path()).unwrap();
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let first = tasks.add("first shared-session task", vec![]).unwrap();
+        let second = tasks.add("second shared-session task", vec![]).unwrap();
+        tasks.attach(first, Some(shared.id.clone()), None).unwrap();
+        tasks.attach(second, Some(shared.id.clone()), None).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (2, 0));
+        let timeline = std::fs::read_to_string(data.path().join("barrier")).unwrap();
+        let events: Vec<(usize, &str, u128)> = timeline
+            .lines()
+            .map(|line| {
+                let mut parts = line.split_whitespace();
+                (parts.next().unwrap().parse().unwrap(), parts.next().unwrap(), parts.next().unwrap().parse().unwrap())
+            })
+            .collect();
+        assert_eq!(events.len(), 4, "{events:?}");
+        let end1 = events.iter().find(|(id, kind, _)| *id == 1 && *kind == "end").unwrap().2;
+        let start2 = events.iter().find(|(id, kind, _)| *id == 2 && *kind == "start").unwrap().2;
+        assert!(end1 < start2, "shared-session workers overlapped: {events:?}");
+    }
+
+    #[test]
+    fn ignore_rules_do_not_delete_unchanged_live_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("ignored.txt"), "keep me").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("add an ignore rule", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "ignore");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("ignored.txt")).unwrap(), "keep me");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(".gitignore")).unwrap(),
+            "ignored.txt
+"
+        );
     }
 
     #[test]

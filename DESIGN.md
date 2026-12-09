@@ -112,9 +112,12 @@ parallel worker uses the same `tasks` completion action, but in isolated mode th
 reserved proof file instead of closing central work. The proof is excluded from checkpoints and
 diffs. The runner compares the copy against its starting manifest and serially merges only exact
 disjoint file changes into the live workspace. The central task becomes done only after that merge
-succeeds. Overlapping or externally changed files requeue the task conservatively rather than
-invoking a lossy three-way merge; after the parallel wave, the runner retries conflicted work one
-task at a time so the fresh copy can reconcile the winning edits. Sequential completion semantics
+succeeds and, when a project check is configured, that check passes against the merged live
+workspace. A post-merge check failure requeues the task for the same serialized retry path because
+the conflict may have been with another parallel change. Overlapping or externally changed files
+requeue the task conservatively rather than invoking a lossy three-way merge; after the parallel
+wave, the runner retries conflicted work one task at a time so the fresh copy can reconcile the
+winning edits. Sequential completion semantics
 are unchanged: exiting after an unfinished or read-only answer does not count as completion,
 interrupted or unmarked workers keep their session attached and are requeued, a worker failure
 rolls back agent-recorded completion, and a direct user completion remains authoritative.

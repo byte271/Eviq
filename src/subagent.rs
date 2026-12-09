@@ -192,6 +192,7 @@ impl Agent {
             oracle_fast_failures: self.oracle_fast_failures,
             completion_proof: false,
             artifact_base: self.artifact_base.clone(),
+            parallel_task: None,
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {
