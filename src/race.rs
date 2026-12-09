@@ -338,21 +338,43 @@ fn brief(k: usize, n: usize, prompt: &str) -> String {
     )
 }
 
+type DiffSummary = (String, usize, usize);
+
+fn reviewed_state(store: &Store, start: snapshot::Digest, limit: usize) -> Result<(Option<DiffSummary>, Manifest)> {
+    let before = store.manifest(start)?;
+    let (_, raw_now) = store.snapshot()?;
+    // Review the same logical delta adoption will merge. In particular, a permission change made
+    // before a new ignore rule must be visible rather than looking like a plain deletion.
+    let now = crate::snapshot::manifest_preserving_untouched_ignored(store.root(), &before, &raw_now)?;
+    let diff = crate::diff::since_manifests(store, &before, &now, limit);
+    Ok((diff, now))
+}
+
 /// Eviq Max does not trust the implementer's own final message: a fresh review subagent checks the
 /// actual diff, and requested changes go back to the implementer. This is deliberately token-heavy;
 /// correctness matters more than cost in this mode.
 async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot::Digest) -> Result<Option<Manifest>> {
     for round in 1..=3 {
-        let Some((diff, files, lines)) = agent.task_diff_since(start, 24_000) else { return Ok(None) };
-        if files == 0 {
+        let Some(store) = agent.store.as_ref() else { return Ok(None) };
+        let (reviewed, _) = reviewed_state(store, start, 24_000)?;
+        let completion_claimed =
+            fs::read_to_string(store.root().join(crate::snapshot::COMPLETION_MARKER)).is_ok_and(|proof| proof.trim() == "done");
+        if reviewed.is_none() && !completion_claimed {
             return Ok(None);
         }
+        let (diff, files, lines) = reviewed.unwrap_or_else(|| (String::new(), 0, 0));
         let report = crate::redact::redact(&agent.session.messages.last().map(|m| m.text()).unwrap_or_default());
         let request = crate::redact::redact(prompt);
         let diff = crate::redact::redact(&diff);
+        let evidence = if files == 0 {
+            "The workspace diff is empty. The implementer claims the requested state already existed or that only verification was required.              Inspect the current workspace and decide whether completion without changes is justified."
+                .to_string()
+        } else {
+            format!("The diff ({files} files, {lines} changed lines):\n```diff\n{diff}```")
+        };
         let review_prompt = format!(
             "Review this Eviq Max change before it can win a race. The request was:\n{request}\n\n\
-             The implementer's latest report was:\n{report}\n\nThe diff ({files} files, {lines} changed lines):\n```diff\n{diff}```\n\
+             The implementer's latest report was:\n{report}\n\n{evidence}\n\
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
              Read the surrounding code to verify each finding."
         );
@@ -476,6 +498,10 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         Ok(Some(approved)) => approved.clone(),
         _ => source.snapshot()?.1,
     };
+    // Reject attempts whose logical adoption delta is unsafe before ranking. Otherwise a winner
+    // can fail only during final adoption and hide a different valid attempt.
+    let adoption_error =
+        if result.is_ok() { crate::snapshot::manifest_preserving_untouched_ignored(source.root(), &before, &after).err() } else { None };
     let session_id = agent.session.id.clone();
     let parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
     let completed =
@@ -493,7 +519,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         removed: 0,
         checked: result.is_ok() && main.settings.check.is_some(),
         report,
-        error: result.err().map(|e| format!("{e:#}")),
+        error: result.err().or(adoption_error).map(|e| format!("{e:#}")),
         staging,
         _artifact_lock: artifact_lock,
         _dir: dir,
@@ -1039,6 +1065,68 @@ VERDICT: approve",
         let review = seen[1].messages[0].text();
         assert!(review.contains("prompt-hook-ran"), "{review}");
     }
+    #[tokio::test]
+    async fn max_reviews_completion_claims_with_an_empty_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("ws")).unwrap();
+        fs::write(dir.path().join("ws/ready.txt"), "ready\n").unwrap();
+        let text = |s: &str| vec![crate::message::Block::Text { text: s.into() }];
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                text("ready.txt already satisfies the request"),
+                text(
+                    "The existing file satisfies the request.
+VERDICT: approve",
+                ),
+            ],
+        );
+        main.settings.hooks = vec![crate::hook::Hook {
+            on: crate::hook::When::Prompt,
+            run: "[ -e .eviq-task-complete ] || echo done > .eviq-task-complete".into(),
+            tools: vec![],
+        }];
+        let got = run(&main, 1, "verify the existing state", true, &Cancel::default(), &|_| {}).await.unwrap();
+        assert!(got[0].error.is_none(), "{:?}", got[0].error);
+        assert!(got[0].root.join(crate::snapshot::COMPLETION_MARKER).exists(), "completion proof was not written");
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "implementer report, empty-diff review");
+        let review = seen[1].messages[0].text();
+        assert!(review.contains("workspace diff is empty"), "{review}");
+    }
+
+    #[test]
+    fn max_review_state_shows_permissions_hidden_by_ignore_rules() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let file = root.path().join("script.sh");
+        fs::write(&file, "echo ok\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = Store::open(root.path(), data.path()).unwrap();
+        let (start, _) = store.snapshot().unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.path().join(".gitignore"), "script.sh\n").unwrap();
+        let (diff, _) = reviewed_state(&store, start, 20_000).unwrap();
+        let (diff, files, _) = diff.expect("permission change remains reviewable");
+        assert_eq!(files, 2, "ignore rule plus hidden permission change");
+        assert!(diff.contains("# mode changed: script.sh 600 -> 700"), "{diff}");
+        assert!(!diff.contains("script.sh deleted"), "{diff}");
+    }
+
+    #[test]
+    fn hidden_content_changes_make_an_attempt_ineligible_before_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("ignored.txt"), "before\n").unwrap();
+        let store = Store::open(root.path(), data.path()).unwrap();
+        let (start, _) = store.snapshot().unwrap();
+        fs::write(root.path().join("ignored.txt"), "after\n").unwrap();
+        fs::write(root.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        let err = reviewed_state(&store, start, 20_000).unwrap_err();
+        assert!(err.to_string().contains("no longer tracked"), "{err:#}");
+    }
+
     #[tokio::test]
     async fn race_attempt_task_queue_is_speculative() {
         let dir = tempfile::tempdir().unwrap();

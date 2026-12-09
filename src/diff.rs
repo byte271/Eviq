@@ -41,7 +41,17 @@ fn push_patch(out: &mut String, lines: &mut usize, path: &str, a: &[u8], b: &[u8
 pub(crate) fn since(store: &Store, start: Digest, limit: usize) -> Option<(String, usize, usize)> {
     let (_, now) = store.snapshot().ok()?;
     let before = store.manifest(start).ok()?;
-    let changes = snapshot::changes(&before, &now);
+    since_manifests(store, &before, &now, limit)
+}
+
+/// The changes between two manifests as a unified diff, using objects from `store`.
+pub(crate) fn since_manifests(
+    store: &Store,
+    before: &snapshot::Manifest,
+    now: &snapshot::Manifest,
+    limit: usize,
+) -> Option<(String, usize, usize)> {
+    let changes = snapshot::changes(before, now);
     if changes.is_empty() {
         return None;
     }
@@ -59,7 +69,7 @@ pub(crate) fn since(store: &Store, start: Digest, limit: usize) -> Option<(Strin
     for c in changes.iter().take(shown) {
         let path = meta(&c.path);
         let (old, new) = (before.get(&c.path), now.get(&c.path));
-        let (a, b) = (read(&before, &c.path), read(&now, &c.path));
+        let (a, b) = (read(before, &c.path), read(now, &c.path));
         let old_link = old.is_some_and(|e| e.kind == Kind::Link);
         let new_link = new.is_some_and(|e| e.kind == Kind::Link);
         let linked = old_link || new_link;
