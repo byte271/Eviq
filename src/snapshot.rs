@@ -402,6 +402,66 @@ pub fn changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
     out
 }
 
+/// Ignore-rule changes must not look like deletions. A file that still exists with unchanged
+/// content keeps a merge entry, including exact permission changes the worker made before hiding
+/// it. Directories are not snapshot entries, so a file replaced by a directory is an ordinary
+/// deletion plus new child files rather than a hidden unchanged file.
+pub(crate) fn manifest_preserving_untouched_ignored(root: &Path, before: &Manifest, after: &Manifest) -> Result<Manifest> {
+    let mut adjusted = after.clone();
+    for (rel, base) in before {
+        if after.contains_key(rel) {
+            continue;
+        }
+        let path = root.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_dir() {
+            continue;
+        }
+        if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            bail!("{rel} is a special file, which isolated workspace snapshots cannot merge safely");
+        }
+        // A base child can still be reachable through a replacement symlinked directory. It is
+        // not an unchanged file in the worker's tree, so retaining it would conflict with the
+        // ancestor link during restore.
+        let replaced_ancestor = Path::new(rel).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()).any(|ancestor| {
+            after.contains_key(ancestor.to_str().expect("workspace paths are UTF-8"))
+                || fs::symlink_metadata(root.join(ancestor)).is_ok_and(|meta| !meta.file_type().is_dir())
+        });
+        if replaced_ancestor {
+            continue;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let kind = if meta.file_type().is_symlink() {
+            crate::snapshot::Kind::Link
+        } else if meta.permissions().mode() & 0o111 != 0 {
+            crate::snapshot::Kind::Exec
+        } else {
+            crate::snapshot::Kind::File
+        };
+        if (kind == crate::snapshot::Kind::Link) != (base.kind == crate::snapshot::Kind::Link) {
+            bail!("{rel} changed type but is no longer tracked by the isolated snapshot");
+        }
+        let bytes = match kind {
+            crate::snapshot::Kind::Link => fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes()),
+            _ => fs::read(&path),
+        };
+        let same_content = meta.len() == base.size && bytes.is_ok_and(|bytes| crate::snapshot::Digest::of(&bytes) == base.hash);
+        if !same_content {
+            bail!("{rel} changed but is no longer tracked by the isolated snapshot");
+        }
+        let mut entry = *base;
+        if kind != crate::snapshot::Kind::Link {
+            let mode = meta.permissions().mode() & 0o777;
+            entry.kind = kind;
+            if mode != base.permissions() || kind != base.kind {
+                entry = entry.with_permissions(mode);
+            }
+        }
+        adjusted.insert(rel.clone(), entry);
+    }
+    Ok(adjusted)
+}
+
 /// Reserved proof file a parallel task worker leaves in its private workspace. It is runner
 /// protocol, never workspace content, a checkpoint diff, or something that can merge back.
 pub(crate) const COMPLETION_MARKER: &str = ".eviq-task-complete";

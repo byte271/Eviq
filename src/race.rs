@@ -170,7 +170,11 @@ impl Attempt {
         if let Some(e) = &self.error {
             bail!("Cannot adopt an incomplete attempt: {e}");
         }
-        dest.merge(&self.source, &self.before, &self.after)?;
+        // Ignore-rule changes are not deletions. A newly ignored file that still exists unchanged
+        // in the winning attempt must remain in the destination workspace instead of disappearing
+        // merely because the attempt's post-change snapshot no longer tracks it.
+        let after = crate::snapshot::manifest_preserving_untouched_ignored(self.source.root(), &self.before, &self.after)?;
+        dest.merge(&self.source, &self.before, &after)?;
         // A nested Eviq Max attempt inside a parallel persistent worker writes completion proof
         // in its own private copy. Snapshot manifests deliberately hide that reserved file, so
         // adoption propagates the exact proof explicitly; without it the outer worker would look
@@ -1022,6 +1026,44 @@ VERDICT: approve",
             crate::tasks::Status::Queued,
             "a rejected/speculative attempt must not close central work"
         );
+    }
+
+    #[test]
+    fn adopted_attempt_preserves_unchanged_files_hidden_by_new_ignore_rules() {
+        let attempt_root = tempfile::tempdir().unwrap();
+        let attempt_data = tempfile::tempdir().unwrap();
+        fs::write(attempt_root.path().join("ignored.txt"), "keep me\n").unwrap();
+        let source = Store::open(attempt_root.path(), attempt_data.path()).unwrap();
+        let (_, before) = source.snapshot().unwrap();
+        fs::write(attempt_root.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        let (_, after) = source.snapshot().unwrap();
+        assert!(!after.contains_key("ignored.txt"));
+
+        let dest_root = tempfile::tempdir().unwrap();
+        fs::write(dest_root.path().join("ignored.txt"), "keep me\n").unwrap();
+        let dest_data = tempfile::tempdir().unwrap();
+        let dest = Store::open(dest_root.path(), dest_data.path()).unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let attempt = Attempt {
+            n: 1,
+            session: "attempt-session".into(),
+            root: attempt_root.path().to_path_buf(),
+            changes: snapshot::changes(&before, &after),
+            source,
+            before,
+            after,
+            added: 0,
+            removed: 0,
+            checked: false,
+            report: String::new(),
+            error: None,
+            staging: None,
+            _artifact_lock: None,
+            _dir: WorkspaceCopy::Temporary(copy),
+        };
+        attempt.apply(&dest).unwrap();
+        assert_eq!(fs::read_to_string(dest_root.path().join("ignored.txt")).unwrap(), "keep me\n");
+        assert_eq!(fs::read_to_string(dest_root.path().join(".gitignore")).unwrap(), "ignored.txt\n");
     }
 
     #[test]
