@@ -26,7 +26,7 @@ pub(crate) struct ProtectedCopy {
 
 impl ProtectedCopy {
     pub(crate) fn create(sessions: &Path, kind: &str) -> Result<Self> {
-        let base = sessions.join("pending-workspaces");
+        let base = sessions.join(crate::snapshot::INTERNAL_WORKSPACES);
         fs::create_dir_all(&base)?;
         let pid = std::process::id();
         for sequence in 0..100 {
@@ -214,7 +214,7 @@ fn clean_workspaces(sessions: &Path) {
     if !cfg!(unix) {
         return;
     }
-    for entry in fs::read_dir(sessions.join("pending-workspaces")).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(sessions.join(crate::snapshot::INTERNAL_WORKSPACES)).into_iter().flatten().flatten() {
         let path = entry.path();
         if !path.is_dir() {
             continue;
@@ -489,7 +489,7 @@ mod tests {
         let sessions = tempfile::tempdir().unwrap();
         let copy = ProtectedCopy::create(sessions.path(), "race").unwrap();
         let path = copy.path().to_path_buf();
-        assert!(path.starts_with(sessions.path().join("pending-workspaces")), "{}", path.display());
+        assert!(path.starts_with(sessions.path().join(".eviq-workspaces")), "{}", path.display());
         clean_staging(sessions.path());
         assert!(path.exists(), "a live locked copy must survive interrupted-work cleanup");
         let key = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -499,13 +499,27 @@ mod tests {
         assert!(!path.exists());
         assert!(!lock.exists());
 
-        let crashed = sessions.path().join("pending-workspaces/race-crashed");
+        let crashed = sessions.path().join(".eviq-workspaces/race-crashed");
         fs::create_dir_all(&crashed).unwrap();
         let crashed_lock = sessions.path().join("pending-locks/workspace-race-crashed.lock");
         drop(crate::tasks::FileLock::try_acquire(&crashed_lock, "test").unwrap());
         clean_staging(sessions.path());
         assert!(!crashed.exists(), "an unlocked copy is crash debris");
         assert!(!crashed_lock.exists());
+    }
+
+    #[tokio::test]
+    async fn internal_workspace_copies_are_not_workspace_content() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("central/sessions/.eviq-workspaces/race-live/ws");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("worker-only.txt"), "copy").unwrap();
+        fs::write(root.path().join("real.txt"), "project").unwrap();
+        assert!(crate::snapshot::generated_artifact(&nested));
+        let copied = tempfile::tempdir().unwrap();
+        copy_tree(root.path(), copied.path()).await.unwrap();
+        assert!(copied.path().join("real.txt").exists());
+        assert!(!copied.path().join("central/sessions/.eviq-workspaces/race-live/ws/worker-only.txt").exists());
     }
 
     #[tokio::test]
@@ -606,7 +620,7 @@ mod tests {
         main.settings.check = Some("echo checked >> check.log".into());
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
         assert_eq!(got[0].report, "done");
-        assert!(got[0]._dir.path().starts_with(dir.path().join("data/sessions/pending-workspaces")), "{}", got[0]._dir.path().display());
+        assert!(got[0]._dir.path().starts_with(dir.path().join("data/sessions/.eviq-workspaces")), "{}", got[0]._dir.path().display());
         assert!(got[0].checked);
         assert_eq!(got[0].versions("check.log").unwrap().1, b"checked\n");
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
