@@ -1026,13 +1026,6 @@ fn finish_parallel(
         None
     };
     let _critical = MergeCritical::acquire(data)?;
-    {
-        let _order = FileLock::acquire(&data.join(RUNNER_STOP_ORDER), "ordering a task stop request")?;
-        if stop_requested(data) {
-            requeue_stopped(run, data)?;
-            return Ok(ParallelOutcome::Stopped);
-        }
-    }
     // Snapshot validation and replacement are one critical write interval. Live Eviq edits take
     // the same lock, so a foreground write either happens before validation (and conflicts) or
     // after replacement instead of being overwritten in between.
@@ -1049,7 +1042,10 @@ fn finish_parallel(
     {
         let _order = FileLock::acquire(&data.join(RUNNER_STOP_ORDER), "ordering a task stop request")?;
         if stop_requested(data) {
-            requeue_stopped(run, data)?;
+            let note = "stop requested before isolated changes merged";
+            if tasks.finish_active(run.work.id, Status::Queued, note)? {
+                println!("task {} requeued: {note}", run.work.id);
+            }
             return Ok(ParallelOutcome::Stopped);
         }
     }
