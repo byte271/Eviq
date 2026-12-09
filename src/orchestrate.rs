@@ -1210,9 +1210,9 @@ fn finish_parallel(
                 let created = created_dirs.iter().any(|dir| dir == path);
                 if replacement {
                     // A replacement both deletes the former file/link at this path and creates a
-                    // directory there. Owning only a child below the new directory must never
-                    // authorize deleting the unowned ancestor it replaced.
-                    !(crate::tasks::path_in_write_scope(path, scopes) && crate::tasks::dir_in_write_scope(path, scopes))
+                    // directory there. Merely needing that path as a parent of an owned file must
+                    // never authorize deleting the unowned ancestor it replaced.
+                    !crate::tasks::dir_replacement_in_write_scope(path, scopes)
                 } else if created {
                     !crate::tasks::dir_in_write_scope(path, scopes)
                 } else {
@@ -2181,6 +2181,33 @@ PY
         assert_eq!(task.status, Status::Queued);
         assert!(task.note.contains("exact file check `task-1.txt` failed"), "{}", task.note);
         assert!(task.note.contains("rolled back"), "{}", task.note);
+    }
+
+    #[test]
+    fn directory_replacement_with_explicit_directory_scope_merges() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("replace.txt"), "file").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks
+            .add_graph(&[planned_worker_task(
+                "replace file with directory",
+                vec!["replace.txt/".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "replace.txt/child.txt".into(), exact: "child".into() }],
+                    shell: String::new(),
+                },
+            )])
+            .unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "replace_with_dir");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert!(root.path().join("replace.txt").is_dir());
+        assert_eq!(std::fs::read_to_string(root.path().join("replace.txt/child.txt")).unwrap(), "child");
     }
 
     #[test]

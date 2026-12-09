@@ -113,6 +113,13 @@ pub(crate) fn dir_in_write_scope(path: &str, scopes: &[String]) -> bool {
     })
 }
 
+/// Directory replacement is stronger than merely creating parents for an owned file: only `.` or
+/// an explicit trailing-slash directory scope can authorize replacing an incompatible ancestor.
+pub(crate) fn dir_replacement_in_write_scope(path: &str, scopes: &[String]) -> bool {
+    let as_descendant = format!("{path}/");
+    scopes.iter().any(|scope| scope == "." || (scope.ends_with('/') && as_descendant.starts_with(scope.as_str())))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: usize,
@@ -814,6 +821,10 @@ mod tests {
         assert!(dir_in_write_scope("src/nested", &["src/nested/new.txt".to_string()]));
         assert!(!dir_in_write_scope("src", &["src".to_string()]));
         assert!(!dir_in_write_scope("src2", &["src/".to_string()]));
+        assert!(dir_replacement_in_write_scope("src", &["src/".to_string()]));
+        assert!(dir_replacement_in_write_scope("src/new", &["src/".to_string()]));
+        assert!(!dir_replacement_in_write_scope("src", &["src/new.txt".to_string()]));
+        assert!(!dir_replacement_in_write_scope("src2", &["src/".to_string()]));
     }
 
     #[test]
