@@ -78,9 +78,10 @@ fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize]) -> Result<Op
     Ok(Some(Claim { id, title, session }))
 }
 
-/// Requeue active tasks whose worker session stopped without closing cleanly, and active tasks
-/// with no live worker marker at all. The latter happens when Ctrl-C lets a child cancel cleanly
-/// while the runner dies before it can update the queue. Live workers keep their task active.
+/// Requeue runner-owned active tasks whose worker session stopped without closing cleanly, and
+/// active attached tasks with no live worker marker at all. The latter happens when Ctrl-C lets a
+/// child cancel cleanly while the runner dies before it can update the queue. Tasks merely marked
+/// active by hand are not runner-owned and are left alone.
 fn recover_interrupted(data: &Path, sessions: &Path) -> Result<usize> {
     let interrupted: Vec<String> =
         crate::session::interrupted(sessions).into_iter().filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).collect();
@@ -89,10 +90,10 @@ fn recover_interrupted(data: &Path, sessions: &Path) -> Result<usize> {
         .list
         .iter()
         .filter(|t| {
-            if t.status != Status::Active {
+            if t.status != Status::Active || !t.runner {
                 return false;
             }
-            let Some(session) = &t.session else { return true };
+            let Some(session) = &t.session else { return false };
             interrupted.contains(session) || !sessions.join(format!("{session}.live")).exists()
         })
         .map(|t| t.id)
@@ -158,7 +159,11 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
                     None => "worker ended without an exit status".into(),
                 }
             };
-            tasks.finish_active(work.id, Status::Queued, &note)?;
+            if !tasks.finish_active(work.id, Status::Queued, &note)? && !status.success() {
+                // A worker can report completion and then fail while finishing its answer. The
+                // nonzero exit means that completion cannot be trusted, so the failure wins.
+                tasks.requeue_worker_done(work.id, &work.session, &note)?;
+            }
             failed += 1;
             eprintln!("task {} requeued: {note}", work.id);
         }
@@ -287,6 +292,47 @@ mod tests {
         assert_eq!(ran, (1, 0));
         let tasks = Tasks::open(data.path()).unwrap();
         assert_eq!(tasks.list.iter().find(|t| t.id == task).unwrap().status, Status::Done);
+    }
+
+    #[test]
+    fn failed_workers_requeue_even_if_they_marked_done_first() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let first = tasks.add("prerequisite", vec![]).unwrap();
+        let dependent = tasks.add("dependent", vec![first]).unwrap();
+        drop(tasks);
+
+        let worker = fake_worker(data.path(), &log, 7, true);
+        let ran = run_ready(root.path(), data.path(), &sessions, &worker, None).unwrap();
+        assert_eq!(ran, (1, 1));
+        let tasks = Tasks::open(data.path()).unwrap();
+        let first = tasks.list.iter().find(|t| t.id == first).unwrap();
+        let dependent = tasks.list.iter().find(|t| t.id == dependent).unwrap();
+        assert_eq!(first.status, Status::Queued);
+        assert!(first.note.contains("status 7"), "{}", first.note);
+        assert_eq!(dependent.status, Status::Blocked);
+    }
+
+    #[test]
+    fn manually_active_tasks_without_worker_sessions_are_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks.add("manual work", vec![]).unwrap();
+        tasks.attach(id, Some("manual-session".into()), None).unwrap();
+        tasks.set_status(id, Status::Active).unwrap();
+        drop(tasks);
+
+        let worker = fake_worker(data.path(), &log, 0, true);
+        let ran = run_ready(root.path(), data.path(), &sessions, &worker, None).unwrap();
+        assert_eq!(ran, (0, 0));
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, Status::Active);
     }
 
     #[test]

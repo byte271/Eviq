@@ -43,6 +43,9 @@ pub struct Task {
     pub blocked_by: Vec<usize>,
     #[serde(default)]
     pub note: String,
+    /// Whether the active state belongs to a `task run` worker rather than a manual status label.
+    #[serde(default)]
+    pub runner: bool,
     pub created: u64,
     pub updated: u64,
 }
@@ -142,6 +145,7 @@ impl Tasks {
             checkpoint: None,
             blocked_by,
             note: String::new(),
+            runner: false,
             created: now,
             updated: now,
         });
@@ -149,21 +153,20 @@ impl Tasks {
         Ok(id)
     }
 
-    fn unblock_ready(&mut self) {
-        let blocked: Vec<usize> = self
-            .list
-            .iter()
-            .filter(|t| {
-                t.status == Status::Blocked
-                    && !t.blocked_by.is_empty()
-                    && t.blocked_by.iter().all(|dep| self.list.iter().any(|d| d.id == *dep && d.status == Status::Done))
-            })
-            .map(|t| t.id)
-            .collect();
-        for id in blocked {
-            if let Some(t) = self.list.iter_mut().find(|t| t.id == id) {
-                t.status = Status::Queued;
-                t.updated = crate::session::now();
+    fn sync_dependency_statuses(&mut self) {
+        let states: Vec<(usize, Status)> = self.list.iter().map(|t| (t.id, t.status)).collect();
+        for task in &mut self.list {
+            let ready = !task.blocked_by.is_empty()
+                && task.blocked_by.iter().all(|dep| states.iter().any(|(id, status)| id == dep && *status == Status::Done));
+            let incomplete = task.blocked_by.iter().any(|dep| !states.iter().any(|(id, status)| id == dep && *status == Status::Done));
+            let desired = match task.status {
+                Status::Blocked if ready => Some(Status::Queued),
+                Status::Queued if incomplete => Some(Status::Blocked),
+                _ => None,
+            };
+            if let Some(desired) = desired {
+                task.status = desired;
+                task.updated = crate::session::now();
             }
         }
     }
@@ -171,8 +174,11 @@ impl Tasks {
     fn apply_status(&mut self, id: usize, status: Status) -> Result<()> {
         let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
         task.status = status;
+        if status == Status::Active {
+            task.runner = false;
+        }
         task.updated = crate::session::now();
-        self.unblock_ready();
+        self.sync_dependency_statuses();
         Ok(())
     }
 
@@ -201,6 +207,7 @@ impl Tasks {
         }
         task.status = Status::Active;
         task.session = Some(session.into());
+        task.runner = true;
         task.updated = crate::session::now();
         self.save()
     }
@@ -214,8 +221,24 @@ impl Tasks {
         }
         task.status = status;
         task.note = note.into();
+        task.runner = false;
         task.updated = crate::session::now();
-        self.unblock_ready();
+        self.sync_dependency_statuses();
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Requeue a task a worker marked done when the worker process then failed. The exit status
+    /// means the completion cannot be trusted, even though the queue transition itself succeeded.
+    pub fn requeue_worker_done(&mut self, id: usize, session: &str, note: &str) -> Result<bool> {
+        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
+        if task.status != Status::Done || task.session.as_deref() != Some(session) {
+            return Ok(false);
+        }
+        task.status = Status::Queued;
+        task.note = note.into();
+        task.updated = crate::session::now();
+        self.sync_dependency_statuses();
         self.save()?;
         Ok(true)
     }
