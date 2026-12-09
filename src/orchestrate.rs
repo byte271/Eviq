@@ -741,7 +741,8 @@ fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<Strin
 
 /// Leaf directories in the logical workspace tree. Installing a leaf with `create_dir_all` also
 /// installs any new empty ancestors; rolling the leaf back prunes those ancestors once they become
-/// empty. Ignored children do not make a directory non-leaf because they are not workspace content.
+/// empty. Ignored and oversized children do not make a directory non-leaf because snapshots do not
+/// merge them as workspace content.
 fn workspace_leaf_directories(root: &Path) -> Result<std::collections::BTreeSet<String>> {
     let mut dirs = std::collections::BTreeSet::new();
     let mut non_leaf = std::collections::BTreeSet::new();
@@ -757,13 +758,24 @@ fn workspace_leaf_directories(root: &Path) -> Result<std::collections::BTreeSet<
             continue;
         }
         let rel = entry.path().strip_prefix(root)?.to_str().context("workspace path is not UTF-8")?.to_owned();
+        let file_type = entry.file_type();
+        let counts_as_content = if file_type.is_some_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+            true
+        } else if file_type.is_some_and(|kind| kind.is_file()) {
+            fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.len() <= crate::snapshot::MAX_FILE)
+        } else {
+            file_type.is_some_and(|kind| kind.is_symlink())
+        };
+        if !counts_as_content {
+            continue;
+        }
         for ancestor in Path::new(&rel).ancestors().skip(1) {
             if ancestor.as_os_str().is_empty() {
                 break;
             }
             non_leaf.insert(ancestor.to_str().context("workspace path is not UTF-8")?.to_owned());
         }
-        if entry.file_type().is_some_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+        if file_type.is_some_and(|kind| kind.is_dir() && !kind.is_symlink()) {
             dirs.insert(rel);
         }
     }
@@ -1362,7 +1374,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_link_target_dir':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    os.mkdir(os.path.join(root, 'linked-target', 'child.txt'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(root, 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_empty_link':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink(os.path.join(root, 'linked-target'), os.path.join(root, 'replace.txt'))\nelif mode == 'fill_link_target':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'), exist_ok=True)\nelif mode == 'empty_existing_target':\n    os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\nelif mode == 'dir_to_empty_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_parent_link':\n    os.makedirs(os.path.join(root, 'real', 'inner'))\n    open(os.path.join(root, 'real', 'foo.txt'), 'w').write('correct')\n    open(os.path.join(root, 'foo.txt'), 'w').write('wrong')\n    os.symlink('real/inner', os.path.join(root, 'dir'))\n    os.symlink(os.path.join(root, 'dir', '..', 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'link_to_existing_empty_target':\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'ignored_link_target_tree':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored/\\n')\n    os.makedirs(os.path.join(root, 'linked-target', 'ignored'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'tree_delete_race':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, str(task_id) + '.start'), 'w').write('started')\n    peer = os.path.join(barrier, str(3 - task_id) + '.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if task_id == 1:\n        os.remove(os.path.join(root, 'replace.txt'))\n        os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\n        os.rmdir(os.path.join(root, 'linked-target'))\n        open(os.path.join(root, 'first.txt'), 'w').write('first')\n    else:\n        time.sleep(0.3)\n        open(os.path.join(root, 'second.txt'), 'w').write('second')\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'link_to_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('new child')\nelif mode == 'replace_with_empty_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\nelif mode == 'fifo':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkfifo(os.path.join(root, 'replace.txt'))\nelif mode == 'empty_parent_file':\n    os.makedirs(os.path.join(root, 'emptydir'), exist_ok=True)\n    open(os.path.join(root, 'emptydir', 'new.txt'), 'w').write('new')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
+                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_link_target_dir':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    os.mkdir(os.path.join(root, 'linked-target', 'child.txt'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(root, 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_empty_link':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink(os.path.join(root, 'linked-target'), os.path.join(root, 'replace.txt'))\nelif mode == 'fill_link_target':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'), exist_ok=True)\nelif mode == 'empty_existing_target':\n    os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\nelif mode == 'oversized_target_tree':\n    os.makedirs(os.path.join(root, 'linked-target'))\n    with open(os.path.join(root, 'linked-target', 'big.bin'), 'wb') as f:\n        f.truncate(16777217)\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_empty_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_parent_link':\n    os.makedirs(os.path.join(root, 'real', 'inner'))\n    open(os.path.join(root, 'real', 'foo.txt'), 'w').write('correct')\n    open(os.path.join(root, 'foo.txt'), 'w').write('wrong')\n    os.symlink('real/inner', os.path.join(root, 'dir'))\n    os.symlink(os.path.join(root, 'dir', '..', 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'link_to_existing_empty_target':\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'ignored_link_target_tree':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored/\\n')\n    os.makedirs(os.path.join(root, 'linked-target', 'ignored'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'tree_delete_race':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, str(task_id) + '.start'), 'w').write('started')\n    peer = os.path.join(barrier, str(3 - task_id) + '.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if task_id == 1:\n        os.remove(os.path.join(root, 'replace.txt'))\n        os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\n        os.rmdir(os.path.join(root, 'linked-target'))\n        open(os.path.join(root, 'first.txt'), 'w').write('first')\n    else:\n        time.sleep(0.3)\n        open(os.path.join(root, 'second.txt'), 'w').write('second')\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'link_to_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('new child')\nelif mode == 'replace_with_empty_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\nelif mode == 'fifo':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkfifo(os.path.join(root, 'replace.txt'))\nelif mode == 'empty_parent_file':\n    os.makedirs(os.path.join(root, 'emptydir'), exist_ok=True)\n    open(os.path.join(root, 'emptydir', 'new.txt'), 'w').write('new')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
                 dir.display(),
                 log.display(),
                 mode = mode,
@@ -1578,6 +1590,26 @@ mod tests {
         let leaf = workspace_leaf_directories(root.path()).unwrap();
         assert!(leaf.contains("linked-target"));
         assert!(!leaf.contains("linked-target/ignored"));
+    }
+
+    #[test]
+    fn oversized_files_do_not_leave_new_link_targets_dangling() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("link to a directory containing only an oversized file", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "oversized_target_tree");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert!(
+            root.path().join("replace.txt").is_dir(),
+            "the merged symlink target directory must exist even when its only file is too large to snapshot"
+        );
+        assert!(!root.path().join("linked-target/big.bin").exists());
     }
 
     #[test]
