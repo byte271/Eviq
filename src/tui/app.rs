@@ -1551,6 +1551,24 @@ impl App {
         if ctrl_c && let Some(b) = &self.busy {
             b.cancel.fire();
         }
+        if matches!(self.cards.front(), Some(Card::Confirm { .. })) {
+            if self.keys.is(Action::ScrollUp, &k) {
+                self.scroll += 10;
+                return;
+            }
+            if self.keys.is(Action::ScrollDown, &k) {
+                self.scroll = self.scroll.saturating_sub(10);
+                return;
+            }
+            if self.keys.is(Action::Top, &k) {
+                self.scroll = usize::MAX / 2;
+                return;
+            }
+            if self.keys.is(Action::Bottom, &k) {
+                self.scroll = 0;
+                return;
+            }
+        }
         let act = match self.cards.front_mut() {
             None => CardAct::Keep,
             Some(Card::Approve { feedback, .. }) if *feedback => match k.code {
@@ -2436,6 +2454,40 @@ mod tests {
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[1].status, StepStatus::Active);
         assert_eq!(steps[2].text, "Test");
+    }
+
+    #[test]
+    fn confirmations_keep_scrollback_keys() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let keys = KeyMap::new(&Default::default()).unwrap();
+        let init = Init {
+            keys,
+            history: None,
+            root: std::path::PathBuf::from("."),
+            status: Status {
+                model: "test".into(),
+                mode: "guarded".into(),
+                name: None,
+                effort: None,
+                context: (0, 0),
+                computer: false,
+                root: ".".into(),
+                watching: false,
+            },
+            blocks: Vec::new(),
+            steer: Arc::new(Mutex::new(Vec::new())),
+            draft: None,
+            custom: Vec::new(),
+        };
+        let mut app = App::new(init, tx);
+        let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
+        app.cards.push_back(Card::Confirm { title: "confirm".into(), body: "body".into(), reply });
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 10);
+        assert!(reply_rx.try_recv().is_err(), "scrolling must not answer the confirmation");
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 0);
+        assert!(reply_rx.try_recv().is_err(), "scrolling must not answer the confirmation");
     }
 
     #[test]
