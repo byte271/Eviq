@@ -109,6 +109,13 @@ tool; exiting after an unfinished or read-only answer does not count as completi
 unmarked workers keep their session attached and are requeued. If a worker records completion and
 then exits nonzero, that agent-recorded completion is rolled back; a direct user completion is not.
 
+**Subagent memory** (`subagent.rs`, `recall.rs`). Subagents keep fresh contexts, but their exact
+transcripts no longer vanish with the temporary worker. They are stored as bounded recall artifacts
+attached to the parent session, not as resumable top-level sessions, because writing roles run in
+temporary workspace copies. Ordinary sessions keep their existing recall budget and artifacts get a
+separate equal budget, so a busy team cannot push user conversations out of exact recall. Removing
+the parent session removes its artifacts.
+
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
 reasoning items carried across turns) and Chat Completions for everything else.

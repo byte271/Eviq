@@ -118,8 +118,16 @@ impl Agent {
         if let Some(names) = &role.tools {
             tools.retain(names);
         }
-        let session_dir = tempfile::Builder::new().prefix("eviq-subagent-session-").tempdir()?;
-        let session = Session::create(session_dir.path(), root)?;
+        // Keep subagent logs beside the parent session as audit artifacts. They are not top-level
+        // resumable sessions: writing roles ran in a private copy that is intentionally temporary.
+        let ephemeral_dir;
+        let session_dir = if let Some(parent) = &self.session.dir {
+            parent.join("subagents").join(&self.session.id)
+        } else {
+            ephemeral_dir = tempfile::Builder::new().prefix("eviq-subagent-session-").tempdir()?;
+            ephemeral_dir.path().to_path_buf()
+        };
+        let session = Session::create(&session_dir, root)?;
         let mut sub = Agent {
             provider: self.provider.clone(),
             session,
@@ -365,6 +373,24 @@ mod tests {
         assert!(seen[1].tools.iter().any(|t| t.name == "recall"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn subagent_sessions_remain_as_recall_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
+                vec![Block::Text { text: "a.txt contains one line.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.prompt("investigate", &mut Recorder::default()).await.unwrap();
+        let artifacts = crate::session::list(&dir.path().join("data/sessions/subagents").join(&a.session.id));
+        assert_eq!(artifacts.len(), 1, "subagent log should remain beside the parent session");
+        let artifact = Session::open(&artifacts[0]).unwrap();
+        assert_eq!(artifact.messages.first().map(Message::words).as_deref(), Some("inspect a.txt"));
     }
 
     #[tokio::test]
