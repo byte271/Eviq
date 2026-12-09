@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures_util::future::BoxFuture;
 use regex::Regex;
+use regex::bytes::Regex as BytesRegex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -18,6 +19,7 @@ use crate::sandbox::Grant;
 
 const OUTPUT_CHARS: usize = 30_000;
 const WATCH_KEEP: usize = 1 << 20;
+pub(crate) const STREAM_CONTEXT_LEN: usize = 4;
 
 /// Bounded rolling output used only for early-stop matching. The final tool result remains capped
 /// separately, so matches after that cap still reach the watcher. Boundary-sensitive regex matches
@@ -26,71 +28,123 @@ const WATCH_KEEP: usize = 1 << 20;
 #[derive(Default)]
 pub(crate) struct StreamWatch {
     data: Vec<u8>,
-    context: bool,
+    context_len: usize,
     writes: usize,
+}
+
+/// Trims rolling output to `keep` logical bytes while retaining up to four exact bytes before the
+/// logical window. Four bytes cover a full UTF-8 scalar split by the window edge, so word/line
+/// boundaries at the first logical byte still see their real left context instead of a fabricated
+/// stream start or a partial replacement character. Returns how many logical bytes were dropped.
+pub(crate) fn trim_rolling(data: &mut Vec<u8>, context_len: &mut usize, keep: usize) -> usize {
+    let logical_len = data.len() - *context_len;
+    if logical_len <= 2 * keep {
+        return 0;
+    }
+    let cut = logical_len - keep;
+    let new_logical_pos = *context_len + cut;
+    let new_context_len = STREAM_CONTEXT_LEN.min(new_logical_pos);
+    let drain = new_logical_pos - new_context_len;
+    data.drain(..drain);
+    *context_len = new_context_len;
+    cut
 }
 
 impl StreamWatch {
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         self.writes += 1;
-        let logical_len = self.data.len() - usize::from(self.context);
-        if logical_len > 2 * WATCH_KEEP {
-            let cut = logical_len - WATCH_KEEP;
-            // Keep the byte immediately before the retained logical window as context. It is not
-            // part of the match start positions, but word/line boundaries can inspect it.
-            let context_index = usize::from(self.context) + cut - 1;
-            self.data.drain(..context_index);
-            self.context = true;
-        }
+        trim_rolling(&mut self.data, &mut self.context_len, WATCH_KEEP);
     }
 
     pub(crate) fn writes(&self) -> usize {
         self.writes
     }
 
-    pub(crate) fn contains(&self, regex: &Regex, pattern: &str, closed: bool) -> bool {
-        let text = String::from_utf8_lossy(&self.data);
-        stable_regex_match(regex, &text, usize::from(self.context), closed, boundary_sensitive(pattern))
+    pub(crate) fn contains(&self, regex: &BytesRegex, pattern: &str, closed: bool) -> bool {
+        stable_regex_match(regex, &self.data, self.context_len, closed, right_sensitive(pattern))
     }
 }
 
-/// Matches streaming text without treating the current end of available output as stable. While
-/// the stream is open, a boundary-sensitive match counts only when at least one following byte has
-/// already arrived; end-of-input anchors and trailing word boundaries therefore cannot be revoked
-/// by future output. `shortest_match_at` also exposes non-greedy earlier matches that `find` can
-/// hide when a greedy prefix extends into the unfinished tail. `start` skips a retained context
-/// byte after truncation while still letting boundaries inspect it.
-pub(crate) fn stable_regex_match(regex: &Regex, text: &str, start: usize, closed: bool, boundary_sensitive: bool) -> bool {
-    if !boundary_sensitive {
-        return regex.is_match(text);
+fn incomplete_utf8_suffix_start(data: &[u8]) -> Option<usize> {
+    let mut continuation = 0;
+    for (index, &byte) in data.iter().enumerate().rev().take(4) {
+        if byte & 0b1100_0000 == 0b1000_0000 {
+            continuation += 1;
+            continue;
+        }
+        let needed = if byte & 0b1110_0000 == 0b1100_0000 {
+            2
+        } else if byte & 0b1111_0000 == 0b1110_0000 {
+            3
+        } else if byte & 0b1111_1000 == 0b1111_0000 {
+            4
+        } else {
+            1
+        };
+        return (needed > continuation + 1).then_some(index);
     }
-    let Some(end) = regex.shortest_match_at(text, start) else { return false };
-    closed || end < text.len()
+    None
 }
 
-pub(crate) fn boundary_sensitive(pattern: &str) -> bool {
-    pattern.contains('^')
-        || pattern.contains('$')
-        || pattern.contains("\\b")
-        || pattern.contains("\\B")
-        || pattern.contains("\\A")
-        || pattern.contains("\\z")
-        || pattern.contains("\\Z")
+/// Whether a match ending exactly at the current end survives every possible kind of following
+/// byte. Rust regex look-around is limited to line/end anchors and word boundaries, so ASCII word,
+/// non-word and newline bytes cover the distinctions that can invalidate such a match. Requiring
+/// the extended match to end no later than the original end also prevents the probe byte itself
+/// or the probe's artificial end-of-input from manufacturing evidence.
+fn stable_at_current_end(regex: &BytesRegex, data: &[u8], start: usize, end: usize) -> bool {
+    let mut probed = data.to_vec();
+    for &sentinel in b"a \n" {
+        probed.push(sentinel);
+        let stable = regex.shortest_match_at(&probed, start).is_some_and(|probed_end| probed_end <= end);
+        probed.pop();
+        if !stable {
+            return false;
+        }
+    }
+    true
+}
+
+/// Matches streaming bytes without treating the current end of available output as stable. Patterns
+/// whose right edge cannot depend on future bytes (including start-only anchors) count as soon as
+/// they match. Right-boundary matches count once a following byte makes them stable, or when the
+/// same evidence survives every possible following byte category. `shortest_match_at` exposes
+/// non-greedy earlier matches that `find` can hide in an unfinished tail.
+pub(crate) fn stable_regex_match(regex: &BytesRegex, data: &[u8], start: usize, closed: bool, right_sensitive: bool) -> bool {
+    if !right_sensitive {
+        return regex.is_match_at(data, start);
+    }
+    let Some(end) = regex.shortest_match_at(data, start) else { return false };
+    if closed {
+        return true;
+    }
+    if let Some(incomplete) = incomplete_utf8_suffix_start(data)
+        && end >= incomplete
+    {
+        return false;
+    }
+    if end < data.len() {
+        return true;
+    }
+    stable_at_current_end(regex, data, start, end)
+}
+
+pub(crate) fn right_sensitive(pattern: &str) -> bool {
+    pattern.contains('$') || pattern.contains("\\b") || pattern.contains("\\B") || pattern.contains("\\z") || pattern.contains("\\Z")
 }
 
 pub struct Shell;
 
-fn compile_stop(pattern: Option<&str>) -> Result<Option<(Regex, String)>> {
+fn compile_stop(pattern: Option<&str>) -> Result<Option<(BytesRegex, String)>> {
     let Some(pattern) = pattern.filter(|pattern| !pattern.trim().is_empty()) else { return Ok(None) };
     anyhow::ensure!(pattern.len() <= 4096, "stop_on regex is too long");
-    Ok(Some((Regex::new(pattern)?, pattern.to_string())))
+    Ok(Some((BytesRegex::new(pattern)?, pattern.to_string())))
 }
 
 fn spawn_buffer_watch(
     watch: Arc<Mutex<StreamWatch>>,
     pgid: Option<i32>,
-    rule: (Regex, String),
+    rule: (BytesRegex, String),
     stopped: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -334,30 +388,65 @@ mod tests {
 
     #[test]
     fn stream_end_anchor_does_not_use_the_latest_newline_as_eof() {
-        let regex = Regex::new("fatal\\n\\z").unwrap();
-        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 0, false, true));
-        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 0, true, true));
-        assert!(!stable_regex_match(&regex, "fatal\n", 0, false, true));
-        assert!(stable_regex_match(&regex, "fatal\n", 0, true, true));
+        let regex = BytesRegex::new("fatal\\n\\z").unwrap();
+        assert!(!stable_regex_match(&regex, b"fatal\ncontinuing", 0, false, true));
+        assert!(!stable_regex_match(&regex, b"fatal\ncontinuing", 0, true, true));
+        assert!(!stable_regex_match(&regex, b"fatal\n", 0, false, true));
+        assert!(stable_regex_match(&regex, b"fatal\n", 0, true, true));
 
-        let line = Regex::new("(?m)^fatal$").unwrap();
-        assert!(stable_regex_match(&line, "fatal\ncontinuing", 0, false, true));
+        let line = BytesRegex::new("(?m)^fatal$").unwrap();
+        assert!(stable_regex_match(&line, b"fatal\ncontinuing", 0, false, true));
     }
 
     #[test]
     fn greedy_stream_match_still_sees_a_completed_line() {
-        let regex = Regex::new("(?m)^READY\\s*$").unwrap();
-        assert_eq!(regex.find("READY\n  ").map(|m| m.end()), Some(8));
-        assert!(stable_regex_match(&regex, "READY\n  ", 0, false, true));
+        let regex = BytesRegex::new("(?m)^READY\\s*$").unwrap();
+        assert_eq!(regex.find(b"READY\n  ").map(|m| m.end()), Some(8));
+        assert!(stable_regex_match(&regex, b"READY\n  ", 0, false, true));
     }
 
     #[test]
     fn truncated_stream_watch_uses_context_without_hiding_later_matches() {
-        let watch = StreamWatch { data: b"xREADY rest".to_vec(), context: true, writes: 1 };
-        let broad = Regex::new("(?s).*READY\\b").unwrap();
+        let watch = StreamWatch { data: b"abcxREADY rest".to_vec(), context_len: 4, writes: 1 };
+        let broad = BytesRegex::new("(?s).*READY\\b").unwrap();
         assert!(watch.contains(&broad, "(?s).*READY\\b", false));
 
-        let bounded = Regex::new("\\bREADY\\b").unwrap();
+        let bounded = BytesRegex::new("\\bREADY\\b").unwrap();
+        assert!(!watch.contains(&bounded, "\\bREADY\\b", false));
+    }
+
+    #[test]
+    fn start_only_patterns_do_not_wait_for_extra_output() {
+        let regex = BytesRegex::new("(?m)^READY\\n").unwrap();
+        assert!(stable_regex_match(&regex, b"READY\n", 0, false, false));
+    }
+
+    #[test]
+    fn boundary_away_from_the_match_end_does_not_wait_for_more_output() {
+        let start_only = BytesRegex::new("\\bREADY").unwrap();
+        assert!(stable_regex_match(&start_only, b"READY", 0, false, true));
+        let end_boundary = BytesRegex::new("\\bREADY\\b").unwrap();
+        assert!(!stable_regex_match(&end_boundary, b"READY", 0, false, true));
+    }
+
+    #[test]
+    fn word_boundaries_wait_for_split_utf8_to_finish() {
+        let regex = BytesRegex::new("\\bREADY\\b").unwrap();
+        let mut output = b"READY".to_vec();
+        output.push(0xC3);
+        assert!(!stable_regex_match(&regex, &output, 0, false, true));
+        output.push(0xA9);
+        assert!(!stable_regex_match(&regex, &output, 0, false, true));
+        assert!(stable_regex_match(&regex, b"READY ", 0, false, true));
+    }
+
+    #[test]
+    fn truncation_context_preserves_multibyte_letters() {
+        let mut data = b"ab".to_vec();
+        data.extend_from_slice("é".as_bytes());
+        data.extend_from_slice(b"READY rest");
+        let watch = StreamWatch { data, context_len: 4, writes: 1 };
+        let bounded = BytesRegex::new("\\bREADY\\b").unwrap();
         assert!(!watch.contains(&bounded, "\\bREADY\\b", false));
     }
 
