@@ -443,18 +443,25 @@ async fn run(cli: Cli) -> Result<()> {
                 let protect = enabled && sandbox::can_protect();
                 sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
                 reaper::start();
+                let explicit_check = check.clone().or_else(|| cli.check.clone());
+                let (check, check_off) = match explicit_check {
+                    Some(c) if c.trim().is_empty() => (None, true),
+                    Some(c) => (Some(c), false),
+                    None => (cfg.check.clone().filter(|c| !c.trim().is_empty()), false),
+                };
                 let worker = orchestrate::Worker {
                     program: std::env::current_exe()?,
                     mode: Some(mode),
                     model: cli.model.clone(),
-                    check: check.clone().or_else(|| cli.check.clone()).or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
+                    check,
+                    check_off,
                     script: cli.script.clone(),
                     no_sandbox: cli.no_sandbox,
                     sandbox: cfg.sandbox.unwrap_or(true),
                 };
                 let (ran, failed) = match parallel {
-                    Some(n) if *n > 1 => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,
-                    _ => orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?,
+                    Some(n) => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,
+                    None => orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?,
                 };
                 if ran == 0 {
                     println!("no runnable tasks");

@@ -34,6 +34,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("btw", "QUESTION  a side question that stays out of the conversation"),
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
     ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
+    ("tasks", "[add TITLE [after N,N]|run [1-8]|done/cancel/rm N]  persistent multi-session task queue"),
     ("fork", "[N]  continue in a new session branched at checkpoint N"),
     ("name", "NAME  name this session for --resume"),
     ("copy", "copy the last reply"),
@@ -111,6 +112,8 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
         race(agent, rest, false, io).await
     } else if let Some(rest) = arg(line, "/max") {
         race(agent, rest, true, io).await
+    } else if let Some(rest) = arg(line, "/tasks").or_else(|| arg(line, "/task")) {
+        tasks(agent, rest, io).await
     } else if let Some(rest) = arg(line, "/chrome") {
         chrome(agent, rest, io).await
     } else if arg(line, "/main").is_some() {
@@ -338,6 +341,182 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
     if !private {
         let out = crate::redact::redact(&crate::tools::clip(&out, 12_000));
         io.ran.push(format!("[Eviq] The user ran `{cmd}` in the workspace (exit {code}):\n```\n{}\n```", out.trim_end()));
+    }
+    Ok(())
+}
+
+enum TasksAction<'a> {
+    List,
+    Add(&'a str, Vec<usize>),
+    Remove(usize),
+    Done(usize),
+    Cancel(usize),
+    Run(usize),
+}
+
+fn dependency_list(text: &str) -> Result<Vec<usize>> {
+    text.split(',').map(|id| id.trim().parse().map_err(|_| anyhow!("dependencies are comma-separated task ids"))).collect()
+}
+
+fn parse_tasks(rest: &str) -> Result<TasksAction<'_>> {
+    if rest.is_empty() {
+        return Ok(TasksAction::List);
+    }
+    if let Some(title) = arg(rest, "add") {
+        let (title, deps) = match title.rsplit_once(" after ") {
+            Some((title, deps)) => (title.trim(), dependency_list(deps)?),
+            None => (title, Vec::new()),
+        };
+        return (!title.is_empty()).then_some(TasksAction::Add(title, deps)).ok_or_else(|| anyhow!("usage: /tasks add TITLE [after N,N]"));
+    }
+    if let Some(id) = arg(rest, "rm") {
+        let id = id.parse().map_err(|_| anyhow!("usage: /tasks rm N"))?;
+        return Ok(TasksAction::Remove(id));
+    }
+    if let Some(id) = arg(rest, "done") {
+        let id = id.parse().map_err(|_| anyhow!("usage: /tasks done N"))?;
+        return Ok(TasksAction::Done(id));
+    }
+    if let Some(id) = arg(rest, "cancel") {
+        let id = id.parse().map_err(|_| anyhow!("usage: /tasks cancel N"))?;
+        return Ok(TasksAction::Cancel(id));
+    }
+    if let Some(n) = arg(rest, "run") {
+        let n = if n.is_empty() { 2 } else { n.parse().map_err(|_| anyhow!("usage: /tasks run [1-8]"))? };
+        if !(1..=8).contains(&n) {
+            bail!("usage: /tasks run [1-8]");
+        }
+        return Ok(TasksAction::Run(n));
+    }
+    bail!("usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8], /tasks done N, /tasks cancel N, or /tasks rm N")
+}
+
+fn open_tasks(agent: &Agent) -> Result<crate::tasks::Tasks> {
+    let project = agent.ctx.project.as_ref().ok_or_else(|| anyhow!("persistent tasks need a workspace data directory"))?;
+    crate::tasks::Tasks::open(&crate::tasks::queue_dir(project))
+}
+
+/// Runs the durable task runner as its own trusted process, streaming its output through the
+/// existing shell view. Worker sessions still apply Eviq's own policy and sandbox; this parent is
+/// only the orchestrator, so it is not itself wrapped in the current workspace sandbox.
+async fn run_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Result<()> {
+    let Some(project) = agent.ctx.project.clone() else {
+        bail!("persistent tasks need a workspace data directory");
+    };
+    if !io.ui.confirm(
+        "Run persistent tasks?",
+        &format!(
+            "Eviq will run ready tasks in durable worker sessions, up to {parallel} at once in isolated workspace copies. Each worker uses model tokens; merged changes are checked before central tasks close."
+        ),
+    ) {
+        io.ui.note(Tone::Info, "Cancelled.");
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let mut child = tokio::process::Command::new("sh");
+    child.arg("-c").arg("exec 2>&1\nexec \"$@\"").arg("eviq-task-runner").arg(exe).arg("-C").arg(agent.root());
+    if let Some(model) = agent.provider.model_name() {
+        child.arg("--model").arg(model);
+    }
+    if let Some(script) = agent.provider.script_path() {
+        child.arg("--script").arg(script);
+    }
+    child.arg("task").arg("run").arg("--parallel").arg(parallel.to_string()).arg("--mode").arg(mode_name(agent.policy.mode));
+    if let Some(check) = agent.settings.check.as_deref().filter(|c| !c.trim().is_empty()) {
+        child.arg("--check").arg(check);
+    } else {
+        // An empty override is filtered out by the CLI, which explicitly disables any configured
+        // project check instead of falling back to it after `/check off`.
+        child.arg("--check").arg("");
+    }
+    let mut child =
+        child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;
+    let cancel = arm(agent, io);
+    let _tracked = crate::reaper::Tracked::new(child.id());
+    let shown = format!("eviq task run --parallel {parallel}");
+    io.ui.send(ToUi::Shell(ShellOut::Start { cmd: shown.clone(), private: true }));
+    let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.stdout.take().expect("piped")));
+    let critical = project.join(crate::orchestrate::MERGE_CRITICAL);
+    let mut cancel_requested = false;
+    let mut waiting_for_critical = false;
+    // Keep the critical lock held until the killed runner has been reaped. Otherwise a process
+    // waiting to enter merge validation could start that non-atomic section after we release it.
+    let mut critical_guard: Option<crate::tasks::FileLock> = None;
+    let status = loop {
+        let mut finish = false;
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(l)) => io.ui.send(ToUi::Shell(ShellOut::Line(l))),
+                _ => finish = true,
+            },
+            () = cancel.fired(), if !cancel_requested => {
+                cancel_requested = true;
+                match crate::tasks::FileLock::try_acquire(&critical, "interrupting the task runner") {
+                    Ok(guard) => {
+                        critical_guard = Some(guard);
+                        if let Some(id) = child.id() {
+                            // SAFETY: signals the process group this runner was started in.
+                            unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                        }
+                        finish = true;
+                    }
+                    Err(_) => {
+                        waiting_for_critical = true;
+                        io.ui.note(Tone::Warn, "Merge validation is finishing; interruption is deferred so rejected changes can roll back.");
+                    }
+                }
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)), if waiting_for_critical => {
+                let lock_free = crate::tasks::FileLock::try_acquire(&critical, "interrupting the task runner").ok();
+                if lock_free.is_some() || matches!(child.try_wait(), Ok(Some(_))) {
+                    critical_guard = lock_free;
+                    if let Some(id) = child.id() {
+                        // SAFETY: signals the process group this runner was started in.
+                        unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                    }
+                    finish = true;
+                }
+            }
+        }
+        if finish {
+            break child.wait().await;
+        }
+    };
+    drop(critical_guard);
+    let code = status.ok().and_then(|s| s.code()).map_or("killed".into(), |c| c.to_string());
+    io.ui.send(ToUi::Shell(ShellOut::End(code.clone())));
+    io.ui.send(ToUi::Ended { error: None, interrupted: cancel.is_fired() });
+    if code == "0" {
+        io.ui.note(Tone::Good, "Persistent task runner finished.");
+    } else if !cancel.is_fired() {
+        io.ui.note(Tone::Warn, format!("Persistent task runner exited {code}."));
+    }
+    Ok(())
+}
+
+async fn tasks(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
+    match parse_tasks(rest)? {
+        TasksAction::List => {
+            let body = open_tasks(agent)?.render();
+            io.ui.send(ToUi::Panel { title: "Persistent tasks".into(), body, mono: true, open: true });
+        }
+        TasksAction::Add(title, deps) => {
+            let id = open_tasks(agent)?.add(title, deps)?;
+            io.ui.note(Tone::Good, format!("task {id} added"));
+        }
+        TasksAction::Remove(id) => {
+            open_tasks(agent)?.remove(id)?;
+            io.ui.note(Tone::Good, format!("task {id} removed"));
+        }
+        TasksAction::Done(id) => {
+            open_tasks(agent)?.set_status(id, crate::tasks::Status::Done)?;
+            io.ui.note(Tone::Good, format!("task {id} done"));
+        }
+        TasksAction::Cancel(id) => {
+            open_tasks(agent)?.set_status(id, crate::tasks::Status::Cancelled)?;
+            io.ui.note(Tone::Good, format!("task {id} cancelled"));
+        }
+        TasksAction::Run(n) => run_task_queue(agent, n, io).await?,
     }
     Ok(())
 }
@@ -810,5 +989,16 @@ mod tests {
         assert_eq!(arg("/btw what is this", "/btw"), Some("what is this"));
         assert_eq!(arg("/btw", "/btw"), Some(""));
         assert_eq!(arg("/btwx", "/btw"), None);
+        assert!(matches!(parse_tasks(""), Ok(TasksAction::List)));
+        assert!(matches!(parse_tasks("add fix the cache"), Ok(TasksAction::Add("fix the cache", ref deps)) if deps.is_empty()));
+        assert!(
+            matches!(parse_tasks("add fix the cache after 1,2"), Ok(TasksAction::Add("fix the cache", ref deps)) if deps == &vec![1, 2])
+        );
+        assert!(matches!(parse_tasks("rm 3"), Ok(TasksAction::Remove(3))));
+        assert!(matches!(parse_tasks("run"), Ok(TasksAction::Run(2))));
+        assert!(matches!(parse_tasks("done 3"), Ok(TasksAction::Done(3))));
+        assert!(matches!(parse_tasks("cancel 3"), Ok(TasksAction::Cancel(3))));
+        assert!(matches!(parse_tasks("run 4"), Ok(TasksAction::Run(4))));
+        assert!(parse_tasks("run 9").is_err());
     }
 }

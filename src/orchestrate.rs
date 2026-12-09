@@ -24,6 +24,8 @@ pub(crate) struct Worker {
     pub mode: Option<Mode>,
     pub model: Option<String>,
     pub check: Option<String>,
+    /// An explicit empty check override: worker children must disable configured checks too.
+    pub check_off: bool,
     pub script: Option<PathBuf>,
     pub no_sandbox: bool,
     /// Whether the user's configuration permits command sandboxing.
@@ -50,7 +52,9 @@ impl Worker {
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
         }
-        if let Some(check) = &self.check {
+        if self.check_off {
+            cmd.arg("--check").arg("");
+        } else if let Some(check) = &self.check {
             cmd.arg("--check").arg(check);
         }
         if let Some(script) = &self.script {
@@ -72,7 +76,9 @@ struct Claim {
 /// Claims one ready task and gives it a durable session while the queue lock is still held.
 fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize], busy_sessions: &[String]) -> Result<Option<Claim>> {
     let mut tasks = Tasks::open(data)?;
-    let Some(id) = tasks.next_ready_excluding(skip, busy_sessions) else { return Ok(None) };
+    let mut busy = crate::session::live_ids(sessions);
+    busy.extend(busy_sessions.iter().cloned());
+    let Some(id) = tasks.next_ready_excluding(skip, &busy) else { return Ok(None) };
     let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
     let title = task.title.clone();
     let session = match &task.session {
@@ -87,9 +93,11 @@ fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize], busy_session
 /// this must not accidentally pick a newer ready task ahead of the retry.
 fn claim_specific(data: &Path, sessions: &Path, root: &Path, id: usize) -> Result<Option<Claim>> {
     let mut tasks = Tasks::open(data)?;
+    let live = crate::session::live_ids(sessions);
     let ready = tasks.list.iter().any(|t| {
         t.id == id
             && t.status == Status::Queued
+            && !t.session.as_ref().is_some_and(|session| live.contains(session))
             && t.blocked_by.iter().all(|dep| tasks.list.iter().any(|d| d.id == *dep && d.status == Status::Done))
     });
     if !ready {
@@ -455,6 +463,23 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
     let output = fs::read_to_string(&path).unwrap_or_default();
     let tail = output.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>();
     Ok((ok, tail))
+}
+
+pub(crate) const MERGE_CRITICAL: &str = "post-merge-critical";
+
+/// Serializes the non-atomic merge plus post-merge validation interval. A controlling terminal
+/// must hold the same lock before killing the runner, so rejection rollback or completion always
+/// finishes first. The lock file is deliberately never removed: unlinking it while an orphaned
+/// process still holds the old inode would make later locks refer to a different file.
+struct MergeCritical {
+    _lock: FileLock,
+}
+
+impl MergeCritical {
+    fn acquire(data: &Path) -> Result<Self> {
+        let path = data.join(MERGE_CRITICAL);
+        Ok(Self { _lock: FileLock::try_acquire(&path, "validating a merged task")? })
+    }
 }
 
 /// A filesystem state captured immediately before a parallel merge. Snapshot manifests cannot
@@ -960,6 +985,7 @@ fn finish_parallel(
     } else {
         None
     };
+    let _critical = MergeCritical::acquire(data)?;
     match root_store.merge(&run.store, &run.before, &after) {
         Ok(changes) => {
             if let Err(e) = install_empty_directories(root_store.root(), &empty_dirs) {
@@ -1036,8 +1062,8 @@ pub(crate) fn run_ready_parallel(
     limit: Option<usize>,
     parallel: usize,
 ) -> Result<(usize, usize)> {
-    if parallel <= 1 {
-        return run_ready(root, data, sessions, worker, limit);
+    if parallel == 0 {
+        bail!("parallel worker count must be at least 1");
     }
     let _runner = runner_lock(data)?;
     clean_workspaces(data)?;
@@ -1148,7 +1174,7 @@ mod tests {
         let mut mode = std::fs::metadata(&script).unwrap().permissions();
         mode.set_mode(0o755);
         std::fs::set_permissions(&script, mode).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false, sandbox: true }
+        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
     }
 
     fn manual_done_worker(dir: &Path, log: &Path, code: i32) -> Worker {
@@ -1341,6 +1367,7 @@ mod tests {
             mode: None,
             model: None,
             check: None,
+            check_off: true,
             script: None,
             no_sandbox: false,
             sandbox: true,
@@ -1348,6 +1375,8 @@ mod tests {
         let cmd = worker.command(dir.path(), "session-id");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|a| a.contains("private task")), "{args:?}");
+        let check = args.iter().position(|a| a == "--check").and_then(|i| args.get(i + 1));
+        assert_eq!(check.map(String::as_str), Some(""), "an explicit off override reaches worker sessions");
     }
 
     #[test]
@@ -1394,7 +1423,68 @@ mod tests {
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false, sandbox: true }
+        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
+    }
+
+    #[test]
+    fn post_merge_check_runs_inside_the_critical_section() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("critical section task", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "timing");
+        let lock = data.path().join(MERGE_CRITICAL);
+        worker.check = Some(format!(
+            "python3 -c 'import fcntl,sys\nf=open(sys.argv[1],\"a\")\ntry:\n    fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\n    r=\"no\"\nexcept BlockingIOError:\n    r=\"yes\"\nopen(\"critical.txt\",\"w\").write(r)' '{}'",
+            lock.display()
+        ));
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("critical.txt")).unwrap(), "yes");
+        assert!(FileLock::try_acquire(&lock, "test").is_ok(), "the critical lock is released after validation");
+    }
+
+    #[test]
+    fn tasks_attached_to_a_live_session_are_not_claimed() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut live_session = Session::create(&sessions, root.path()).unwrap();
+        live_session.mark_live();
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks.add("attached to the open chat", vec![]).unwrap();
+        tasks.attach(id, Some(live_session.id.clone()), None).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (0, 0));
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, Status::Queued);
+        assert!(!log.exists(), "no worker may resume a session another process is using");
+    }
+
+    #[test]
+    fn parallel_one_still_uses_an_isolated_workspace_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("serial isolated task", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "task 1");
+        let prompts = std::fs::read_to_string(log).unwrap();
+        assert!(prompts.contains("isolated parallel copy"), "{prompts}");
     }
 
     #[test]

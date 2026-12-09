@@ -389,7 +389,7 @@ fn full_help(custom: &[(String, String)], keys: &KeyMap) -> String {
 
 fn compact_help(keys: &KeyMap) -> String {
     format!(
-        "Core\n  /think [level]      thinking depth\n  /mode [mode]        permission mode\n  /model NAME         switch model\n  /check [CMD|off]    verify every change\n\nPower\n  /race [2-8] PROMPT  parallel attempts; adopt the best\n  /max [2-8] PROMPT   subagent teams; heavy token use\n  /review [BRANCH]    independent code review\n  /fork [N]           branch at a checkpoint\n\nSession\n  /undo, /rewind      step back\n  /diff [N]           inspect changes\n  /context, /usage    context and tokens\n  /memory             durable memories\n\nInput\n  !CMD shell · @path file\n  Enter queues while busy · {} sends after this step\n\n/help COMMAND feature detail · /COMMAND-help also works\n/help all everything · /keys keys · /tutorial tour",
+        "Core\n  /think [level]      thinking depth\n  /mode [mode]        permission mode\n  /model NAME         switch model\n  /check [CMD|off]    verify every change\n\nPower\n  /race [2-8] PROMPT  parallel attempts; adopt the best\n  /max [2-8] PROMPT   subagent teams; heavy token use\n  /tasks run [1-8]    persistent multi-session tasks\n  /review [BRANCH]    independent code review\n\nSession\n  /undo, /rewind      step back\n  /diff [N]           inspect changes\n  /context, /usage    context and tokens\n  /memory             durable memories\n\nInput\n  !CMD shell · @path file\n  Enter queues while busy · {} sends after this step\n\n/help COMMAND feature detail · /COMMAND-help also works\n/help all everything · /keys keys · /tutorial tour",
         keys.label(Action::SendNow)
     )
 }
@@ -398,6 +398,7 @@ fn canonical_help_topic(topic: &str) -> &str {
     match topic.trim_start_matches('/') {
         "token" | "tokens" => "usage",
         "quit" | "q" => "exit",
+        "task" => "tasks",
         "clear" => "new",
         "checkpoints" => "rewind",
         other => other,
@@ -420,6 +421,9 @@ fn command_detail(topic: &str) -> Option<&'static str> {
         ),
         "max" => Some(
             "Usage: /max [2-8] PROMPT\n\nEviq Max is the maximum-capability mode: parallel attempts, each with its own subagent team, exploration, implementation, verification and review. Token cost is intentionally not minimized.\n\nUse it for hard or important work, not routine edits. Default: 4 attempts; Eviq asks before starting because paid API cost can be substantial.",
+        ),
+        "tasks" => Some(
+            "Usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8], /tasks done N, /tasks cancel N, or /tasks rm N\n\nThe persistent queue coordinates work beyond this conversation. `/tasks run` starts a durable runner in a separate process; ready tasks get their own resumable sessions and up to N independent tasks run at once in isolated workspace copies. Central tasks close only after their exact diffs merge and the post-merge check passes. Default: 2 workers; use 1 for serial isolated execution; Eviq asks before starting because workers use model tokens.",
         ),
         "check" => Some(
             "Usage: /check CMD, or /check off\n\nSets the command Eviq runs after changes. The result becomes evidence for repair and verification. Use the fastest command that really proves the change, such as a focused test, type check or project test suite.",

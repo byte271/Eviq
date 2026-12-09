@@ -274,6 +274,13 @@ impl Provider {
         }
     }
 
+    pub fn script_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Provider::Script(p) => p.path.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn model_name(&self) -> Option<&str> {
         match self {
             Provider::Anthropic(p) => Some(&p.model),
