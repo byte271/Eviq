@@ -141,10 +141,7 @@ impl Tasks {
         Ok(id)
     }
 
-    pub fn set_status(&mut self, id: usize, status: Status) -> Result<()> {
-        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
-        task.status = status;
-        task.updated = crate::session::now();
+    fn unblock_ready(&mut self) {
         let blocked: Vec<usize> = self
             .list
             .iter()
@@ -161,7 +158,58 @@ impl Tasks {
                 t.updated = crate::session::now();
             }
         }
+    }
+
+    fn apply_status(&mut self, id: usize, status: Status) -> Result<()> {
+        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
+        task.status = status;
+        task.updated = crate::session::now();
+        self.unblock_ready();
+        Ok(())
+    }
+
+    pub fn set_status(&mut self, id: usize, status: Status) -> Result<()> {
+        self.apply_status(id, status)?;
         self.save()
+    }
+
+    /// The first queued task whose dependencies are all done, excluding ids this run already tried.
+    pub fn next_ready_excluding(&self, skip: &[usize]) -> Option<usize> {
+        self.list
+            .iter()
+            .find(|t| {
+                t.status == Status::Queued
+                    && !skip.contains(&t.id)
+                    && t.blocked_by.iter().all(|dep| self.list.iter().any(|d| d.id == *dep && d.status == Status::Done))
+            })
+            .map(|t| t.id)
+    }
+
+    /// Atomically claim a ready task for one durable session.
+    pub fn claim(&mut self, id: usize, session: &str) -> Result<()> {
+        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
+        if task.status != Status::Queued {
+            bail!("task {id} is {}, not queued", task.status.name());
+        }
+        task.status = Status::Active;
+        task.session = Some(session.into());
+        task.updated = crate::session::now();
+        self.save()
+    }
+
+    /// Finish a task the runner still owns. Returns false when the task was cancelled or the
+    /// worker already recorded its own outcome, so user state is never overwritten.
+    pub fn finish_active(&mut self, id: usize, status: Status, note: &str) -> Result<bool> {
+        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
+        if task.status != Status::Active {
+            return Ok(false);
+        }
+        task.status = status;
+        task.note = note.into();
+        task.updated = crate::session::now();
+        self.unblock_ready();
+        self.save()?;
+        Ok(true)
     }
 
     pub fn attach(&mut self, id: usize, session: Option<String>, checkpoint: Option<usize>) -> Result<()> {
@@ -329,6 +377,20 @@ mod tests {
         let b = tasks.add("second", vec![a]).unwrap();
         tasks.remove(a).unwrap();
         assert_eq!(tasks.list.iter().find(|t| t.id == b).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn claiming_and_finishing_are_session_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let a = tasks.add("first", vec![]).unwrap();
+        assert_eq!(tasks.next_ready_excluding(&[]), Some(a));
+        tasks.claim(a, "session-a").unwrap();
+        assert_eq!(tasks.next_ready_excluding(&[]), None);
+        assert!(tasks.claim(a, "again").is_err());
+        assert!(tasks.finish_active(a, Status::Done, "").unwrap());
+        assert!(!tasks.finish_active(a, Status::Done, "").unwrap(), "an already-finished task is not overwritten");
+        assert_eq!(tasks.list[0].session.as_deref(), Some("session-a"));
     }
 
     #[test]

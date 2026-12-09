@@ -185,9 +185,10 @@ server-reported native tools, and `plain-action` for small, quantized or narrow-
 Writing subagents get a private workspace copy and a private HOME for shell commands; teams merge
 back only reviewed file changes.
 
-`eviq task` manages the durable local task queue (`add`, `status`, `attach`, `rm`), while the model
+`eviq task` manages the durable local task queue (`add`, `status`, `attach`, `run`, `rm`), while the model
 can inspect and update it through the `tasks` tool. Tasks can point at the session and checkpoint
-where their work lives.
+where their work lives. `eviq task run` works through ready tasks in dependency order, one at a time,
+giving each its own resumable session; use `--mode auto` for unattended shell verification.
 
 ## Skills
 
