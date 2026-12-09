@@ -594,12 +594,7 @@ async fn tasks(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
                     io.ui.note(Tone::Info, "No persistent task runner is active.");
                 }
                 Err(_) => {
-                    crate::snapshot::durable_write(
-                        &stop,
-                        b"stop
-",
-                        Some(0o600),
-                    )?;
+                    crate::orchestrate::request_runner_stop(project)?;
                     io.ui.note(Tone::Good, "Stop requested; active workers are requeued without merging unproven changes.");
                 }
             }

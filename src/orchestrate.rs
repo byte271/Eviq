@@ -410,6 +410,7 @@ enum ParallelOutcome {
     WorkerFailed,
     MergeConflict,
     Detached,
+    Stopped,
 }
 
 /// Runs the configured project check against the live root after an isolated diff has merged.
@@ -467,6 +468,45 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
 
 pub(crate) const MERGE_CRITICAL: &str = "post-merge-critical";
 pub(crate) const RUNNER_STOP: &str = "runner-stop";
+const RUNNER_STOP_ORDER: &str = "runner-stop-order";
+
+fn stop_requested(data: &Path) -> bool {
+    data.join(RUNNER_STOP).exists()
+}
+
+/// Writes a stop request ordered against merge decisions. The short-lived order lock makes the
+/// request either precede a merge (which then does not start) or follow it (which may finish).
+pub(crate) fn request_runner_stop(data: &Path) -> Result<()> {
+    let _order = FileLock::acquire(&data.join(RUNNER_STOP_ORDER), "writing a task stop request")?;
+    crate::snapshot::durable_write(
+        &data.join(RUNNER_STOP),
+        b"stop
+",
+        Some(0o600),
+    )
+}
+
+fn requeue_stopped(run: &ParallelRunning, data: &Path) -> Result<()> {
+    let mut tasks = Tasks::open(data)?;
+    let note = "stop requested before isolated changes merged";
+    if tasks.finish_active(run.work.id, Status::Queued, note)? {
+        println!("task {} requeued: {note}", run.work.id);
+    }
+    Ok(())
+}
+
+fn stop_running(running: &mut Vec<ParallelRunning>, data: &Path) -> Result<()> {
+    println!("stop requested; stopping {} worker(s)", running.len());
+    for mut run in running.drain(..) {
+        let _ = run.child.kill();
+        let _status = run.child.wait()?;
+        // Even a worker that exited just before the stop stays unmerged: stop is a conservative
+        // user request, not permission to publish whatever happened to finish in the same instant.
+        requeue_stopped(&run, data)?;
+    }
+    let _ = fs::remove_file(data.join(RUNNER_STOP));
+    Ok(())
+}
 
 /// Serializes the non-atomic merge plus post-merge validation interval. A controlling terminal
 /// must hold the same lock before killing the runner, so rejection rollback or completion always
@@ -899,6 +939,10 @@ fn finish_parallel(
     root_store: &Store,
     worker: &Worker,
 ) -> Result<ParallelOutcome> {
+    if stop_requested(data) {
+        requeue_stopped(run, data)?;
+        return Ok(ParallelOutcome::Stopped);
+    }
     let proof = fs::read_to_string(&run.marker).ok();
     if run.marker.exists() {
         let _ = fs::remove_file(&run.marker);
@@ -987,6 +1031,13 @@ fn finish_parallel(
         None
     };
     let _critical = MergeCritical::acquire(data)?;
+    {
+        let _order = FileLock::acquire(&data.join(RUNNER_STOP_ORDER), "ordering a task stop request")?;
+        if stop_requested(data) {
+            requeue_stopped(run, data)?;
+            return Ok(ParallelOutcome::Stopped);
+        }
+    }
     match root_store.merge(&run.store, &run.before, &after) {
         Ok(changes) => {
             if let Err(e) = install_empty_directories(root_store.root(), &empty_dirs) {
@@ -1083,11 +1134,19 @@ pub(crate) fn run_ready_parallel(
     let mut ran = 0;
     let mut failed = 0;
     'outer: loop {
+        if stop_requested(data) {
+            stop_running(&mut running, data)?;
+            break;
+        }
         // Merge conflicts are races created by parallelism, not necessarily task failures. Retry
         // one at a time after the concurrent wave so each fresh copy includes the winning merge.
         let serialized_retry = running.is_empty() && !retryable.is_empty();
         let slots = if serialized_retry { 1 } else { parallel };
         while running.len() < slots && (serialized_retry || limit.is_none_or(|n| ran < n)) {
+            if stop_requested(data) {
+                stop_running(&mut running, data)?;
+                break 'outer;
+            }
             let work = if serialized_retry {
                 let id = retryable[0];
                 let Some(work) = claim_specific(data, sessions, root, id)? else {
@@ -1125,16 +1184,8 @@ pub(crate) fn run_ready_parallel(
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-        if data.join(RUNNER_STOP).exists() {
-            println!("stop requested; stopping {} worker(s)", running.len());
-            for mut run in running.drain(..) {
-                let _ = run.child.kill();
-                let status = run.child.wait()?;
-                // A user-requested stop is not a task failure. Finishing the killed worker still
-                // requeues runner-owned active work without merging unproven isolated changes.
-                finish_parallel(&run, status, data, &root_store, worker)?;
-            }
-            let _ = fs::remove_file(data.join(RUNNER_STOP));
+        if stop_requested(data) {
+            stop_running(&mut running, data)?;
             break;
         }
         let mut i = 0;
@@ -1145,7 +1196,7 @@ pub(crate) fn run_ready_parallel(
             };
             let run = running.remove(i);
             match finish_parallel(&run, status, data, &root_store, worker)? {
-                ParallelOutcome::Done | ParallelOutcome::Detached => {}
+                ParallelOutcome::Done | ParallelOutcome::Detached | ParallelOutcome::Stopped => {}
                 ParallelOutcome::WorkerFailed => failed += 1,
                 ParallelOutcome::MergeConflict => {
                     if retried.contains(&run.work.id) {
@@ -1467,9 +1518,42 @@ mod tests {
         let tasks = Tasks::open(data.path()).unwrap();
         let task = tasks.list.iter().find(|t| t.id == id).unwrap();
         assert_eq!(task.status, Status::Queued);
-        assert!(task.note.contains("worker"), "{}", task.note);
+        assert!(task.note.contains("stop requested"), "{}", task.note);
         assert!(!root.path().join("slow-started.txt").exists(), "unproven isolated work must not merge");
         assert!(!data.path().join(RUNNER_STOP).exists(), "the stop request is consumed");
+    }
+
+    #[test]
+    fn stop_before_merge_requeues_even_a_finished_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks.add("quick task", vec![]).unwrap();
+        drop(tasks);
+
+        let critical = MergeCritical::acquire(data.path()).unwrap();
+        let worker = isolated_worker(data.path(), &log, "quick");
+        let root_path = root.path().to_path_buf();
+        let data_path = data.path().to_path_buf();
+        let sessions_path = sessions.clone();
+        let runner = std::thread::spawn(move || run_ready_parallel(&root_path, &data_path, &sessions_path, &worker, None, 1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !log.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(log.exists(), "worker did not start");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        request_runner_stop(data.path()).unwrap();
+        drop(critical);
+        let ran = runner.join().expect("runner thread").unwrap();
+        assert_eq!(ran, (1, 0));
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
+        assert!(task.note.contains("stop requested"), "{}", task.note);
+        assert!(!root.path().join("shared.txt").exists(), "a stop ordered before merge must not publish the worker diff");
     }
 
     #[test]
