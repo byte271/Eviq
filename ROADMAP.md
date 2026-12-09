@@ -54,7 +54,7 @@ Community
 - [x] External reputation research for skill domains (RDAP ownership/registration, service evidence, search/community reports)
 - [ ] Isolated browser profiles and virtual desktops per long-lived agent
 - [ ] Model-written scripts that call tools (code mode)
-- Copy-on-write workspace forks that include dependency directories (overlayfs, reflink, APFS clones)
+- [x] Copy-on-write workspace forks that include dependency directories (reflink and APFS clones)
 - LSP diagnostics after edits, plus tree-sitter outlines and symbol edits
 - [x] Constrained decoding for local models (JSON schema; GBNF where the server exposes it)
 - Model-written scripts that call tools (code mode)

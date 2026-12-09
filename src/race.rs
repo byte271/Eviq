@@ -475,6 +475,45 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
 /// copies instead.
 const SHARED_DEPENDENCIES: [&str; 3] = ["node_modules", ".venv", "venv"];
 
+#[cfg(target_os = "linux")]
+fn clone_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let source = fs::File::open(from)?;
+    let dest = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    // FICLONE shares extents copy-on-write. Later writes to either file split the pages, so the
+    // workspace copy is independent even though large unchanged files cost no duplicate disk blocks.
+    let ok = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0;
+    if !ok {
+        let e = std::io::Error::last_os_error();
+        drop(dest);
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    dest.set_permissions(from.metadata()?.permissions())?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn clone_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let source = CString::new(from.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("path contains NUL"))?;
+    let dest = CString::new(to.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("path contains NUL"))?;
+    // APFS clonefile is copy-on-write and includes the file's metadata.
+    if unsafe { libc::clonefile(source.as_ptr(), dest.as_ptr(), 0) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Copies one regular file, using a copy-on-write clone where the filesystem supports it. The
+/// fallback is an ordinary independent copy, so behavior does not depend on filesystem support.
+pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if clone_file(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to)?;
+    Ok(())
+}
+
 fn copy_plain(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -490,7 +529,7 @@ fn copy_plain(from: &Path, to: &Path) -> Result<()> {
         } else if src.is_dir() {
             copy_plain(&src, &dst)?;
         } else {
-            fs::copy(&src, &dst)?;
+            copy_file(&src, &dst)?;
         }
     }
     Ok(())
@@ -526,7 +565,7 @@ pub fn copy_tree_blocking_for_worker(from: &Path, to: &Path, confined: bool) -> 
             #[cfg(not(unix))]
             std::os::windows::fs::symlink_file(target, &dst)?;
         } else {
-            fs::copy(&src, &dst)?;
+            copy_file(&src, &dst)?;
         }
     }
     Ok(())
@@ -621,6 +660,27 @@ mod tests {
         assert!(copied.path().join("pending-locks/tracked.txt").exists());
         assert!(!copied.path().join("central/sessions/.eviq-workspaces/race-live/ws/worker-only.txt").exists());
         assert!(!copied.path().join("central/sessions/pending-locks/.workspace-race-live.lock.tmp").exists());
+    }
+
+    #[test]
+    fn copied_files_are_independent_and_keep_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        fs::write(&src, "before").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        copy_file(&src, &dst).unwrap();
+        fs::write(&src, "after").unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "before");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+        }
     }
 
     #[tokio::test]
