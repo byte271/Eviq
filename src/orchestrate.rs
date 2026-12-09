@@ -251,6 +251,26 @@ fn prepare_worker_result(data: &Path, task: usize, session_ref: &str, prompt: &s
     Ok(path)
 }
 
+/// Counts how many times this exact invocation prompt was recorded in the raw append-only log.
+/// Retries often reuse the same prompt, so only an increased count proves a new invocation reached
+/// the session rather than being blocked before recording anything.
+pub(crate) fn recorded_prompt_count(session_path: &Path, prompt: &str) -> Result<usize> {
+    let file = match fs::File::open(session_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("reading session {}", session_path.display())),
+    };
+    let mut count = 0;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        let Ok(crate::session::Record::Msg { m }) = serde_json::from_str::<crate::session::Record>(&line) else { continue };
+        if m.role == crate::message::Role::User && m.text().starts_with(prompt) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Validates that the captured final response came from a worker prompt present in this exact session log.
 /// The raw log is append-only, so later folds or truncations do not erase the invocation evidence;
 /// a deleted and recreated session does not contain it.
@@ -2018,6 +2038,21 @@ Verification: the focused test passes."
         );
         record_text(&mut session, crate::message::Role::Assistant, "task completion recorded for the parallel runner");
         assert_eq!(final_invocation_assistant_text(&session, "worker prompt"), None);
+    }
+
+    #[test]
+    fn recorded_prompt_count_distinguishes_repeated_invocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::create(&sessions, &root).unwrap();
+        let path = session.path().unwrap();
+        assert_eq!(recorded_prompt_count(&path, "worker prompt").unwrap(), 0);
+        record_text(&mut session, crate::message::Role::User, "worker prompt\n\n[Eviq] appended runtime evidence");
+        assert_eq!(recorded_prompt_count(&path, "worker prompt").unwrap(), 1);
+        record_text(&mut session, crate::message::Role::User, "worker prompt");
+        assert_eq!(recorded_prompt_count(&path, "worker prompt").unwrap(), 2);
     }
 
     #[cfg(unix)]

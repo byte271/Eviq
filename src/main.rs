@@ -844,6 +844,8 @@ async fn run(cli: Cli) -> Result<()> {
             bail!("empty prompt");
         }
         agent.worker_result = std::env::var_os("EVIQ_WORKER_RESULT").map(std::path::PathBuf::from);
+        let session_path = agent.session.path();
+        let prompt_count_before = session_path.as_deref().and_then(|path| orchestrate::recorded_prompt_count(path, &prompt).ok());
         let mut host = ui::Headless { json: cli.json, auto: mode == Mode::Full, usage: Default::default(), open: false };
         let cancel = agent.arm();
         let cancel_for_race = cancel.clone();
@@ -857,7 +859,10 @@ async fn run(cli: Cli) -> Result<()> {
             (n, max) => race(&mut agent, n.map_or(4, usize::from), &prompt, max, &cancel_for_race, &mut host).await,
         };
         watch.abort();
-        if let Some(path) = agent.worker_result.clone()
+        let prompt_count_after = session_path.as_deref().and_then(|path| orchestrate::recorded_prompt_count(path, &prompt).ok());
+        let new_invocation_recorded = prompt_count_before.zip(prompt_count_after).is_some_and(|(before, after)| after > before);
+        if new_invocation_recorded
+            && let Some(path) = agent.worker_result.clone()
             && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == 0)
             && let Some(text) = orchestrate::final_invocation_assistant_text(&agent.session, &prompt)
             && let Err(e) = snapshot::durable_write(&path, text.as_bytes(), Some(0o600))
