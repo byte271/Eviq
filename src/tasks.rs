@@ -31,7 +31,7 @@ impl Status {
 }
 
 /// Deterministic acceptance evidence approved with a planned task. Exact file checks are
-/// compared byte-for-byte; `shell` is an optional sandboxed command run after the merge.
+/// compared byte-for-byte; `shell` is an optional sandboxed read-only command run in validation copies.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Checks {
     #[serde(default)]
@@ -124,7 +124,7 @@ pub struct Task {
     /// means the task is intentionally read-only. File entries are exact; directory entries end in `/` and cover descendants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<Vec<String>>,
-    /// Planner-approved deterministic acceptance checks run by the runner after merge.
+    /// Planner-approved deterministic acceptance checks run by the runner around the merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<Checks>,
     pub status: Status,
