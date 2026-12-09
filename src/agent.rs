@@ -1985,7 +1985,10 @@ impl Agent {
         } else if changed && !cancel.is_fired() {
             self.kick_typecheck();
         }
-        blocks.extend(steering(host).map(|text| Block::Text { text }));
+        if let Some(text) = steering(host) {
+            self.clear_small_rewrite_protection();
+            blocks.push(Block::Text { text });
+        }
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
         if let Some(snap) = rollback_snap {
             self.session.checkpoint(snap, "after oracle rollback".into(), false)?;
@@ -7348,6 +7351,32 @@ def get(self, key):
     }
 
     #[tokio::test]
+    async fn typed_steering_allows_correction_of_a_subagent_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"}))],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
+                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.roles.retain(|r| r.name != "review");
+        let mut host = Recorder { typed: vec!["change it to one".into()], ..Default::default() };
+        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
+        assert!(
+            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
+            "parent correction was never attempted: {:#?}",
+            host.events
+        );
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "one", "events: {:#?}", host.events);
+    }
+
+    #[tokio::test]
     async fn project_check_feedback_allows_correction_of_a_subagent_merge() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
@@ -7361,10 +7390,15 @@ def get(self, key):
             ],
         );
         a.settings.small_model = true;
-        a.settings.check = Some("true".into());
+        a.settings.check = Some("test -f b.txt".into());
         a.roles.retain(|r| r.name != "review");
         let mut host = Recorder::default();
         a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
+        assert!(
+            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
+            "parent correction was never attempted: {:#?}",
+            host.events
+        );
         assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "one", "events: {:#?}", host.events);
     }
 
@@ -7376,19 +7410,27 @@ def get(self, key):
             vec![
                 vec![
                     tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"})),
-                    tool("2", "task", json!({"agent": "implement", "prompt": "inspect the workspace"})),
+                    tool("2", "task", json!({"agent": "implement", "prompt": "create only c.txt"})),
                 ],
-                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
-                vec![Block::Text { text: "Created b.".into() }],
+                vec![tool("wb", "write", json!({"path": "b.txt", "content": "two"}))],
                 vec![Block::Text { text: "Done.".into() }],
-                vec![tool("w2", "write", json!({"path": "b.txt", "content": "one"}))],
+                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
+                vec![tool("wc", "write", json!({"path": "c.txt", "content": "three"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
+                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
                 vec![Block::Text { text: "Created b.txt.".into() }],
-                vec![Block::Text { text: "No project test exists.".into() }],
             ],
         );
         a.settings.small_model = true;
         a.roles.retain(|r| r.name != "review");
-        a.prompt("delegate creation of b.txt containing exactly two", &mut Recorder::default()).await.unwrap();
+        let mut host = Recorder::default();
+        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
+        assert!(
+            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
+            "parent correction was never attempted: {:#?}",
+            host.events
+        );
         assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
     }
 
@@ -7401,14 +7443,20 @@ def get(self, key):
                 vec![tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"}))],
                 vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
                 vec![Block::Text { text: "Created b.".into() }],
-                vec![tool("w2", "write", json!({"path": "b.txt", "content": "one"}))],
+                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
+                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
                 vec![Block::Text { text: "Created b.txt.".into() }],
-                vec![Block::Text { text: "No project test exists.".into() }],
             ],
         );
         a.settings.small_model = true;
         a.roles.retain(|r| r.name != "review");
-        a.prompt("delegate creation of b.txt containing exactly two", &mut Recorder::default()).await.unwrap();
+        let mut host = Recorder::default();
+        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
+        assert!(
+            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
+            "parent correction was never attempted: {:#?}",
+            host.events
+        );
         assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
     }
 
