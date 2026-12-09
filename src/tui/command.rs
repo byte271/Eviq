@@ -687,7 +687,6 @@ async fn team(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
     io.ui.note(Tone::Info, format!("Running the `{role_name}` {kind} in a private workspace copy…"));
     let out = agent.task(serde_json::json!({"agent": role_name, "description": format!("team {role_name}"), "prompt": prompt})).await;
     let interrupted = cancel.is_fired();
-    io.ui.send(ToUi::Ended { error: None, interrupted });
     let body = if interrupted && !out.content.contains("interrupted") {
         format!(
             "Interrupted before the team finished. Unmerged private-copy work was discarded.
@@ -699,6 +698,7 @@ async fn team(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
         out.content
     };
     agent.finish_direct_change(body.clone(), &mut io.ui)?;
+    io.ui.send(ToUi::Ended { error: None, interrupted });
     io.ui.send(ToUi::Panel { title: format!("Team `{role_name}` result"), body, mono: false, open: true });
     Ok(())
 }
