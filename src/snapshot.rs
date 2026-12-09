@@ -705,9 +705,9 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         fs::write(a.path().join("same.txt"), "aaaaa").unwrap();
         fs::write(b.path().join("same.txt"), "bbbbb").unwrap();
+        let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000));
         for root in [a.path(), b.path()] {
-            let status = std::process::Command::new("touch").args(["-d", "@1000000000"]).arg(root.join("same.txt")).status().unwrap();
-            assert!(status.success());
+            std::fs::File::open(root.join("same.txt")).unwrap().set_times(times).unwrap();
         }
 
         let store_a = Store::open(a.path(), data.path()).unwrap();
