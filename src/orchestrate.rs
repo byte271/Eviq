@@ -212,6 +212,8 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
     // the whole run, so two `task run` processes cannot start independent workers that write to
     // the same workspace concurrently.
     let _runner = runner_lock(data)?;
+    // A stale request must not disable a later run. Only requests written after this point count.
+    let _ = fs::remove_file(data.join(RUNNER_STOP));
     let recovered = recover_interrupted(data, sessions)?;
     if recovered > 0 {
         eprintln!("recovered {recovered} interrupted task(s)");
@@ -220,12 +222,17 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
     let mut failed = 0;
     let mut attempted = Vec::new();
     while limit.is_none_or(|n| ran < n) {
+        if stop_requested(data) {
+            let _ = fs::remove_file(data.join(RUNNER_STOP));
+            break;
+        }
         let Some(work) = claim(data, sessions, root, &attempted, &[])? else { break };
         attempted.push(work.id);
         if work.writes.is_some() || work.checks.is_some() {
             // A scoped task can be approved after a legacy serial runner starts. Never fall back
             // to live writes for it: run just this task through the same isolated merge path.
             let work_id = work.id;
+            let mut stopped = false;
             match start_parallel(root, data, worker, work) {
                 Ok(mut isolated) => {
                     println!("task {} started in isolated session {}", isolated.work.id, isolated.work.session);
@@ -233,7 +240,8 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
                     let root_store = Store::open(root, data)?;
                     match finish_parallel(&isolated, status, data, &root_store, worker)? {
                         ParallelOutcome::WorkerFailed | ParallelOutcome::MergeConflict => failed += 1,
-                        ParallelOutcome::Done | ParallelOutcome::Detached | ParallelOutcome::Stopped => {}
+                        ParallelOutcome::Done | ParallelOutcome::Detached => {}
+                        ParallelOutcome::Stopped => stopped = true,
                     }
                 }
                 Err(e) => {
@@ -245,6 +253,10 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
                 }
             }
             ran += 1;
+            if stopped {
+                let _ = fs::remove_file(data.join(RUNNER_STOP));
+                break;
+            }
             continue;
         }
         println!("task {} started in session {}", work.id, work.session);
@@ -2280,6 +2292,50 @@ PY
         let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
         assert_eq!(ran, (1, 0));
         assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "1");
+    }
+
+    #[test]
+    fn serial_runner_stops_after_a_stopped_scoped_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let barrier = data.path().join("barrier");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let scoped = tasks
+            .add_graph(&[planned_worker_task(
+                "exact output",
+                vec!["task-1.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "task 1".into() }],
+                    shell: String::new(),
+                },
+            )])
+            .unwrap()[0];
+        let unscoped = tasks.add("write live output", vec![]).unwrap();
+        drop(tasks);
+
+        let stop_data = data.path().to_path_buf();
+        let stop_barrier = barrier.clone();
+        let stopper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline && !stop_barrier.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            request_runner_stop(&stop_data).unwrap();
+        });
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready(root.path(), data.path(), &sessions, &worker, None).unwrap();
+        stopper.join().unwrap();
+        assert_eq!(ran, (1, 0));
+        assert!(!root.path().join("task-1.txt").exists());
+        assert!(!root.path().join("shared.txt").exists());
+        assert!(!data.path().join(RUNNER_STOP).exists(), "the stop request is consumed");
+        let tasks = Tasks::open(data.path()).unwrap();
+        let scoped_task = tasks.list.iter().find(|t| t.id == scoped).unwrap();
+        assert_eq!(scoped_task.status, Status::Queued);
+        assert!(scoped_task.note.contains("stop requested"), "{}", scoped_task.note);
+        assert_eq!(tasks.list.iter().find(|t| t.id == unscoped).unwrap().status, Status::Queued);
     }
 
     #[test]
