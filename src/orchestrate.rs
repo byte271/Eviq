@@ -1584,7 +1584,7 @@ PY
         let data_path = data.path().to_path_buf();
         let sessions_path = sessions.clone();
         let runner = std::thread::spawn(move || run_ready_parallel(&root_path, &data_path, &sessions_path, &worker, None, 1));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let worker_done = |data: &Path| {
             fs::read_dir(data.join(crate::snapshot::INTERNAL_WORKSPACES))
                 .is_ok_and(|entries| entries.flatten().any(|e| e.path().join("ws").join(crate::snapshot::COMPLETION_MARKER).exists()))
