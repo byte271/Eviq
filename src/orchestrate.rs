@@ -116,8 +116,14 @@ fn worker_log_path(data: &Path, task: usize, session: &str) -> PathBuf {
     data.join("worker-logs").join(format!("{task}-{}.log", if session_log.is_empty() { "worker" } else { &session_log }))
 }
 
-fn dependency_session_path(data: &Path, session: &str) -> PathBuf {
-    data.join("sessions").join(format!("{}.jsonl", safe_session_component(session)))
+fn dependency_session_path(data: &Path, session: &str) -> Option<PathBuf> {
+    let direct = data.join("sessions").join(format!("{}.jsonl", safe_session_component(session)));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    crate::session::list(&data.join("sessions"))
+        .into_iter()
+        .find(|path| Session::open(path).is_ok_and(|candidate| candidate.name.as_deref() == Some(session)))
 }
 
 fn bounded_exact_tail(raw: &str, max_bytes: usize) -> Option<String> {
@@ -139,7 +145,43 @@ fn bounded_exact_tail(raw: &str, max_bytes: usize) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn dependency_log_tail(path: &Path, max_bytes: u64) -> Result<Option<String>> {
+fn worker_outcome_excerpt(task: &crate::tasks::Task, raw: &str) -> String {
+    let instruction_lines: std::collections::BTreeSet<String> =
+        instructions(task).lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect();
+    let completion = format!("tasks status {} done", task.id);
+    let slash_completion = format!("/{completion}");
+    let prompt_title = format!("Task #{}: {}", task.id, task.title.trim());
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if kept.last().is_some_and(|last: &&str| !last.trim().is_empty()) {
+                kept.push("");
+            }
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if instruction_lines.contains(trimmed)
+            || trimmed == prompt_title
+            || lower == completion
+            || lower == slash_completion
+            || trimmed.starts_with("This is persistent workspace task #")
+            || trimmed.starts_with("[Eviq] Task reminder")
+            || trimmed.starts_with("[Eviq] Task status:")
+            || trimmed.starts_with("<eviq-")
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    while kept.last().is_some_and(|line| line.trim().is_empty()) {
+        kept.pop();
+    }
+    let filtered = kept.join("\n");
+    if filtered.trim().is_empty() { raw.to_string() } else { filtered }
+}
+
+fn dependency_log_tail(path: &Path, task: &crate::tasks::Task, max_bytes: u64) -> Result<Option<String>> {
     use std::io::{Read, Seek, SeekFrom};
 
     const REDACTION_OVERLAP: u64 = 8192;
@@ -153,30 +195,35 @@ fn dependency_log_tail(path: &Path, max_bytes: u64) -> Result<Option<String>> {
     file.seek(SeekFrom::Start(len.saturating_sub(max_bytes.saturating_add(REDACTION_OVERLAP))))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    Ok(bounded_exact_tail(&String::from_utf8_lossy(&bytes), max_bytes as usize))
+    Ok(bounded_exact_tail(&worker_outcome_excerpt(task, &String::from_utf8_lossy(&bytes)), max_bytes as usize))
 }
 
 /// Exact evidence from a worker session. The final assistant response is primary evidence; the
 /// headless output log is only a fallback because it also contains tool progress. If the session
 /// itself was deleted, its output must not reenter a later model prompt.
-fn dependency_worker_output(data: &Path, task: usize, session_id: &str, max_bytes: usize) -> Result<Option<String>> {
-    let session_path = dependency_session_path(data, session_id);
-    if !session_path.is_file() {
-        return Ok(None);
+fn dependency_worker_output(
+    data: &Path,
+    task: &crate::tasks::Task,
+    session_id: &str,
+    shared_session: bool,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let Some(session_path) = dependency_session_path(data, session_id) else { return Ok(None) };
+    if !shared_session {
+        let session = Session::open(&session_path).with_context(|| format!("reading dependency session {}", session_path.display()))?;
+        if let Some(text) = session
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == crate::message::Role::Assistant)
+            .map(crate::message::Message::text)
+            .find(|text| !text.trim().is_empty())
+            .and_then(|text| bounded_exact_tail(&worker_outcome_excerpt(task, &text), max_bytes))
+        {
+            return Ok(Some(text));
+        }
     }
-    let session = Session::open(&session_path).with_context(|| format!("reading dependency session {}", session_path.display()))?;
-    if let Some(text) = session
-        .messages
-        .iter()
-        .rev()
-        .filter(|message| message.role == crate::message::Role::Assistant)
-        .map(crate::message::Message::text)
-        .find(|text| !text.trim().is_empty())
-        .and_then(|text| bounded_exact_tail(&text, max_bytes))
-    {
-        return Ok(Some(text));
-    }
-    dependency_log_tail(&worker_log_path(data, task, session_id), max_bytes as u64)
+    dependency_log_tail(&worker_log_path(data, task.id, session_id), task, max_bytes as u64)
 }
 
 /// Exact handoff evidence from completed dependencies. Worker prose remains untrusted context,
@@ -201,8 +248,9 @@ fn dependency_handoff(data: &Path, tasks: &Tasks, task: &crate::tasks::Task) -> 
         }
         if let Some(session) = &done.session {
             section.push_str(&format!("\nsession: {session}"));
-            match dependency_worker_output(data, done.id, session, LOG_BYTES as usize) {
-                Ok(Some(output)) => section.push_str(&format!("\nexact worker output:\n{output}")),
+            let shared_session = tasks.list.iter().any(|other| other.id != done.id && other.session.as_deref() == Some(session.as_str()));
+            match dependency_worker_output(data, done, session, shared_session, LOG_BYTES as usize) {
+                Ok(Some(output)) => section.push_str(&format!("\nexact worker output (repeated task instructions omitted):\n{output}")),
                 Ok(None) => {}
                 Err(e) => section.push_str(&format!("\nworker output unavailable: {e:#}")),
             }
@@ -1693,6 +1741,27 @@ Verification: the focused test passes."
     }
 
     #[test]
+    fn worker_outcome_excerpt_drops_repeated_task_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut tasks = Tasks::open(&data).unwrap();
+        let id = tasks.add("Create alpha token", vec![]).unwrap();
+        {
+            let task = tasks.list.iter_mut().find(|task| task.id == id).unwrap();
+            task.brief = "Create alpha.txt with exact content alpha. Your final answer must include HANDOFF-ALPHA-731.".into();
+        }
+        let task = tasks.list.iter().find(|task| task.id == id).unwrap();
+        let excerpt = worker_outcome_excerpt(
+            task,
+            "Mark task 1 done:\n\nTask #1: Create alpha token\n\nCreate alpha.txt with exact content alpha. Your final answer must include HANDOFF-ALPHA-731.\n\nThis is persistent workspace task #1 running in an isolated parallel copy.\n[Eviq] Task reminder (the user's words): Task #1: Create alpha token\n[Eviq] Task status: Task #1 done\nTask #1 done. The alpha.txt file was created and the final token is HANDOFF-ALPHA-731.",
+        );
+        assert!(excerpt.contains("final token is HANDOFF-ALPHA-731"), "{excerpt}");
+        assert!(!excerpt.contains("This is persistent workspace task"), "{excerpt}");
+        assert!(!excerpt.contains("Create alpha.txt with exact content alpha. Your final answer must include"), "{excerpt}");
+        assert!(!excerpt.contains("Task #1: Create alpha token"), "{excerpt}");
+    }
+
+    #[test]
     fn dependency_evidence_redacts_before_clipping() {
         let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
         let raw = format!("{}{}{}", "p".repeat(10), secret, "x".repeat(1590));
@@ -1736,6 +1805,75 @@ Verification: the focused test passes."
         let task = tasks.list.iter().find(|task| task.id == dependent).unwrap();
         let handoff = dependency_handoff(&data, &tasks, task);
         assert!(!handoff.contains("deleted exact evidence"), "{handoff}");
+    }
+
+    #[test]
+    fn shared_dependency_sessions_do_not_misattribute_final_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let sessions = data.join("sessions");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tasks = Tasks::open(&data).unwrap();
+        let first = tasks.add("first dependency", vec![]).unwrap();
+        let second = tasks.add("second dependency", vec![]).unwrap();
+        let dependent = tasks.add("dependent", vec![first]).unwrap();
+        let mut session = Session::create(&sessions, &root).unwrap();
+        session
+            .record(crate::session::Record::Msg {
+                m: crate::message::Message {
+                    role: crate::message::Role::Assistant,
+                    blocks: vec![crate::message::Block::Text { text: "later task final output".into() }],
+                },
+            })
+            .unwrap();
+        let session_id = session.id.clone();
+        drop(session);
+        for id in [first, second] {
+            let task = tasks.list.iter_mut().find(|task| task.id == id).unwrap();
+            task.status = Status::Done;
+            task.session = Some(session_id.clone());
+        }
+        let log = worker_log_path(&data, first, &session_id);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "first isolated task output\n").unwrap();
+
+        let task = tasks.list.iter().find(|task| task.id == dependent).unwrap();
+        let handoff = dependency_handoff(&data, &tasks, task);
+        assert!(handoff.contains("first isolated task output"), "{handoff}");
+        assert!(!handoff.contains("later task final output"), "{handoff}");
+    }
+
+    #[test]
+    fn named_dependency_sessions_resolve_to_their_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let sessions = data.join("sessions");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tasks = Tasks::open(&data).unwrap();
+        let dependency = tasks.add("dependency", vec![]).unwrap();
+        let dependent = tasks.add("dependent", vec![dependency]).unwrap();
+        let mut session = Session::create(&sessions, &root).unwrap();
+        session.record(crate::session::Record::Name { name: "dependency result".into() }).unwrap();
+        session
+            .record(crate::session::Record::Msg {
+                m: crate::message::Message {
+                    role: crate::message::Role::Assistant,
+                    blocks: vec![crate::message::Block::Text { text: "named exact evidence".into() }],
+                },
+            })
+            .unwrap();
+        drop(session);
+        {
+            let task = tasks.list.iter_mut().find(|task| task.id == dependency).unwrap();
+            task.status = Status::Done;
+            task.session = Some("dependency result".into());
+        }
+
+        let task = tasks.list.iter().find(|task| task.id == dependent).unwrap();
+        let handoff = dependency_handoff(&data, &tasks, task);
+        assert!(handoff.contains("named exact evidence"), "{handoff}");
     }
 
     #[test]

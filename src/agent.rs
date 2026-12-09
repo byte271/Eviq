@@ -6788,6 +6788,10 @@ pub(crate) mod tests {
         );
         a.prompt(&prompt, &mut Recorder::default()).await.unwrap();
         assert_eq!(a.settings.check, None);
+        let seen = script(&a).seen.lock().unwrap();
+        let first = seen[0].messages.last().unwrap().text();
+        assert!(first.contains("Act on this task now."), "{first}");
+        assert!(!first.contains("first action is exactly"), "{first}");
     }
 
     #[tokio::test]

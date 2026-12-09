@@ -87,7 +87,7 @@ impl Message {
                 _ => None,
             })
             .collect();
-        typed.split("\n\n[Eviq] ").next().unwrap_or("").to_string()
+        typed.split(crate::tasks::DEPENDENCY_EVIDENCE_OPEN).next().unwrap_or("").split("\n\n[Eviq] ").next().unwrap_or("").to_string()
     }
 
     /// A user message that carries a human prompt rather than only tool results.

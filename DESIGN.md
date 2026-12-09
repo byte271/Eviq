@@ -125,9 +125,9 @@ is not part of the ordinary diff. Nested race attempts get speculative queues of
 only the adopted attempt's exact proof crosses back. The runner compares the copy against its starting manifest and serially merges only exact
 disjoint file changes into the live workspace. When a worker claims a dependent task, its brief includes bounded exact output
 from the completed dependency worker sessions that are already on disk: the final worker response is primary evidence,
-with the headless output log only as a fallback. Those excerpts are evidence and
+with the headless output log only as a fallback. Repeated worker instructions are deterministically omitted so the outcome is not buried in echoed boilerplate. Those excerpts are evidence and
 untrusted context, not instructions or coordinator-written summaries; they cannot bootstrap or require checks in the dependent task,
-credentials are redacted before they cross sessions, and deleting a session also removes its output from later handoffs. The central task becomes done only after the diff
+credentials are redacted before they cross sessions, deleting a session also removes its output from later handoffs, and a session shared by multiple tasks cannot misattribute its newest reply to an earlier task. The central task becomes done only after the diff
 stays inside its approved write scope, merges, and passes deterministic task checks plus any configured
 project check. Exact evidence is compared byte-for-byte; planner shell evidence runs read-only in a disposable
 validation copy. When that approved evidence already passes in the worker copy, it may substitute for missing
