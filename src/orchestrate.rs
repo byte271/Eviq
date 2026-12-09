@@ -1036,8 +1036,8 @@ pub(crate) fn run_ready_parallel(
     limit: Option<usize>,
     parallel: usize,
 ) -> Result<(usize, usize)> {
-    if parallel <= 1 {
-        return run_ready(root, data, sessions, worker, limit);
+    if parallel == 0 {
+        bail!("parallel worker count must be at least 1");
     }
     let _runner = runner_lock(data)?;
     clean_workspaces(data)?;
@@ -1395,6 +1395,24 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
         Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false, sandbox: true }
+    }
+
+    #[test]
+    fn parallel_one_still_uses_an_isolated_workspace_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("serial isolated task", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "task 1");
+        let prompts = std::fs::read_to_string(log).unwrap();
+        assert!(prompts.contains("isolated parallel copy"), "{prompts}");
     }
 
     #[test]

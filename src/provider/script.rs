@@ -12,18 +12,23 @@ use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usa
 
 pub struct Script {
     turns: Mutex<VecDeque<Vec<Block>>>,
+    /// Source file when this script came from the CLI, so durable worker processes can replay it too.
+    pub(crate) path: Option<std::path::PathBuf>,
     /// Every request received, so tests can inspect what the model would have seen.
     pub seen: Mutex<Vec<Request>>,
 }
 
 impl Script {
     pub fn new(turns: Vec<Vec<Block>>) -> Self {
-        Self { turns: Mutex::new(turns.into()), seen: Mutex::default() }
+        Self { turns: Mutex::new(turns.into()), path: None, seen: Mutex::default() }
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading script {}", path.display()))?;
-        Ok(Self::new(serde_json::from_str(&text).context("parsing script")?))
+        let turns = serde_json::from_str(&text).context("parsing script")?;
+        let mut script = Self::new(turns);
+        script.path = Some(path.to_path_buf());
+        Ok(script)
     }
 
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {

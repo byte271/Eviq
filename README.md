@@ -87,6 +87,7 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 | `/init` | write `EVIQ.md`, the project instructions, from the repository |
 | `/watch [on\|off]` | act on `eviq!` and `eviq?` comments (on by default) |
 | `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; Max adds independent review |
+| `/tasks` | inspect the persistent queue; add, finish, cancel, remove or run tasks in worker sessions |
 | `/think [LEVEL]`, `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
 | `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new`, `/computer` | manage the session |
 | `!CMD`, `@path` | run a command, mention a file |
@@ -189,13 +190,14 @@ the parent session. They are audit evidence rather than resumable sessions becau
 are temporary; deleting the parent session deletes its artifacts. Rejected race attempts do not
 contribute transcripts to recall.
 
-`eviq task` manages the durable local task queue (`add`, `status`, `attach`, `run`, `rm`), while the model
-can inspect and update it through the `tasks` tool. Tasks can point at the session and checkpoint
-where their work lives. Detaching a task with `task attach` makes it manual, so the runner never
+`eviq task` manages the durable local task queue (`add`, `status`, `attach`, `run`, `rm`), `/tasks` exposes
+the same queue inside a session, and the model can inspect and update it through the `tasks` tool. Tasks can
+point at the session and checkpoint where their work lives. Detaching a task with `task attach` makes it manual, so the runner never
 risks starting a duplicate worker; set it back to `queued` explicitly to retry it. `eviq task run` works
 through ready tasks in dependency order, giving each its own resumable session. By default it runs
-one at a time; `eviq task run --parallel N` runs up to 32 independent tasks in private workspace
-copies and merges completed disjoint changes back one at a time. Overlapping edits are not guessed
+one at a time directly in the workspace; `eviq task run --parallel N` runs up to 32 independent tasks
+in private workspace copies (including serial isolated execution with `--parallel 1`) and merges completed
+disjoint changes back one at a time. Overlapping edits are not guessed
 or force-merged: the later task is retried after the parallel wave, when its copy includes the
 winning work. Workers must explicitly mark the task done through the `tasks` tool. In a parallel
 copy that action records private completion proof instead of closing the central task; the runner

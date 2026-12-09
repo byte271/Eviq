@@ -453,8 +453,8 @@ async fn run(cli: Cli) -> Result<()> {
                     sandbox: cfg.sandbox.unwrap_or(true),
                 };
                 let (ran, failed) = match parallel {
-                    Some(n) if *n > 1 => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,
-                    _ => orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?,
+                    Some(n) => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,
+                    None => orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?,
                 };
                 if ran == 0 {
                     println!("no runnable tasks");
