@@ -1336,7 +1336,9 @@ impl Agent {
                 let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
                 retry_temperature = Some((base + 0.2).min(0.8));
             }
-            if !looping.is_empty() && self.settings.small_model && cognitive_resets < 2 {
+            let repair_loop_active =
+                evidence == Evidence::CheckFailed || deep_repair_active(&self.session, prompt_len) || scan_guidance_active(&self.session);
+            if !looping.is_empty() && self.settings.small_model && repair_loop_active && cognitive_resets < 2 {
                 cognitive_resets += 1;
                 host.event(Event::Notice {
                     text: "The local model is fixated on a rejected repair; resetting its working context.".into(),
@@ -6557,6 +6559,36 @@ def get(self, key):
         assert!(
             edit.contains("start_anchor") && edit.contains("end_anchor") && edit.contains("text") && !edit.contains("\"edits\""),
             "{edit}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_writes_outside_a_repair_do_not_trigger_a_repair_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = || tool("w", "write", json!({"path": "note.txt", "content": "alpha\n"}));
+        let mut a = agent(dir.path(), vec![vec![write()], vec![write()], vec![Block::Text { text: "Done.".into() }]]);
+        a.settings.small_model = true;
+        a.settings.check = Some("true".into());
+        a.prompt("create note.txt", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(
+            !seen.iter().any(|request| request.messages.iter().any(|m| m.text().contains("Cognitive reset"))),
+            "ordinary repeated writes must not discard the conversation as a repair loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_writes_during_a_failing_repair_still_trigger_a_repair_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = || tool("w", "write", json!({"path": "fix.py", "content": "print('x')\n"}));
+        let mut a = agent(dir.path(), vec![vec![write()], vec![write()], vec![Block::Text { text: "Done.".into() }]]);
+        a.settings.small_model = true;
+        a.settings.check = Some("test -f definitely-missing".into());
+        let _ = a.prompt("fix the failing test", &mut Recorder::default()).await;
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|request| request.messages.iter().any(|m| m.text().contains("Cognitive reset"))),
+            "failing repair loops keep the deep-repair reset"
         );
     }
 
