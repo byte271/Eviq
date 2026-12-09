@@ -410,12 +410,18 @@ pub(crate) const COMPLETION_MARKER: &str = ".eviq-task-complete";
 /// below the workspace root. Copies are runner machinery, never workspace content.
 pub(crate) const INTERNAL_WORKSPACES: &str = ".eviq-workspaces";
 
+/// Reserved directory for workspace/artifact lock files. Lock files are coordination machinery,
+/// often transient while a scan is walking a broad workspace.
+pub(crate) const INTERNAL_LOCKS: &str = ".eviq-locks";
+
 /// Generated dependency/build/cache directories and runner protocol files are never part of
 /// Eviq snapshots. They are reproducible, often huge, or meaningless as workspace content.
 pub(crate) fn generated_artifact(path: &Path) -> bool {
     const DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".pytest_cache", ".venv", "venv"];
     path.file_name().is_some_and(|n| n == COMPLETION_MARKER)
-        || path.components().any(|c| matches!(c, Component::Normal(n) if n == INTERNAL_WORKSPACES || DIRS.iter().any(|d| n == *d)))
+        || path
+            .components()
+            .any(|c| matches!(c, Component::Normal(n) if n == INTERNAL_WORKSPACES || n == INTERNAL_LOCKS || DIRS.iter().any(|d| n == *d)))
         || path.extension().is_some_and(|e| e == "pyc")
 }
 

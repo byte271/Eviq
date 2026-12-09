@@ -33,7 +33,7 @@ impl ProtectedCopy {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let key = format!("{kind}-{pid}-{nanos}-{sequence}");
             let lock_key = format!("workspace-{key}");
-            let lock_path = sessions.join("pending-locks").join(format!("{lock_key}.lock"));
+            let lock_path = sessions.join(crate::snapshot::INTERNAL_LOCKS).join(format!("{lock_key}.lock"));
             // Publish the canonical path only after its inode is locked. A concurrent startup
             // cleaner must never be able to unlink the path first and leave this copy locked on an
             // invisible inode while a replacement lock makes it look crash-dead.
@@ -166,22 +166,19 @@ impl Attempt {
 }
 
 fn staging_lock(sessions: &Path, key: &str) -> PathBuf {
-    sessions.join("pending-locks").join(format!("{key}.lock"))
+    sessions.join(crate::snapshot::INTERNAL_LOCKS).join(format!("{key}.lock"))
 }
 
-/// Locks a staging key before its canonical lock path becomes visible. Cleaners only scan the
-/// canonical path, so they can never win the creation race, unlink the path, and leave a live
-/// attempt holding a lock on an unlinked inode.
+fn publish_lock(sessions: &Path) -> PathBuf {
+    sessions.join(crate::snapshot::INTERNAL_LOCKS).join(".publish.lock")
+}
+
+/// Locks a staging key without relying on filesystem hard links (exFAT cannot make them). The
+/// never-deleted publish lock serializes creation and cleanup, so a cleaner cannot unlink the
+/// canonical path between opening it and acquiring its flock.
 fn lock_staging(sessions: &Path, key: &str) -> Result<FileLock> {
-    let lock = staging_lock(sessions, key);
-    let tmp = lock.with_file_name(format!(".{}.{}.tmp", lock.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let guard = FileLock::try_acquire(&tmp, "preparing race artifacts")?;
-    if let Err(e) = fs::hard_link(&tmp, &lock) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("publishing {}", lock.display()));
-    }
-    let _ = fs::remove_file(&tmp);
-    Ok(guard)
+    let _publish = FileLock::acquire(&publish_lock(sessions), "publishing race artifact locks")?;
+    FileLock::try_acquire(&staging_lock(sessions, key), "preparing race artifacts")
 }
 
 /// Removes interrupted race staging. A live attempt holds its lock, so concurrent Eviq processes
@@ -191,6 +188,7 @@ pub(crate) fn clean_staging(sessions: &Path) {
     if !cfg!(unix) {
         return;
     }
+    let Ok(_publish) = FileLock::try_acquire(&publish_lock(sessions), "cleaning interrupted race artifact locks") else { return };
     let pending = sessions.join("pending-subagents");
     for entry in fs::read_dir(&pending).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -204,8 +202,11 @@ pub(crate) fn clean_staging(sessions: &Path) {
             let _ = fs::remove_file(&lock);
         }
     }
-    for entry in fs::read_dir(sessions.join("pending-locks")).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(sessions.join(crate::snapshot::INTERNAL_LOCKS)).into_iter().flatten().flatten() {
         let lock = entry.path();
+        if lock.file_name().is_some_and(|n| n == ".publish.lock") {
+            continue;
+        }
         let Some(key) = lock.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
         if pending.join(&key).exists() {
             continue;
@@ -229,7 +230,7 @@ fn clean_workspaces(sessions: &Path) {
             continue;
         }
         let key = entry.file_name().to_string_lossy().into_owned();
-        let lock = sessions.join("pending-locks").join(format!("workspace-{key}.lock"));
+        let lock = sessions.join(crate::snapshot::INTERNAL_LOCKS).join(format!("workspace-{key}.lock"));
         if let Ok(_guard) = FileLock::try_acquire(&lock, "cleaning interrupted workspace copies") {
             let _ = fs::remove_dir_all(&path);
             let _ = fs::remove_file(&lock);
@@ -499,7 +500,7 @@ mod tests {
         clean_staging(sessions.path());
         assert!(path.exists(), "a live locked copy must survive interrupted-work cleanup");
         let key = path.file_name().unwrap().to_string_lossy().into_owned();
-        let lock = sessions.path().join("pending-locks").join(format!("workspace-{key}.lock"));
+        let lock = sessions.path().join(crate::snapshot::INTERNAL_LOCKS).join(format!("workspace-{key}.lock"));
         assert!(lock.exists());
         drop(copy);
         assert!(!path.exists());
@@ -507,7 +508,7 @@ mod tests {
 
         let crashed = sessions.path().join(".eviq-workspaces/race-crashed");
         fs::create_dir_all(&crashed).unwrap();
-        let crashed_lock = sessions.path().join("pending-locks/workspace-race-crashed.lock");
+        let crashed_lock = sessions.path().join(crate::snapshot::INTERNAL_LOCKS).join("workspace-race-crashed.lock");
         drop(crate::tasks::FileLock::try_acquire(&crashed_lock, "test").unwrap());
         clean_staging(sessions.path());
         assert!(!crashed.exists(), "an unlocked copy is crash debris");
@@ -520,12 +521,17 @@ mod tests {
         let nested = root.path().join("central/sessions/.eviq-workspaces/race-live/ws");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("worker-only.txt"), "copy").unwrap();
+        let locks = root.path().join("central/sessions/.eviq-locks");
+        fs::create_dir_all(&locks).unwrap();
+        fs::write(locks.join(".workspace-race-live.lock.tmp"), []).unwrap();
         fs::write(root.path().join("real.txt"), "project").unwrap();
         assert!(crate::snapshot::generated_artifact_in(root.path(), &nested));
+        assert!(crate::snapshot::generated_artifact_in(root.path(), &locks.join(".workspace-race-live.lock.tmp")));
         let copied = tempfile::tempdir().unwrap();
         copy_tree(root.path(), copied.path()).await.unwrap();
         assert!(copied.path().join("real.txt").exists());
         assert!(!copied.path().join("central/sessions/.eviq-workspaces/race-live/ws/worker-only.txt").exists());
+        assert!(!copied.path().join("central/sessions/.eviq-locks/.workspace-race-live.lock.tmp").exists());
     }
 
     #[tokio::test]
