@@ -137,6 +137,24 @@ fn runner_lock(data: &Path) -> Result<FileLock> {
     FileLock::try_acquire(&data.join("runner.lock"), "running queued tasks")
 }
 
+/// Removes isolated copies left by a killed runner. The runner lock means no live runner can own
+/// them; any orphaned child using one can no longer be merged and must not become completion proof.
+fn clean_workspaces(data: &Path) -> Result<()> {
+    let workspaces = data.join("workspaces");
+    if !workspaces.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&workspaces)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs ready tasks in dependency order, one durable session at a time. Workers must mark their
 /// task done explicitly; merely reaching the end of a conversation is not evidence that free-form
 /// work finished. Failed or unmarked workers leave their session attached and are requeued with
@@ -235,7 +253,11 @@ impl Drop for ParallelRunning {
 /// central store, but its persistent-task tool is redirected to an empty queue: in parallel mode
 /// only the runner may change central task state, after the copy has merged.
 fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Result<ParallelRunning> {
-    let dir = tempfile::Builder::new().prefix("eviq-task-workspace-").tempdir()?;
+    // Copies live below the logical project's protected data directory rather than the shared temp
+    // namespace: one confined worker may write its own root, but not another worker's root.
+    let workspaces = data.join("workspaces");
+    fs::create_dir_all(&workspaces)?;
+    let dir = tempfile::Builder::new().prefix("eviq-task-workspace-").tempdir_in(workspaces)?;
     let copy = dir.path().join("ws");
     fs::create_dir(&copy)?;
     let confined = !worker.no_sandbox && worker.sandbox && worker.mode != Some(Mode::Full);
@@ -356,6 +378,7 @@ pub(crate) fn run_ready_parallel(
         return run_ready(root, data, sessions, worker, limit);
     }
     let _runner = runner_lock(data)?;
+    clean_workspaces(data)?;
     let recovered = recover_interrupted(data, sessions)?;
     if recovered > 0 {
         eprintln!("recovered {recovered} interrupted task(s)");
