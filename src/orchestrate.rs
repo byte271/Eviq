@@ -771,9 +771,10 @@ fn normalized_workspace_parts(path: &Path) -> Option<Vec<String>> {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::Normal(part) => parts.push(part.to_str()?.to_string()),
-            // `..` cannot be collapsed lexically when an earlier component may be a symlink:
-            // filesystem resolution follows that link before applying the parent component.
-            std::path::Component::ParentDir => return None,
+            // Keep parent components verbatim. Collapsing or resolving them here changes how a
+            // symlinked intermediate directory is traversed; the merged link must follow the same
+            // workspace aliases the worker wrote.
+            std::path::Component::ParentDir => parts.push("..".into()),
             std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
         }
     }
@@ -788,9 +789,11 @@ fn relative_link_target(link_rel: &str, target_parts: &[String]) -> Option<Strin
             link_parts.push(part.to_str()?.to_string());
         }
     }
-    let common = link_parts.iter().zip(target_parts.iter()).take_while(|(a, b)| a == b).count();
-    let mut out = vec![".."; link_parts.len() - common];
-    out.extend(target_parts[common..].iter().map(String::as_str));
+    // Do not collapse common prefixes around `..`: symlink resolution makes that a semantic
+    // change. Climb from the link's logical parent to the workspace root, then replay the target's
+    // original workspace-relative components exactly.
+    let mut out = vec![".."; link_parts.len()];
+    out.extend(target_parts.iter().map(String::as_str));
     if out.is_empty() { Some(".".into()) } else { Some(out.join("/")) }
 }
 
@@ -807,12 +810,7 @@ fn normalize_absolute_worker_links(store: &Store, after: &Manifest) -> Result<Ma
         if !target.is_absolute() {
             continue;
         }
-        // Resolve the target before rewriting it: lexical normalization is wrong when any
-        // intermediate component is a symlink, especially when `..` is involved. Targets that do
-        // not yet exist cannot be resolved safely, so they remain exactly as the worker wrote them.
-        let Ok(root_target) = fs::canonicalize(store.root()) else { continue };
-        let Ok(resolved) = fs::canonicalize(&target) else { continue };
-        let Ok(inner) = resolved.strip_prefix(root_target) else { continue };
+        let Ok(inner) = target.strip_prefix(store.root()) else { continue };
         let Some(target_parts) = normalized_workspace_parts(inner) else { continue };
         let Some(relative) = relative_link_target(rel, &target_parts) else { continue };
         if relative == target.to_string_lossy() {
@@ -1498,8 +1496,17 @@ mod tests {
         let worker = isolated_worker(data.path(), &log, "abs_parent_link");
         let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
         assert_eq!(ran, (1, 0));
-        assert_eq!(std::fs::read_link(root.path().join("link")).unwrap().to_string_lossy(), "real/foo.txt");
+        assert_eq!(std::fs::read_link(root.path().join("link")).unwrap().to_string_lossy(), "dir/../foo.txt");
         assert_eq!(std::fs::read_to_string(root.path().join("link")).unwrap(), "correct");
+        std::fs::create_dir_all(root.path().join("other/inner")).unwrap();
+        std::fs::write(root.path().join("other/foo.txt"), "retargeted").unwrap();
+        std::fs::remove_file(root.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink("other/inner", root.path().join("dir")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("link")).unwrap(),
+            "retargeted",
+            "the merged link must keep following the workspace alias"
+        );
     }
 
     #[test]
