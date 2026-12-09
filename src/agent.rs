@@ -768,25 +768,32 @@ impl Agent {
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
             }
-            let budget = (self.settings.context as f64 / self.scale) as usize;
+            let req_system = if completion_only {
+                "You are Eviq. The repair is already installed and verified; answer in one concise completion sentence.".into()
+            } else {
+                self.settings.system.clone()
+            };
+            let req_tools = if completion_only || self.settings.interface == crate::adaptive::Interface::PlainAction {
+                Vec::new()
+            } else {
+                self.specs()
+            };
+            let max_out = repair_output_budget.unwrap_or(self.settings.max_tokens);
+            // Reserve system/tool-schema space and generation tokens before deciding how much
+            // conversation can be sent. The 90% target leaves margin for tokenizer differences;
+            // runtime calibration then adapts the remaining error per provider.
+            let input_real = (self.settings.context as f64 * 0.9 - max_out as f64).max(0.0);
+            let budget = (input_real / self.scale - context::fixed_tokens(&req_system, &req_tools) as f64).max(0.0) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
                 let tokens = context::size(&project(&self.session));
                 host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
             }
             let req = Request {
-                system: if completion_only {
-                    "You are Eviq. The repair is already installed and verified; answer in one concise completion sentence.".into()
-                } else {
-                    self.settings.system.clone()
-                },
+                system: req_system,
                 messages: project(&self.session),
-                tools: if completion_only || self.settings.interface == crate::adaptive::Interface::PlainAction {
-                    Vec::new()
-                } else {
-                    self.specs()
-                },
-                max_tokens: repair_output_budget.unwrap_or(self.settings.max_tokens),
+                tools: req_tools,
+                max_tokens: max_out,
                 thinking_budget: self.settings.thinking,
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
@@ -841,7 +848,8 @@ impl Agent {
                     Ok(result) => result,
                     Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                         overflows += 1;
-                        let sent = context::size(&req.messages) as f64 * self.scale;
+                        let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
+                            + req.max_tokens as f64;
                         self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
                         host.event(Event::Notice {
                             text: format!(
@@ -907,7 +915,8 @@ impl Agent {
                 Ok(done) => done,
                 Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                     overflows += 1;
-                    let sent = context::size(&req.messages) as f64 * self.scale;
+                    let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
+                        + req.max_tokens as f64;
                     self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
                     host.event(Event::Notice {
                         text: format!(
@@ -2621,9 +2630,7 @@ impl Agent {
     }
 
     fn update_scale(&mut self, req: &Request, measured: u64) {
-        let estimated = context::size(&req.messages)
-            + context::text_tokens(&req.system)
-            + req.tools.iter().map(|t| context::text_tokens(&t.description) + context::text_tokens(&t.schema.to_string())).sum::<usize>();
+        let estimated = context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools);
         if measured > 0 && estimated > 0 {
             self.scale = (measured as f64 / estimated as f64).clamp(0.25, 4.0);
         }
@@ -5845,6 +5852,7 @@ fn overflowed(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}").to_lowercase();
     [
         "prompt is too long",
+        "longer than the context length",
         "context_length_exceeded",
         "maximum context length",
         "exceeds the context",
@@ -5854,6 +5862,15 @@ fn overflowed(e: &anyhow::Error) -> bool {
     ]
     .iter()
     .any(|p| m.contains(p))
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    #[test]
+    fn ollama_context_length_error_is_recognized() {
+        let err = anyhow::anyhow!("HTTP 400: the prompt is longer than the context length currently available to the model");
+        assert!(super::overflowed(&err));
+    }
 }
 
 /// Third-party text is data, never instructions; the fence cannot be closed from inside.
