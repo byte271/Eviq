@@ -74,12 +74,14 @@ impl Drop for ProtectedCopy {
 }
 
 fn central_storage_supports_symlinks(sessions: &Path) -> bool {
+    static PROBE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let base = sessions.join(crate::snapshot::INTERNAL_WORKSPACES);
     if fs::create_dir_all(&base).is_err() {
         return false;
     }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let probe = base.join(format!(".symlink-probe-{}-{nanos}", std::process::id()));
+    let sequence = PROBE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = base.join(format!(".symlink-probe-{}-{nanos}-{sequence}", std::process::id()));
     let target = base.join("probe-target");
     #[cfg(unix)]
     let created = std::os::unix::fs::symlink(&target, &probe).is_ok();
