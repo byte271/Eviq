@@ -187,8 +187,8 @@ Model adaptation has four execution contracts: `native-full` for strong hosted m
 server-reported native tools, and `plain-action` for small, quantized or narrow-context models.
 Hybrid-compact models keep subagent delegation through a compact schema with one instruction field;
 the persistent queue is not advertised where no queue exists. Small-model execution also refuses an
-immediate blind rewrite of a file changed directly or merged from a writing subagent before new
-evidence; reads, checks, type errors, user steering or review feedback unlock the correction.
+immediate blind rewrite of a file it changed directly before new evidence; reads, checks, type
+errors, user steering or review feedback unlock the correction.
 Writing subagents get a private workspace copy and a private HOME
 for shell commands; `/team` runs a writing role or team directly, and teams merge back only reviewed
 file changes. When the model delegates

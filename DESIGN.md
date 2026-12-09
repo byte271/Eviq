@@ -90,8 +90,8 @@ one of four execution contracts (`native-full`, `native-compact`, `hybrid-compac
 with concrete budgets, temperatures, step limits and tool protocols. Hybrid-compact models retain
 subagent delegation through a compact schema with one instruction field; the persistent queue is
 not advertised where no queue exists. Small-model mutation discipline refuses immediate blind
-rewrites of files changed directly or merged from writing subagents before new evidence; reads,
-checks, type errors, user steering or review feedback unlock the correction. Explicit user settings
+rewrites of files the model changed directly before new evidence; reads, checks, type errors,
+user steering or review feedback unlock the correction. Explicit user settings
 always override inference. Runtime token usage calibrates the
 content-aware estimator, so adaptation is measured rather than prompt decoration.
 

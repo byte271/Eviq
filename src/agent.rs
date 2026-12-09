@@ -178,9 +178,6 @@ pub struct Agent {
     /// deliberately narrow: it stops immediate blind rewrites, while reads, checks, user steering,
     /// type errors or review feedback make the next correction legitimate again.
     pub(crate) small_unverified_paths: BTreeSet<String>,
-    /// Files merged by writing subagents before the parent gathered evidence about them. Unlike a
-    /// direct mutation, delegation does not itself move the parent's evidence state to NeedsCheck.
-    pub(crate) small_delegated_paths: BTreeSet<String>,
     /// Whether the repair that adopted the check ended before completion.
     pub(crate) adopted_check_incomplete: bool,
     /// Consecutive oracle candidates from the fast draft model that were rejected or failed verification.
@@ -283,7 +280,6 @@ impl Agent {
             route: false,
             adopted_check: false,
             small_unverified_paths: BTreeSet::new(),
-            small_delegated_paths: BTreeSet::new(),
             adopted_check_incomplete: false,
             oracle_fast_failures: 0,
             completion_proof: true,
@@ -309,7 +305,6 @@ impl Agent {
 
     fn clear_small_rewrite_protection(&mut self) {
         self.small_unverified_paths.clear();
-        self.small_delegated_paths.clear();
     }
 
     fn specs(&self) -> Vec<ToolSpec> {
@@ -1689,7 +1684,6 @@ impl Agent {
                         };
                         permitted.push(allowed);
                     }
-                    let batch_snapshot = if self.settings.small_model { self.snapshot()? } else { None };
                     let this = &*self;
                     let outs = join_all(batch.iter().zip(permitted).map(|((_, name, input), allowed)| async move {
                         match allowed {
@@ -1704,15 +1698,6 @@ impl Agent {
                         let title = self.title(name, input);
                         host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
                         results.push((id.clone(), title, outcome));
-                    }
-                    if any_success
-                        && self.settings.small_model
-                        && let Some((_, before)) = batch_snapshot
-                        && let Some((_, after)) = self.snapshot()?
-                    {
-                        for change in snapshot::changes(&before, &after) {
-                            self.small_delegated_paths.insert(change.path);
-                        }
                     }
                     changed |= any_success;
                     i = end;
@@ -1797,10 +1782,8 @@ impl Agent {
             let mutation_path = input.get("path").and_then(Value::as_str).map(|path| self.ctx.rel(&self.ctx.path(path)));
             let unverified_rewrite = self.settings.small_model
                 && matches!(name.as_str(), "edit" | "write")
-                && mutation_path.as_ref().is_some_and(|path| {
-                    (*evidence == Evidence::NeedsCheck && self.small_unverified_paths.contains(path))
-                        || self.small_delegated_paths.contains(path)
-                });
+                && *evidence == Evidence::NeedsCheck
+                && mutation_path.as_ref().is_some_and(|path| self.small_unverified_paths.contains(path));
             let allowed = if allowed.is_ok() && unverified_rewrite {
                 Err(Outcome::fail(
                     "STOP: this file already changed in this task and the change has not been verified. Do not rewrite it blindly; run a relevant check or finish by explaining why verification is impossible.",
@@ -1810,12 +1793,6 @@ impl Agent {
             };
             let outcome = match allowed {
                 Ok(()) => {
-                    let delegated_write_snapshot =
-                        if self.settings.small_model && name == "task" && self.role(input).is_some_and(|r| r.writes) {
-                            self.snapshot()?
-                        } else {
-                            None
-                        };
                     let o = self.call(name, input.clone()).await;
                     if !o.error && self.settings.small_model {
                         match name.as_str() {
@@ -1829,16 +1806,7 @@ impl Agent {
                                     self.small_unverified_paths.insert(self.ctx.rel(&self.ctx.path(&path)));
                                 }
                             }
-                            "task" => {
-                                if let Some((_, before)) = delegated_write_snapshot
-                                    && let Some((_, after)) = self.snapshot()?
-                                {
-                                    for change in snapshot::changes(&before, &after) {
-                                        self.small_delegated_paths.insert(change.path);
-                                    }
-                                }
-                            }
-                            "tasks" | "ask" | "remember" | "revert" => {}
+                            "task" | "tasks" | "ask" | "remember" | "revert" => {}
                             _ => self.clear_small_rewrite_protection(),
                         }
                     }
@@ -7400,64 +7368,6 @@ def get(self, key):
             host.events
         );
         assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "one", "events: {:#?}", host.events);
-    }
-
-    #[tokio::test]
-    async fn small_models_cannot_blindly_overwrite_parallel_subagent_merges() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(
-            dir.path(),
-            vec![
-                vec![
-                    tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"})),
-                    tool("2", "task", json!({"agent": "implement", "prompt": "create only c.txt"})),
-                ],
-                vec![tool("wb", "write", json!({"path": "b.txt", "content": "two"}))],
-                vec![Block::Text { text: "Done.".into() }],
-                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
-                vec![tool("wc", "write", json!({"path": "c.txt", "content": "three"}))],
-                vec![Block::Text { text: "Done.".into() }],
-                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
-                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
-                vec![Block::Text { text: "Created b.txt.".into() }],
-            ],
-        );
-        a.settings.small_model = true;
-        a.roles.retain(|r| r.name != "review");
-        let mut host = Recorder::default();
-        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
-        assert!(
-            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
-            "parent correction was never attempted: {:#?}",
-            host.events
-        );
-        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
-    }
-
-    #[tokio::test]
-    async fn small_models_cannot_blindly_overwrite_a_subagent_merge() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(
-            dir.path(),
-            vec![
-                vec![tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"}))],
-                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
-                vec![Block::Text { text: "Created b.".into() }],
-                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
-                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
-                vec![Block::Text { text: "Created b.txt.".into() }],
-            ],
-        );
-        a.settings.small_model = true;
-        a.roles.retain(|r| r.name != "review");
-        let mut host = Recorder::default();
-        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
-        assert!(
-            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
-            "parent correction was never attempted: {:#?}",
-            host.events
-        );
-        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
     }
 
     #[test]

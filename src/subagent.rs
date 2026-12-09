@@ -214,7 +214,6 @@ impl Agent {
             route: false,
             adopted_check: false,
             small_unverified_paths: std::collections::BTreeSet::new(),
-            small_delegated_paths: std::collections::BTreeSet::new(),
             adopted_check_incomplete: false,
             oracle_fast_failures: self.oracle_fast_failures,
             completion_proof: false,
