@@ -2207,17 +2207,28 @@ impl Agent {
             return CompletionReview::NotNeeded;
         }
         let prompt_start = self.session.checkpoints.iter().rev().find(|c| c.prompt).map_or(0, |c| c.at_msg);
-        let request = self.session.messages[prompt_start.min(self.session.messages.len())..]
-            .iter()
-            .filter(|m| m.is_user_direction())
-            .filter_map(|m| {
-                m.blocks.iter().find_map(|b| match b {
+        let live_prefix = "[Eviq] The user added while you worked: ";
+        let mut directions = Vec::new();
+        for m in &self.session.messages[prompt_start.min(self.session.messages.len())..] {
+            let has_tool_result = m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+            if !has_tool_result && m.is_user_direction() {
+                if let Some(text) = m.blocks.iter().find_map(|b| match b {
                     Block::Text { text } => Some(text.as_str()),
                     _ => None,
-                })
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+                }) {
+                    directions.push(text.strip_prefix(live_prefix).unwrap_or(text).to_string());
+                }
+                continue;
+            }
+            for text in m.blocks.iter().filter_map(|b| match b {
+                Block::Text { text } => text.strip_prefix(live_prefix),
+                _ => None,
+            }) {
+                directions.push(text.to_string());
+            }
+        }
+        directions.dedup();
+        let request = directions.join("\n");
         host.event(Event::Notice { text: format!("Reviewing the change before finishing ({files} files, {lines} lines)…") });
         let unverified = if unverified_small {
             " The change has no authoritative passing verification, so judge the exact files rather than the worker's claims.              A missing build or test is not by itself a defect when no relevant project check exists; report only concrete mismatches you verified."
@@ -6893,6 +6904,41 @@ def get(self, key):
         a.settings.small_model = true;
         let err = a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap_err();
         assert!(err.to_string().contains("after three rounds"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn completion_review_includes_live_directions_from_tool_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w", "write", json!({"path": "note.txt", "content": "alpha\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        let mut host = Recorder { typed: vec!["use beta instead".into()], ..Default::default() };
+        a.prompt("create note.txt containing exactly alpha", &mut host).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let review = seen
+            .iter()
+            .flat_map(|request| request.messages.iter())
+            .map(Message::text)
+            .find(|text| text.contains("Review this change before it is handed to the user"))
+            .expect("completion review prompt");
+        assert!(review.contains("create note.txt containing exactly alpha"), "{review}");
+        assert!(
+            review.contains("use beta instead"),
+            "live direction missing:
+{review}"
+        );
+        assert!(
+            !review.contains("[Eviq] The user added while you worked"),
+            "transport prefix should not replace the direction:
+{review}"
+        );
     }
 
     #[tokio::test]
