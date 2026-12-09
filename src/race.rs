@@ -89,20 +89,24 @@ async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot
             bail!("Eviq Max review failed: {}", crate::tools::clip(&review.content, 240));
         }
         let verdict = review.content.trim().lines().next_back().unwrap_or("").trim();
-        if verdict == "VERDICT: approve" {
-            if changed_during_review {
-                if round == 3 {
-                    bail!("Eviq Max review could not approve a stable diff");
-                }
-                continue;
-            }
+        if verdict == "VERDICT: approve" && !changed_during_review {
             return Ok(after_review.map(|(_, m)| m));
         }
-        if verdict != "VERDICT: changes needed" {
+        if verdict != "VERDICT: approve" && verdict != "VERDICT: changes needed" {
             bail!("Eviq Max review did not end with a verdict");
         }
         if round == 3 {
             bail!("Eviq Max review still requests changes after two repair rounds");
+        }
+        if changed_during_review {
+            let verify = format!(
+                "[Eviq Max] The workspace changed while the independent reviewer ran, usually because a user's hook rewrote files. \
+                 Treat the current workspace as the change under review: verify it with the required project check and fix any breakage. \
+                 Do not undo hook formatting or other user-hook changes unless they are wrong. The review also said:\n\n{}",
+                review.content
+            );
+            agent.prompt_continuation(&verify, &mut Confined).await?;
+            continue;
         }
         let repair = format!(
             "[Eviq Max] Independent review round {round} requests changes. Fix each real problem in this private workspace and verify again. \
@@ -446,6 +450,8 @@ VERDICT: approve",
                     "Looks correct.
 VERDICT: approve",
                 ),
+                vec![crate::agent::tests::tool("rv", "shell", serde_json::json!({"command": check}))],
+                text("verified the hook result"),
                 text(
                     "Looks correct.
 VERDICT: approve",
@@ -466,8 +472,8 @@ VERDICT: approve",
 "
         );
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
-        assert_eq!(seen.len(), 6, "implementation, verification, report, first review read and verdict, second review");
-        let second_review = seen[5].messages[0].text();
+        assert_eq!(seen.len(), 8, "implementation, verification, report, first review, repair verification, second review");
+        let second_review = seen[7].messages[0].text();
         assert!(second_review.contains("hook-ran"), "{second_review}");
     }
 
