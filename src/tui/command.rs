@@ -612,7 +612,20 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
 async fn plan_task_queue(agent: &mut Agent, objective: &str, io: &mut Io) -> Result<()> {
     let existing = open_tasks(agent)?.list.clone();
     io.ui.note(Tone::Info, "Planning persistent tasks…");
-    let planned = crate::task_plan::propose(agent, objective, &existing).await?;
+    let cancel = arm(agent, io);
+    let result = crate::task_plan::propose(agent, objective, &existing).await;
+    let interrupted = cancel.is_fired();
+    let planned = match result {
+        Ok(planned) => planned,
+        Err(e) => {
+            io.ui.send(ToUi::Ended { error: (!interrupted).then(|| format!("{e:#}")), interrupted });
+            return Ok(());
+        }
+    };
+    io.ui.send(ToUi::Ended { error: None, interrupted });
+    if interrupted {
+        return Ok(());
+    }
     io.ui.send(ToUi::Panel { title: "Planned persistent tasks".into(), body: crate::task_plan::render(&planned), mono: true, open: true });
     if !io.ui.confirm(
         "Add planned tasks?",
@@ -1342,6 +1355,9 @@ mod tests {
         ]}"#;
         let mut agent = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: output.into() }]]);
         agent.ctx.project = Some(dir.path().join("data"));
+        let stale = crate::cancel::Cancel::default();
+        stale.fire();
+        agent.use_cancel(stale);
         let (tx, rx) = std::sync::mpsc::channel();
         let panels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = panels.clone();
@@ -1368,6 +1384,7 @@ mod tests {
         let planner_prompt = seen[0].messages[0].text();
         assert!(planner_prompt.contains("Output shape exactly"), "{planner_prompt}");
         assert!(planner_prompt.contains("self-contained"), "{planner_prompt}");
+        assert!(!agent.ctx.cancel.is_fired(), "planning arms a fresh cancellation token");
         drop(seen);
         drop(io);
         consumer.join().unwrap();
