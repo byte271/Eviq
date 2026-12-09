@@ -879,7 +879,9 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &can
         );
     };
     let attempts = race::run(agent, n, prompt, max, cancel, &show).await?;
-    let require_completion = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+    let in_parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+    let proof_optional = std::env::var("EVIQ_PARALLEL_PROOF_OPTIONAL").is_ok_and(|value| value == "1");
+    let require_completion = in_parallel_task && !proof_optional;
     let best = race::best_for_adoption(&attempts, require_completion);
     let Some(a) = best else { bail!("no attempt succeeded; the workspace is unchanged") };
     agent.adopt(prompt, a, host)?;
