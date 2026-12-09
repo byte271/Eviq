@@ -188,6 +188,12 @@ pub struct Agent {
     pub(crate) parallel_task: Option<usize>,
 }
 
+enum CompletionReview {
+    NotNeeded,
+    Approved,
+    Changes(String),
+}
+
 type Errors = Vec<(String, String)>;
 
 /// The project's type checker as automatic feedback: what it reported when the task started, so
@@ -688,7 +694,8 @@ impl Agent {
         let mut overflows = 0;
         let mut claims_checked = false;
         let mut review_rounds = 0;
-        let mut reviewed_snapshot = None;
+        let mut accepted_review_snapshot = None;
+        let mut rejected_review_snapshot = None;
         let mut task_completion_nudges = 0;
         let mut sent_back = 0;
         let mut retry_temperature = None;
@@ -1234,12 +1241,23 @@ impl Agent {
                     continue;
                 }
                 let review_snapshot = if self.depth == 0 && !cancel.is_fired() { self.snapshot()?.map(|(digest, _)| digest) } else { None };
-                if self.depth == 0 && review_rounds < 3 && review_snapshot != reviewed_snapshot && !cancel.is_fired() {
-                    review_rounds += 1;
-                    reviewed_snapshot = review_snapshot;
-                    if let Some(note) = self.self_review(host, evidence).await {
-                        self.session.record(Record::Msg { m: Message::user_text(note) })?;
-                        continue;
+                if self.depth == 0 && !cancel.is_fired() {
+                    if review_snapshot.is_some() && review_snapshot == rejected_review_snapshot {
+                        bail!("Incomplete: independent review found problems that were not fixed.");
+                    }
+                    if review_snapshot != accepted_review_snapshot {
+                        match self.self_review(host, evidence).await {
+                            CompletionReview::NotNeeded | CompletionReview::Approved => accepted_review_snapshot = review_snapshot,
+                            CompletionReview::Changes(note) => {
+                                review_rounds += 1;
+                                rejected_review_snapshot = review_snapshot;
+                                if review_rounds >= 3 {
+                                    bail!("Incomplete: independent review still requests changes after three rounds.");
+                                }
+                                self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                                continue;
+                            }
+                        }
                     }
                 }
                 if self.depth == 0 && self.completion_proof && self.session.dir.is_some() && evidence == Evidence::Clear {
@@ -2171,7 +2189,7 @@ impl Agent {
     /// At the deepest thinking levels, a fresh read-only reviewer checks substantial workspace
     /// states before the task is reported done. Small models get the same independent check whenever they
     /// are about to complete unverified workspace changes: their own claim is not evidence.
-    async fn self_review(&mut self, host: &mut dyn Host, evidence: Evidence) -> Option<String> {
+    async fn self_review(&mut self, host: &mut dyn Host, evidence: Evidence) -> CompletionReview {
         let deep = matches!(self.provider.effort_level(), Some(crate::provider::Effort::Xhigh | crate::provider::Effort::Max))
             && !self.settings.small_model;
         // A successful write-ish shell command is not verification merely because it exited zero.
@@ -2179,12 +2197,14 @@ impl Agent {
         let verified_small = evidence == Evidence::Clear && self.settings.check.is_some();
         let unverified_small = self.settings.small_model && !verified_small;
         if (!deep && !unverified_small) || !self.roles.iter().any(|r| r.name == "review") {
-            return None;
+            return CompletionReview::NotNeeded;
         }
-        let (diff, files, lines) = self.task_diff(24_000)?;
+        let Some((diff, files, lines)) = self.task_diff(24_000) else {
+            return CompletionReview::NotNeeded;
+        };
         let diff = crate::redact::redact(&diff);
         if deep && files < 3 && lines < 40 {
-            return None;
+            return CompletionReview::NotNeeded;
         }
         let prompt_start = self.session.checkpoints.iter().rev().find(|c| c.prompt).map_or(0, |c| c.at_msg);
         let request = self.session.messages[prompt_start.min(self.session.messages.len())..]
@@ -2215,10 +2235,10 @@ impl Agent {
             if !out.error {
                 host.event(Event::Notice { text: "Review: approved.".into() });
             }
-            return None;
+            return CompletionReview::Approved;
         }
         host.event(Event::Notice { text: "Review found problems; the model is addressing them.".into() });
-        Some(format!(
+        CompletionReview::Changes(format!(
             "[Eviq] A fresh reviewer checked your change before you finish and found problems. Fix each real one and \
              verify again; if one is not a problem, say why in your summary.\n\n{}",
             out.content
@@ -6832,6 +6852,50 @@ def get(self, key):
     }
 
     #[tokio::test]
+    async fn small_model_cannot_finish_the_same_rejected_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w", "write", json!({"path": "note.txt", "content": "wrong\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "note.txt is wrong.\nVERDICT: changes needed".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        let err = a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap_err();
+        assert!(err.to_string().contains("independent review found problems"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn third_negative_completion_review_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |n: usize, id: &str| tool(id, "write", json!({"path": "note.txt", "content": format!("wrong{n}\n")}));
+        let negative = |n: usize| vec![Block::Text { text: format!("note.txt is wrong in round {n}.\nVERDICT: changes needed") }];
+        let done = || vec![Block::Text { text: "Done.".into() }];
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![write(1, "w1")],
+                done(),
+                done(),
+                negative(1),
+                vec![write(2, "w2")],
+                done(),
+                negative(2),
+                vec![write(3, "w3")],
+                done(),
+                negative(3),
+            ],
+        );
+        a.settings.small_model = true;
+        let err = a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap_err();
+        assert!(err.to_string().contains("after three rounds"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn small_model_review_recovers_a_missing_verdict_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
@@ -6907,6 +6971,8 @@ def get(self, key):
             vec![
                 vec![tool("1", "write", json!({"path": "b.txt", "content": "two\n"})), tool("2", "find", json!({"pattern": "*.txt"}))],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         a.settings.small_model = true;
@@ -7172,6 +7238,8 @@ MMM"
                     tool("1", "shell", json!({"command": "echo wrong > a.txt"})),
                 ],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         a.settings.small_model = true;
