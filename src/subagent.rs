@@ -236,8 +236,8 @@ impl Agent {
     /// reported as a conflict.
     async fn team(&self, steps: &[&AgentRole], rounds: usize, prompt: String, what: &str) -> Result<Outcome> {
         let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
-        let dir = tempfile::Builder::new().prefix("eviq-agent-").tempdir()?;
-        let (ws, data, home) = (dir.path().join("ws"), dir.path().join("data"), dir.path().join("home"));
+        let copy = crate::race::WorkspaceCopy::create(self.session.dir.as_deref(), "team", "eviq-agent-")?;
+        let (ws, data, home) = (copy.path().join("ws"), copy.path().join("data"), copy.path().join("home"));
         std::fs::create_dir(&ws)?;
         std::fs::create_dir(&home)?;
         crate::race::copy_tree(self.root(), &ws).await?;

@@ -141,16 +141,17 @@ fn runner_lock(data: &Path) -> Result<FileLock> {
 /// Removes isolated copies left by a killed runner. The runner lock means no live runner can own
 /// them; any orphaned child using one can no longer be merged and must not become completion proof.
 fn clean_workspaces(data: &Path) -> Result<()> {
-    let workspaces = data.join("workspaces");
-    if !workspaces.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(&workspaces)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else {
-            fs::remove_file(path)?;
+    for workspaces in [data.join(crate::snapshot::INTERNAL_WORKSPACES), data.join("workspaces")] {
+        if !workspaces.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(&workspaces)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
         }
     }
     Ok(())
@@ -256,8 +257,9 @@ impl Drop for ParallelRunning {
 /// only the runner may change central task state, after the copy has merged.
 fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Result<ParallelRunning> {
     // Copies live below the logical project's protected data directory rather than the shared temp
-    // namespace: one confined worker may write its own root, but not another worker's root.
-    let workspaces = data.join("workspaces");
+    // namespace: one confined worker may write its own root, but not another worker's root. The
+    // reserved directory is runner machinery, so broad workspaces never snapshot or copy it.
+    let workspaces = data.join(crate::snapshot::INTERNAL_WORKSPACES);
     fs::create_dir_all(&workspaces)?;
     let dir = tempfile::Builder::new().prefix("eviq-task-workspace-").tempdir_in(workspaces)?;
     let copy = dir.path().join("ws");
@@ -367,11 +369,12 @@ fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after
 /// must be rejected explicitly instead of being silently dropped or blocking a file read.
 fn worker_special_files(root: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !crate::snapshot::generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !crate::snapshot::generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let entry = entry?;
@@ -537,7 +540,7 @@ fn capture_pre_merge_state(root: &Path, backup: &Path, rel: &str) -> Result<PreM
 
 impl RollbackPlan {
     fn capture(root: &Path, data: &Path, after: &Manifest, changes: &[crate::snapshot::Change], dirs: &[String]) -> Result<Self> {
-        let workspaces = data.join("workspaces");
+        let workspaces = data.join(crate::snapshot::INTERNAL_WORKSPACES);
         fs::create_dir_all(&workspaces)?;
         let backup_dir = tempfile::Builder::new().prefix("eviq-merge-rollback-").tempdir_in(workspaces)?;
         let mut paths: std::collections::BTreeSet<String> = changes.iter().map(|c| c.path.clone()).collect();
@@ -721,11 +724,12 @@ fn directory_replacements(store: &Store, before: &Manifest, after: &Manifest) ->
 /// workspace structure.
 fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<String>> {
     let mut out = std::collections::BTreeSet::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !crate::snapshot::generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !crate::snapshot::generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let entry = entry?;
@@ -746,11 +750,12 @@ fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<Strin
 fn workspace_leaf_directories(root: &Path) -> Result<std::collections::BTreeSet<String>> {
     let mut dirs = std::collections::BTreeSet::new();
     let mut non_leaf = std::collections::BTreeSet::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !crate::snapshot::generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !crate::snapshot::generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let entry = entry?;

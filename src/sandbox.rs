@@ -80,9 +80,18 @@ pub fn active() -> bool {
     get().enabled && !FULL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn canonical_root(root: &Path) -> PathBuf {
+    // A sandboxed child may already be running inside `root`; a relative rule interpreted there
+    // would point below itself and silently remove the write grant.
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
 /// Directories and files a sandboxed command may write.
-fn writable(root: &Path) -> Vec<PathBuf> {
+fn writable(root: &Path, extra: Option<&Path>) -> Vec<PathBuf> {
     let mut v = vec![root.to_path_buf(), std::env::temp_dir(), "/tmp".into(), "/var/tmp".into(), "/dev".into()];
+    if let Some(extra) = extra {
+        v.push(extra.to_path_buf());
+    }
     if let Some(h) = dirs::home_dir() {
         v.extend(CACHES.iter().chain(&CACHE_FILES).map(|d| h.join(d)));
     }
@@ -90,9 +99,11 @@ fn writable(root: &Path) -> Vec<PathBuf> {
     v.iter().filter_map(|p| p.canonicalize().ok()).collect()
 }
 
-/// Synchronous `bash -c cmd`, wrapped in the same sandbox as [`command`]. Orchestration is a
+/// Synchronous `bash -c cmd`, wrapped in the same sandbox as [`command_with_writable`]. Orchestration is a
 /// blocking runner, so it cannot use tokio child processes.
 pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> std::process::Command {
+    let root = canonical_root(root);
+    let root = root.as_path();
     let s = get();
     let net = grant.network || s.network;
     if active() {
@@ -106,13 +117,13 @@ pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> std::process::C
                 "all"
             };
             let mut c = std::process::Command::new(exe);
-            c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg(cmd);
+            c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg("").arg(cmd);
             return c;
         }
         #[cfg(target_os = "macos")]
         {
             let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect)).args(["bash", "-c", cmd]);
+            c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, None)).args(["bash", "-c", cmd]);
             return c;
         }
     }
@@ -121,8 +132,11 @@ pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> std::process::C
     c
 }
 
-/// `bash -c cmd`, wrapped in the sandbox when it is enabled and supported.
-pub fn command(root: &Path, cmd: &str, grant: Grant) -> tokio::process::Command {
+/// `bash -c cmd`, wrapped in the sandbox when it is enabled and supported, with one additional
+/// private directory the call may write.
+pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant: Grant) -> tokio::process::Command {
+    let root = canonical_root(root);
+    let root = root.as_path();
     let s = get();
     let net = grant.network || s.network;
     if active() {
@@ -136,13 +150,14 @@ pub fn command(root: &Path, cmd: &str, grant: Grant) -> tokio::process::Command 
                 "all"
             };
             let mut c = tokio::process::Command::new(exe);
-            c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg(cmd);
+            let extra = extra.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
+            c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg(extra).arg(cmd);
             return c;
         }
         #[cfg(target_os = "macos")]
         {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect)).args(["bash", "-c", cmd]);
+            c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, extra)).args(["bash", "-c", cmd]);
             return c;
         }
     }
@@ -157,7 +172,7 @@ fn protected(root: &Path, git_write: bool) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn seatbelt(root: &Path, net: bool, git_write: bool, protect: bool) -> String {
+fn seatbelt(root: &Path, net: bool, git_write: bool, protect: bool, extra: Option<&Path>) -> String {
     let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let keep: String = if protect {
@@ -165,7 +180,7 @@ fn seatbelt(root: &Path, net: bool, git_write: bool, protect: bool) -> String {
     } else {
         String::new()
     };
-    let mut other: Vec<String> = writable(&root)
+    let mut other: Vec<String> = writable(&root, extra)
         .iter()
         .filter(|p| **p != root)
         .map(|p| if p.is_dir() { format!("(subpath \"{}\")", esc(p)) } else { format!("(literal \"{}\")", esc(p)) })
@@ -254,8 +269,8 @@ fn make_read_only(paths: &[PathBuf]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Entry point of `eviq __sandbox ROOT NET PROTECT CMD`: restricts this process, then becomes bash.
-/// `PROTECT` is `all`, `config` (everything but `.git`) or `none`.
+/// Entry point of `eviq __sandbox ROOT NET PROTECT EXTRA CMD`: restricts this process, then becomes bash.
+/// `PROTECT` is `all`, `config` (everything but `.git`) or `none`; `EXTRA` may be empty.
 #[cfg(target_os = "linux")]
 pub fn enter(args: &[String]) -> ! {
     use landlock::{ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, path_beneath_rules};
@@ -268,11 +283,12 @@ pub fn enter(args: &[String]) -> ! {
         let _ = std::fs::remove_dir(&dir);
         std::process::exit(if ok { 0 } else { 1 });
     }
-    let [root, net, protect, cmd] = args else {
-        eprintln!("usage: eviq __sandbox ROOT NET PROTECT CMD");
+    let [root, net, protect, extra, cmd] = args else {
+        eprintln!("usage: eviq __sandbox ROOT NET PROTECT EXTRA CMD");
         std::process::exit(2);
     };
     let root = Path::new(root);
+    let extra = (!extra.is_empty()).then(|| Path::new(extra.as_str()));
     if protect != "none"
         && let Err(e) = make_read_only(&protected(root, protect == "config"))
     {
@@ -287,7 +303,7 @@ pub fn enter(args: &[String]) -> ! {
         let status = rs
             .create()?
             .add_rules(path_beneath_rules(["/"], AccessFs::from_read(abi)))?
-            .add_rules(path_beneath_rules(writable(root), AccessFs::from_all(abi)))?
+            .add_rules(path_beneath_rules(writable(root, extra), AccessFs::from_all(abi)))?
             .restrict_self()?;
         Ok(status.ruleset)
     })();
@@ -318,7 +334,17 @@ mod tests {
         for d in [".cargo/bin", "go/bin", ".local/bin", ".npm/_npx", ".cargo", ".cache"] {
             assert!(!CACHES.contains(&d) && !CACHE_FILES.contains(&d), "{d}");
             let p = h.join(d).canonicalize().unwrap_or(h.join(d));
-            assert!(!writable(Path::new("/nonexistent")).contains(&p), "{d}");
+            assert!(!writable(Path::new("/nonexistent"), None).contains(&p), "{d}");
         }
+    }
+
+    #[test]
+    fn private_home_is_writable_only_when_granted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let granted = writable(Path::new("/nonexistent"), Some(&home));
+        assert!(granted.contains(&home.canonicalize().unwrap()));
+        assert!(!writable(Path::new("/nonexistent"), None).contains(&home.canonicalize().unwrap()));
     }
 }

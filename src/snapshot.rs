@@ -406,23 +406,56 @@ pub fn changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
 /// protocol, never workspace content, a checkpoint diff, or something that can merge back.
 pub(crate) const COMPLETION_MARKER: &str = ".eviq-task-complete";
 
+/// Reserved directory used for isolated workspace copies when central Eviq storage is physically
+/// below the workspace root. Copies are runner machinery, never workspace content.
+pub(crate) const INTERNAL_WORKSPACES: &str = ".eviq-workspaces";
+
+/// Reserved directory for workspace/artifact lock files. Lock files are coordination machinery,
+/// often transient while a scan is walking a broad workspace.
+pub(crate) const INTERNAL_LOCKS: &str = "pending-locks";
+
+fn internal_lock_path(path: &Path) -> bool {
+    // Artifact locks live below `<central sessions>/pending-locks`. A project may itself have a
+    // directory named `pending-locks`; only the central session shape is runner machinery.
+    let mut in_sessions = false;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            in_sessions = false;
+            continue;
+        };
+        if in_sessions && name == INTERNAL_LOCKS {
+            return true;
+        }
+        in_sessions = name == "sessions";
+    }
+    false
+}
+
 /// Generated dependency/build/cache directories and runner protocol files are never part of
 /// Eviq snapshots. They are reproducible, often huge, or meaningless as workspace content.
 pub(crate) fn generated_artifact(path: &Path) -> bool {
     const DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".pytest_cache", ".venv", "venv"];
     path.file_name().is_some_and(|n| n == COMPLETION_MARKER)
-        || path.components().any(|c| matches!(c, Component::Normal(n) if DIRS.iter().any(|d| n == *d)))
+        || internal_lock_path(path)
+        || path.components().any(|c| matches!(c, Component::Normal(n) if n == INTERNAL_WORKSPACES || DIRS.iter().any(|d| n == *d)))
         || path.extension().is_some_and(|e| e == "pyc")
+}
+
+/// Like [`generated_artifact`], but judged relative to the scanned workspace root. A worker whose
+/// root is itself below `.eviq-workspaces` or a build directory must still snapshot its own files.
+pub(crate) fn generated_artifact_in(root: &Path, path: &Path) -> bool {
+    generated_artifact(path.strip_prefix(root).unwrap_or(path))
 }
 
 /// All non-ignored files below `dir`, as sorted paths relative to `root`.
 pub fn walk(root: &Path, dir: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let e = entry?;
