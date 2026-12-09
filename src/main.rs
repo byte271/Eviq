@@ -745,11 +745,14 @@ async fn run(cli: Cli) -> Result<()> {
         };
         Session::open(&path)?
     } else if cli.resume_last {
-        let last = session::list(&sessions).into_iter().next().context("no previous session in this workspace")?;
+        let last = session::latest_closed(&sessions).context("no previous session outside a live process in this workspace")?;
         Session::open(&last)?
     } else {
         Session::create(&sessions, &root)?
     };
+    if !session.id.is_empty() && session::live_ids(&sessions).contains(&session.id) {
+        bail!("session {} is already open in a live process", session.id);
+    }
     session.mark_live();
     reaper::start();
     let store = Store::open(&root, &data)?;
