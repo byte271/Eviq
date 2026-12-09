@@ -3668,7 +3668,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
         {
             return None;
         }
-        let dir = tempfile::Builder::new().prefix("eviq-oracle-").tempdir().ok()?;
+        let dir = crate::race::WorkspaceCopy::create(self.session.dir.as_deref(), "oracle", "eviq-oracle-").ok()?;
         let ws = dir.path().join("ws");
         if crate::race::copy_tree(self.root(), &ws).await.is_err() || apply_generated_edit(&ws, input).is_err() {
             return None;

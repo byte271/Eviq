@@ -245,7 +245,7 @@ Raw output:
                 None => without.remove(p),
             };
         }
-        let dir = tempfile::Builder::new().prefix("eviq-proof-").tempdir()?;
+        let dir = crate::race::WorkspaceCopy::create(self.session.dir.as_deref(), "proof", "eviq-proof-")?;
         crate::race::copy_tree(self.root(), dir.path()).await?;
         let copy = store.fork(dir.path());
         let ctx = Ctx {

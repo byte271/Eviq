@@ -65,13 +65,22 @@ impl Drop for ProtectedCopy {
     }
 }
 
-enum AttemptDir {
+/// A workspace copy whose preferred location is protected central storage, with temporary storage
+/// only for ephemeral agents that have no central session directory.
+pub(crate) enum WorkspaceCopy {
     Protected(ProtectedCopy),
     Temporary(tempfile::TempDir),
 }
 
-impl AttemptDir {
-    fn path(&self) -> &Path {
+impl WorkspaceCopy {
+    pub(crate) fn create(sessions: Option<&Path>, kind: &str, temp_prefix: &str) -> Result<Self> {
+        Ok(match sessions {
+            Some(sessions) => Self::Protected(ProtectedCopy::create(sessions, kind)?),
+            None => Self::Temporary(tempfile::Builder::new().prefix(temp_prefix).tempdir()?),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
         match self {
             Self::Protected(copy) => copy.path(),
             Self::Temporary(dir) => dir.path(),
@@ -93,7 +102,7 @@ pub struct Attempt {
     pub error: Option<String>,
     staging: Option<PathBuf>,
     _artifact_lock: Option<FileLock>,
-    _dir: AttemptDir,
+    _dir: WorkspaceCopy,
 }
 
 impl Drop for Attempt {
@@ -326,10 +335,7 @@ pub async fn run(
 }
 
 async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel, request: &str) -> Result<Attempt> {
-    let dir = match main.session.dir.as_ref() {
-        Some(sessions) => AttemptDir::Protected(ProtectedCopy::create(sessions, "race")?),
-        None => AttemptDir::Temporary(tempfile::Builder::new().prefix("eviq-race-").tempdir()?),
-    };
+    let dir = WorkspaceCopy::create(main.session.dir.as_deref(), "race", "eviq-race-")?;
     let ws = dir.path().join("ws");
     fs::create_dir(&ws)?;
     copy_tree(main.root(), &ws).await?;
@@ -554,7 +560,7 @@ mod tests {
             error: None,
             staging: None,
             _artifact_lock: None,
-            _dir: AttemptDir::Temporary(dir),
+            _dir: WorkspaceCopy::Temporary(dir),
         };
         let data = tempfile::tempdir().unwrap();
         let dest = Store::open(root.path(), data.path()).unwrap();
