@@ -39,6 +39,7 @@ mod skill;
 mod snapshot;
 mod sse;
 mod subagent;
+mod task_plan;
 mod tasks;
 mod template;
 mod tools;
@@ -199,9 +200,14 @@ enum TaskAction {
     /// Add a task; `--blocked-by N` may repeat.
     Add {
         title: String,
+        /// Complete worker instruction when it is longer than the short title.
+        #[arg(long)]
+        brief: Option<String>,
         #[arg(long = "blocked-by")]
         blocked_by: Vec<usize>,
     },
+    /// Show exact task details, including any planner-produced brief.
+    Show { id: usize },
     /// Mark a task active, blocked, done or cancelled.
     Status { id: usize, status: String },
     /// Attach the session/checkpoint where work is happening.
@@ -407,10 +413,11 @@ async fn run(cli: Cli) -> Result<()> {
         let mut tasks = tasks::Tasks::open(&tasks::queue_dir(&data))?;
         match action {
             None => println!("{}", tasks.render()),
-            Some(TaskAction::Add { title, blocked_by }) => {
-                let id = tasks.add(title, blocked_by.clone())?;
+            Some(TaskAction::Add { title, brief, blocked_by }) => {
+                let id = tasks.add_with_brief(title, brief.as_deref().unwrap_or(""), blocked_by.clone())?;
                 println!("task {id} added");
             }
+            Some(TaskAction::Show { id }) => println!("{}", tasks.detail(*id)?),
             Some(TaskAction::Status { id, status }) => {
                 let status = match status.as_str() {
                     "queued" => tasks::Status::Queued,

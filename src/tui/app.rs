@@ -389,7 +389,7 @@ fn full_help(custom: &[(String, String)], keys: &KeyMap) -> String {
 
 fn compact_help(keys: &KeyMap) -> String {
     format!(
-        "Core\n  /think [level]      thinking depth\n  /mode [mode]        permission mode\n  /model NAME         switch model\n  /check [CMD|off]    verify every change\n\nPower\n  /race [2-8] PROMPT  parallel attempts; adopt the best\n  /max [2-8] PROMPT   subagent teams; heavy token use\n  /tasks run/start    persistent multi-session tasks\n  /review [BRANCH]    independent code review\n\nSession\n  /undo, /rewind      step back\n  /diff [N]           inspect changes\n  /context, /usage    context and tokens\n  /memory             durable memories\n\nInput\n  !CMD shell · @path file\n  Enter queues while busy · {} sends after this step\n\n/help COMMAND feature detail · /COMMAND-help also works\n/help all everything · /keys keys · /tutorial tour",
+        "Core\n  /think [level]      thinking depth\n  /mode [mode]        permission mode\n  /model NAME         switch model\n  /check [CMD|off]    verify every change\n\nPower\n  /race [2-8] PROMPT  parallel attempts; adopt the best\n  /max [2-8] PROMPT   subagent teams; heavy token use\n  /tasks plan/run     persistent multi-session tasks\n  /review [BRANCH]    independent code review\n\nSession\n  /undo, /rewind      step back\n  /diff [N]           inspect changes\n  /context, /usage    context and tokens\n  /memory             durable memories\n\nInput\n  !CMD shell · @path file\n  Enter queues while busy · {} sends after this step\n\n/help COMMAND feature detail · /COMMAND-help also works\n/help all everything · /keys keys · /tutorial tour",
         keys.label(Action::SendNow)
     )
 }
@@ -426,7 +426,7 @@ fn command_detail(topic: &str) -> Option<&'static str> {
             "Usage: /team [ROLE] PROMPT\n\nRuns a writing subagent or subagent team in a private workspace copy, then merges back only completed changes. Default ROLE: `fix` (explore → implement → test → review, with rework). `docs` writes and reviews documentation; custom roles in `.eviq/agents` or the user config are available too. Read-only roles such as `review` are not valid here. The model can also delegate independent writing subagents in parallel; each gets its own copy and overlapping edits conflict instead of being guessed. Eviq asks before starting because teams use several times the tokens of a normal prompt. `/undo` reverts the merged result.",
         ),
         "tasks" => Some(
-            "Usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8] [max[=2-8]], /tasks start [1-8] [max[=2-8]], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N\n\nThe persistent queue coordinates work beyond this conversation. `/tasks run` streams a durable runner in the foreground; `/tasks start` detaches the same one-shot runner so this chat remains usable. `/tasks stop` requeues active worker tasks without merging unproven changes, and `/tasks log` inspects background output. Ready tasks get resumable sessions and up to N run at once in isolated workspace copies. Central tasks close only after exact diffs merge and the post-merge check passes. Default: 2 workers; use 1 for serial isolated execution. Add `max` or `max=N` to run every worker through Eviq Max with N parallel reviewed attempts; Eviq asks before starting because workers use model tokens, much more in Max mode. If `/undo` restores the workspace before a completed task, the task is requeued instead of being silently lost.",
+            "Usage: /tasks, /tasks plan PROMPT, /tasks add TITLE [after N,N], /tasks show N, /tasks run [1-8] [max[=2-8]], /tasks start [1-8] [max[=2-8]], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N\n\nThe persistent queue coordinates work beyond this conversation. `/tasks plan` asks the model to decompose a large objective into self-contained worker briefs, validates the dependency graph, shows the exact plan, and queues it only after approval. `/tasks run` streams a durable runner in the foreground; `/tasks start` detaches the same one-shot runner so this chat remains usable. `/tasks stop` requeues active worker tasks without merging unproven changes, and `/tasks log` inspects background output. Ready tasks get resumable sessions and up to N run at once in isolated workspace copies. Central tasks close only after exact diffs merge and the post-merge check passes. Default: 2 workers; use 1 for serial isolated execution. Add `max` or `max=N` to run every worker through Eviq Max with N parallel reviewed attempts; Eviq asks before starting because workers use model tokens, much more in Max mode. If `/undo` restores the workspace before a completed task, the task is requeued instead of being silently lost.",
         ),
         "check" => Some(
             "Usage: /check CMD, or /check off\n\nSets the command Eviq runs after changes. The result becomes evidence for repair and verification. Use the fastest command that really proves the change, such as a focused test, type check or project test suite.",
@@ -1551,6 +1551,24 @@ impl App {
         if ctrl_c && let Some(b) = &self.busy {
             b.cancel.fire();
         }
+        if matches!(self.cards.front(), Some(Card::Confirm { .. })) {
+            if self.keys.is(Action::ScrollUp, &k) {
+                self.scroll += 10;
+                return;
+            }
+            if self.keys.is(Action::ScrollDown, &k) {
+                self.scroll = self.scroll.saturating_sub(10);
+                return;
+            }
+            if self.keys.is(Action::Top, &k) {
+                self.scroll = usize::MAX / 2;
+                return;
+            }
+            if self.keys.is(Action::Bottom, &k) {
+                self.scroll = 0;
+                return;
+            }
+        }
         let act = match self.cards.front_mut() {
             None => CardAct::Keep,
             Some(Card::Approve { feedback, .. }) if *feedback => match k.code {
@@ -2439,6 +2457,40 @@ mod tests {
     }
 
     #[test]
+    fn confirmations_keep_scrollback_keys() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let keys = KeyMap::new(&Default::default()).unwrap();
+        let init = Init {
+            keys,
+            history: None,
+            root: std::path::PathBuf::from("."),
+            status: Status {
+                model: "test".into(),
+                mode: "guarded".into(),
+                name: None,
+                effort: None,
+                context: (0, 0),
+                computer: false,
+                root: ".".into(),
+                watching: false,
+            },
+            blocks: Vec::new(),
+            steer: Arc::new(Mutex::new(Vec::new())),
+            draft: None,
+            custom: Vec::new(),
+        };
+        let mut app = App::new(init, tx);
+        let (reply, reply_rx) = std::sync::mpsc::sync_channel(1);
+        app.cards.push_back(Card::Confirm { title: "confirm".into(), body: "body".into(), reply });
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 10);
+        assert!(reply_rx.try_recv().is_err(), "scrolling must not answer the confirmation");
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 0);
+        assert!(reply_rx.try_recv().is_err(), "scrolling must not answer the confirmation");
+    }
+
+    #[test]
     fn compact_help_is_a_short_map_to_detailed_help() {
         let keys = KeyMap::new(&Default::default()).unwrap();
         let body = compact_help(&keys);
@@ -2454,6 +2506,7 @@ mod tests {
     fn command_topics_have_detailed_help_and_aliases() {
         assert!(topic_help("race", &[]).unwrap().contains("private workspace copies"));
         assert!(topic_help("/max", &[]).unwrap().contains("maximum-capability mode"));
+        assert!(topic_help("tasks", &[]).unwrap().contains("/tasks plan PROMPT"));
         assert!(topic_help("tasks", &[]).unwrap().contains("/tasks start [1-8]"));
         assert!(topic_help("tasks", &[]).unwrap().contains("/tasks stop"));
         assert!(topic_help("tasks", &[]).unwrap().contains("/tasks log"));
