@@ -30,6 +30,8 @@ pub(crate) struct Worker {
     pub no_sandbox: bool,
     /// Whether the user's configuration permits command sandboxing.
     pub sandbox: bool,
+    /// Run each worker prompt through Eviq Max rather than one ordinary agent turn.
+    pub max: Option<u8>,
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -46,6 +48,9 @@ impl Worker {
     fn command(&self, root: &Path, session: &str) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.arg("--print").arg("--resume").arg(session).arg("--dir").arg(root);
+        if let Some(attempts) = self.max {
+            cmd.arg("--max").arg("--race").arg(attempts.to_string());
+        }
         if let Some(mode) = self.mode {
             cmd.arg("--mode").arg(mode_name(mode));
         }
@@ -295,6 +300,9 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     cmd.env("EVIQ_PROJECT_DIR", data);
     cmd.env("EVIQ_TASKS_DIR", dir.path().join("queue"));
     cmd.env("EVIQ_PARALLEL_TASK", work.id.to_string());
+    if let Ok(copy) = copy.canonicalize() {
+        cmd.env("EVIQ_PARALLEL_ROOT", copy);
+    }
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::from(output.try_clone()?));
     cmd.stderr(Stdio::from(output));
@@ -1253,7 +1261,17 @@ mod tests {
         let mut mode = std::fs::metadata(&script).unwrap().permissions();
         mode.set_mode(0o755);
         std::fs::set_permissions(&script, mode).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
+        Worker {
+            program: script,
+            mode: None,
+            model: None,
+            check: None,
+            check_off: false,
+            script: None,
+            no_sandbox: false,
+            sandbox: true,
+            max: None,
+        }
     }
 
     fn manual_done_worker(dir: &Path, log: &Path, code: i32) -> Worker {
@@ -1450,12 +1468,20 @@ mod tests {
             script: None,
             no_sandbox: false,
             sandbox: true,
+            max: None,
         };
         let cmd = worker.command(dir.path(), "session-id");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|a| a.contains("private task")), "{args:?}");
         let check = args.iter().position(|a| a == "--check").and_then(|i| args.get(i + 1));
         assert_eq!(check.map(String::as_str), Some(""), "an explicit off override reaches worker sessions");
+        assert!(!args.iter().any(|a| a == "--max"), "{args:?}");
+
+        let worker = Worker { max: Some(3), ..worker };
+        let args: Vec<String> = worker.command(dir.path(), "session-id").get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--max"), "{args:?}");
+        let race = args.iter().position(|a| a == "--race").and_then(|i| args.get(i + 1));
+        assert_eq!(race.map(String::as_str), Some("3"), "{args:?}");
     }
 
     #[test]
@@ -1502,7 +1528,17 @@ mod tests {
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
+        Worker {
+            program: script,
+            mode: None,
+            model: None,
+            check: None,
+            check_off: false,
+            script: None,
+            no_sandbox: false,
+            sandbox: true,
+            max: None,
+        }
     }
 
     #[test]
@@ -1581,6 +1617,7 @@ PY
             script: None,
             no_sandbox: false,
             sandbox: true,
+            max: None,
         };
         let root_path = root.path().to_path_buf();
         let data_path = data.path().to_path_buf();

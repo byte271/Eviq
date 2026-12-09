@@ -226,6 +226,10 @@ enum TaskAction {
         /// Verification command for the worker sessions.
         #[arg(long, value_name = "CMD")]
         check: Option<String>,
+        /// Run every isolated worker prompt through Eviq Max, optionally with 2-8 parallel reviewed attempts.
+        /// This multiplies token use by the number of attempts and workers; requires --parallel.
+        #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "4", value_parser = clap::value_parser!(u8).range(2..=8))]
+        max: Option<u8>,
     },
     /// Remove a task.
     #[command(alias = "remove")]
@@ -430,9 +434,14 @@ async fn run(cli: Cli) -> Result<()> {
                 tasks.attach(*id, session.clone(), *checkpoint)?;
                 println!("task {id} attached");
             }
-            Some(TaskAction::Run { limit, parallel, mode, check }) => {
+            Some(TaskAction::Run { limit, parallel, mode, check, max }) => {
                 if matches!(parallel, Some(0) | Some(33..)) {
                     bail!("--parallel must be between 1 and 32");
+                }
+                if max.is_some() && parallel.is_none() {
+                    bail!(
+                        "--max requires --parallel so completion proof merges through an isolated worker copy; use --parallel 1 for serial execution"
+                    );
                 }
                 // Worker processes must be able to claim the queue.
                 drop(tasks);
@@ -458,6 +467,7 @@ async fn run(cli: Cli) -> Result<()> {
                     script: cli.script.clone(),
                     no_sandbox: cli.no_sandbox,
                     sandbox: cfg.sandbox.unwrap_or(true),
+                    max: *max,
                 };
                 let (ran, failed) = match parallel {
                     Some(n) => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,

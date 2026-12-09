@@ -121,6 +121,7 @@ impl WorkspaceCopy {
 pub struct Attempt {
     pub n: usize,
     session: String,
+    root: PathBuf,
     source: Store,
     before: Manifest,
     after: Manifest,
@@ -146,6 +147,14 @@ impl Drop for Attempt {
     }
 }
 
+fn propagate_parallel_completion(attempt_root: &Path, dest: &Store, expected: usize) -> Result<()> {
+    let proof = attempt_root.join(crate::snapshot::COMPLETION_MARKER);
+    if fs::read_to_string(proof).is_ok_and(|proof| proof.trim() == "done") {
+        crate::tasks::record_parallel_completion_for(dest.root(), Some(expected), expected)?;
+    }
+    Ok(())
+}
+
 impl Attempt {
     /// Completed attempts first, then real changes, then the smallest diff.
     fn rank(&self) -> (bool, bool, usize) {
@@ -162,6 +171,13 @@ impl Attempt {
             bail!("Cannot adopt an incomplete attempt: {e}");
         }
         dest.merge(&self.source, &self.before, &self.after)?;
+        // A nested Eviq Max attempt inside a parallel persistent worker writes completion proof
+        // in its own private copy. Snapshot manifests deliberately hide that reserved file, so
+        // adoption propagates the exact proof explicitly; without it the outer worker would look
+        // unfinished even though the winning attempt completed the task contract.
+        if let Some(expected) = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()) {
+            propagate_parallel_completion(&self.root, dest, expected)?;
+        }
         Ok(())
     }
 
@@ -419,6 +435,10 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         Agent::new(main.provider.clone(), store, session, Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []), settings);
     agent.completion_proof = false;
     agent.artifact_base = artifact_base;
+    // Speculative attempts must not mutate the user's central task queue. Give the task tool an
+    // isolated project of its own; in a nested parallel worker the exact completion action is
+    // intercepted before that queue and writes proof in this private attempt copy.
+    agent.ctx.project = Some(dir.path().join("project"));
     agent.tools = main.tools.for_worker(true);
     agent.roles = main.roles.clone();
     let mine = agent.arm();
@@ -444,6 +464,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     let mut a = Attempt {
         n,
         session: session_id,
+        root: ws.clone(),
         changes: snapshot::changes(&before, &after),
         source,
         before,
@@ -704,6 +725,7 @@ mod tests {
         let mut a = Attempt {
             n: 1,
             session: "attempt-session".into(),
+            root: ws.clone(),
             changes: snapshot::changes(&before, &after),
             source: store,
             before,
@@ -977,6 +999,49 @@ VERDICT: approve",
         let review = seen[1].messages[0].text();
         assert!(review.contains("prompt-hook-ran"), "{review}");
     }
+    #[tokio::test]
+    async fn race_attempt_task_queue_is_speculative() {
+        let dir = tempfile::tempdir().unwrap();
+        let central = tempfile::tempdir().unwrap();
+        let mut central_tasks = crate::tasks::Tasks::open(central.path()).unwrap();
+        let id = central_tasks.add("real central work", vec![]).unwrap();
+        drop(central_tasks);
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool("t", "tasks", serde_json::json!({"action": "status", "id": id, "status": "done"}))],
+                vec![crate::message::Block::Text { text: "attempt finished".into() }],
+            ],
+        );
+        main.ctx.project = Some(central.path().to_path_buf());
+        let got = run(&main, 1, "finish the task", false, &Cancel::default(), &|_| {}).await.unwrap();
+        assert!(got[0].error.is_none(), "{:?}", got[0].error);
+        let central_tasks = crate::tasks::Tasks::open(central.path()).unwrap();
+        assert_eq!(
+            central_tasks.list[0].status,
+            crate::tasks::Status::Queued,
+            "a rejected/speculative attempt must not close central work"
+        );
+    }
+
+    #[test]
+    fn adopted_max_attempt_propagates_parallel_completion_proof() {
+        let attempt = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(dest.path(), data.path()).unwrap();
+        propagate_parallel_completion(attempt.path(), &store, 7).unwrap();
+        assert!(!dest.path().join(crate::snapshot::COMPLETION_MARKER).exists());
+
+        fs::write(attempt.path().join(crate::snapshot::COMPLETION_MARKER), "not proof\n").unwrap();
+        propagate_parallel_completion(attempt.path(), &store, 7).unwrap();
+        assert!(!dest.path().join(crate::snapshot::COMPLETION_MARKER).exists());
+
+        fs::write(attempt.path().join(crate::snapshot::COMPLETION_MARKER), "done\n").unwrap();
+        propagate_parallel_completion(attempt.path(), &store, 7).unwrap();
+        assert_eq!(fs::read_to_string(dest.path().join(crate::snapshot::COMPLETION_MARKER)).unwrap(), "done\n");
+    }
+
     #[test]
     fn worker_copies_link_dependencies_only_when_confined() {
         let root = tempfile::tempdir().unwrap();

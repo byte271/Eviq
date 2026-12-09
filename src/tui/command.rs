@@ -36,7 +36,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
     ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
     ("team", "[ROLE] PROMPT  run a writing subagent team; default fix"),
-    ("tasks", "[add TITLE [after N,N]|run/start [1-8]|stop|log|done/cancel/rm N]  persistent multi-session queue"),
+    ("tasks", "[add TITLE [after N,N]|run/start [1-8] [max[=2-8]]|stop|log|done/cancel/rm N]  persistent multi-session queue"),
     ("fork", "[N]  continue in a new session branched at checkpoint N"),
     ("name", "NAME  name this session for --resume"),
     ("copy", "copy the last reply"),
@@ -355,8 +355,8 @@ enum TasksAction<'a> {
     Remove(usize),
     Done(usize),
     Cancel(usize),
-    Run(usize),
-    Start(usize),
+    Run(usize, Option<u8>),
+    Start(usize, Option<u8>),
     Stop,
     Log,
 }
@@ -389,13 +389,40 @@ fn parse_tasks(rest: &str) -> Result<TasksAction<'_>> {
         return Ok(TasksAction::Cancel(id));
     }
     for (word, start) in [("run", false), ("start", true)] {
-        if let Some(n) = arg(rest, word) {
-            let usage = format!("usage: /tasks {word} [1-8]");
-            let n = if n.is_empty() { 2 } else { n.parse().map_err(|_| anyhow!(usage.clone()))? };
+        if let Some(options) = arg(rest, word) {
+            let usage = format!("usage: /tasks {word} [1-8] [max[=2-8]]");
+            let tokens: Vec<&str> = options.split_whitespace().collect();
+            let mut next = 0;
+            let mut n = None;
+            if let Some(first) = tokens.first()
+                && let Ok(workers) = first.parse::<usize>()
+            {
+                n = Some(workers);
+                next = 1;
+            }
+            let mut max = None;
+            if let Some(token) = tokens.get(next) {
+                max = if *token == "max" {
+                    Some(4)
+                } else if let Some(attempts) = token.strip_prefix("max=") {
+                    let attempts = attempts.parse::<u8>().map_err(|_| anyhow!(usage.clone()))?;
+                    if !(2..=8).contains(&attempts) {
+                        bail!(usage);
+                    }
+                    Some(attempts)
+                } else {
+                    bail!(usage);
+                };
+                next += 1;
+            }
+            if tokens.get(next).is_some() {
+                bail!(usage);
+            }
+            let n = n.unwrap_or(2);
             if !(1..=8).contains(&n) {
                 bail!(usage);
             }
-            return Ok(if start { TasksAction::Start(n) } else { TasksAction::Run(n) });
+            return Ok(if start { TasksAction::Start(n, max) } else { TasksAction::Run(n, max) });
         }
     }
     if rest == "stop" {
@@ -405,7 +432,7 @@ fn parse_tasks(rest: &str) -> Result<TasksAction<'_>> {
         return Ok(TasksAction::Log);
     }
     bail!(
-        "usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8], /tasks start [1-8], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N"
+        "usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8] [max[=2-8]], /tasks start [1-8] [max[=2-8]], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N"
     )
 }
 
@@ -414,7 +441,7 @@ fn open_tasks(agent: &Agent) -> Result<crate::tasks::Tasks> {
     crate::tasks::Tasks::open(&crate::tasks::queue_dir(project))
 }
 
-fn task_runner_args(agent: &Agent, parallel: usize) -> Vec<OsString> {
+fn task_runner_args(agent: &Agent, parallel: usize, max: Option<u8>) -> Vec<OsString> {
     let mut args = vec![OsString::from("-C"), agent.root().as_os_str().to_os_string()];
     if let Some(model) = agent.provider.model_name() {
         args.extend([OsString::from("--model"), OsString::from(model)]);
@@ -423,6 +450,10 @@ fn task_runner_args(agent: &Agent, parallel: usize) -> Vec<OsString> {
         args.extend([OsString::from("--script"), script.as_os_str().to_os_string()]);
     }
     args.extend([OsString::from("task"), OsString::from("run"), OsString::from("--parallel"), OsString::from(parallel.to_string())]);
+    if let Some(attempts) = max {
+        args.push(OsString::from("--max"));
+        args.push(OsString::from(attempts.to_string()));
+    }
     args.extend([OsString::from("--mode"), OsString::from(mode_name(agent.policy.mode))]);
     args.push(OsString::from("--check"));
     if let Some(check) = agent.settings.check.as_deref().filter(|c| !c.trim().is_empty()) {
@@ -438,14 +469,15 @@ fn task_runner_args(agent: &Agent, parallel: usize) -> Vec<OsString> {
 /// Starts the durable runner detached from this chat, so the user can keep working in this
 /// session while independent worker sessions execute the queue. It is still a one-shot process
 /// governed by `runner.lock`, not a daemon.
-fn start_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Result<()> {
+fn start_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io: &mut Io) -> Result<()> {
     let Some(project) = agent.ctx.project.clone() else {
         bail!("persistent tasks need a workspace data directory");
     };
     if !io.ui.confirm(
         "Start persistent tasks?",
         &format!(
-            "Eviq will start a background task runner. Ready tasks run in durable worker sessions, up to {parallel} at once in isolated workspace copies. Each worker uses model tokens; merged changes are checked before central tasks close."
+            "Eviq will start a background task runner. Ready tasks run in durable worker sessions, up to {parallel} at once in isolated workspace copies. {}merged changes are checked before central tasks close.",
+            if let Some(attempts) = max { format!("Each worker uses Eviq Max: {attempts} parallel reviewed attempts, so token use is multiplied. ") } else { "Each worker uses model tokens; ".into() }
         ),
     ) {
         io.ui.note(Tone::Info, "Cancelled.");
@@ -459,7 +491,7 @@ fn start_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Result<(
     let err = out.try_clone()?;
     let exe = std::env::current_exe()?;
     let mut child = std::process::Command::new(exe);
-    child.args(task_runner_args(agent, parallel)).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+    child.args(task_runner_args(agent, parallel, max)).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -483,14 +515,15 @@ fn start_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Result<(
 /// Runs the durable task runner as its own trusted process, streaming its output through the
 /// existing shell view. Worker sessions still apply Eviq's own policy and sandbox; this parent is
 /// only the orchestrator, so it is not itself wrapped in the current workspace sandbox.
-async fn run_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Result<()> {
+async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io: &mut Io) -> Result<()> {
     let Some(project) = agent.ctx.project.clone() else {
         bail!("persistent tasks need a workspace data directory");
     };
     if !io.ui.confirm(
         "Run persistent tasks?",
         &format!(
-            "Eviq will run ready tasks in durable worker sessions, up to {parallel} at once in isolated workspace copies. Each worker uses model tokens; merged changes are checked before central tasks close."
+            "Eviq will run ready tasks in durable worker sessions, up to {parallel} at once in isolated workspace copies. {}merged changes are checked before central tasks close.",
+            if let Some(attempts) = max { format!("Each worker uses Eviq Max: {attempts} parallel reviewed attempts, so token use is multiplied. ") } else { "Each worker uses model tokens; ".into() }
         ),
     ) {
         io.ui.note(Tone::Info, "Cancelled.");
@@ -498,12 +531,12 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Resu
     }
     let exe = std::env::current_exe()?;
     let mut child = tokio::process::Command::new("sh");
-    child.arg("-c").arg("exec 2>&1\nexec \"$@\"").arg("eviq-task-runner").arg(exe).args(task_runner_args(agent, parallel));
+    child.arg("-c").arg("exec 2>&1\nexec \"$@\"").arg("eviq-task-runner").arg(exe).args(task_runner_args(agent, parallel, max));
     let mut child =
         child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;
     let cancel = arm(agent, io);
     let _tracked = crate::reaper::Tracked::new(child.id());
-    let shown = format!("eviq task run --parallel {parallel}");
+    let shown = format!("eviq task run --parallel {parallel}{}", max.map_or(String::new(), |attempts| format!(" --max {attempts}")));
     io.ui.send(ToUi::Shell(ShellOut::Start { cmd: shown.clone(), private: true }));
     let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.stdout.take().expect("piped")));
     let critical = project.join(crate::orchestrate::MERGE_CRITICAL);
@@ -586,8 +619,8 @@ async fn tasks(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
             open_tasks(agent)?.set_status(id, crate::tasks::Status::Cancelled)?;
             io.ui.note(Tone::Good, format!("task {id} cancelled"));
         }
-        TasksAction::Run(n) => run_task_queue(agent, n, io).await?,
-        TasksAction::Start(n) => start_task_queue(agent, n, io)?,
+        TasksAction::Run(n, max) => run_task_queue(agent, n, max, io).await?,
+        TasksAction::Start(n, max) => start_task_queue(agent, n, max, io)?,
         TasksAction::Stop => {
             let project = agent.ctx.project.as_ref().ok_or_else(|| anyhow!("persistent tasks need a workspace data directory"))?;
             let stop = project.join(crate::orchestrate::RUNNER_STOP);
@@ -1271,16 +1304,24 @@ mod tests {
             matches!(parse_tasks("add fix the cache after 1,2"), Ok(TasksAction::Add("fix the cache", ref deps)) if deps == &vec![1, 2])
         );
         assert!(matches!(parse_tasks("rm 3"), Ok(TasksAction::Remove(3))));
-        assert!(matches!(parse_tasks("run"), Ok(TasksAction::Run(2))));
-        assert!(matches!(parse_tasks("start"), Ok(TasksAction::Start(2))));
-        assert!(matches!(parse_tasks("start 4"), Ok(TasksAction::Start(4))));
+        assert!(matches!(parse_tasks("run"), Ok(TasksAction::Run(2, None))));
+        assert!(matches!(parse_tasks("start"), Ok(TasksAction::Start(2, None))));
+        assert!(matches!(parse_tasks("start 4"), Ok(TasksAction::Start(4, None))));
         assert!(matches!(parse_tasks("log"), Ok(TasksAction::Log)));
         assert!(matches!(parse_tasks("stop"), Ok(TasksAction::Stop)));
         assert!(matches!(parse_tasks("done 3"), Ok(TasksAction::Done(3))));
         assert!(matches!(parse_tasks("cancel 3"), Ok(TasksAction::Cancel(3))));
-        assert!(matches!(parse_tasks("run 4"), Ok(TasksAction::Run(4))));
+        assert!(matches!(parse_tasks("run 4"), Ok(TasksAction::Run(4, None))));
+        assert!(matches!(parse_tasks("run max"), Ok(TasksAction::Run(2, Some(4)))));
+        assert!(parse_tasks("run max 4").is_err(), "a number after max would be ambiguous: workers or attempts");
+        assert!(matches!(parse_tasks("start 4 max"), Ok(TasksAction::Start(4, Some(4)))));
         assert!(parse_tasks("run 9").is_err());
         assert!(parse_tasks("start 9").is_err());
+        assert!(parse_tasks("run max max").is_err());
+        assert!(matches!(parse_tasks("run 2 max=6"), Ok(TasksAction::Run(2, Some(6)))));
+        assert!(parse_tasks("run max=1").is_err());
+        assert!(parse_tasks("run max=9").is_err());
+        assert!(parse_tasks("run 2 3").is_err());
         let roles = crate::role::builtin();
         assert_eq!(parse_team("repair the cache", &roles).unwrap(), ("fix", "repair the cache"));
         assert_eq!(parse_team("docs write the guide", &roles).unwrap(), ("docs", "write the guide"));
@@ -1289,5 +1330,16 @@ mod tests {
         assert!(parse_team("fix", &roles).is_err());
         assert!(parse_team("review", &roles).is_err());
         assert!(parse_team("", &roles).is_err());
+    }
+
+    #[test]
+    fn max_task_runner_args_reach_the_worker_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = crate::agent::tests::agent(dir.path(), vec![]);
+        let args = task_runner_args(&agent, 2, Some(4));
+        let at = args.iter().position(|arg| arg == "--max");
+        assert_eq!(at.and_then(|i| args.get(i + 1)).map(|arg| arg.as_os_str()), Some(std::ffi::OsStr::new("4")), "{args:?}");
+        let args = task_runner_args(&agent, 2, None);
+        assert!(!args.iter().any(|arg| arg == "--max"), "{args:?}");
     }
 }
