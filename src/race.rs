@@ -609,11 +609,16 @@ mod tests {
         fs::create_dir_all(&locks).unwrap();
         fs::write(locks.join(".workspace-race-live.lock.tmp"), []).unwrap();
         fs::write(root.path().join("real.txt"), "project").unwrap();
+        let project_locks = root.path().join("pending-locks");
+        fs::create_dir(&project_locks).unwrap();
+        fs::write(project_locks.join("tracked.txt"), "project content").unwrap();
         assert!(crate::snapshot::generated_artifact_in(root.path(), &nested));
         assert!(crate::snapshot::generated_artifact_in(root.path(), &locks.join(".workspace-race-live.lock.tmp")));
+        assert!(!crate::snapshot::generated_artifact_in(root.path(), &project_locks.join("tracked.txt")));
         let copied = tempfile::tempdir().unwrap();
         copy_tree(root.path(), copied.path()).await.unwrap();
         assert!(copied.path().join("real.txt").exists());
+        assert!(copied.path().join("pending-locks/tracked.txt").exists());
         assert!(!copied.path().join("central/sessions/.eviq-workspaces/race-live/ws/worker-only.txt").exists());
         assert!(!copied.path().join("central/sessions/pending-locks/.workspace-race-live.lock.tmp").exists());
     }

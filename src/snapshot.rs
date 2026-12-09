@@ -414,14 +414,30 @@ pub(crate) const INTERNAL_WORKSPACES: &str = ".eviq-workspaces";
 /// often transient while a scan is walking a broad workspace.
 pub(crate) const INTERNAL_LOCKS: &str = "pending-locks";
 
+fn internal_lock_path(path: &Path) -> bool {
+    // Artifact locks live below `<central sessions>/pending-locks`. A project may itself have a
+    // directory named `pending-locks`; only the central session shape is runner machinery.
+    let mut in_sessions = false;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            in_sessions = false;
+            continue;
+        };
+        if in_sessions && name == INTERNAL_LOCKS {
+            return true;
+        }
+        in_sessions = name == "sessions";
+    }
+    false
+}
+
 /// Generated dependency/build/cache directories and runner protocol files are never part of
 /// Eviq snapshots. They are reproducible, often huge, or meaningless as workspace content.
 pub(crate) fn generated_artifact(path: &Path) -> bool {
     const DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".pytest_cache", ".venv", "venv"];
     path.file_name().is_some_and(|n| n == COMPLETION_MARKER)
-        || path
-            .components()
-            .any(|c| matches!(c, Component::Normal(n) if n == INTERNAL_WORKSPACES || n == INTERNAL_LOCKS || DIRS.iter().any(|d| n == *d)))
+        || internal_lock_path(path)
+        || path.components().any(|c| matches!(c, Component::Normal(n) if n == INTERNAL_WORKSPACES || DIRS.iter().any(|d| n == *d)))
         || path.extension().is_some_and(|e| e == "pyc")
 }
 
