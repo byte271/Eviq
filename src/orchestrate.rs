@@ -1141,8 +1141,18 @@ fn finish_parallel(
         let violations: Vec<String> = touched
             .into_iter()
             .filter(|path| {
-                let directory = created_dirs.iter().any(|dir| dir == path) || directory_replacements.iter().any(|(dir, _)| dir == path);
-                if directory { !crate::tasks::dir_in_write_scope(path, scopes) } else { !crate::tasks::path_in_write_scope(path, scopes) }
+                let replacement = directory_replacements.iter().any(|(dir, _)| dir == path);
+                let created = created_dirs.iter().any(|dir| dir == path);
+                if replacement {
+                    // A replacement both deletes the former file/link at this path and creates a
+                    // directory there. Owning only a child below the new directory must never
+                    // authorize deleting the unowned ancestor it replaced.
+                    !(crate::tasks::path_in_write_scope(path, scopes) && crate::tasks::dir_in_write_scope(path, scopes))
+                } else if created {
+                    !crate::tasks::dir_in_write_scope(path, scopes)
+                } else {
+                    !crate::tasks::path_in_write_scope(path, scopes)
+                }
             })
             .collect();
         if !violations.is_empty() {
@@ -1958,6 +1968,37 @@ PY
         assert_eq!(task.status, Status::Queued);
         assert!(task.note.contains("write scope violation"), "{}", task.note);
         assert!(task.note.contains("task-1.txt"), "{}", task.note);
+    }
+
+    #[test]
+    fn directory_replacement_cannot_delete_an_unapproved_ancestor_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("replace.txt"), "original").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "nested output",
+                vec!["replace.txt/child.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "replace.txt/child.txt".into(), exact: "child".into() }],
+                    shell: String::new(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "replace_with_dir");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert_eq!(std::fs::read_to_string(root.path().join("replace.txt")).unwrap(), "original");
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
+        assert!(task.note.contains("write scope violation"), "{}", task.note);
+        assert!(task.note.contains("replace.txt"), "{}", task.note);
     }
 
     #[test]
