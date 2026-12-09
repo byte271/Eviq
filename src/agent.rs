@@ -1192,7 +1192,7 @@ impl Agent {
             if malformed_action && !hit_limit {
                 if malformed_actions < 2 {
                     malformed_actions += 1;
-                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command`; for recall use `ACTION: recall` then `QUERY: words`; for task completion use `ACTION: tasks`, `OP: status`, `ID: n`, then `STATUS: done`. No other text.";
+                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command` (repeat `COMMAND:` only for independent commands); for recall use `ACTION: recall` then `QUERY: words`; for task completion use `ACTION: tasks`, `OP: status`, `ID: n`, then `STATUS: done`. No other text.";
                     host.event(Event::Notice { text: "The model wrote a malformed ACTION block; asking for the exact protocol.".into() });
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
@@ -1849,36 +1849,48 @@ impl Agent {
                         }
                         mutated_before_check = true;
                     }
-                    let cmd = input["command"].as_str().unwrap_or("");
+                    let shell_commands = crate::policy::shell_commands(input);
+                    let cmd = shell_commands.first().copied().unwrap_or("");
                     let foreground = name == "shell" && input["background"] != true;
-                    if foreground && (self.settings.check.as_deref() == Some(cmd) || crate::brief::verifies(cmd)) {
+                    let verification_cmd = if foreground {
+                        self.settings
+                            .check
+                            .as_deref()
+                            .filter(|check| shell_commands.contains(check))
+                            .or_else(|| shell_commands.iter().copied().find(|command| crate::brief::verifies(command)))
+                    } else {
+                        None
+                    };
+                    if let Some(verification_cmd) = verification_cmd {
                         let mut brief = self.brief.lock().unwrap();
                         if mutated_before_check {
-                            brief.record_check_after_mutation(cmd, !o.error, &o.content);
+                            brief.record_check_after_mutation(verification_cmd, !o.error, &o.content);
                         } else {
-                            brief.record_check(cmd, !o.error, &o.content);
+                            brief.record_check(verification_cmd, !o.error, &o.content);
                         }
                     } else if name == "diagnostics" {
                         self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
                     }
-                    if foreground && self.settings.check.is_none() && check_hint == Some(cmd) {
+                    if foreground && self.settings.check.is_none() && shell_commands.iter().any(|command| check_hint == Some(*command)) {
                         // The model independently chose the check named in the prompt. From this
                         // point Eviq can treat it as the project's verification contract: no extra
                         // check was run for the model, but later repair can build on the evidence
                         // it already produced.
-                        self.settings.check = Some(cmd.to_string());
+                        let adopted = check_hint.unwrap_or(cmd).to_string();
+                        self.settings.check = Some(adopted.clone());
                         self.adopted_check = true;
-                        host.event(Event::Notice { text: format!("Adopted `{cmd}` as the project check for this repair.") });
+                        host.event(Event::Notice { text: format!("Adopted `{adopted}` as the project check for this repair.") });
                     }
                     if let Some(check) = self.settings.check.as_deref().or(check_hint) {
-                        if foreground && cmd == check {
+                        if foreground && shell_commands.contains(&check) {
                             *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
                         }
                     } else if !o.error {
                         if effect == Effect::Write && !matches!(name.as_str(), "task" | "tasks") {
                             *evidence = Evidence::NeedsCheck;
                         } else if !(verification_required && check_hint.is_some())
-                            && (name == "diagnostics" || (foreground && !crate::tools::is_read_only(cmd)))
+                            && (name == "diagnostics"
+                                || (foreground && shell_commands.iter().any(|command| !crate::tools::is_read_only(command))))
                         {
                             *evidence = Evidence::Clear;
                         }
@@ -2035,11 +2047,8 @@ impl Agent {
             return None;
         }
         let stdin = json!({"tool": name, "input": input}).to_string();
-        let env = [
-            ("EVIQ_TOOL", name),
-            ("EVIQ_COMMAND", input["command"].as_str().unwrap_or("")),
-            ("EVIQ_PATH", input["path"].as_str().unwrap_or("")),
-        ];
+        let command_detail = crate::policy::shell_commands(input).join("\n");
+        let env = [("EVIQ_TOOL", name), ("EVIQ_COMMAND", command_detail.as_str()), ("EVIQ_PATH", input["path"].as_str().unwrap_or(""))];
         for h in hooks {
             let r = h.run(&self.ctx.root, &stdin, &env, &self.ctx.cancel).await;
             match r.code {
@@ -4363,8 +4372,22 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                     .iter()
                     .find_map(|l| control_line(l).strip_prefix(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
             };
+            let mut commands = action_rest
+                .iter()
+                .filter_map(|l| control_line(l).strip_prefix("COMMAND:").map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+                .collect::<Vec<_>>();
+            let mut seen = BTreeSet::new();
+            commands.retain(|command| seen.insert(command.clone()));
             let mut input = serde_json::Map::new();
-            input.insert("command".into(), Value::String(shell_field("COMMAND:")?));
+            match commands.as_slice() {
+                [] => return None,
+                [command] => {
+                    input.insert("command".into(), Value::String(command.clone()));
+                }
+                _ => {
+                    input.insert("commands".into(), json!(commands));
+                }
+            }
             if let Some(stop) = shell_field("STOP_ON:") {
                 input.insert("stop_on".into(), Value::String(stop));
             }
@@ -7986,6 +8009,16 @@ MMM"
         let (name, input) = displayed_tool_call(text).unwrap();
         assert_eq!(name, "shell");
         assert_eq!(input["command"], "cargo test");
+        assert_eq!(input["stop_on"], "error\\[E[0-9]+\\]");
+    }
+
+    #[test]
+    fn plain_shell_action_recovers_independent_commands_before_next_action() {
+        let text = "ACTION: shell\nCOMMAND: cargo test\nCOMMAND: cargo check\nCOMMAND: cargo test\nSTOP_ON: error\\[E[0-9]+\\]\nACTION: read\nPATH: src/main.rs";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "shell");
+        assert_eq!(input["commands"], json!(["cargo test", "cargo check"]));
+        assert!(input.get("command").is_none());
         assert_eq!(input["stop_on"], "error\\[E[0-9]+\\]");
     }
 

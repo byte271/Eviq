@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -160,6 +160,7 @@ fn spawn_buffer_watch(
     pgid: Option<i32>,
     rule: (Regex, String),
     stopped: Arc<AtomicBool>,
+    batch_stopped: Option<Arc<AtomicBool>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut scanned_write = 0;
@@ -175,6 +176,9 @@ fn spawn_buffer_watch(
             };
             if matched {
                 stopped.store(true, Ordering::SeqCst);
+                if let Some(batch_stopped) = &batch_stopped {
+                    batch_stopped.store(true, Ordering::SeqCst);
+                }
                 if let Some(pgid) = pgid {
                     unsafe { libc::kill(-pgid, libc::SIGKILL) };
                 }
@@ -187,7 +191,10 @@ fn spawn_buffer_watch(
 
 #[derive(Deserialize)]
 struct ShellArgs {
-    command: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    commands: Option<Vec<String>>,
     #[serde(default)]
     timeout: Option<u64>,
     #[serde(default)]
@@ -198,6 +205,98 @@ struct ShellArgs {
     git_write: bool,
     #[serde(default)]
     stop_on: Option<String>,
+}
+
+async fn wait_for_batch_stop(stopped: Option<Arc<AtomicBool>>) {
+    let Some(stopped) = stopped else { return std::future::pending::<()>().await };
+    while !stopped.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn run_one(
+    cx: &Ctx,
+    cmd: &str,
+    grant: Grant,
+    limit: Duration,
+    stop: Option<(Regex, String)>,
+    batch_stopped: Option<Arc<AtomicBool>>,
+    output_chars: usize,
+) -> Result<Outcome> {
+    let started = Instant::now();
+    let mut child = command(cx, cmd, grant).spawn()?;
+    let _tracked = crate::reaper::Tracked::new(child.id());
+    let pgid = child.id().map(|p| p as i32);
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop_pattern = stop.as_ref().map(|(_, pattern)| pattern.clone());
+    let stop_rule = stop.clone();
+    let monitor =
+        stop.map(|rule| spawn_buffer_watch(watch.clone().expect("stop watcher"), pgid, rule, stopped.clone(), batch_stopped.clone()));
+    let readers = [
+        tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone())),
+        tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone())),
+    ];
+
+    let status = tokio::select! {
+        s = child.wait() => Ok(s?),
+        _ = tokio::time::sleep(limit) => Err(format!("timed out after {}s", limit.as_secs())),
+        _ = cx.cancel.fired() => Err("cancelled".to_string()),
+        _ = wait_for_batch_stop(batch_stopped.clone()) => Err("stopped early: parallel output matched stop_on".to_string()),
+    };
+    if let Some(pgid) = pgid {
+        // Reap the whole group: background children would otherwise outlive the call.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    let _ = child.wait().await;
+    for r in readers {
+        // Grandchildren may hold the pipes open; do not wait for them forever.
+        let _ = tokio::time::timeout(Duration::from_millis(300), r).await;
+    }
+    if let Some((regex, pattern)) = stop_rule
+        && let Some(watch) = &watch
+        && watch.lock().unwrap().contains(&regex, &pattern, true)
+    {
+        stopped.store(true, Ordering::SeqCst);
+        if let Some(batch_stopped) = &batch_stopped {
+            batch_stopped.store(true, Ordering::SeqCst);
+        }
+    }
+    if let Some(monitor) = monitor {
+        monitor.abort();
+    }
+
+    let status = if stopped.load(Ordering::SeqCst) {
+        Err(format!("stopped early: output matched `{}`", stop_pattern.as_deref().unwrap_or("stop_on")))
+    } else {
+        status
+    };
+    let raw = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    let text = clip(&clean(&raw), output_chars);
+    let secs = started.elapsed().as_secs_f64();
+    let lines = text.lines().count();
+    let short = short(cmd);
+    Ok(match status {
+        Ok(s) => {
+            let code = s.code().map_or_else(|| "signal".to_string(), |c| c.to_string());
+            let body = if text.trim().is_empty() { "(no output)".to_string() } else { text };
+            Outcome {
+                content: format!("{body}\n[exit {code}, {secs:.1}s]"),
+                summary: format!("$ {short} → exit {code} ({lines} line{}, {secs:.1}s)", if lines == 1 { "" } else { "s" }),
+                error: !s.success(),
+                diff: None,
+                image: None,
+            }
+        }
+        Err(why) => Outcome {
+            content: format!("{text}\n[{why}; the process group was killed]"),
+            summary: format!("$ {short} → {why}"),
+            error: true,
+            diff: None,
+            image: None,
+        },
+    })
 }
 
 impl Tool for Shell {
@@ -217,7 +316,11 @@ impl Tool for Shell {
              and word boundaries wait for enough following output to make the boundary stable, so a \
              partial flush cannot trigger them. Do not use broad words like `error` when a passing run \
              may print them. For servers, use \
-             `background: true` and `jobs` with an output `pattern` rather than fixed sleeps. Commands are \
+             `background: true` and `jobs` with an output `pattern` rather than fixed sleeps. Use `commands` \
+             with up to 8 independent shell commands when reads or checks can run at the same time; they \
+             execute concurrently and share this call's timeout and stop condition; a stop match in one \
+             command stops the whole batch. Do not batch commands \
+             that write the same files or depend on each other's output. Commands are \
              sandboxed: they can write only the workspace, temp and package-cache directories, `.git` is \
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
              unless you set `network: true` (installs, downloads). Both flags ask the user.",
@@ -225,13 +328,13 @@ impl Tool for Shell {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
+                    "commands": {"type": "array", "items": {"type": "string"}, "maxItems": 8, "description": "Independent commands to run concurrently"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
                     "background": {"type": "boolean"},
                     "network": {"type": "boolean"},
                     "git_write": {"type": "boolean"},
                     "stop_on": {"type": "string", "description": "Regex that kills the process group as soon as streamed output matches"}
-                },
-                "required": ["command"]
+                }
             }),
         )
     }
@@ -243,85 +346,79 @@ impl Tool for Shell {
     fn title(&self, input: &Value) -> String {
         let net = if input["network"].as_bool() == Some(true) { "  [network]" } else { "" };
         let git = if input["git_write"].as_bool() == Some(true) { "  [git write]" } else { "" };
+        if let Some(commands) = input["commands"].as_array().filter(|commands| !commands.is_empty()) {
+            let shown = commands.iter().filter_map(Value::as_str).take(3).map(short).collect::<Vec<_>>().join(" ; ");
+            let more = if commands.len() > 3 { format!(" ; +{} more", commands.len() - 3) } else { String::new() };
+            return format!("$ {} parallel commands: {shown}{more}{net}{git}", commands.len());
+        }
         format!("$ {}{net}{git}", str_arg(input, "command"))
     }
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let a: ShellArgs = args(input)?;
+            let commands = if let Some(commands) = a.commands {
+                anyhow::ensure!(a.command.is_none(), "pass either command or commands, not both");
+                anyhow::ensure!(!commands.is_empty(), "commands must not be empty");
+                anyhow::ensure!(commands.len() <= 8, "at most 8 commands can run concurrently");
+                anyhow::ensure!(commands.iter().all(|command| !command.trim().is_empty()), "commands must not contain empty commands");
+                commands
+            } else {
+                vec![a.command.filter(|command| !command.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("missing command"))?]
+            };
             let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
+            let grant = Grant { network: a.network, git_write: a.git_write };
             if a.background {
-                let id = cx.jobs.start(cx, &a.command, Grant { network: a.network, git_write: a.git_write }, stop)?;
+                anyhow::ensure!(commands.len() == 1, "background uses command, not commands");
+                let command = &commands[0];
+                let id = cx.jobs.start(cx, command, grant, stop)?;
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(
                     format!("{text}\n[job {id}: {state}; read more with `jobs`]"),
-                    format!("$ {} → job {id} {state}", short(&a.command)),
+                    format!("$ {} → job {id} {state}", short(command)),
                 ));
             }
-            let _write_lock = if super::is_read_only(&a.command) { None } else { cx.lock_live_workspace_write()? };
-            let mut child = command(cx, &a.command, Grant { network: a.network, git_write: a.git_write }).spawn()?;
-            let _tracked = crate::reaper::Tracked::new(child.id());
-            let pgid = child.id().map(|p| p as i32);
-            let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-            let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
-            let stopped = Arc::new(AtomicBool::new(false));
-            let stop_pattern = stop.as_ref().map(|(_, pattern)| pattern.clone());
-            let monitor = stop.map(|rule| spawn_buffer_watch(watch.clone().expect("stop watcher"), pgid, rule, stopped.clone()));
-            let readers = [
-                tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone())),
-                tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone())),
-            ];
-
-            let status = tokio::select! {
-                s = child.wait() => Ok(s?),
-                _ = tokio::time::sleep(limit) => Err(format!("timed out after {}s", limit.as_secs())),
-                _ = cx.cancel.fired() => Err("cancelled".to_string()),
-            };
-            if let Some(pgid) = pgid {
-                // Reap the whole group: background children would otherwise outlive the call.
-                unsafe { libc::kill(-pgid, libc::SIGKILL) };
-            }
-            let _ = child.wait().await;
-            for r in readers {
-                // Grandchildren may hold the pipes open; do not wait for them forever.
-                let _ = tokio::time::timeout(Duration::from_millis(300), r).await;
-            }
-            if let Some(monitor) = monitor {
-                monitor.abort();
+            let _write_lock =
+                if commands.iter().all(|command| super::is_read_only(command)) { None } else { cx.lock_live_workspace_write()? };
+            if commands.len() == 1 {
+                return run_one(cx, &commands[0], grant, limit, stop, None, OUTPUT_CHARS).await;
             }
 
-            let status = if stopped.load(Ordering::SeqCst) {
-                Err(format!("stopped early: output matched `{}`", stop_pattern.as_deref().unwrap_or("stop_on")))
-            } else {
-                status
-            };
-            let raw = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
-            let text = clip(&clean(&raw), OUTPUT_CHARS);
-            let secs = started.elapsed().as_secs_f64();
-            let lines = text.lines().count();
-            let short = short(&a.command);
-            Ok(match status {
-                Ok(s) => {
-                    let code = s.code().map_or_else(|| "signal".to_string(), |c| c.to_string());
-                    let body = if text.trim().is_empty() { "(no output)".to_string() } else { text };
-                    Outcome {
-                        content: format!("{body}\n[exit {code}, {secs:.1}s]"),
-                        summary: format!("$ {short} → exit {code} ({lines} line{}, {secs:.1}s)", if lines == 1 { "" } else { "s" }),
-                        error: !s.success(),
-                        diff: None,
-                        image: None,
+            let batch_stopped = Arc::new(AtomicBool::new(false));
+            let running = commands
+                .iter()
+                .map(|command| run_one(cx, command, grant, limit, stop.clone(), Some(batch_stopped.clone()), 8_000))
+                .collect::<Vec<_>>();
+            let results = join_all(running).await;
+            let mut content = String::new();
+            let mut failures = 0;
+            for (index, (command, result)) in commands.iter().zip(results).enumerate() {
+                if index > 0 {
+                    content.push('\n');
+                }
+                content.push_str(&format!("[{}] $ {command}\n", index + 1));
+                match result {
+                    Ok(outcome) => {
+                        failures += usize::from(outcome.error);
+                        content.push_str(&outcome.content);
+                        content.push('\n');
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        content.push_str(&format!("[command could not start or complete: {e:#}]\n"));
                     }
                 }
-                Err(why) => Outcome {
-                    content: format!("{text}\n[{why}; the process group was killed]"),
-                    summary: format!("$ {short} → {why}"),
-                    error: true,
-                    diff: None,
-                    image: None,
-                },
+            }
+            let secs = started.elapsed().as_secs_f64();
+            Ok(Outcome {
+                content,
+                summary: format!("$ {} parallel commands → {} failed ({secs:.1}s)", commands.len(), failures),
+                error: failures > 0,
+                diff: None,
+                image: None,
             })
         })
     }
@@ -530,6 +627,46 @@ mod tests {
         let o = Shell.run(json!({"command": "echo fatal; sleep 30", "timeout": 10, "stop_on": "(?m)^fatal$"}), &cx).await.unwrap();
         assert!(o.content.contains("stopped early"), "{}", o.content);
         assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn independent_commands_run_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let o = Shell.run(json!({"commands": ["echo one", "echo two"], "timeout": 5}), &cx).await.unwrap();
+        assert!(!o.error, "{}", o.content);
+        assert!(o.content.contains("[1] $ echo one"), "{}", o.content);
+        assert!(o.content.contains("[2] $ echo two"), "{}", o.content);
+        assert!(o.content.contains("one"), "{}", o.content);
+        assert!(o.content.contains("two"), "{}", o.content);
+
+        let started = Instant::now();
+        let o = Shell.run(json!({"commands": ["sleep 1; echo first", "sleep 1; echo second"], "timeout": 5}), &cx).await.unwrap();
+        assert!(!o.error, "{}", o.content);
+        assert!(started.elapsed() < Duration::from_millis(1800), "{} took {:?}", o.content, started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn parallel_stop_on_stops_the_whole_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let started = Instant::now();
+        let o = Shell
+            .run(json!({"commands": ["echo fatal-marker; sleep 30", "sleep 30"], "timeout": 10, "stop_on": "fatal-marker"}), &cx)
+            .await
+            .unwrap();
+        assert!(o.error, "{}", o.content);
+        assert!(o.content.contains("stopped early"), "{}", o.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{} took {:?}", o.content, started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn stop_on_matches_output_written_immediately_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let o = Shell.run(json!({"command": "echo fatal-marker", "stop_on": "fatal-marker", "timeout": 2}), &cx).await.unwrap();
+        assert!(o.error, "{}", o.content);
+        assert!(o.content.contains("stopped early: output matched `fatal-marker`"), "{}", o.content);
     }
 
     #[tokio::test]

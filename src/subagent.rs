@@ -385,13 +385,18 @@ pub(crate) struct Confined;
 impl Host for Confined {
     fn event(&mut self, _: Event) {}
     fn approve(&mut self, tool: &str, _: &str, input: &Value) -> Approval {
-        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+        let commands = crate::policy::shell_commands(input);
         if !crate::sandbox::active() {
             return Approval::Deny(
                 "the sandbox is off, so subagents may only run read-only commands; report what is needed instead".into(),
             );
         }
-        if tool == "fetch" || tool == "computer" || input["network"] == true || input["git_write"] == true || crate::policy::installs(cmd) {
+        if tool == "fetch"
+            || tool == "computer"
+            || input["network"] == true
+            || input["git_write"] == true
+            || commands.iter().any(|command| crate::policy::installs(command))
+        {
             return Approval::Deny(
                 "subagents cannot install software, use the network, write .git or control the computer; report what is needed instead"
                     .into(),
