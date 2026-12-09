@@ -478,12 +478,7 @@ fn stop_requested(data: &Path) -> bool {
 /// request either precede a merge (which then does not start) or follow it (which may finish).
 pub(crate) fn request_runner_stop(data: &Path) -> Result<()> {
     let _order = FileLock::acquire(&data.join(RUNNER_STOP_ORDER), "writing a task stop request")?;
-    crate::snapshot::durable_write(
-        &data.join(RUNNER_STOP),
-        b"stop
-",
-        Some(0o600),
-    )
+    crate::snapshot::durable_write(&data.join(RUNNER_STOP), b"stop\n", Some(0o600))
 }
 
 fn requeue_stopped(run: &ParallelRunning, data: &Path) -> Result<()> {
@@ -1559,10 +1554,13 @@ mod tests {
         std::fs::write(
             &script,
             r#"#!/bin/sh
-cat >/dev/null
-exec python3 - "$@" <<'PY'
+input="$EVIQ_PROJECT_DIR/worker-input-$$"
+cat > "$input"
+cat "$input" >> "$EVIQ_PROJECT_DIR/worker.log"
+exec python3 - "$input" "$@" <<'PY'
 import os, sys
-root = sys.argv[sys.argv.index('--dir') + 1]
+args = sys.argv[2:]
+root = args[args.index('--dir') + 1]
 used = os.path.join(os.environ['EVIQ_PROJECT_DIR'], 'worker-used')
 if os.path.exists(used):
     sys.exit(9)
@@ -1629,7 +1627,7 @@ PY
         let id = tasks.add("quick task", vec![]).unwrap();
         drop(tasks);
 
-        let critical = MergeCritical::acquire(data.path()).unwrap();
+        let write_lock = crate::tasks::lock_workspace_write(data.path()).unwrap();
         let worker = isolated_worker(data.path(), &log, "quick");
         let root_path = root.path().to_path_buf();
         let data_path = data.path().to_path_buf();
@@ -1642,7 +1640,7 @@ PY
         assert!(log.exists(), "worker did not start");
         std::thread::sleep(std::time::Duration::from_millis(100));
         request_runner_stop(data.path()).unwrap();
-        drop(critical);
+        drop(write_lock);
         let ran = runner.join().expect("runner thread").unwrap();
         assert_eq!(ran, (1, 0));
         let tasks = Tasks::open(data.path()).unwrap();
