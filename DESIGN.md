@@ -89,9 +89,10 @@ and quantization — and only then from conservative name markers. Eviq turns th
 one of four execution contracts (`native-full`, `native-compact`, `hybrid-compact`, `plain-action`)
 with concrete budgets, temperatures, step limits and tool protocols. Hybrid-compact models retain
 subagent delegation through a compact schema with one instruction field; the persistent queue is
-not advertised where no queue exists. Small-model mutation discipline refuses blind rewrites of an
-unverified changed file, while explicit negative completion-review feedback is evidence that unlocks
-the correction. Explicit user settings always override inference. Runtime token usage calibrates the
+not advertised where no queue exists. Small-model mutation discipline refuses immediate blind
+rewrites of files changed directly or merged from writing subagents before new evidence; reads,
+checks, type errors, user steering or review feedback unlock the correction. Explicit user settings
+always override inference. Runtime token usage calibrates the
 content-aware estimator, so adaptation is measured rather than prompt decoration.
 
 **Evidence web research** (`tools/web.rs`). Search results are canonicalized, deduplicated and
