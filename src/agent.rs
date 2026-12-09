@@ -2231,7 +2231,7 @@ impl Agent {
         let request = directions.join("\n");
         host.event(Event::Notice { text: format!("Reviewing the change before finishing ({files} files, {lines} lines)…") });
         let unverified = if unverified_small {
-            " The change has no authoritative passing verification, so judge the exact files rather than the worker's claims.              A missing build or test is not by itself a defect when no relevant project check exists; report only concrete mismatches you verified."
+            " The change has no authoritative passing verification, so judge the exact files rather than the worker's claims. A missing build or test is not by itself a defect when no relevant project check exists; report only concrete mismatches you verified."
         } else {
             ""
         };
