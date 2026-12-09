@@ -555,9 +555,10 @@ impl Tasks {
     pub fn detail(&self, id: usize) -> Result<String> {
         use std::fmt::Write;
         let t = self.list.iter().find(|t| t.id == id).with_context(|| format!("no task {id}"))?;
-        let mut out = format!("id: {}\nstatus: {}\ntitle: {}", t.id, t.status.name(), t.title);
+        let title = crate::tools::clean_terminal(&t.title);
+        let mut out = format!("id: {}\nstatus: {}\ntitle: {}", t.id, t.status.name(), title);
         if !t.brief.trim().is_empty() {
-            let _ = write!(out, "\nbrief:\n{}", t.brief.trim());
+            let _ = write!(out, "\nbrief:\n{}", crate::tools::clean_terminal(t.brief.trim()));
         }
         if !t.blocked_by.is_empty() {
             let _ = write!(out, "\nblocked-by: {}", t.blocked_by.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
@@ -569,7 +570,7 @@ impl Tasks {
             let _ = write!(out, "\ncheckpoint: {checkpoint}");
         }
         if !t.note.trim().is_empty() {
-            let _ = write!(out, "\nnote: {}", t.note.trim());
+            let _ = write!(out, "\nnote: {}", crate::tools::clean_terminal(t.note.trim()));
         }
         Ok(out)
     }
@@ -689,6 +690,16 @@ mod tests {
         assert_eq!(queue_dir_choice(project, outer, Some(redirected.to_path_buf()), Some(outer.to_path_buf())), redirected);
         assert_eq!(queue_dir_choice(project, nested, Some(redirected.to_path_buf()), Some(outer.to_path_buf())), project);
         assert_eq!(queue_dir_choice(project, nested, Some(redirected.to_path_buf()), None), redirected);
+    }
+
+    #[test]
+    fn detail_strips_terminal_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let id = tasks.add_with_brief("safe", "before\x1b[2Jafter\rprogress", vec![]).unwrap();
+        let detail = tasks.detail(id).unwrap();
+        assert!(!detail.contains('\x1b'), "{detail:?}");
+        assert!(detail.contains("progress"), "{detail:?}");
     }
 
     #[test]

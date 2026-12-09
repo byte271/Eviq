@@ -37,6 +37,7 @@ pub use meta::{FOCUS_BUDGET, render_plan};
 pub(crate) use outline::pattern as outline_pattern;
 pub use patch::{apply_update_text, patch_paths, patch_text};
 pub use readonly::is_read_only;
+pub(crate) use shell::clean as clean_terminal;
 pub use web::{WebSearch, host};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
