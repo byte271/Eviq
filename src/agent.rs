@@ -396,6 +396,23 @@ impl Agent {
         self.store.as_ref().map(Store::snapshot).transpose()
     }
 
+    /// Starts a user-invoked workspace action that bypasses the model loop, so `/undo` still
+    /// has a prompt checkpoint and the transcript records why the files changed.
+    pub(crate) fn begin_direct_change(&mut self, label: &str) -> Result<()> {
+        self.undone.clear();
+        if let Some((snap, _)) = self.snapshot()? {
+            self.session.checkpoint(snap, label.into(), true)?;
+            self.session.record(Record::Baseline { snap })?;
+        }
+        self.session.record(Record::Msg { m: Message::user_text(label) })
+    }
+
+    /// Finishes the checkpoint pair for `begin_direct_change` and preserves the exact report.
+    pub(crate) fn finish_direct_change(&mut self, report: String, host: &mut dyn Host) -> Result<()> {
+        self.session.record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![Block::Text { text: report }] } })?;
+        self.checkpoint_step(host).map(drop)
+    }
+
     /// Runs one user prompt to completion.
     pub async fn prompt(&mut self, text: &str, host: &mut dyn Host) -> Result<()> {
         self.prompt_impl(text, host, false).await
@@ -5970,6 +5987,19 @@ pub(crate) mod tests {
         let mut host = Recorder::default();
         allowed.prompt("finish", &mut host).await.unwrap();
         assert!(allowed.root().join(crate::snapshot::COMPLETION_MARKER).exists());
+    }
+
+    #[test]
+    fn direct_changes_can_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let mut host = Recorder::default();
+        a.begin_direct_change("/team fix write two").unwrap();
+        std::fs::write(a.root().join("a.txt"), "two\n").unwrap();
+        a.finish_direct_change("merged one file".into(), &mut host).unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("a.txt")).unwrap(), "two\n");
+        a.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("a.txt")).unwrap(), "one\n");
     }
 
     #[test]

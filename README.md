@@ -87,6 +87,7 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 | `/init` | write `EVIQ.md`, the project instructions, from the repository |
 | `/watch [on\|off]` | act on `eviq!` and `eviq?` comments (on by default) |
 | `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; Max adds independent review |
+| `/team [ROLE] PROMPT` | one writing subagent team in a private copy (default `fix`) |
 | `/tasks` | inspect the persistent queue; add, finish, cancel, remove, run, background-start, stop or inspect worker logs |
 | `/think [LEVEL]`, `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
 | `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new`, `/computer` | manage the session |
@@ -184,8 +185,8 @@ Testing when no Chrome is found.
 Model adaptation has four execution contracts: `native-full` for strong hosted models,
 `native-compact` for cost-sensitive hosted models, `hybrid-compact` for capable local models with
 server-reported native tools, and `plain-action` for small, quantized or narrow-context models.
-Writing subagents get a private workspace copy and a private HOME for shell commands; teams merge
-back only reviewed file changes. Subagent transcripts remain as exact recall artifacts attached to
+Writing subagents get a private workspace copy and a private HOME for shell commands; `/team` runs a
+writing role or team directly, and teams merge back only reviewed file changes. Subagent transcripts remain as exact recall artifacts attached to
 the parent session. They are audit evidence rather than resumable sessions because writing copies
 are temporary; deleting the parent session deletes its artifacts. Rejected race attempts do not
 contribute transcripts to recall.

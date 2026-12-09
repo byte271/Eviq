@@ -35,6 +35,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("btw", "QUESTION  a side question that stays out of the conversation"),
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
     ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
+    ("team", "[ROLE] PROMPT  run a writing subagent team; default fix"),
     ("tasks", "[add TITLE [after N,N]|run/start [1-8]|stop|log|done/cancel/rm N]  persistent multi-session queue"),
     ("fork", "[N]  continue in a new session branched at checkpoint N"),
     ("name", "NAME  name this session for --resume"),
@@ -113,6 +114,8 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
         race(agent, rest, false, io).await
     } else if let Some(rest) = arg(line, "/max") {
         race(agent, rest, true, io).await
+    } else if let Some(rest) = arg(line, "/team") {
+        team(agent, rest, io).await
     } else if let Some(rest) = arg(line, "/tasks").or_else(|| arg(line, "/task")) {
         tasks(agent, rest, io).await
     } else if let Some(rest) = arg(line, "/chrome") {
@@ -628,6 +631,78 @@ fn outcome(a: &crate::race::Attempt) -> String {
     }
 }
 
+fn parse_team<'a>(rest: &'a str, roles: &[crate::role::Role]) -> Result<(&'a str, &'a str)> {
+    if rest.is_empty() {
+        bail!("usage: /team [ROLE] PROMPT");
+    }
+    if let Some(role) = roles.iter().find(|r| r.name == rest) {
+        if !role.writes {
+            bail!("`{rest}` is read-only; /team runs roles that can change files");
+        }
+        bail!("usage: /team [ROLE] PROMPT");
+    }
+    if let Some((first, prompt)) = rest.split_once(char::is_whitespace)
+        && let Some(role) = roles.iter().find(|r| r.name == first)
+    {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            bail!("usage: /team [ROLE] PROMPT");
+        }
+        if !role.writes {
+            bail!("`{first}` is read-only; /team runs roles that can change files");
+        }
+        return Ok((first, prompt));
+    }
+    Ok(("fix", rest))
+}
+
+/// Runs one writing role or team directly. Unlike a model-chosen `task` call, this is an explicit
+/// mode, so it records its own checkpoint pair instead of depending on a surrounding prompt.
+async fn team(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
+    let (role, prompt) = parse_team(rest, &agent.roles)?;
+    let Some(role) = agent.roles.iter().find(|r| r.name == role) else {
+        bail!(
+            "unknown team `{role}`; available writing roles: {}",
+            agent.roles.iter().filter(|r| r.writes).map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    };
+    if !role.writes {
+        bail!("`{}` is read-only; /team runs roles that can change files", role.name);
+    }
+    let role_name = role.name.clone();
+    let kind = if role.steps.is_empty() { "writing subagent" } else { "subagent team" };
+    if !io.ui.confirm(
+        "Start a subagent team?",
+        &format!(
+            "The `{role_name}` {kind} works in a private copy, then merges only completed changes.
+             Expect several times the tokens of a normal prompt."
+        ),
+    ) {
+        io.ui.note(Tone::Info, "Cancelled.");
+        return Ok(());
+    }
+    let label = format!("/team {role_name} {prompt}");
+    agent.begin_direct_change(&label)?;
+    let cancel = arm(agent, io);
+    io.ui.note(Tone::Info, format!("Running the `{role_name}` {kind} in a private workspace copy…"));
+    let out = agent.task(serde_json::json!({"agent": role_name, "description": format!("team {role_name}"), "prompt": prompt})).await;
+    let interrupted = cancel.is_fired();
+    io.ui.send(ToUi::Ended { error: None, interrupted });
+    let body = if interrupted && !out.content.contains("interrupted") {
+        format!(
+            "Interrupted before the team finished. Unmerged private-copy work was discarded.
+
+{}",
+            out.content
+        )
+    } else {
+        out.content
+    };
+    agent.finish_direct_change(body.clone(), &mut io.ui)?;
+    io.ui.send(ToUi::Panel { title: format!("Team `{role_name}` result"), body, mono: false, open: true });
+    Ok(())
+}
+
 async fn race(agent: &mut Agent, rest: &str, max: bool, io: &mut Io) -> Result<()> {
     let (n, prompt) = match rest.split_once(char::is_whitespace) {
         Some((k, p)) if k.parse::<usize>().is_ok() => (k.parse::<usize>()?, p.trim()),
@@ -1079,6 +1154,58 @@ fn diff(agent: &Agent, n: Option<&str>, ui: &Bridge) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn team_command_merges_reviewed_work_and_can_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = vec![
+            vec![crate::message::Block::Text { text: "Explored: create team.txt.".into() }],
+            vec![crate::message::Block::ToolUse {
+                id: "1".into(),
+                name: "write".into(),
+                input: serde_json::json!({"path": "team.txt", "content": "done\n"}),
+            }],
+            vec![crate::message::Block::Text { text: "Implemented team.txt.".into() }],
+            vec![crate::message::Block::Text { text: "Verification passed.".into() }],
+            vec![crate::message::Block::Text { text: "Tests passed.".into() }],
+            vec![crate::message::Block::Text { text: "The change is correct.\nVERDICT: approve".into() }],
+        ];
+        let mut agent = crate::agent::tests::agent(dir.path(), turns);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let panels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = panels.clone();
+        let consumer = std::thread::spawn(move || {
+            while let Ok(message) = rx.recv() {
+                match message {
+                    super::ToUi::Ask(crate::tui::Ask::Confirm { reply, .. }) => {
+                        let _ = reply.send(true);
+                    }
+                    super::ToUi::Panel { body, .. } => seen.lock().unwrap().push(body),
+                    _ => {}
+                }
+            }
+        });
+        let mut io = Io {
+            ui: Bridge { tx, steer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) },
+            ran: Vec::new(),
+            routed: None,
+            templates: Vec::new(),
+            watch: Err("off".into()),
+        };
+        team(&mut agent, "create the team smoke file", &mut io).await.unwrap();
+        assert!(agent.session.messages.iter().any(|m| m.words() == "/team fix create the team smoke file"));
+        drop(io);
+        consumer.join().unwrap();
+        let panels = panels.lock().unwrap();
+        if !agent.root().join("team.txt").exists() {
+            panic!("missing team.txt: {panels:?}");
+        }
+        assert_eq!(std::fs::read_to_string(agent.root().join("team.txt")).unwrap(), "done\n");
+        assert!(panels.iter().any(|body| body.contains("Merged into the workspace")), "{panels:?}");
+        drop(panels);
+        agent.undo().unwrap();
+        assert!(!agent.root().join("team.txt").exists());
+    }
+
     #[test]
     fn commands_are_unique_and_parse_their_arguments() {
         let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
@@ -1104,5 +1231,13 @@ mod tests {
         assert!(matches!(parse_tasks("run 4"), Ok(TasksAction::Run(4))));
         assert!(parse_tasks("run 9").is_err());
         assert!(parse_tasks("start 9").is_err());
+        let roles = crate::role::builtin();
+        assert_eq!(parse_team("repair the cache", &roles).unwrap(), ("fix", "repair the cache"));
+        assert_eq!(parse_team("docs write the guide", &roles).unwrap(), ("docs", "write the guide"));
+        assert_eq!(parse_team("implement add the flag", &roles).unwrap(), ("implement", "add the flag"));
+        assert!(parse_team("review check this", &roles).is_err());
+        assert!(parse_team("fix", &roles).is_err());
+        assert!(parse_team("review", &roles).is_err());
+        assert!(parse_team("", &roles).is_err());
     }
 }

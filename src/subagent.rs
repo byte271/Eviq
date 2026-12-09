@@ -317,6 +317,7 @@ impl Agent {
             Some(m) => m,
             None => source.snapshot()?.1,
         };
+        let _write = self.ctx.lock_live_workspace_write()?;
         let merge = store.merge(&source, &before, &after)?;
         let mut out = String::new();
         if merge.is_empty() {
