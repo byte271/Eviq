@@ -128,6 +128,16 @@ fn worker_log_path(data: &Path, task: usize, session: &str) -> PathBuf {
     data.join("worker-logs").join(format!("{task}-{}.log", if session_log.is_empty() { "worker" } else { &session_log }))
 }
 
+fn open_private_worker_log(path: &Path, append: bool) -> Result<fs::File> {
+    let file = fs::OpenOptions::new().create(true).append(append).write(true).truncate(!append).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 fn dependency_session_path(data: &Path, session: &str) -> Option<PathBuf> {
     let direct = data.join("sessions").join(format!("{}.jsonl", safe_session_component(session)));
     if direct.is_file() {
@@ -624,7 +634,7 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     let logs = data.join("worker-logs");
     fs::create_dir_all(&logs)?;
     let log = worker_log_path(data, work.id, &work.session);
-    let output = fs::OpenOptions::new().create(true).append(true).open(&log)?;
+    let output = open_private_worker_log(&log, true)?;
     let result_path = prepare_worker_result(data, work.id, &work.session, &prompt)?;
     let mut cmd = worker.command(&copy, &work.session);
     cmd.env("EVIQ_PROJECT_DIR", data);
@@ -747,7 +757,7 @@ fn shell_check(root: &Path, data: &Path, task: usize, kind: &str, command: &str)
     let logs = data.join("worker-logs");
     fs::create_dir_all(&logs)?;
     let path = logs.join(format!("{task}-{kind}-check.log"));
-    let out = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&path)?;
+    let out = open_private_worker_log(&path, false)?;
     let err = out.try_clone()?;
     let mut cmd = crate::sandbox::command_blocking(root, command, crate::sandbox::Grant::default());
     cmd.current_dir(root)
@@ -2008,6 +2018,18 @@ Verification: the focused test passes."
         );
         record_text(&mut session, crate::message::Role::Assistant, "task completion recorded for the parallel runner");
         assert_eq!(final_invocation_assistant_text(&session, "worker prompt"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_logs_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.log");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(open_private_worker_log(&path, true).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
