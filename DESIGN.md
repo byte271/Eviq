@@ -105,7 +105,8 @@ holds a workspace-wide runner lock, and runs them sequentially in separate resum
 without a daemon or parallel writes to the same workspace. Worker prompts are sent on stdin rather
 than the process command line. A worker must explicitly mark its task done through the `tasks`
 tool; exiting after an unfinished or read-only answer does not count as completion. Interrupted or
-unmarked workers keep their session attached and are requeued.
+unmarked workers keep their session attached and are requeued. If a worker records completion and
+then exits nonzero, that agent-recorded completion is rolled back; a direct user completion is not.
 
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
