@@ -250,7 +250,7 @@ impl Tasks {
     /// Finish a task the runner still owns. Returns false when the task was cancelled, detached
     /// or the worker already recorded its own outcome, so user state is never overwritten.
     pub fn finish_active(&mut self, id: usize, status: Status, note: &str) -> Result<bool> {
-        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
+        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { return Ok(false) };
         if task.status != Status::Active || !task.runner {
             return Ok(false);
         }
@@ -473,6 +473,7 @@ mod tests {
         assert!(tasks.claim(a, "again").is_err());
         assert!(tasks.finish_active(a, Status::Done, "").unwrap());
         assert!(!tasks.finish_active(a, Status::Done, "").unwrap(), "an already-finished task is not overwritten");
+        assert!(!tasks.finish_active(999, Status::Done, "").unwrap(), "a removed task is already superseded");
         assert_eq!(tasks.list[0].session.as_deref(), Some("session-a"));
     }
 

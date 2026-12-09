@@ -442,6 +442,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
                 let protect = enabled && sandbox::can_protect();
                 sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
+                reaper::start();
                 let worker = orchestrate::Worker {
                     program: std::env::current_exe()?,
                     mode: Some(mode),

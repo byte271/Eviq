@@ -84,6 +84,11 @@ impl Entry {
     pub(crate) fn permissions(&self) -> u32 {
         self.mode.unwrap_or(if self.kind == Kind::Exec { 0o700 } else { 0o600 }) & 0o777
     }
+
+    pub(crate) fn with_permissions(mut self, mode: u32) -> Self {
+        self.mode = Some(mode & 0o777);
+        self
+    }
 }
 
 /// Workspace-relative path (always `/`-separated) to entry.

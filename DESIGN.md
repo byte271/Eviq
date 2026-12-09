@@ -113,8 +113,9 @@ reserved proof file instead of closing central work. The proof is excluded from 
 diffs. The runner compares the copy against its starting manifest and serially merges only exact
 disjoint file changes into the live workspace. The central task becomes done only after that merge
 succeeds and, when a project check is configured, that check passes against the merged live
-workspace. A post-merge check failure requeues the task for the same serialized retry path because
-the conflict may have been with another parallel change. Overlapping or externally changed files
+workspace. A post-merge check failure reverses the rejected file delta when it is still exactly
+as the merge left it, then requeues the task for the same serialized retry path because the
+conflict may have been with another parallel change. Overlapping or externally changed files
 requeue the task conservatively rather than invoking a lossy three-way merge; after the parallel
 wave, the runner retries conflicted work one task at a time so the fresh copy can reconcile the
 winning edits. Sequential completion semantics

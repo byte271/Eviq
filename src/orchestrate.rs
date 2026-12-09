@@ -300,9 +300,10 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     Ok(ParallelRunning { work, child, store, before, marker, log, _dir: dir })
 }
 
-/// Ignore-rule changes must not look like deletions. A file that still exists unchanged keeps its
-/// base entry in the merge input; if it changed while disappearing from the snapshot, the merge is
-/// unsafe and the task must be retried instead of deleting or silently losing that content.
+/// Ignore-rule changes must not look like deletions. A file that still exists with unchanged
+/// content keeps a merge entry, including exact permission changes the worker made before hiding
+/// it. Directories are not snapshot entries, so a file replaced by a directory is an ordinary
+/// deletion plus new child files rather than a hidden unchanged file.
 fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after: &Manifest) -> Result<Manifest> {
     let mut adjusted = after.clone();
     for (rel, base) in before {
@@ -311,6 +312,19 @@ fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after
         }
         let path = store.root().join(rel);
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_dir() {
+            continue;
+        }
+        // A base child can still be reachable through a replacement symlinked directory. It is
+        // not an unchanged file in the worker's tree, so retaining it would conflict with the
+        // ancestor link during restore.
+        let replaced_ancestor = Path::new(rel).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()).any(|ancestor| {
+            after.contains_key(ancestor.to_str().expect("workspace paths are UTF-8"))
+                || fs::symlink_metadata(store.root().join(ancestor)).is_ok_and(|meta| !meta.file_type().is_dir())
+        });
+        if replaced_ancestor {
+            continue;
+        }
         use std::os::unix::fs::PermissionsExt;
         let kind = if meta.file_type().is_symlink() {
             crate::snapshot::Kind::Link
@@ -319,17 +333,26 @@ fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after
         } else {
             crate::snapshot::Kind::File
         };
-        let unchanged = kind == base.kind
-            && meta.len() == base.size
-            && match kind {
-                crate::snapshot::Kind::Link => fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes()),
-                _ => fs::read(&path),
-            }
-            .is_ok_and(|bytes| crate::snapshot::Digest::of(&bytes) == base.hash);
-        if !unchanged {
+        if (kind == crate::snapshot::Kind::Link) != (base.kind == crate::snapshot::Kind::Link) {
+            bail!("{rel} changed type but is no longer tracked by the isolated snapshot");
+        }
+        let bytes = match kind {
+            crate::snapshot::Kind::Link => fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes()),
+            _ => fs::read(&path),
+        };
+        let same_content = meta.len() == base.size && bytes.is_ok_and(|bytes| crate::snapshot::Digest::of(&bytes) == base.hash);
+        if !same_content {
             bail!("{rel} changed but is no longer tracked by the isolated snapshot");
         }
-        adjusted.insert(rel.clone(), *base);
+        let mut entry = *base;
+        if kind != crate::snapshot::Kind::Link {
+            let mode = meta.permissions().mode() & 0o777;
+            entry.kind = kind;
+            if mode != base.permissions() || kind != base.kind {
+                entry = entry.with_permissions(mode);
+            }
+        }
+        adjusted.insert(rel.clone(), entry);
     }
     Ok(adjusted)
 }
@@ -379,6 +402,8 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().with_context(|| format!("could not start project check `{command}`"))?;
+    let pgid = child.id();
+    let _tracked = crate::reaper::Tracked::new(Some(pgid));
     let started = Instant::now();
     let ok = loop {
         if let Some(status) = child.try_wait()? {
@@ -395,9 +420,42 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pgid as i32), libc::SIGKILL);
+    }
     let output = fs::read_to_string(&path).unwrap_or_default();
     let tail = output.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>();
     Ok((ok, tail))
+}
+
+/// Returns the live workspace entries belonging to a rejected merge when they are still exactly
+/// as the merge left them. Files changed independently during the check are left alone rather
+/// than overwritten.
+fn rollback_merged_changes(
+    store: &Store,
+    premerge: &Manifest,
+    merged: &Manifest,
+    changes: &[crate::snapshot::Change],
+    removable_additions: &std::collections::HashSet<String>,
+) -> Result<bool> {
+    let (_, now) = store.snapshot()?;
+    let mut target = now.clone();
+    for change in changes {
+        if now.get(&change.path) != merged.get(&change.path) {
+            continue;
+        }
+        if let Some(entry) = premerge.get(&change.path) {
+            target.insert(change.path.clone(), *entry);
+        } else if removable_additions.contains(&change.path) {
+            target.remove(&change.path);
+        }
+    }
+    if target == now {
+        return Ok(false);
+    }
+    store.restore_from(&now, &target)?;
+    Ok(true)
 }
 
 /// Finishes one isolated worker. The queue lock is held across the merge decision so a user
@@ -443,6 +501,19 @@ fn finish_parallel(
             return Ok(ParallelOutcome::MergeConflict);
         }
     };
+    let premerge = if worker.check.is_some() { Some(root_store.snapshot()?.1) } else { None };
+    let removable_additions: std::collections::HashSet<String> = premerge
+        .as_ref()
+        .map(|premerge| {
+            crate::snapshot::changes(&run.before, &after)
+                .iter()
+                .filter(|change| {
+                    !premerge.contains_key(&change.path) && fs::symlink_metadata(root_store.root().join(&change.path)).is_err()
+                })
+                .map(|change| change.path.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     match root_store.merge(&run.store, &run.before, &after) {
         Ok(changes) => {
             // Do not hold the queue lock for a potentially slow test suite. The task remains active,
@@ -451,10 +522,26 @@ fn finish_parallel(
             let (checked, output) = integration_check(root_store.root(), data, worker, run.work.id)?;
             let mut tasks = Tasks::open(data)?;
             if !checked {
+                let mut rollback_note = String::new();
+                if let Some(premerge) = &premerge {
+                    let mut merged = premerge.clone();
+                    for change in &changes {
+                        if let Some(entry) = after.get(&change.path) {
+                            merged.insert(change.path.clone(), *entry);
+                        } else {
+                            merged.remove(&change.path);
+                        }
+                    }
+                    match rollback_merged_changes(root_store, premerge, &merged, &changes, &removable_additions) {
+                        Ok(true) => rollback_note.push_str("; rejected merged changes were rolled back"),
+                        Ok(false) => {}
+                        Err(e) => rollback_note.push_str(&format!("; rollback was unsafe or incomplete: {e:#}")),
+                    }
+                }
                 let detail = if output.trim().is_empty() {
-                    "the post-merge project check failed".to_string()
+                    format!("the post-merge project check failed{rollback_note}")
                 } else {
-                    format!("the post-merge project check failed: {}", output.trim())
+                    format!("the post-merge project check failed: {}{rollback_note}", output.trim())
                 };
                 if tasks.finish_active(run.work.id, Status::Queued, &detail)? {
                     eprintln!("task {} requeued: {detail} (log: {})", run.work.id, run.log.display());
@@ -835,7 +922,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
+                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
                 dir.display(),
                 log.display(),
                 mode = mode,
@@ -899,8 +986,84 @@ mod tests {
         worker.check = Some("exit 1".into());
         let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
         assert_eq!(ran, (1, 1));
+        assert!(!root.path().join("shared.txt").exists(), "the rejected merge is rolled back");
         let tasks = Tasks::open(data.path()).unwrap();
         assert_eq!(tasks.list[0].status, Status::Queued);
+    }
+
+    #[test]
+    fn removing_a_task_during_its_post_merge_check_does_not_abort_the_runner() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("removed during validation", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "file");
+        worker.check = Some(format!("rm '{}'/tasks.json", data.path().display()));
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 0));
+    }
+
+    #[test]
+    fn directory_replaced_by_symlink_merges_without_retaining_children() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("replace.txt")).unwrap();
+        std::fs::write(root.path().join("replace.txt/child.txt"), "old child").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("replace directory with symlink", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "dir_to_link");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert!(root.path().join("replace.txt").is_symlink());
+        assert_eq!(std::fs::read_link(root.path().join("replace.txt")).unwrap().to_string_lossy(), "linked-target");
+        assert_eq!(std::fs::read_to_string(root.path().join("linked-target/child.txt")).unwrap(), "target child");
+    }
+
+    #[test]
+    fn file_replaced_by_directory_merges() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("replace.txt"), "file").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("replace file with directory", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "replace_with_dir");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert!(root.path().join("replace.txt").is_dir());
+        assert_eq!(std::fs::read_to_string(root.path().join("replace.txt/child.txt")).unwrap(), "child");
+    }
+
+    #[test]
+    fn permission_changes_on_newly_ignored_files_merge() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let ignored = root.path().join("ignored.txt");
+        std::fs::write(&ignored, "keep me").unwrap();
+        std::fs::set_permissions(&ignored, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("hide and chmod a file", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "ignore_chmod");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::metadata(&ignored).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "keep me");
     }
 
     #[test]
