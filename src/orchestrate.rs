@@ -1220,8 +1220,8 @@ fn finish_parallel(
                 let created = created_dirs.iter().any(|dir| dir == path);
                 if replacement {
                     // A replacement both deletes the former file/link at this path and creates a
-                    // directory there. Merely needing that path as a parent of an owned file must
-                    // never authorize deleting the unowned ancestor it replaced.
+                    // directory there. Descendant ownership alone must never authorize deleting the
+                    // unowned ancestor it replaced.
                     !crate::tasks::dir_replacement_in_write_scope(path, scopes)
                 } else if created {
                     !crate::tasks::dir_in_write_scope(path, scopes)
@@ -2194,7 +2194,7 @@ PY
     }
 
     #[test]
-    fn directory_replacement_with_explicit_directory_scope_merges() {
+    fn directory_replacement_with_exact_parent_scope_merges() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("replace.txt"), "file").unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -2204,7 +2204,7 @@ PY
         tasks
             .add_graph(&[planned_worker_task(
                 "replace file with directory",
-                vec!["replace.txt/".into()],
+                vec!["replace.txt".into(), "replace.txt/".into()],
                 crate::tasks::Checks {
                     files: vec![crate::tasks::FileCheck { path: "replace.txt/child.txt".into(), exact: "child".into() }],
                     shell: String::new(),
