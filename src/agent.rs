@@ -692,6 +692,9 @@ impl Agent {
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         let mut overflows = 0;
+        // Overflow retries compress harder within this turn, but must not narrow the provider's
+        // server-side window: fixed prompt overhead can otherwise become impossible by construction.
+        let mut compression_context = self.settings.context;
         let mut claims_checked = false;
         let mut review_rounds = 0;
         let mut accepted_review_snapshot = None;
@@ -782,7 +785,7 @@ impl Agent {
             // Reserve system/tool-schema space and generation tokens before deciding how much
             // conversation can be sent. The 90% target leaves margin for tokenizer differences;
             // runtime calibration then adapts the remaining error per provider.
-            let input_real = (self.settings.context as f64 * 0.9 - max_out as f64).max(0.0);
+            let input_real = (compression_context as f64 * 0.9 - max_out as f64).max(0.0);
             let budget = (input_real / self.scale - context::fixed_tokens(&req_system, &req_tools) as f64).max(0.0) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
@@ -850,11 +853,11 @@ impl Agent {
                         overflows += 1;
                         let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
                             + req.max_tokens as f64;
-                        self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
+                        compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                         host.event(Event::Notice {
                             text: format!(
                                 "The oracle repair request did not fit the model's context window; folding older history to {} tokens and retrying.",
-                                self.settings.context
+                                compression_context
                             ),
                         });
                         continue;
@@ -917,11 +920,11 @@ impl Agent {
                     overflows += 1;
                     let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
                         + req.max_tokens as f64;
-                    self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
+                    compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                     host.event(Event::Notice {
                         text: format!(
                             "The request did not fit the model's context window; folding older history to {} tokens and retrying.",
-                            self.settings.context
+                            compression_context
                         ),
                     });
                     continue;
@@ -6050,7 +6053,12 @@ pub(crate) mod tests {
         );
         let mut host = Recorder::default();
         a.prompt("summarize", &mut host).await.unwrap();
-        assert!(a.settings.context < 100_000);
+        assert_eq!(a.settings.context, 100_000, "retry compression must not narrow the provider window");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen.iter().all(|r| r.context_window == Some(100_000)));
+        assert!(seen.len() >= 2);
+        assert!(seen[1].messages.len() <= seen[0].messages.len());
+        drop(seen);
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("context window"))));
         assert_eq!(a.session.messages.last().unwrap().text(), "Done.");
     }
