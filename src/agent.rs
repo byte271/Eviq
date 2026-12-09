@@ -2179,6 +2179,7 @@ impl Agent {
             return None;
         }
         let (diff, files, lines) = self.task_diff(24_000)?;
+        let diff = crate::redact::redact(&diff);
         if deep && files < 3 && lines < 40 {
             return None;
         }
