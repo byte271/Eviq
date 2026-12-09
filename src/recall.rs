@@ -96,6 +96,22 @@ fn input_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
+/// One searchable representation of a structured input. Strings that JSON had to escape are
+/// appended in their exact decoded form, but remain part of the same hit instead of competing
+/// with it for one of the few excerpt slots.
+fn input_search_text(input: &Value) -> String {
+    let mut out = input.to_string();
+    let mut strings = Vec::new();
+    input_strings(input, &mut strings);
+    for text in strings {
+        if text.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+            out.push('\n');
+            out.push_str(text);
+        }
+    }
+    out
+}
+
 fn untrusted_source(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix("<untrusted source=\"")?;
     rest.find('"').map(|end| &rest[..end])
@@ -135,12 +151,7 @@ fn lines(s: &Session, active_message: Option<usize>) -> Vec<Line<'_>> {
                 }
                 for (id, name, input) in m.tool_uses() {
                     out.push(Line { prefix: format!("· [m{i}]"), text: Cow::Borrowed(s.summaries.get(id).map_or(name, String::as_str)) });
-                    out.push(Line { prefix: format!("Tool input [m{i}/{id}]:"), text: Cow::Owned(input.to_string()) });
-                    let mut strings = Vec::new();
-                    input_strings(input, &mut strings);
-                    for text in strings {
-                        out.push(Line { prefix: format!("Tool input [m{i}/{id}]:"), text: Cow::Borrowed(text) });
-                    }
+                    out.push(Line { prefix: format!("Tool input [m{i}/{id}]:"), text: Cow::Owned(input_search_text(input)) });
                 }
             }
         }
@@ -380,6 +391,30 @@ mod tests {
             .unwrap();
         let o = a.recall_tool(&json!({"query": "\"quoted needle\""}));
         assert!(o.content.contains("println!(\"quoted needle\")"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn escaped_input_forms_do_not_duplicate_hit_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        for n in 1..=3 {
+            a.session
+                .record(Record::Msg {
+                    m: Message {
+                        role: Role::Assistant,
+                        blocks: vec![crate::message::Block::ToolUse {
+                            id: format!("w{n}"),
+                            name: "write".into(),
+                            input: serde_json::json!({"path": format!("{n}.rs"), "content": "println!(\"shared needle\");"}),
+                        }],
+                    },
+                })
+                .unwrap();
+        }
+        let o = a.recall_tool(&json!({"query": "\"shared needle\""}));
+        for n in 1..=3 {
+            assert!(o.content.contains(&format!("[m{}/w{n}]", n - 1)), "missing w{n}: {}", o.content);
+        }
     }
 
     #[tokio::test]
