@@ -341,25 +341,33 @@ impl Tasks {
     /// Undo restores the whole workspace, so those completed changes no longer exist even when
     /// they touched unrelated files; keeping them marked done would lose the work silently.
     pub(crate) fn requeue_completed_after(&mut self, time_ns: u64, note: &str) -> Result<Vec<RequeuedCompletion>> {
-        let mut requeued = Vec::new();
+        let mut before = Vec::new();
         for task in &mut self.list {
             let updated_ns = if task.updated_ns == 0 { task.updated.saturating_mul(1_000_000_000) } else { task.updated_ns };
             let completed_ns = if task.runner_done && task.runner_merged_ns != 0 { task.runner_merged_ns } else { updated_ns };
             if task.status == Status::Done && (task.completed_by_agent || task.runner_done) && completed_ns >= time_ns {
-                let before = task.clone();
+                before.push(task.clone());
                 task.status = Status::Queued;
                 task.note = note.into();
                 task.completed_by_agent = false;
                 task.runner_done = false;
                 task.runner_merged_ns = 0;
                 touch(task);
-                requeued.push(RequeuedCompletion { before, after: task.clone() });
             }
         }
-        if !requeued.is_empty() {
-            self.sync_dependency_statuses();
-            self.save()?;
+        if before.is_empty() {
+            return Ok(Vec::new());
         }
+        self.sync_dependency_statuses();
+        // Dependency reconciliation can immediately block a requeued dependent. Capture the row
+        // only after that reconciliation, or redo mistakes its untouched state for user interference.
+        let requeued = before
+            .into_iter()
+            .filter_map(|before| {
+                self.list.iter().find(|task| task.id == before.id).cloned().map(|after| RequeuedCompletion { before, after })
+            })
+            .collect::<Vec<_>>();
+        self.save()?;
         Ok(requeued)
     }
 
@@ -675,6 +683,28 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].before.id, merged_after);
         assert_eq!(tasks.list.iter().find(|t| t.id == merged_before).unwrap().status, Status::Done);
+    }
+
+    #[test]
+    fn redo_restores_completed_dependency_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let prerequisite = tasks.add("prerequisite", vec![]).unwrap();
+        let dependent = tasks.add("dependent", vec![prerequisite]).unwrap();
+        tasks.set_agent_status(prerequisite, Status::Done).unwrap();
+        tasks.set_agent_status(dependent, Status::Done).unwrap();
+
+        let entries = tasks.requeue_completed_after(0, "requeued by undo").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(tasks.list.iter().find(|t| t.id == prerequisite).unwrap().status, Status::Queued);
+        assert_eq!(tasks.list.iter().find(|t| t.id == dependent).unwrap().status, Status::Blocked);
+        assert_eq!(entries.iter().find(|entry| entry.before.id == dependent).unwrap().after.status, Status::Blocked);
+
+        let mut restored = tasks.restore_requeued(&entries).unwrap();
+        restored.sort_unstable();
+        assert_eq!(restored, vec![prerequisite, dependent]);
+        assert_eq!(tasks.list.iter().find(|t| t.id == prerequisite).unwrap().status, Status::Done);
+        assert_eq!(tasks.list.iter().find(|t| t.id == dependent).unwrap().status, Status::Done);
     }
 
     #[test]
