@@ -46,6 +46,9 @@ pub struct Task {
     /// Whether the active state belongs to a `task run` worker rather than a manual status label.
     #[serde(default)]
     pub runner: bool,
+    /// Whether the current done state was recorded by an agent rather than a direct user command.
+    #[serde(default)]
+    pub completed_by_agent: bool,
     pub created: u64,
     pub updated: u64,
 }
@@ -146,6 +149,7 @@ impl Tasks {
             blocked_by,
             note: String::new(),
             runner: false,
+            completed_by_agent: false,
             created: now,
             updated: now,
         });
@@ -171,19 +175,25 @@ impl Tasks {
         }
     }
 
-    fn apply_status(&mut self, id: usize, status: Status) -> Result<()> {
+    fn apply_status(&mut self, id: usize, status: Status, agent: bool) -> Result<()> {
         let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
         task.status = status;
         if status == Status::Active {
             task.runner = false;
         }
+        task.completed_by_agent = status == Status::Done && agent;
         task.updated = crate::session::now();
         self.sync_dependency_statuses();
         Ok(())
     }
 
     pub fn set_status(&mut self, id: usize, status: Status) -> Result<()> {
-        self.apply_status(id, status)?;
+        self.apply_status(id, status, false)?;
+        self.save()
+    }
+
+    pub(crate) fn set_agent_status(&mut self, id: usize, status: Status) -> Result<()> {
+        self.apply_status(id, status, true)?;
         self.save()
     }
 
@@ -222,6 +232,7 @@ impl Tasks {
         task.status = status;
         task.note = note.into();
         task.runner = false;
+        task.completed_by_agent = false;
         task.updated = crate::session::now();
         self.sync_dependency_statuses();
         self.save()?;
@@ -232,11 +243,12 @@ impl Tasks {
     /// means the completion cannot be trusted, even though the queue transition itself succeeded.
     pub fn requeue_worker_done(&mut self, id: usize, session: &str, note: &str) -> Result<bool> {
         let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
-        if task.status != Status::Done || task.session.as_deref() != Some(session) {
+        if task.status != Status::Done || task.session.as_deref() != Some(session) || !task.completed_by_agent {
             return Ok(false);
         }
         task.status = Status::Queued;
         task.note = note.into();
+        task.completed_by_agent = false;
         task.updated = crate::session::now();
         self.sync_dependency_statuses();
         self.save()?;
@@ -257,10 +269,12 @@ impl Tasks {
         if self.list.len() == before {
             bail!("no task {id}");
         }
+        let states: Vec<(usize, Status)> = self.list.iter().map(|t| (t.id, t.status)).collect();
         for t in &mut self.list {
             let depended = t.blocked_by.contains(&id);
             t.blocked_by.retain(|d| *d != id);
-            if depended && t.blocked_by.is_empty() && t.status == Status::Blocked {
+            let remaining_done = t.blocked_by.iter().all(|dep| states.iter().any(|(task, status)| task == dep && *status == Status::Done));
+            if depended && remaining_done && t.status == Status::Blocked {
                 t.status = Status::Queued;
                 t.updated = crate::session::now();
             }
@@ -366,7 +380,7 @@ impl crate::tools::Tool for TaskTool {
                 "status" => {
                     let id = a.id.context("`id` is required")?;
                     let status = parse_status(a.status.as_deref().context("`status` is required")?)?;
-                    tasks.set_status(id, status)?;
+                    tasks.set_agent_status(id, status)?;
                     format!("task {id} {}\n{}", status.name(), tasks.render())
                 }
                 other => bail!("unknown tasks action `{other}`"),
@@ -422,6 +436,38 @@ mod tests {
         assert!(tasks.finish_active(a, Status::Done, "").unwrap());
         assert!(!tasks.finish_active(a, Status::Done, "").unwrap(), "an already-finished task is not overwritten");
         assert_eq!(tasks.list[0].session.as_deref(), Some("session-a"));
+    }
+
+    #[test]
+    fn removing_one_prerequisite_unblocks_when_the_rest_are_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let done = tasks.add("done prerequisite", vec![]).unwrap();
+        let reopened = tasks.add("reopened prerequisite", vec![]).unwrap();
+        let dependent = tasks.add("dependent", vec![done, reopened]).unwrap();
+        tasks.set_status(done, Status::Done).unwrap();
+        tasks.set_agent_status(reopened, Status::Done).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == dependent).unwrap().status, Status::Queued);
+        tasks.set_agent_status(reopened, Status::Queued).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == dependent).unwrap().status, Status::Blocked);
+        tasks.remove(reopened).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == dependent).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn manual_done_is_not_requeued_as_worker_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let id = tasks.add("manual decision", vec![]).unwrap();
+        tasks.claim(id, "session-a").unwrap();
+        tasks.set_status(id, Status::Done).unwrap();
+        assert!(!tasks.requeue_worker_done(id, "session-a", "worker failed").unwrap());
+        assert_eq!(tasks.list[0].status, Status::Done);
+
+        tasks.set_status(id, Status::Active).unwrap();
+        tasks.set_agent_status(id, Status::Done).unwrap();
+        assert!(tasks.requeue_worker_done(id, "session-a", "worker failed").unwrap());
+        assert_eq!(tasks.list[0].status, Status::Queued);
     }
 
     #[test]
