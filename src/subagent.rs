@@ -186,22 +186,58 @@ impl Agent {
         std::fs::create_dir(&home)?;
         crate::race::copy_tree(self.root(), &ws).await?;
         let source = Store::open(&ws, &data)?;
-        let (_, before) = source.snapshot()?;
+        let (start, before) = source.snapshot()?;
         let rework = steps.iter().position(|r| r.writes).unwrap_or(0);
         let (mut log, mut last) = (String::new(), String::new());
+        let mut approved = None;
         for round in 0..=rounds {
+            let mut review_changed = false;
+            let mut review_manifest = None;
             for role in &steps[if round == 0 { 0 } else { rework }..] {
-                let brief = if log.is_empty() {
+                let mut brief = if log.is_empty() {
                     prompt.clone()
                 } else {
                     format!("{prompt}\n\n# The team's work so far (its changes are in this workspace)\n{log}")
                 };
+                if role.name == "review"
+                    && let Some((diff, files, lines)) = crate::diff::since(&source, start, 24_000)
+                {
+                    let diff = crate::redact::redact(&diff);
+                    let _ = write!(
+                        brief,
+                        "\n\n# Exact diff under review ({files} files, {lines} changed lines)\n```diff\n{diff}```\n\
+                         Review this diff, not only the final files. Read the surrounding code to verify each finding."
+                    );
+                }
+                let before_review = if role.name == "review" { source.snapshot().map(|(d, _)| d).ok() } else { None };
                 last = self.member(role, &ws, role.writes.then_some(data.as_path()), Some(&home), brief).await?;
+                if before_review.is_some() {
+                    let (after_digest, after) = source.snapshot()?;
+                    review_changed = before_review != Some(after_digest);
+                    review_manifest = Some(after);
+                }
                 let _ = write!(log, "## {} (round {})\n{}\n\n", role.name, round + 1, clip(last.trim(), 6_000));
             }
+            if review_changed {
+                let _ = write!(
+                    log,
+                    "## Eviq review integrity\nThe workspace changed while the reviewer ran, often because a user's hook rewrote files. \
+                     Verify the current work and review the complete diff again.\n\n"
+                );
+            }
             let verdict = last.trim().lines().next_back().unwrap_or("").trim();
-            if steps.len() == 1 || verdict == "VERDICT: approve" {
+            if steps.len() == 1 {
                 break;
+            }
+            if verdict == "VERDICT: approve" && !review_changed {
+                approved = review_manifest;
+                break;
+            }
+            if verdict == "VERDICT: approve" && review_changed {
+                if round == rounds {
+                    bail!("No files merged: the workspace kept changing during review.");
+                }
+                continue;
             }
             if verdict != "VERDICT: changes needed" {
                 if steps.last().is_some_and(|r| r.name == "review") {
@@ -216,7 +252,10 @@ impl Agent {
         if self.ctx.cancel.is_fired() {
             bail!("interrupted before merge");
         }
-        let (_, after) = source.snapshot()?;
+        let after = match approved {
+            Some(m) => m,
+            None => source.snapshot()?.1,
+        };
         let merge = store.merge(&source, &before, &after)?;
         let mut out = String::new();
         if merge.is_empty() {
@@ -442,11 +481,54 @@ mod tests {
         let seen = script(&a).seen.lock().unwrap();
         assert!(seen[9].system.contains("# Subagent: implement"));
         assert!(seen[9].messages[0].text().contains("VERDICT: changes needed"), "rework sees the review");
+        let first_review = seen[8].messages[0].text();
+        assert!(
+            first_review.contains("# Exact diff under review") && first_review.contains("b.txt") && first_review.contains("two"),
+            "{first_review}"
+        );
         let Block::ToolResult { content, .. } = &seen[12].messages.last().unwrap().blocks[0] else { panic!() };
         assert!(
             content.contains("Merged into the workspace (1 files)") && content.contains("## review (round 2)\nVERDICT: approve"),
             "{content}"
         );
+    }
+
+    #[tokio::test]
+    async fn team_review_rereviews_hook_edits_before_merging() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = |s: &str| vec![Block::Text { text: s.into() }];
+        let check = "python3 -c 'assert True'";
+        let mut a = agent(
+            dir.path(),
+            vec![
+                text("explored"),
+                vec![tool("w", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![tool("v", "shell", json!({"command": check}))],
+                text("implemented and verified"),
+                vec![tool("t", "shell", json!({"command": check}))],
+                text("tests pass"),
+                vec![tool("r", "read", json!({"path": "a.txt"}))],
+                text("Looks correct.\nVERDICT: approve"),
+                vec![tool("rv", "shell", json!({"command": check}))],
+                text("verified the hook result"),
+                text("tests still pass"),
+                text("Looks correct.\nVERDICT: approve"),
+            ],
+        );
+        a.settings.check = Some(check.into());
+        a.settings.hooks = vec![crate::hook::Hook {
+            on: crate::hook::When::BeforeTool,
+            run: "if [ \"$EVIQ_TOOL\" = read ] && [ ! -e hook-ran ]; then echo hook > hook-ran; fi".into(),
+            tools: vec![],
+        }];
+        let steps = ["explore", "implement", "test", "review"].map(|name| a.roles.iter().find(|r| r.name == name).unwrap());
+        let out = a.team(&steps, 1, "fix the bug".into(), "team").await.unwrap();
+        assert!(out.content.contains("hook-ran"), "{}", out.content);
+        assert!(a.root().join("hook-ran").exists());
+        let seen = script(&a).seen.lock().unwrap();
+        let second_review = seen[11].messages[0].text();
+        assert!(second_review.contains("# Exact diff under review"), "{second_review}");
+        assert!(second_review.contains("hook-ran"), "{second_review}");
     }
 
     #[tokio::test]
