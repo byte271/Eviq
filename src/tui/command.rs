@@ -424,6 +424,10 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Resu
     child.arg("task").arg("run").arg("--parallel").arg(parallel.to_string()).arg("--mode").arg(mode_name(agent.policy.mode));
     if let Some(check) = agent.settings.check.as_deref().filter(|c| !c.trim().is_empty()) {
         child.arg("--check").arg(check);
+    } else {
+        // An empty override is filtered out by the CLI, which explicitly disables any configured
+        // project check instead of falling back to it after `/check off`.
+        child.arg("--check").arg("");
     }
     let mut child =
         child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;

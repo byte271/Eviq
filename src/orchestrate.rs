@@ -24,6 +24,8 @@ pub(crate) struct Worker {
     pub mode: Option<Mode>,
     pub model: Option<String>,
     pub check: Option<String>,
+    /// An explicit empty check override: worker children must disable configured checks too.
+    pub check_off: bool,
     pub script: Option<PathBuf>,
     pub no_sandbox: bool,
     /// Whether the user's configuration permits command sandboxing.
@@ -50,7 +52,9 @@ impl Worker {
         if let Some(model) = &self.model {
             cmd.arg("--model").arg(model);
         }
-        if let Some(check) = &self.check {
+        if self.check_off {
+            cmd.arg("--check").arg("");
+        } else if let Some(check) = &self.check {
             cmd.arg("--check").arg(check);
         }
         if let Some(script) = &self.script {
@@ -1148,7 +1152,7 @@ mod tests {
         let mut mode = std::fs::metadata(&script).unwrap().permissions();
         mode.set_mode(0o755);
         std::fs::set_permissions(&script, mode).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false, sandbox: true }
+        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
     }
 
     fn manual_done_worker(dir: &Path, log: &Path, code: i32) -> Worker {
@@ -1341,6 +1345,7 @@ mod tests {
             mode: None,
             model: None,
             check: None,
+            check_off: true,
             script: None,
             no_sandbox: false,
             sandbox: true,
@@ -1348,6 +1353,8 @@ mod tests {
         let cmd = worker.command(dir.path(), "session-id");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|a| a.contains("private task")), "{args:?}");
+        let check = args.iter().position(|a| a == "--check").and_then(|i| args.get(i + 1));
+        assert_eq!(check.map(String::as_str), Some(""), "an explicit off override reaches worker sessions");
     }
 
     #[test]
@@ -1394,7 +1401,7 @@ mod tests {
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false, sandbox: true }
+        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
     }
 
     #[test]
