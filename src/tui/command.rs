@@ -669,6 +669,9 @@ async fn team(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
     if !role.writes {
         bail!("`{}` is read-only; /team runs roles that can change files", role.name);
     }
+    if agent.policy.mode == Mode::Plan {
+        bail!("/team changes files; switch out of plan mode first");
+    }
     let role_name = role.name.clone();
     let kind = if role.steps.is_empty() { "writing subagent" } else { "subagent team" };
     if !io.ui.confirm(
@@ -1204,6 +1207,24 @@ mod tests {
         drop(panels);
         agent.undo().unwrap();
         assert!(!agent.root().join("team.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn team_command_refuses_plan_mode_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = crate::agent::tests::agent(dir.path(), vec![]);
+        agent.policy = crate::policy::Policy::new(Mode::Plan, []);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut io = Io {
+            ui: Bridge { tx, steer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) },
+            ran: Vec::new(),
+            routed: None,
+            templates: Vec::new(),
+            watch: Err("off".into()),
+        };
+        let err = team(&mut agent, "create a file", &mut io).await.unwrap_err();
+        assert!(err.to_string().contains("switch out of plan mode"), "{err:#}");
+        assert!(agent.session.messages.is_empty());
     }
 
     #[test]
