@@ -478,11 +478,14 @@ impl Agent {
             if let Some(base) = self.session.baseline.filter(|b| *b != snap) {
                 let changes = snapshot::changes(&self.store.as_ref().unwrap().manifest(base)?, &now);
                 if !changes.is_empty() {
-                    let _ = write!(
-                        text,
-                        "\n\n[Eviq] Changed outside Eviq since your last step (re-read before editing):\n{}",
-                        list_changes(&changes, 60)
-                    );
+                    let isolated_retry =
+                        self.parallel_task.is_some() && self.session.checkpoints.iter().any(|checkpoint| checkpoint.isolated_workspace);
+                    let heading = if isolated_retry {
+                        "[Eviq] This isolated worker workspace does not match your previous worker state. Earlier isolated writes may be unmerged or discarded; the current files are the truth. Re-read before editing or repeating completion claims:"
+                    } else {
+                        "[Eviq] Changed outside Eviq since your last step (re-read before editing):"
+                    };
+                    let _ = write!(text, "\n\n{heading}\n{}", list_changes(&changes, 60));
                     host.event(Event::External { changes });
                 }
             }
@@ -6789,6 +6792,34 @@ pub(crate) mod tests {
         let resumed = Session::open(&path).unwrap();
         assert_eq!(resumed.messages, a.session.messages);
         assert_eq!(resumed.baseline, a.session.baseline);
+    }
+
+    #[tokio::test]
+    async fn isolated_retries_name_reset_worker_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = json!({"path": "alpha.txt", "content": "alpha\n"});
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "write", write), Block::Text { text: "written".into() }],
+                vec![Block::Text { text: "tasks status 1 done".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("first", &mut host).await.unwrap();
+        for checkpoint in &mut a.session.checkpoints {
+            checkpoint.isolated_workspace = true;
+        }
+        std::fs::remove_file(a.root().join("alpha.txt")).unwrap();
+        a.parallel_task = Some(1);
+        a.prompt("retry", &mut host).await.unwrap();
+
+        let seen = script(&a).seen.lock().unwrap();
+        let retry = seen.iter().map(|request| request.messages.last().unwrap().text()).find(|text| text.contains("retry")).unwrap();
+        assert!(retry.contains("isolated worker workspace does not match"), "{retry}");
+        assert!(retry.contains("current files are the truth"), "{retry}");
+        assert!(retry.contains("D alpha.txt"), "{retry}");
+        assert!(!retry.contains("Changed outside Eviq"), "{retry}");
     }
 
     #[tokio::test]
