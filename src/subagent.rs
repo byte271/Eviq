@@ -48,6 +48,22 @@ fn new_artifact_dir(base: &Path) -> Result<PathBuf> {
     bail!("could not create a unique subagent artifact directory")
 }
 
+pub(crate) fn task_label(input: &Value) -> String {
+    let label = input
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            input.get("prompt").and_then(Value::as_str).and_then(|prompt| {
+                let label = prompt.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
+                (!label.is_empty()).then_some(label)
+            })
+        })
+        .unwrap_or_else(|| "task".into());
+    if label.chars().count() > 80 { format!("{}…", label.chars().take(80).collect::<String>()) } else { label }
+}
+
 impl Agent {
     pub(crate) fn task_spec(&self) -> Option<ToolSpec> {
         if self.depth != 0 || self.roles.is_empty() {
@@ -109,8 +125,15 @@ impl Agent {
     }
 
     pub(crate) async fn task(&self, input: Value) -> Outcome {
-        let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
-        let what = input.get("description").and_then(Value::as_str).unwrap_or("task").to_string();
+        let mut prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("").to_string();
+        if prompt.trim().is_empty()
+            && let Some(description) = input.get("description").and_then(Value::as_str)
+        {
+            // Some weak models put the whole brief in the display label and omit `prompt`.
+            // Using that text is strictly better than discarding the delegation.
+            prompt = description.to_string();
+        }
+        let what = task_label(&input);
         let Some(role) = self.role(&input) else {
             let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
             return Outcome::fail(format!("Unknown agent role; available: {}", names.join(", ")));
@@ -190,6 +213,7 @@ impl Agent {
             scout: None,
             route: false,
             adopted_check: false,
+            review_feedback_snapshot: None,
             adopted_check_incomplete: false,
             oracle_fast_failures: self.oracle_fast_failures,
             completion_proof: false,
@@ -402,6 +426,13 @@ mod tests {
     use crate::message::Block;
 
     #[test]
+    fn compact_task_labels_fall_back_to_the_prompt() {
+        assert_eq!(task_label(&json!({"prompt": "create only b.txt containing exactly two"})), "create only b.txt containing exactly two");
+        assert_eq!(task_label(&json!({"description": "add b", "prompt": "create only b.txt"})), "add b");
+        assert_eq!(task_label(&json!({"prompt": ""})), "task");
+    }
+
+    #[test]
     fn eviqs_own_reviews_use_the_review_role() {
         let dir = tempfile::tempdir().unwrap();
         let a = agent(dir.path(), vec![]);
@@ -502,6 +533,31 @@ mod tests {
         let seen = script(&a).seen.lock().unwrap();
         let Block::ToolResult { content, .. } = &seen[2].messages.last().unwrap().blocks[0] else { panic!() };
         assert!(content.contains("User [m0]: inspect a.txt"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn description_only_subagent_calls_use_it_as_the_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "description": "create only b.txt"}))],
+                vec![tool(
+                    "w1",
+                    "write",
+                    json!({"path": "b.txt", "content": "two
+"}),
+                )],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.prompt("add b", &mut Recorder::default()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.root().join("b.txt")).unwrap(),
+            "two
+"
+        );
     }
 
     #[tokio::test]

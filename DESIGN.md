@@ -87,9 +87,12 @@ user confirms it.
 provider, endpoint, server-reported context, native-tool capability, architecture, parameter size
 and quantization — and only then from conservative name markers. Eviq turns that fingerprint into
 one of four execution contracts (`native-full`, `native-compact`, `hybrid-compact`, `plain-action`)
-with concrete budgets, temperatures, step limits and tool protocols. Explicit user settings always
-override inference. Runtime token usage calibrates the content-aware estimator, so adaptation is
-measured rather than prompt decoration.
+with concrete budgets, temperatures, step limits and tool protocols. Hybrid-compact models retain
+subagent delegation through a compact schema with one instruction field; the persistent queue is
+not advertised where no queue exists. Small-model mutation discipline refuses blind rewrites of an
+unverified changed file, while explicit negative completion-review feedback is evidence that unlocks
+the correction. Explicit user settings always override inference. Runtime token usage calibrates the
+content-aware estimator, so adaptation is measured rather than prompt decoration.
 
 **Evidence web research** (`tools/web.rs`). Search results are canonicalized, deduplicated and
 classified by source type. The strongest pages are fetched in parallel, but only short query-relevant
