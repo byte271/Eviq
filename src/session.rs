@@ -241,6 +241,7 @@ impl Session {
                 r => Some(r.map(|f| (id, f))),
             })
             .expect("unbounded ids")?;
+        crate::snapshot::sync_dir(dir);
         let mut s = Self { id, created, dir: Some(dir.to_path_buf()), file: Some(file), ..Self::default() };
         s.record(Record::Meta { root: root.to_path_buf(), created })?;
         Ok(s)

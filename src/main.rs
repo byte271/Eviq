@@ -347,6 +347,7 @@ async fn run(cli: Cli) -> Result<()> {
     let root = workspace(cli.dir.as_deref())?;
     let data = project_dir(&root)?;
     let sessions = data.join("sessions");
+    race::clean_staging(&sessions);
     if let Some(Command::Skill { action }) = &cli.command {
         let dest = config::config_dir().context("no config directory")?.join("skills");
         match action {
@@ -583,6 +584,12 @@ async fn run(cli: Cli) -> Result<()> {
             .find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().starts_with(id)))
             .with_context(|| format!("no session {id} in this workspace"))?;
         std::fs::remove_file(&path)?;
+        if let Some(id) = path.file_stem() {
+            let artifacts = sessions.join("subagents").join(id);
+            if artifacts.exists() {
+                std::fs::remove_dir_all(&artifacts).with_context(|| format!("deleting {}", artifacts.display()))?;
+            }
+        }
         let hex = regex::Regex::new("[0-9a-f]{64}").unwrap();
         let keep: Vec<snapshot::Digest> = session::list(&sessions)
             .iter()

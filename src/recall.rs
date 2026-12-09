@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -245,6 +246,30 @@ fn lines(s: &Session, active_message: Option<usize>) -> Vec<Line<'_>> {
     out
 }
 
+/// Logs searched by recall: the same newest direct sessions as before, plus an equal bounded
+/// budget of durable subagent artifacts. Keeping the budgets separate prevents a busy team run
+/// from pushing ordinary user sessions out of recall.
+pub(crate) fn searchable_logs(dir: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|x| x == "jsonl") {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut out: Vec<PathBuf> = session::list(dir).into_iter().take(SESSIONS).collect();
+    let mut artifacts = Vec::new();
+    collect(&dir.join("subagents"), &mut artifacts);
+    artifacts.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    out.extend(artifacts.into_iter().take(SESSIONS));
+    out
+}
+
 fn active_recall_message(s: &Session) -> Option<usize> {
     let (i, m) = s.messages.iter().enumerate().next_back()?;
     if m.role != Role::Assistant {
@@ -265,7 +290,7 @@ impl Agent {
         }
         let limit = input.get("limit").and_then(Value::as_u64).map_or(5, |n| n.clamp(1, 20) as usize);
         let mut hits: Vec<(usize, u64, String, String, Vec<String>)> = Vec::new();
-        for path in session::list(dir).into_iter().take(SESSIONS) {
+        for path in searchable_logs(dir) {
             let Ok(s) = Session::open(&path) else { continue };
             let active = (s.id == self.session.id).then(|| active_recall_message(&s)).flatten();
             let mut covered_terms = vec![false; terms.len()];
@@ -328,6 +353,19 @@ mod tests {
         let text = format!("{scattered}{}compact alpha beta passage", "z".repeat(2_000));
         let excerpt = excerpt_around(&text, &["alpha", "beta"], 240);
         assert!(excerpt.contains("compact alpha beta passage"), "{excerpt}");
+    }
+
+    #[test]
+    fn recall_searches_durable_subagent_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let artifacts = sessions.join("subagents/main-session/worker-1");
+        let mut artifact = Session::create(&artifacts, Path::new("/w")).unwrap();
+        artifact.record(crate::session::Record::Msg { m: Message::user_text("artifact-only exact evidence") }).unwrap();
+        drop(artifact);
+        let logs = searchable_logs(&sessions);
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].starts_with(&artifacts), "{}", logs[0].display());
     }
 
     #[tokio::test]

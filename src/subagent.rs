@@ -2,10 +2,11 @@
 //! roles and teams work in a private copy that merges back only when the team finishes.
 
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::agent::{Agent, Approval, Event, Host, Settings};
@@ -18,6 +19,34 @@ use crate::snapshot::Store;
 use crate::tools::{Ctx, Outcome, clip, spec};
 
 const TASK_LIMIT: usize = 24_000;
+
+/// A per-worker artifact directory. Each writing subagent can run against a different private
+/// workspace copy, so sibling workers must not recall one another's copy-local evidence.
+fn new_artifact_dir(base: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    // A directory entry is only durable once its parent is synced. The sessions root already
+    // exists, so syncing the two created levels here keeps worker artifacts meaningful after a
+    // power loss rather than merely present in the running filesystem.
+    if let Some(parent) = base.parent() {
+        if let Some(grandparent) = parent.parent() {
+            crate::snapshot::sync_dir(grandparent);
+        }
+        crate::snapshot::sync_dir(parent);
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    for n in 0..100 {
+        let dir = base.join(format!("worker-{stamp}-{n}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                crate::snapshot::sync_dir(base);
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!("could not create a unique subagent artifact directory")
+}
 
 impl Agent {
     pub(crate) fn task_spec(&self) -> Option<ToolSpec> {
@@ -118,8 +147,17 @@ impl Agent {
         if let Some(names) = &role.tools {
             tools.retain(names);
         }
-        let session_dir = tempfile::Builder::new().prefix("eviq-subagent-session-").tempdir()?;
-        let session = Session::create(session_dir.path(), root)?;
+        // Keep subagent logs beside the parent session as audit artifacts. They are not top-level
+        // resumable sessions: writing roles ran in a private copy that is intentionally temporary.
+        let ephemeral_dir;
+        let default_base = self.session.dir.as_ref().map(|parent| parent.join("subagents").join(&self.session.id));
+        let session_dir = if let Some(base) = self.artifact_base.as_ref().or(default_base.as_ref()) {
+            new_artifact_dir(base)?
+        } else {
+            ephemeral_dir = tempfile::Builder::new().prefix("eviq-subagent-session-").tempdir()?;
+            ephemeral_dir.path().to_path_buf()
+        };
+        let session = Session::create(&session_dir, root)?;
         let mut sub = Agent {
             provider: self.provider.clone(),
             session,
@@ -153,6 +191,7 @@ impl Agent {
             adopted_check_incomplete: false,
             oracle_fast_failures: self.oracle_fast_failures,
             completion_proof: false,
+            artifact_base: self.artifact_base.clone(),
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {
@@ -345,6 +384,15 @@ mod tests {
         assert_eq!(a.role(&review_input("x", "y".into())).map(|r| r.name.as_str()), Some("review"));
     }
 
+    #[test]
+    fn artifact_dirs_are_unique_per_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = new_artifact_dir(dir.path()).unwrap();
+        let second = new_artifact_dir(dir.path()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), second.parent());
+    }
+
     #[tokio::test]
     async fn subagents_run_read_only_and_report() {
         let dir = tempfile::tempdir().unwrap();
@@ -365,6 +413,25 @@ mod tests {
         assert!(seen[1].tools.iter().any(|t| t.name == "recall"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn subagent_sessions_remain_as_recall_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"description": "look", "prompt": "inspect a.txt"}))],
+                vec![Block::Text { text: "a.txt contains one line.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.prompt("investigate", &mut Recorder::default()).await.unwrap();
+        let logs = crate::recall::searchable_logs(&dir.path().join("data/sessions"));
+        let artifacts: Vec<_> = logs.iter().filter(|p| p.components().any(|c| c.as_os_str() == "subagents")).collect();
+        assert_eq!(artifacts.len(), 1, "subagent log should remain beside the parent session");
+        let artifact = Session::open(artifacts[0]).unwrap();
+        assert_eq!(artifact.messages.first().map(Message::words).as_deref(), Some("inspect a.txt"));
     }
 
     #[tokio::test]
