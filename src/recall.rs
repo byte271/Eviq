@@ -3,6 +3,7 @@
 //! summaries are generated, and only matching excerpts are returned to the agent.
 
 use std::borrow::Cow;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Write;
 
 use futures_util::future::BoxFuture;
@@ -57,40 +58,101 @@ pub(crate) fn spec_for() -> ToolSpec {
     )
 }
 
-/// Returns an excerpt centered on the strongest cluster of matching terms, so a hit deep in a
-/// long record is visible instead of returning an unrelated prefix.
+/// Returns the excerpt whose window contains the strongest cluster of matching terms, so a hit
+/// deep in a long record is visible instead of returning an unrelated prefix.
 fn excerpt_around(text: &str, terms: &[&str], max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
         return text.to_string();
     }
     let lower = text.to_lowercase();
-    // Center the excerpt where the most distinct query words cluster. In structured tool input a
-    // partial match can occur in escaped metadata long before the exact decoded source.
-    let all_positions: Vec<Vec<usize>> =
-        terms.iter().map(|term| lower.match_indices(term).take(64).map(|(position, _)| position).collect()).collect();
-    let radius = max_chars;
-    let mut best = (0, usize::MAX);
-    for positions in &all_positions {
-        for &position in positions {
-            let mut start = position.saturating_sub(radius);
-            while !lower.is_char_boundary(start) {
-                start += 1;
-            }
-            let mut end = position.saturating_add(radius).min(lower.len());
-            while !lower.is_char_boundary(end) {
-                end -= 1;
-            }
-            let window = &lower[start..end];
-            let coverage = terms.iter().filter(|term| window.contains(**term)).count();
-            if coverage > best.0 || (coverage == best.0 && position < best.1) {
-                best = (coverage, position);
-            }
+    let mut patterns: Vec<&str> = Vec::new();
+    for term in terms {
+        if !patterns.contains(term) {
+            patterns.push(term);
         }
     }
-    let hit = if best.1 == usize::MAX { terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0) } else { best.1 };
-    let hit_char = lower[..hit].chars().count();
-    let start = hit_char.saturating_sub(max_chars / 3);
+
+    // Stream every occurrence without storing positions for repetitive text. The events are merged
+    // in byte order; because that order is monotonic, converting them to character positions scans
+    // the record only once. A sliding window then finds the compactest group with the most distinct
+    // query words, including matches after arbitrarily many earlier repetitions.
+    struct Matches<'a> {
+        text: &'a str,
+        term: &'a str,
+        next: usize,
+    }
+    impl<'a> Iterator for Matches<'a> {
+        type Item = (usize, &'a str);
+        fn next(&mut self) -> Option<Self::Item> {
+            let position = self.next + self.text.get(self.next..)?.find(self.term)?;
+            self.next = position + 1;
+            while !self.text.is_char_boundary(self.next) {
+                self.next += 1;
+            }
+            Some((position, self.term))
+        }
+    }
+
+    let mut occurrences: Vec<Box<dyn Iterator<Item = (usize, &str)> + '_>> =
+        patterns.iter().map(|term| Box::new(Matches { text: &lower, term, next: 0 }) as Box<dyn Iterator<Item = (usize, &str)>>).collect();
+    let mut heap = BinaryHeap::new();
+    for (term, occurrence) in occurrences.iter_mut().enumerate() {
+        if let Some((position, _)) = occurrence.next() {
+            heap.push(std::cmp::Reverse((position, term)));
+        }
+    }
+
+    let max_term = patterns.iter().map(|term| term.chars().count()).max().unwrap_or(0);
+    let span_limit = max_chars.saturating_sub(max_term);
+    let mut window: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut counts = vec![0usize; patterns.len()];
+    let mut distinct = 0;
+    let mut byte_cursor = 0;
+    let mut char_cursor = 0;
+    let mut best: Option<(usize, usize, usize)> = None; // distinct, span, start char
+    while let Some(std::cmp::Reverse((byte_position, term))) = heap.pop() {
+        if let Some((next, _)) = occurrences[term].next() {
+            heap.push(std::cmp::Reverse((next, term)));
+        }
+        char_cursor += lower[byte_cursor..byte_position].chars().count();
+        byte_cursor = byte_position;
+        if counts[term] == 0 {
+            distinct += 1;
+        }
+        counts[term] += 1;
+        window.push_back((char_cursor, term));
+        while let Some(&(front, front_term)) = window.front() {
+            if char_cursor - front <= span_limit {
+                break;
+            }
+            counts[front_term] -= 1;
+            if counts[front_term] == 0 {
+                distinct -= 1;
+            }
+            window.pop_front();
+        }
+        let span = window.front().map_or(0, |(front, _)| char_cursor - front);
+        let start = window.front().map_or(char_cursor, |(front, _)| *front);
+        let better = match best {
+            None => distinct > 0,
+            Some((best_distinct, best_span, _)) => distinct > best_distinct || (distinct == best_distinct && span < best_span),
+        };
+        if better {
+            best = Some((distinct, span, start));
+        }
+    }
+
+    let start = best.map_or_else(
+        || {
+            let hit = terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0);
+            lower[..hit].chars().count()
+        },
+        |(_, span, start)| {
+            let slack = max_chars.saturating_sub(span + max_term);
+            start.saturating_sub((max_chars / 3).min(slack))
+        },
+    );
     let end = (start + max_chars).min(total);
     let start_byte = text.char_indices().nth(start).map(|(i, _)| i).unwrap_or(text.len());
     let end_byte = if end == total { text.len() } else { text.char_indices().nth(end).map(|(i, _)| i).unwrap_or(text.len()) };
@@ -258,6 +320,14 @@ mod tests {
         let text = format!("alpha metadata {} exact alpha beta source", "x".repeat(2_000));
         let excerpt = excerpt_around(&text, &["alpha", "beta"], 240);
         assert!(excerpt.contains("exact alpha beta source"), "{excerpt}");
+    }
+
+    #[test]
+    fn excerpts_do_not_stop_after_repeated_scattered_terms() {
+        let scattered = format!("{} {}", "alpha x ".repeat(80), "beta y ".repeat(80));
+        let text = format!("{scattered}{}compact alpha beta passage", "z".repeat(2_000));
+        let excerpt = excerpt_around(&text, &["alpha", "beta"], 240);
+        assert!(excerpt.contains("compact alpha beta passage"), "{excerpt}");
     }
 
     #[tokio::test]
