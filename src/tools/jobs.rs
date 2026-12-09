@@ -3,11 +3,13 @@
 
 use std::fmt::Write as _;
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use futures_util::future::BoxFuture;
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -47,6 +49,10 @@ impl Tail {
         let start = offset.max(self.dropped) - self.dropped;
         (String::from_utf8_lossy(&self.data[start.min(self.data.len())..]).into_owned(), lost)
     }
+
+    fn contains(&self, pattern: &Regex) -> bool {
+        pattern.is_match(&String::from_utf8_lossy(&self.data))
+    }
 }
 
 struct Job {
@@ -58,6 +64,7 @@ struct Job {
     read: usize,
     started: Instant,
     status: Option<ExitStatus>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Job {
@@ -78,6 +85,9 @@ impl Job {
     fn state(&mut self) -> String {
         match self.poll() {
             None => format!("running {}s", self.started.elapsed().as_secs()),
+            Some(s) if self.stopped.load(Ordering::SeqCst) => {
+                s.code().map_or_else(|| "stopped early".to_string(), |c| format!("stopped early (exit {c})"))
+            }
             Some(s) => s.code().map_or_else(|| "killed".to_string(), |c| format!("exited {c}")),
         }
     }
@@ -99,16 +109,46 @@ impl Jobs {
         self.list.lock().unwrap().iter_mut().any(|j| j.poll().is_none())
     }
 
-    pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant) -> Result<usize> {
+    pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant, stop: Option<(Regex, String)>) -> Result<usize> {
         let mut child = command(cx, cmd, grant).spawn()?;
         crate::reaper::track(child.id());
         let out = Arc::new(Mutex::new(Tail::default()));
-        tokio::spawn(pump(child.stdout.take().unwrap(), out.clone()));
-        tokio::spawn(pump(child.stderr.take().unwrap(), out.clone()));
+        let pipes_open = Arc::new(AtomicUsize::new(2));
+        tokio::spawn(pump(child.stdout.take().unwrap(), out.clone(), pipes_open.clone()));
+        tokio::spawn(pump(child.stderr.take().unwrap(), out.clone(), pipes_open.clone()));
+        let pgid = child.id().map(|p| p as i32);
+        let stopped = Arc::new(AtomicBool::new(false));
+        if let Some((pattern, _)) = stop {
+            let watched = out.clone();
+            let stopped = stopped.clone();
+            let pipes_open = pipes_open.clone();
+            tokio::spawn(async move {
+                let mut scanned_end = 0;
+                while pipes_open.load(Ordering::SeqCst) != 0 {
+                    let matched = {
+                        let output = watched.lock().unwrap();
+                        let end = output.end();
+                        if end == scanned_end {
+                            false
+                        } else {
+                            scanned_end = end;
+                            output.contains(&pattern)
+                        }
+                    };
+                    if matched {
+                        stopped.store(true, Ordering::SeqCst);
+                        if let Some(pgid) = pgid {
+                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        }
         let mut list = self.list.lock().unwrap();
         let id = list.last().map_or(1, |j| j.id + 1);
-        let pgid = child.id().map(|p| p as i32);
-        list.push(Job { id, command: cmd.to_string(), child, pgid, out, read: 0, started: Instant::now(), status: None });
+        list.push(Job { id, command: cmd.to_string(), child, pgid, out, read: 0, started: Instant::now(), status: None, stopped });
         Ok(id)
     }
 
@@ -142,16 +182,39 @@ impl Jobs {
         self.list.lock().unwrap().iter_mut().find(|j| j.id == id).is_none_or(|j| j.poll().is_some())
     }
 
+    fn output_matches_new(&self, id: usize, pattern: &Regex, scanned_end: &mut usize) -> bool {
+        let list = self.list.lock().unwrap();
+        list.iter().find(|j| j.id == id).is_some_and(|job| {
+            let output = job.out.lock().unwrap();
+            let end = output.end();
+            if end == *scanned_end {
+                false
+            } else {
+                *scanned_end = end;
+                output.contains(pattern)
+            }
+        })
+    }
+
+    /// Waits until job `id` exits, output matches `pattern`, `limit` passes, or the call is cancelled.
+    pub async fn wait_for(&self, id: usize, limit: Duration, cx: &Ctx, pattern: Option<&Regex>) {
+        let until = Instant::now() + limit;
+        let mut scanned_end = 0;
+        while !self.done(id) && Instant::now() < until && !cx.cancel.is_fired() {
+            if pattern.is_some_and(|pattern| self.output_matches_new(id, pattern, &mut scanned_end)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Waits until job `id` exits, `limit` passes, or the call is cancelled.
     pub async fn wait(&self, id: usize, limit: Duration, cx: &Ctx) {
-        let until = Instant::now() + limit;
-        while !self.done(id) && Instant::now() < until && !cx.cancel.is_fired() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        self.wait_for(id, limit, cx, None).await;
     }
 }
 
-async fn pump(mut r: impl AsyncRead + Unpin, out: Arc<Mutex<Tail>>) {
+async fn pump(mut r: impl AsyncRead + Unpin, out: Arc<Mutex<Tail>>, pipes_open: Arc<AtomicUsize>) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = r.read(&mut chunk).await {
         if n == 0 {
@@ -159,6 +222,7 @@ async fn pump(mut r: impl AsyncRead + Unpin, out: Arc<Mutex<Tail>>) {
         }
         out.lock().unwrap().push(&chunk[..n]);
     }
+    pipes_open.fetch_sub(1, Ordering::SeqCst);
 }
 
 pub struct JobsTool;
@@ -170,6 +234,8 @@ struct JobArgs {
     wait: Option<u64>,
     #[serde(default)]
     kill: bool,
+    #[serde(default)]
+    pattern: Option<String>,
 }
 
 impl Tool for JobsTool {
@@ -178,14 +244,18 @@ impl Tool for JobsTool {
             "jobs",
             "Inspect background jobs started with `shell` and `background: true`. Without `id`, lists \
              jobs. With `id`, returns output produced since your last read of that job and its state; \
-             `wait` blocks up to that many seconds for the job to exit first (e.g. a long test run), \
-             and `kill: true` stops it. Stop servers you started once you no longer need them.",
+             `wait` blocks up to that many seconds for the job to exit first (e.g. a long test run). \
+             Set `pattern` to a regular expression so `wait` also returns as soon as matching output \
+             appears; use this for server readiness or for failure evidence you can inspect before \
+             deciding whether `kill: true` is needed. `kill: true` stops the job. Stop servers you \
+             started once you no longer need them.",
             json!({
                 "type": "object",
                 "properties": {
                     "id": {"type": "integer"},
                     "wait": {"type": "integer", "minimum": 0, "maximum": 1800, "description": "Seconds"},
-                    "kill": {"type": "boolean"}
+                    "kill": {"type": "boolean"},
+                    "pattern": {"type": "string", "description": "Regex that makes wait return as soon as job output matches"}
                 }
             }),
         )
@@ -211,8 +281,17 @@ impl Tool for JobsTool {
                 let n = list.lines().count();
                 return Ok(Outcome::ok(if list.is_empty() { "No jobs.".into() } else { list }, format!("jobs ({n})")));
             };
+            let pattern = a
+                .pattern
+                .as_deref()
+                .filter(|pattern| !pattern.trim().is_empty())
+                .map(|pattern| {
+                    anyhow::ensure!(pattern.len() <= 4096, "jobs pattern regex is too long");
+                    Regex::new(pattern).map_err(Into::into)
+                })
+                .transpose()?;
             if let Some(secs) = a.wait.filter(|_| !a.kill) {
-                cx.jobs.wait(id, Duration::from_secs(secs.min(1800)), cx).await;
+                cx.jobs.wait_for(id, Duration::from_secs(secs.min(1800)), cx, pattern.as_ref()).await;
             }
             let (text, state) = cx.jobs.read(id, a.kill)?;
             let lines = text.lines().count();
@@ -231,7 +310,7 @@ mod tests {
     async fn background_jobs_stream_and_die() {
         let dir = tempfile::tempdir().unwrap();
         let cx = test_ctx(dir.path());
-        let id = cx.jobs.start(&cx, "echo one; sleep 0.3; echo two; sleep 30", Default::default()).unwrap();
+        let id = cx.jobs.start(&cx, "echo one; sleep 0.3; echo two; sleep 30", Default::default(), None).unwrap();
         cx.jobs.wait(id, Duration::from_millis(150), &cx).await;
         let (first, state) = cx.jobs.read(id, false).unwrap();
         assert_eq!((first.trim(), state.starts_with("running")), ("one", true));
@@ -242,6 +321,38 @@ mod tests {
         assert!(!cx.jobs.any_running());
         let o = JobsTool.run(json!({}), &cx).await.unwrap();
         assert!(o.content.contains("killed"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn stop_on_kills_background_job_without_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let id = cx
+            .jobs
+            .start(
+                &cx,
+                "echo fatal-job-marker; sleep 30",
+                Default::default(),
+                Some((Regex::new("fatal-job-marker").unwrap(), "fatal-job-marker".into())),
+            )
+            .unwrap();
+        cx.jobs.wait(id, Duration::from_secs(2), &cx).await;
+        let (_, state) = cx.jobs.read(id, false).unwrap();
+        assert!(state.contains("stopped early"), "{state}");
+    }
+
+    #[tokio::test]
+    async fn wait_pattern_returns_before_job_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let id = cx.jobs.start(&cx, "echo READY-NOW; sleep 30", Default::default(), None).unwrap();
+        let pattern = Regex::new("READY-NOW").unwrap();
+        let started = Instant::now();
+        cx.jobs.wait_for(id, Duration::from_secs(10), &cx, Some(&pattern)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (text, state) = cx.jobs.read(id, true).unwrap();
+        assert!(text.contains("READY-NOW"), "{text}");
+        assert!(state.contains("running") || state.contains("killed"), "{state}");
     }
 
     #[test]

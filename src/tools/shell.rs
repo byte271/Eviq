@@ -1,6 +1,7 @@
 //! Shell tool: runs `bash -c` in the workspace, in its own process group so it can be killed whole.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,43 @@ const OUTPUT_CHARS: usize = 30_000;
 
 pub struct Shell;
 
+fn compile_stop(pattern: Option<&str>) -> Result<Option<(Regex, String)>> {
+    let Some(pattern) = pattern.filter(|pattern| !pattern.trim().is_empty()) else { return Ok(None) };
+    anyhow::ensure!(pattern.len() <= 4096, "stop_on regex is too long");
+    Ok(Some((Regex::new(pattern)?, pattern.to_string())))
+}
+
+fn spawn_buffer_watch(
+    buf: Arc<Mutex<Vec<u8>>>,
+    pgid: Option<i32>,
+    rule: (Regex, String),
+    stopped: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut scanned_end = 0;
+        loop {
+            let matched = {
+                let bytes = buf.lock().unwrap();
+                if bytes.len() == scanned_end {
+                    false
+                } else {
+                    let start = if bytes.len() <= 1 << 20 { 0 } else { bytes.len().saturating_sub(64 * 1024) };
+                    scanned_end = bytes.len();
+                    rule.0.is_match(&String::from_utf8_lossy(&bytes[start..]))
+                }
+            };
+            if matched {
+                stopped.store(true, Ordering::SeqCst);
+                if let Some(pgid) = pgid {
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+}
+
 #[derive(Deserialize)]
 struct ShellArgs {
     command: String,
@@ -30,6 +68,8 @@ struct ShellArgs {
     network: bool,
     #[serde(default)]
     git_write: bool,
+    #[serde(default)]
+    stop_on: Option<String>,
 }
 
 impl Tool for Shell {
@@ -42,7 +82,12 @@ impl Tool for Shell {
              or an editor. Use it to build, test, run git and inspect the system. Prefer `read`, \
              `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
              Set `background: true` for servers, watchers and anything long-running: it returns after \
-             `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Commands are \
+             `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Output is \
+             streamed while the process runs. Set `stop_on` to a precise regular expression for output \
+             that proves the run cannot succeed (for example a compiler's exact error marker): the whole \
+             process group is killed as soon as it appears, instead of waiting for the timeout. Do not \
+             use broad words like `error` when a passing run may print them. For servers, use \
+             `background: true` and `jobs` with an output `pattern` rather than fixed sleeps. Commands are \
              sandboxed: they can write only the workspace, temp and package-cache directories, `.git` is \
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
              unless you set `network: true` (installs, downloads). Both flags ask the user.",
@@ -53,7 +98,8 @@ impl Tool for Shell {
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
                     "background": {"type": "boolean"},
                     "network": {"type": "boolean"},
-                    "git_write": {"type": "boolean"}
+                    "git_write": {"type": "boolean"},
+                    "stop_on": {"type": "string", "description": "Regex that kills the process group as soon as streamed output matches"}
                 },
                 "required": ["command"]
             }),
@@ -73,10 +119,11 @@ impl Tool for Shell {
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let a: ShellArgs = args(input)?;
+            let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
             if a.background {
-                let id = cx.jobs.start(cx, &a.command, Grant { network: a.network, git_write: a.git_write })?;
+                let id = cx.jobs.start(cx, &a.command, Grant { network: a.network, git_write: a.git_write }, stop)?;
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(
@@ -89,6 +136,9 @@ impl Tool for Shell {
             let _tracked = crate::reaper::Tracked::new(child.id());
             let pgid = child.id().map(|p| p as i32);
             let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stop_pattern = stop.as_ref().map(|(_, pattern)| pattern.clone());
+            let monitor = stop.map(|rule| spawn_buffer_watch(buf.clone(), pgid, rule, stopped.clone()));
             let readers = [
                 tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone())),
                 tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone())),
@@ -108,7 +158,15 @@ impl Tool for Shell {
                 // Grandchildren may hold the pipes open; do not wait for them forever.
                 let _ = tokio::time::timeout(Duration::from_millis(300), r).await;
             }
+            if let Some(monitor) = monitor {
+                monitor.abort();
+            }
 
+            let status = if stopped.load(Ordering::SeqCst) {
+                Err(format!("stopped early: output matched `{}`", stop_pattern.as_deref().unwrap_or("stop_on")))
+            } else {
+                status
+            };
             let raw = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
             let text = clip(&clean(&raw), OUTPUT_CHARS);
             let secs = started.elapsed().as_secs_f64();
@@ -206,6 +264,17 @@ mod tests {
     #[test]
     fn cleans_escapes_and_progress() {
         assert_eq!(clean("\x1b[31mred\x1b[0m\n10%\r50%\r100%\n"), "red\n100%\n");
+    }
+
+    #[tokio::test]
+    async fn stop_on_kills_as_soon_as_output_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let started = Instant::now();
+        let o = Shell.run(json!({"command": "echo fatal-marker; sleep 30", "timeout": 10, "stop_on": "fatal-marker"}), &cx).await.unwrap();
+        assert!(o.error, "{}", o.content);
+        assert!(o.content.contains("stopped early"), "{}", o.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
     }
 
     #[tokio::test]
