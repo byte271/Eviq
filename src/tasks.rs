@@ -222,11 +222,11 @@ impl Tasks {
         self.save()
     }
 
-    /// Finish a task the runner still owns. Returns false when the task was cancelled or the
-    /// worker already recorded its own outcome, so user state is never overwritten.
+    /// Finish a task the runner still owns. Returns false when the task was cancelled, detached
+    /// or the worker already recorded its own outcome, so user state is never overwritten.
     pub fn finish_active(&mut self, id: usize, status: Status, note: &str) -> Result<bool> {
         let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
-        if task.status != Status::Active {
+        if task.status != Status::Active || !task.runner {
             return Ok(false);
         }
         task.status = status;
@@ -471,6 +471,17 @@ mod tests {
         tasks.set_agent_status(id, Status::Done).unwrap();
         assert!(tasks.requeue_worker_done(id, "session-a", "worker failed").unwrap());
         assert_eq!(tasks.list[0].status, Status::Queued);
+    }
+
+    #[test]
+    fn detached_active_tasks_are_not_finished_by_the_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let id = tasks.add("detached work", vec![]).unwrap();
+        tasks.claim(id, "session-a").unwrap();
+        tasks.attach(id, None, None).unwrap();
+        assert!(!tasks.finish_active(id, Status::Queued, "worker exited").unwrap());
+        assert_eq!(tasks.list[0].status, Status::Active);
     }
 
     #[test]
