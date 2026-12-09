@@ -466,6 +466,7 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
 }
 
 pub(crate) const MERGE_CRITICAL: &str = "post-merge-critical";
+pub(crate) const RUNNER_STOP: &str = "runner-stop";
 
 /// Serializes the non-atomic merge plus post-merge validation interval. A controlling terminal
 /// must hold the same lock before killing the runner, so rejection rollback or completion always
@@ -1066,6 +1067,8 @@ pub(crate) fn run_ready_parallel(
         bail!("parallel worker count must be at least 1");
     }
     let _runner = runner_lock(data)?;
+    // A stale request must not disable a later run. Only requests written after this point count.
+    let _ = fs::remove_file(data.join(RUNNER_STOP));
     clean_workspaces(data)?;
     let recovered = recover_interrupted(data, sessions)?;
     if recovered > 0 {
@@ -1122,6 +1125,18 @@ pub(crate) fn run_ready_parallel(
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+        if data.join(RUNNER_STOP).exists() {
+            println!("stop requested; stopping {} worker(s)", running.len());
+            for mut run in running.drain(..) {
+                let _ = run.child.kill();
+                let status = run.child.wait()?;
+                // A user-requested stop is not a task failure. Finishing the killed worker still
+                // requeues runner-owned active work without merging unproven isolated changes.
+                finish_parallel(&run, status, data, &root_store, worker)?;
+            }
+            let _ = fs::remove_file(data.join(RUNNER_STOP));
+            break;
+        }
         let mut i = 0;
         while i < running.len() {
             let Some(status) = running[i].child.try_wait()? else {
@@ -1412,7 +1427,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_link_target_dir':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    os.mkdir(os.path.join(root, 'linked-target', 'child.txt'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(root, 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_real_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(os.path.realpath(root), 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_empty_link':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink(os.path.join(root, 'linked-target'), os.path.join(root, 'replace.txt'))\nelif mode == 'fill_link_target':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'), exist_ok=True)\nelif mode == 'empty_existing_target':\n    os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\nelif mode == 'oversized_target_tree':\n    os.makedirs(os.path.join(root, 'linked-target'))\n    with open(os.path.join(root, 'linked-target', 'big.bin'), 'wb') as f:\n        f.truncate(16777217)\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_empty_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_parent_link':\n    os.makedirs(os.path.join(root, 'real', 'inner'))\n    open(os.path.join(root, 'real', 'foo.txt'), 'w').write('correct')\n    open(os.path.join(root, 'foo.txt'), 'w').write('wrong')\n    os.symlink('real/inner', os.path.join(root, 'dir'))\n    os.symlink(os.path.join(root, 'dir', '..', 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'link_to_existing_empty_target':\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'ignored_link_target_tree':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored/\\n')\n    os.makedirs(os.path.join(root, 'linked-target', 'ignored'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'tree_delete_race':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, str(task_id) + '.start'), 'w').write('started')\n    peer = os.path.join(barrier, str(3 - task_id) + '.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if task_id == 1:\n        os.remove(os.path.join(root, 'replace.txt'))\n        os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\n        os.rmdir(os.path.join(root, 'linked-target'))\n        open(os.path.join(root, 'first.txt'), 'w').write('first')\n    else:\n        time.sleep(0.3)\n        open(os.path.join(root, 'second.txt'), 'w').write('second')\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'link_to_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('new child')\nelif mode == 'replace_with_empty_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\nelif mode == 'fifo':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkfifo(os.path.join(root, 'replace.txt'))\nelif mode == 'empty_parent_file':\n    os.makedirs(os.path.join(root, 'emptydir'), exist_ok=True)\n    open(os.path.join(root, 'emptydir', 'new.txt'), 'w').write('new')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
+                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\nexec python3 - \"$input\" \"$@\" <<'PY'\nimport os, re, shutil, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'slow':\n    open(os.path.join(root, 'slow-started.txt'), 'w').write('started')\n    time.sleep(10)\nelif mode == 'timing':\n    open(barrier, 'a').write(f'{{task_id}} start {{time.time_ns()}}\\n')\n    time.sleep(0.05)\n    open(barrier, 'a').write(f'{{task_id}} end {{time.time_ns()}}\\n')\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelif mode == 'dir_to_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    open(os.path.join(root, 'linked-target', 'child.txt'), 'w').write('target child')\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_link_target_dir':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'linked-target'))\n    os.mkdir(os.path.join(root, 'linked-target', 'child.txt'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(root, 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_real_link':\n    open(os.path.join(root, 'foo.txt'), 'w').write('foo')\n    os.symlink(os.path.join(os.path.realpath(root), 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'abs_empty_link':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink(os.path.join(root, 'linked-target'), os.path.join(root, 'replace.txt'))\nelif mode == 'fill_link_target':\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'), exist_ok=True)\nelif mode == 'empty_existing_target':\n    os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\nelif mode == 'oversized_target_tree':\n    os.makedirs(os.path.join(root, 'linked-target'))\n    with open(os.path.join(root, 'linked-target', 'big.bin'), 'wb') as f:\n        f.truncate(16777217)\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'dir_to_empty_link':\n    shutil.rmtree(os.path.join(root, 'replace.txt'))\n    os.makedirs(os.path.join(root, 'linked-target', 'nested'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'abs_parent_link':\n    os.makedirs(os.path.join(root, 'real', 'inner'))\n    open(os.path.join(root, 'real', 'foo.txt'), 'w').write('correct')\n    open(os.path.join(root, 'foo.txt'), 'w').write('wrong')\n    os.symlink('real/inner', os.path.join(root, 'dir'))\n    os.symlink(os.path.join(root, 'dir', '..', 'foo.txt'), os.path.join(root, 'link'))\nelif mode == 'link_to_existing_empty_target':\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'ignored_link_target_tree':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored/\\n')\n    os.makedirs(os.path.join(root, 'linked-target', 'ignored'))\n    os.symlink('linked-target', os.path.join(root, 'replace.txt'))\nelif mode == 'tree_delete_race':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, str(task_id) + '.start'), 'w').write('started')\n    peer = os.path.join(barrier, str(3 - task_id) + '.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if task_id == 1:\n        os.remove(os.path.join(root, 'replace.txt'))\n        os.remove(os.path.join(root, 'linked-target', 'keep.txt'))\n        os.rmdir(os.path.join(root, 'linked-target'))\n        open(os.path.join(root, 'first.txt'), 'w').write('first')\n    else:\n        time.sleep(0.3)\n        open(os.path.join(root, 'second.txt'), 'w').write('second')\nelif mode == 'replace_with_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('child')\nelif mode == 'link_to_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\n    open(os.path.join(root, 'replace.txt', 'child.txt'), 'w').write('new child')\nelif mode == 'replace_with_empty_dir':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkdir(os.path.join(root, 'replace.txt'))\nelif mode == 'fifo':\n    os.remove(os.path.join(root, 'replace.txt'))\n    os.mkfifo(os.path.join(root, 'replace.txt'))\nelif mode == 'empty_parent_file':\n    os.makedirs(os.path.join(root, 'emptydir'), exist_ok=True)\n    open(os.path.join(root, 'emptydir', 'new.txt'), 'w').write('new')\nelif mode == 'ignore_chmod':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\n    os.chmod(os.path.join(root, 'ignored.txt'), 0o644)\nelif mode == 'ignore':\n    open(os.path.join(root, '.gitignore'), 'w').write('ignored.txt\\n')\nelif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    open(os.path.join(root, f'task-{{task_id}}.txt'), 'w').write(f'task {{task_id}}')\nelse:\n    open(os.path.join(root, 'shared.txt'), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
                 dir.display(),
                 log.display(),
                 mode = mode,
@@ -1424,6 +1439,37 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
         Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
+    }
+
+    #[test]
+    fn stop_request_requeues_running_parallel_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks.add("slow task", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "slow");
+        let root_path = root.path().to_path_buf();
+        let data_path = data.path().to_path_buf();
+        let sessions_path = sessions.clone();
+        let runner = std::thread::spawn(move || run_ready_parallel(&root_path, &data_path, &sessions_path, &worker, None, 1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !log.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(log.exists(), "worker did not start");
+        std::fs::write(data.path().join(RUNNER_STOP), "stop\n").unwrap();
+        let ran = runner.join().expect("runner thread").unwrap();
+        assert_eq!(ran, (1, 0));
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
+        assert!(task.note.contains("worker"), "{}", task.note);
+        assert!(!root.path().join("slow-started.txt").exists(), "unproven isolated work must not merge");
+        assert!(!data.path().join(RUNNER_STOP).exists(), "the stop request is consumed");
     }
 
     #[test]
