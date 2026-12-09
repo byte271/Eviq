@@ -412,7 +412,7 @@ pub(crate) const INTERNAL_WORKSPACES: &str = ".eviq-workspaces";
 
 /// Reserved directory for workspace/artifact lock files. Lock files are coordination machinery,
 /// often transient while a scan is walking a broad workspace.
-pub(crate) const INTERNAL_LOCKS: &str = ".eviq-locks";
+pub(crate) const INTERNAL_LOCKS: &str = "pending-locks";
 
 /// Generated dependency/build/cache directories and runner protocol files are never part of
 /// Eviq snapshots. They are reproducible, often huge, or meaningless as workspace content.

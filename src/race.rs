@@ -181,12 +181,30 @@ fn publish_lock(sessions: &Path) -> PathBuf {
     sessions.join(crate::snapshot::INTERNAL_LOCKS).join(".publish.lock")
 }
 
-/// Locks a staging key without relying on filesystem hard links (exFAT cannot make them). The
-/// never-deleted publish lock serializes creation and cleanup, so a cleaner cannot unlink the
-/// canonical path between opening it and acquiring its flock.
+/// Locks a staging key before its canonical lock path becomes visible. Hard-link publication is
+/// safe even with cleaners that predate the publish mutex. Filesystems without hard links use that
+/// mutex instead: they cannot safely interoperate with those older cleaners, but they already
+/// could not publish artifact locks at all.
 fn lock_staging(sessions: &Path, key: &str) -> Result<FileLock> {
-    let _publish = FileLock::acquire(&publish_lock(sessions), "publishing race artifact locks")?;
-    FileLock::try_acquire(&staging_lock(sessions, key), "preparing race artifacts")
+    let lock = staging_lock(sessions, key);
+    let tmp = lock.with_file_name(format!(".{}.{}.tmp", lock.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let guard = FileLock::try_acquire(&tmp, "preparing race artifacts")?;
+    match fs::hard_link(&tmp, &lock) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(guard)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            Err(e).with_context(|| format!("publishing {}", lock.display()))
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            drop(guard);
+            let _publish = FileLock::acquire(&publish_lock(sessions), "publishing race artifact locks")?;
+            FileLock::try_acquire(&lock, "preparing race artifacts")
+        }
+    }
 }
 
 /// Acquires a dead lock for cleanup. The publish critical section ends as soon as the individual
@@ -565,7 +583,7 @@ mod tests {
         let nested = root.path().join("central/sessions/.eviq-workspaces/race-live/ws");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("worker-only.txt"), "copy").unwrap();
-        let locks = root.path().join("central/sessions/.eviq-locks");
+        let locks = root.path().join("central/sessions/pending-locks");
         fs::create_dir_all(&locks).unwrap();
         fs::write(locks.join(".workspace-race-live.lock.tmp"), []).unwrap();
         fs::write(root.path().join("real.txt"), "project").unwrap();
@@ -575,7 +593,7 @@ mod tests {
         copy_tree(root.path(), copied.path()).await.unwrap();
         assert!(copied.path().join("real.txt").exists());
         assert!(!copied.path().join("central/sessions/.eviq-workspaces/race-live/ws/worker-only.txt").exists());
-        assert!(!copied.path().join("central/sessions/.eviq-locks/.workspace-race-live.lock.tmp").exists());
+        assert!(!copied.path().join("central/sessions/pending-locks/.workspace-race-live.lock.tmp").exists());
     }
 
     #[tokio::test]
