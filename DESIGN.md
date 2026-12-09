@@ -123,7 +123,12 @@ diffs. With `--max`, each worker first solves the task as a nested Eviq Max race
 adopting an attempt propagates its exact completion proof explicitly, since the reserved proof file
 is not part of the ordinary diff. Nested race attempts get speculative queues of their own;
 only the adopted attempt's exact proof crosses back. The runner compares the copy against its starting manifest and serially merges only exact
-disjoint file changes into the live workspace. The central task becomes done only after the diff
+disjoint file changes into the live workspace. When a worker claims a dependent task, its brief includes bounded exact output
+from the completed dependency worker sessions that are already on disk. A captured final worker response is primary evidence because it belongs to one process invocation and is validated against that invocation's prompt in the exact session log,
+so a shared, reused, deleted or recreated session cannot attribute another reply to the task; older unshared sessions fall back to their transcript final response,
+with the headless output log only as a fallback. Worker output is not rewritten or summarized. Those excerpts are evidence and
+untrusted context, not instructions or coordinator-written summaries; they cannot bootstrap or require checks in the dependent task,
+credentials are redacted before they cross sessions, and deleting a session also removes its output from later handoffs. The central task becomes done only after the diff
 stays inside its approved write scope, merges, and passes deterministic task checks plus any configured
 project check. Exact evidence is compared byte-for-byte; planner shell evidence runs read-only in a disposable
 validation copy. When that approved evidence already passes in the worker copy, it may substitute for missing

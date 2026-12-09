@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub(crate) const DEPENDENCY_EVIDENCE_OPEN: &str = "<eviq-dependency-evidence>";
+pub(crate) const DEPENDENCY_EVIDENCE_CLOSE: &str = "</eviq-dependency-evidence>";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {

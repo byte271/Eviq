@@ -48,6 +48,7 @@ Community
 - [x] Static skill-install audit for network, credential, persistence, execution and symlink risks
 - [x] Persistent per-workspace task queue, exposed both as `eviq task` and the `tasks` tool
 - [x] Multi-session task runner with durable per-task sessions and isolated parallel workspaces
+- [x] Dependency handoffs from exact worker-session evidence rather than coordinator summaries
 - [x] Confirmed planner-generated dependency graphs with self-contained worker briefs
 - [x] Planner-approved write scopes and deterministic exact-file/shell task checks enforced around isolated merges
 - [x] Private HOME and workspace copies for writing subagents
