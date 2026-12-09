@@ -49,6 +49,7 @@ Community
 - [x] Persistent per-workspace task queue, exposed both as `eviq task` and the `tasks` tool
 - [x] Multi-session task runner with durable per-task sessions and isolated parallel workspaces
 - [x] Private HOME and workspace copies for writing subagents
+- [x] Parallel writing subagents in separate copies with conservative disjoint merges
 - [x] Exact recall artifacts for subagent transcripts, tied to parent-session cleanup
 - [x] Verified repair execution: isolated candidate validation, compatibility checks, and adaptive model fallback
 - [x] External reputation research for skill domains (RDAP ownership/registration, service evidence, search/community reports)

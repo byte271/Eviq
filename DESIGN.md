@@ -142,7 +142,9 @@ their existing recall budget and artifacts get a separate equal budget, so a bus
 conversations out of exact recall. Race and
 Max workers stage transcripts in protected central storage outside the searchable tree; only an
 adopted attempt moves them beside its parent, while rejected or interrupted attempts discard them.
-Removing the parent session removes its artifacts.
+Removing the parent session removes its artifacts. Independent writing subagents requested in one model
+response run concurrently in separate private copies. Their exact disjoint deltas are merged serially;
+overlapping or externally changed files fail conservatively instead of being force-merged.
 
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted

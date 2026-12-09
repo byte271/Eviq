@@ -55,8 +55,10 @@ impl Agent {
         }
         let mut about = String::from(
             "Delegate a self-contained job to a subagent with a fresh context. It returns only its final report, \
-             keeping your context small. Read-only subagents in one response run in parallel. Give complete \
-             instructions; the subagent cannot see this conversation. Roles:",
+             keeping your context small. Read-only subagents in one response run in parallel. Writing subagents in one \
+             response also run in parallel, each in its own private copy. Use parallel writing only for clearly \
+             independent files; overlapping edits conflict. Give complete instructions; the subagent cannot see this \
+             conversation. Roles:",
         );
         for r in &self.roles {
             let _ = write!(about, "\n- {}: {}", r.name, r.description);
@@ -193,6 +195,7 @@ impl Agent {
             completion_proof: false,
             artifact_base: self.artifact_base.clone(),
             parallel_task: None,
+            merge_lock: Arc::default(),
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {
@@ -317,8 +320,11 @@ impl Agent {
             Some(m) => m,
             None => source.snapshot()?.1,
         };
-        let _write = self.ctx.lock_live_workspace_write()?;
-        let merge = store.merge(&source, &before, &after)?;
+        let merge = {
+            let _in_process = self.merge_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _write = self.ctx.lock_live_workspace_write()?;
+            store.merge(&source, &before, &after)?
+        };
         let mut out = String::new();
         if merge.is_empty() {
             out.push_str("The subagent changed no files.\n");
@@ -523,6 +529,90 @@ mod tests {
         drop(seen);
         a.undo().unwrap();
         assert!(!a.root().join("b.txt").exists(), "a merged subagent change rewinds like any other step");
+    }
+
+    #[tokio::test]
+    async fn writing_subagents_in_one_reply_merge_disjoint_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![
+                    tool("1", "task", json!({"agent": "implement", "description": "add b", "prompt": "create only b.txt"})),
+                    tool("2", "task", json!({"agent": "implement", "description": "add c", "prompt": "create only c.txt"})),
+                ],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![tool("w2", "write", json!({"path": "c.txt", "content": "three\n"}))],
+                vec![Block::Text { text: "Created c.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("add independent files", &mut host).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(a.root().join("c.txt")).unwrap(), "three\n");
+        let at = |pred: fn(&Event) -> bool| host.events.iter().position(pred).unwrap();
+        let second_call = at(|e| matches!(e, Event::Call { id, .. } if id == "2"));
+        let first_result = at(|e| matches!(e, Event::Result { id, .. } if id == "1"));
+        assert!(second_call < first_result, "both writing subagents start before either finishes: {:?}", host.events);
+    }
+
+    #[tokio::test]
+    async fn small_models_keep_parallel_subagent_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![
+                    tool("1", "task", json!({"agent": "implement", "description": "add b", "prompt": "create only b.txt"})),
+                    tool("2", "task", json!({"agent": "implement", "description": "add c", "prompt": "create only c.txt"})),
+                ],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![tool("v1", "shell", json!({"command": "sh -c 'test -e b.txt || test -e c.txt'"}))],
+                vec![Block::Text { text: "Created and verified b.".into() }],
+                vec![tool("w2", "write", json!({"path": "c.txt", "content": "three\n"}))],
+                vec![tool("v2", "shell", json!({"command": "sh -c 'test -e b.txt || test -e c.txt'"}))],
+                vec![Block::Text { text: "Created and verified c.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.settings.check = Some("sh -c 'test -e b.txt && test -e c.txt'".into());
+        a.prompt("add independent files", &mut Recorder::default()).await.unwrap();
+        assert!(a.root().join("b.txt").exists() && a.root().join("c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn subagent_shaped_tasks_calls_are_repaired_to_parallel_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![
+                    tool(
+                        "1",
+                        "tasks",
+                        json!({"action": "add", "agent": "implement", "description": "add b", "prompt": "create only b.txt"}),
+                    ),
+                    tool(
+                        "2",
+                        "tasks",
+                        json!({"action": "add", "agent": "implement", "description": "add c", "prompt": "create only c.txt"}),
+                    ),
+                ],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![tool("w2", "write", json!({"path": "c.txt", "content": "three\n"}))],
+                vec![Block::Text { text: "Created c.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.settings.check = Some("sh -c 'test -e b.txt && test -e c.txt'".into());
+        a.prompt("add independent files", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(a.root().join("c.txt")).unwrap(), "three\n");
     }
 
     #[tokio::test]
