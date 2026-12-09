@@ -104,7 +104,13 @@ pub(crate) fn path_in_write_scope(path: &str, scopes: &[String]) -> bool {
 /// written with a trailing slash can own directories.
 pub(crate) fn dir_in_write_scope(path: &str, scopes: &[String]) -> bool {
     let as_descendant = format!("{path}/");
-    scopes.iter().any(|scope| scope == "." || (scope.ends_with('/') && as_descendant.starts_with(scope.as_str())))
+    scopes.iter().any(|scope| {
+        scope == "."
+            || (scope.ends_with('/') && as_descendant.starts_with(scope.as_str()))
+            // Exact file ownership necessarily includes creating its parent directories, but
+            // not turning the owned file path itself into a directory.
+            || (!scope.ends_with('/') && scope.starts_with(&as_descendant))
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -804,6 +810,10 @@ mod tests {
         assert!(!path_in_write_scope("exact.txt/more", &scopes));
         assert!(dir_in_write_scope("src/new", &scopes));
         assert!(!dir_in_write_scope("exact.txt", &scopes));
+        assert!(dir_in_write_scope("src", &["src/new.txt".to_string()]));
+        assert!(dir_in_write_scope("src/nested", &["src/nested/new.txt".to_string()]));
+        assert!(!dir_in_write_scope("src", &["src".to_string()]));
+        assert!(!dir_in_write_scope("src2", &["src/".to_string()]));
     }
 
     #[test]

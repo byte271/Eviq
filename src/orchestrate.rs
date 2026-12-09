@@ -437,7 +437,7 @@ fn exact_file_failure(root: &Path, check: &crate::tasks::FileCheck) -> Result<Op
     Ok(Some(format!("exact file check `{rel}` failed: {detail}")))
 }
 
-/// Runs one sandboxed validation command against the live root. Output goes to a file because
+/// Runs one sandboxed validation command against a workspace root. Output goes to a file because
 /// pipe buffers can deadlock a synchronous timeout loop.
 fn shell_check(root: &Path, data: &Path, task: usize, kind: &str, command: &str) -> Result<(bool, String)> {
     let logs = data.join("worker-logs");
@@ -490,23 +490,23 @@ fn shell_check(root: &Path, data: &Path, task: usize, kind: &str, command: &str)
 /// Materializes a disposable post-merge validation workspace. Planner-approved shell evidence is
 /// less trusted than the user's configured project check, so it must not be able to mutate the
 /// live workspace while validating it.
-fn validation_copy(root: &Path, data: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
-    let workspaces = data.join(crate::snapshot::INTERNAL_WORKSPACES);
-    fs::create_dir_all(&workspaces)?;
-    let dir = tempfile::Builder::new().prefix("eviq-task-validation-").tempdir_in(workspaces)?;
-    let copy = dir.path().join("ws");
-    fs::create_dir(&copy)?;
-    crate::race::copy_tree_blocking(root, &copy)?;
-    Ok((dir, copy))
+fn validation_copy(root: &Path, data: &Path) -> Result<(crate::race::ProtectedCopy, PathBuf)> {
+    // This is a real concurrent workspace while the shell command runs. Use the same locked
+    // protected-copy lifecycle as workers; a plain tempdir here could be deleted as crash debris
+    // by another Eviq process starting in the same project.
+    let copy = crate::race::ProtectedCopy::create(&data.join("sessions"), "task-validation")?;
+    let path = copy.path().to_path_buf();
+    crate::race::copy_tree_blocking(root, &path)?;
+    Ok((copy, path))
 }
 
 /// Runs a task shell check in a disposable copy and rejects validation commands that change
 /// snapshot-visible files. Ignored build artifacts may be produced; implementation output may not.
-fn isolated_task_shell_failure(root: &Path, data: &Path, task: usize, command: &str) -> Result<Option<String>> {
+fn isolated_task_shell_failure(root: &Path, data: &Path, task: usize, kind: &str, command: &str) -> Result<Option<String>> {
     let (_dir, copy) = validation_copy(root, data)?;
     let store = Store::open(&copy, data)?;
     let (_, before) = store.snapshot()?;
-    let (ok, output) = shell_check(&copy, data, task, "task", command)?;
+    let (ok, output) = shell_check(&copy, data, task, kind, command)?;
     let (_, after) = store.snapshot()?;
     let side_effects = crate::snapshot::changes(&before, &after);
     if !side_effects.is_empty() {
@@ -530,7 +530,7 @@ fn postmerge_deterministic_failure(root: &Path, data: &Path, task: usize, checks
         }
     }
     if !checks.shell.trim().is_empty()
-        && let Some(failure) = isolated_task_shell_failure(root, data, task, checks.shell.trim())?
+        && let Some(failure) = isolated_task_shell_failure(root, data, task, "task", checks.shell.trim())?
     {
         return Ok(Some(failure));
     }
@@ -538,30 +538,18 @@ fn postmerge_deterministic_failure(root: &Path, data: &Path, task: usize, checks
 }
 
 /// Validates a worker copy without letting the validation command become an implementation
-/// channel. Exact reads are naturally side-effect free; a shell check must leave the snapshot
-/// unchanged, otherwise its writes are restored and the candidate is rejected.
+/// channel. Exact reads inspect the candidate directly; shell evidence runs in a disposable copy
+/// just like post-merge validation, so even a mutating command cannot alter the candidate.
 fn premerge_deterministic_failure(store: &Store, data: &Path, task: usize, checks: &crate::tasks::Checks) -> Result<Option<String>> {
     for file in &checks.files {
         if let Some(failure) = exact_file_failure(store.root(), file)? {
             return Ok(Some(failure));
         }
     }
-    if checks.shell.trim().is_empty() {
-        return Ok(None);
-    }
-    let (_, before) = store.snapshot()?;
-    let (ok, output) = shell_check(store.root(), data, task, "premerge-task", checks.shell.trim())?;
-    let (_, after) = store.snapshot()?;
-    let side_effects = crate::snapshot::changes(&before, &after);
-    if !side_effects.is_empty() {
-        store.restore(&before).with_context(|| "restoring worker copy after a mutating validation command")?;
-        return Ok(Some(format!(
-            "task shell check changed {} workspace file(s); validation commands must not implement or alter task output",
-            side_effects.len()
-        )));
-    }
-    if !ok {
-        return Ok(Some(output));
+    if !checks.shell.trim().is_empty()
+        && let Some(failure) = isolated_task_shell_failure(store.root(), data, task, "premerge-task", checks.shell.trim())?
+    {
+        return Ok(Some(failure));
     }
     Ok(None)
 }

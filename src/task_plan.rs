@@ -240,11 +240,15 @@ fn scope_covers_scope(scope: &str, other: &str) -> bool {
 }
 
 fn scopes_overlap(a: &str, b: &str) -> bool {
+    let file_blocks = |file: &str, other: &str| !file.ends_with('/') && other.starts_with(&format!("{file}/"));
     scope_covers_scope(a, b)
         || scope_covers_scope(b, a)
         // A file and directory cannot coexist at the same filesystem path even though neither
-        // scope textually contains the other.
+        // ownership scope textually contains the other. The same type conflict applies to any
+        // descendant below a path owned as a file.
         || a.trim_end_matches('/') == b.trim_end_matches('/')
+        || file_blocks(a, b)
+        || file_blocks(b, a)
 }
 
 fn depends_transitively(tasks: &[PlannedTask], task: usize, dependency: usize) -> bool {
@@ -430,7 +434,7 @@ fn prompt(
     format!(
         "Decompose the objective into a durable execution graph for isolated worker sessions. Project and configured instructions constrain the plan.\n\
          Each worker sees only its own task brief, not this planning conversation, so `brief` must be self-contained for an agent with file and shell tools: goal, relevant files or areas, constraints, and execution steps, not human GUI or editor actions; normally one to three sentences and under 600 characters. Put concrete acceptance evidence in the separate `verification` field, preserving exact requirements instead of weakening words like `exactly` into `contains`. Declare the narrowest `writes` ownership as workspace-relative paths: file entries are exact files, directory entries must end in `/` and cover only descendants, and `[]` means read-only. Every task that writes files must also declare deterministic `checks`: use exact file contents for files the task must produce and a short read-only shell command only for behavior/tests when exact contents are not enough. When a task creates exactly one file, use that same file path in `writes` and the exact file check; when `writes` is a directory ending in `/`, exact check paths must include filenames below it. If exact file checks fully verify the output, `shell` must be the empty string; never invent a shell command merely to fill the field. Shell checks are validation only: they may produce ignored build artifacts but must not create, edit, delete or repair task output. A dependent worker does not see earlier worker replies, only the merged workspace, so any needed dependency output must be a named workspace artifact or restated in the dependent brief.\n\
-         Split work only when ownership is genuinely separable; use one task for a small or tightly coupled objective. Prefer independent tasks that can run in parallel. Never create overlapping write ownership. Dependencies use 1-based positions of earlier tasks in the same returned list; the first task always has `depends_on: []`. Return at most {MAX_PLANNED_TASKS} tasks.\n\
+         Split work only when ownership is genuinely separable; use one task for a small or tightly coupled objective. Prefer independent tasks that can run in parallel. Independent tasks must never overlap write ownership; when overlapping work is unavoidable, order it with dependencies. Dependencies use 1-based positions of earlier tasks in the same returned list; the first task always has `depends_on: []`. Return at most {MAX_PLANNED_TASKS} tasks.\n\
          Input JSON:\n```json\n{}\n```\n\
          Output shape exactly: `{{\"tasks\":[{{\"title\":\"short label\",\"brief\":\"complete worker instruction\",\"verification\":\"concrete evidence\",\"writes\":[\"owned/path\"],\"checks\":{{\"files\":[{{\"path\":\"owned/path\",\"exact\":\"expected bytes\"}}],\"shell\":\"\"}},\"depends_on\":[]}}]}}`. Every task object must include `title`, `brief`, `verification`, `writes`, `checks` and `depends_on`; no other fields. Replace every placeholder string with task-specific content. Return only that JSON object. No markdown, explanation, or extra text.",
         serde_json::to_string_pretty(&input).unwrap_or_else(|_| input.to_string())
@@ -450,7 +454,7 @@ pub(crate) async fn propose(agent: &mut Agent, objective: &str, existing: &[crat
     let mut messages = vec![Message::user_text(prompt(objective, existing, files, project, configured))];
     let schema = schema();
     let structured = agent.provider.supports_structured_outputs();
-    let output_cap = if agent.provider.is_local() { 1_024 } else { 2_048 };
+    let output_cap = 4_096;
     let cancel = agent.ctx.cancel.clone();
     for attempt in 0..2 {
         let req = Request {
@@ -582,6 +586,11 @@ mod tests {
           {"title":"write child","brief":"write child","verification":"child is exact","writes":["src/"],"checks":{"files":[],"shell":"test -d src"},"depends_on":[]}
         ]}"#;
         assert!(parse(type_conflict).is_err());
+        let descendant_conflict = r#"{"tasks":[
+          {"title":"write file","brief":"write file","verification":"file is exact","writes":["src"],"checks":{"files":[],"shell":"test -f src"},"depends_on":[]},
+          {"title":"write child","brief":"write child","verification":"child is exact","writes":["src/child.txt"],"checks":{"files":[],"shell":"test -f src/child.txt"},"depends_on":[]}
+        ]}"#;
+        assert!(parse(descendant_conflict).is_err());
         let ordered = r#"{"tasks":[
           {"title":"write a","brief":"write a","verification":"a is exact","writes":["src/"],"checks":{"files":[],"shell":"test -f src/a"},"depends_on":[]},
           {"title":"write b","brief":"write b","verification":"b is exact","writes":["src/b.txt"],"checks":{"files":[],"shell":"test -f src/b.txt"},"depends_on":[1]}

@@ -445,11 +445,6 @@ async fn run(cli: Cli) -> Result<()> {
                 if matches!(parallel, Some(0) | Some(33..)) {
                     bail!("--parallel must be between 1 and 32");
                 }
-                if max.is_some() && parallel.is_none() {
-                    bail!(
-                        "--max requires --parallel so completion proof merges through an isolated worker copy; use --parallel 1 for serial execution"
-                    );
-                }
                 // Planner-approved write scopes can only be enforced before merge in an isolated
                 // copy, so a scoped queue upgrades the legacy serial runner to one isolated worker.
                 let requires_isolation = tasks.list.iter().any(|task| {
@@ -457,6 +452,9 @@ async fn run(cli: Cli) -> Result<()> {
                         && (task.writes.is_some() || task.checks.is_some())
                 });
                 let parallel = if parallel.is_none() && requires_isolation { Some(1) } else { *parallel };
+                if max.is_some() && parallel.is_none() {
+                    bail!("--max requires an isolated worker copy for completion proof; use --parallel 1 for serial execution");
+                }
                 // Worker processes must be able to claim the queue.
                 drop(tasks);
                 let cfg = Config::load()?;
