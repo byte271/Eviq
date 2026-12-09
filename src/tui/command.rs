@@ -458,6 +458,9 @@ fn task_runner_args(agent: &Agent, parallel: usize, max: Option<u8>) -> Vec<OsSt
     if let Some(script) = agent.provider.script_path() {
         args.extend([OsString::from("--script"), script.as_os_str().to_os_string()]);
     }
+    if agent.no_sandbox {
+        args.push(OsString::from("--no-sandbox"));
+    }
     args.extend([OsString::from("task"), OsString::from("run"), OsString::from("--parallel"), OsString::from(parallel.to_string())]);
     if let Some(attempts) = max {
         args.push(OsString::from("--max"));
@@ -1484,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn max_task_runner_args_reach_the_worker_command() {
+    fn task_runner_args_reach_the_worker_command() {
         let dir = tempfile::tempdir().unwrap();
         let agent = crate::agent::tests::agent(dir.path(), vec![]);
         let args = task_runner_args(&agent, 2, Some(4));
@@ -1492,5 +1495,10 @@ mod tests {
         assert_eq!(at.and_then(|i| args.get(i + 1)).map(|arg| arg.as_os_str()), Some(std::ffi::OsStr::new("4")), "{args:?}");
         let args = task_runner_args(&agent, 2, None);
         assert!(!args.iter().any(|arg| arg == "--max"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--no-sandbox"), "{args:?}");
+        let mut agent = crate::agent::tests::agent(dir.path(), vec![]);
+        agent.no_sandbox = true;
+        let args = task_runner_args(&agent, 2, None);
+        assert!(args.iter().any(|arg| arg == "--no-sandbox"), "{args:?}");
     }
 }
