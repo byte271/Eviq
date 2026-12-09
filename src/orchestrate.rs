@@ -565,20 +565,26 @@ fn validation_copy(root: &Path, data: &Path) -> Result<(crate::race::ProtectedCo
 fn isolated_task_shell_failure(root: &Path, data: &Path, task: usize, kind: &str, command: &str) -> Result<Option<String>> {
     let (_dir, copy) = validation_copy(root, data)?;
     let store = Store::open(&copy, data)?;
-    let (_, before) = store.snapshot()?;
-    let (ok, output) = shell_check(&copy, data, task, kind, command)?;
-    let (_, after) = store.snapshot()?;
-    let side_effects = crate::snapshot::changes(&before, &after);
-    if !side_effects.is_empty() {
-        return Ok(Some(format!(
-            "task shell check changed {} workspace file(s); validation commands must not implement or alter task output",
-            side_effects.len()
-        )));
-    }
-    if !ok {
-        return Ok(Some(output));
-    }
-    Ok(None)
+    let result = (|| {
+        let (_, before) = store.snapshot()?;
+        let (ok, output) = shell_check(&copy, data, task, kind, command)?;
+        let (_, after) = store.snapshot()?;
+        let side_effects = crate::snapshot::changes(&before, &after);
+        if !side_effects.is_empty() {
+            return Ok(Some(format!(
+                "task shell check changed {} workspace file(s); validation commands must not implement or alter task output",
+                side_effects.len()
+            )));
+        }
+        if !ok {
+            return Ok(Some(output));
+        }
+        Ok(None)
+    })();
+    // Every validation copy has a unique physical root and is deleted immediately. Its scan cache
+    // can never be reused, so keeping it in central project storage would leak one file per check.
+    store.discard_index();
+    result
 }
 
 /// Runs deterministic task evidence against the post-merge workspace. Exact reads inspect the
@@ -2235,6 +2241,20 @@ PY
         let data = tempfile::tempdir().unwrap();
         let (_copy, path) = validation_copy(root.path(), data.path()).unwrap();
         assert!(path.join("empty/nested").is_dir());
+    }
+
+    #[test]
+    fn validation_copies_do_not_leave_scan_caches() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file.txt"), "content").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        assert!(isolated_task_shell_failure(root.path(), data.path(), 1, "test", "true").unwrap().is_none());
+        let caches = std::fs::read_dir(data.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("index-") && name.ends_with(".json")))
+            .count();
+        assert_eq!(caches, 0, "disposable validation roots must not leak scan caches");
     }
 
     #[test]
