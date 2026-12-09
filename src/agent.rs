@@ -1910,6 +1910,7 @@ impl Agent {
     /// Records `prompt` as answered by work done elsewhere (a race attempt): checkpoints, lets
     /// the selected attempt change the workspace, then checkpoints again so the step can be undone.
     pub fn adopt(&mut self, prompt: &str, attempt: &crate::race::Attempt, host: &mut dyn Host) -> Result<()> {
+        attempt.copy_artifacts(&self.session)?;
         self.undone.clear();
         let store = self.store.as_ref().context("no workspace store")?;
         let (snap, _) = store.snapshot()?;

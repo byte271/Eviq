@@ -16,6 +16,7 @@ use crate::subagent::Confined;
 
 pub struct Attempt {
     pub n: usize,
+    session: String,
     source: Store,
     before: Manifest,
     after: Manifest,
@@ -46,6 +47,41 @@ impl Attempt {
         dest.merge(&self.source, &self.before, &self.after)?;
         Ok(())
     }
+
+    /// Copies this attempt's durable subagent artifacts beside the session that adopted it.
+    /// Attempt workspaces are temporary, so without this even the winning team's exact review
+    /// transcript would be discarded with the private copy.
+    pub(crate) fn copy_artifacts(&self, parent: &Session) -> Result<usize> {
+        let Some(parent_sessions) = &parent.dir else { return Ok(0) };
+        let source = self._dir.path().join("sessions/subagents").join(&self.session);
+        if !source.is_dir() {
+            return Ok(0);
+        }
+        let dest = parent_sessions.join("subagents").join(&parent.id);
+        copy_missing(&source, &dest)
+    }
+}
+
+fn copy_missing(source: &Path, dest: &Path) -> Result<usize> {
+    let mut copied = 0;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir_all(&to)?;
+            copied += copy_missing(&from, &to)?;
+        } else if kind.is_file() {
+            fs::create_dir_all(to.parent().unwrap())?;
+            let mut input = fs::File::open(&from)?;
+            let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+            std::io::copy(&mut input, &mut output)?;
+            fs::set_permissions(&to, entry.metadata()?.permissions())?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 /// What each Eviq Max attempt is told on top of the user's request.
@@ -187,8 +223,10 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         Ok(Some(approved)) => approved.clone(),
         _ => source.snapshot()?.1,
     };
+    let session_id = agent.session.id.clone();
     let mut a = Attempt {
         n,
+        session: session_id,
         changes: snapshot::changes(&before, &after),
         source,
         before,
@@ -272,6 +310,7 @@ mod tests {
         let (_, after) = store.snapshot().unwrap();
         let mut a = Attempt {
             n: 1,
+            session: "attempt-session".into(),
             changes: snapshot::changes(&before, &after),
             source: store,
             before,
@@ -298,6 +337,15 @@ mod tests {
         assert_eq!(fs::read_to_string(root.path().join("sub/added.txt")).unwrap(), "hi\n");
         assert!(!root.path().join("gone.txt").exists());
         assert_eq!(fs::read_to_string(root.path().join("keep.txt")).unwrap(), "same\n");
+
+        let artifact = a._dir.path().join("sessions/subagents/attempt-session/worker-1/review.jsonl");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, "exact review\n").unwrap();
+        let parent_sessions = tempfile::tempdir().unwrap();
+        let parent = Session::create(parent_sessions.path(), root.path()).unwrap();
+        assert_eq!(a.copy_artifacts(&parent).unwrap(), 1);
+        let copied = parent_sessions.path().join(format!("subagents/{}/worker-1/review.jsonl", parent.id));
+        assert_eq!(fs::read_to_string(copied).unwrap(), "exact review\n");
     }
 
     #[tokio::test]
