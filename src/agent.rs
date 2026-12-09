@@ -863,7 +863,7 @@ impl Agent {
                         continue;
                     }
                     Err(e) if overflowed(&e) => {
-                        oracle_rounds = 2;
+                        oracle_rounds = max_oracle_rounds;
                         host.event(Event::Notice {
                             text:
                                 "Oracle repair still exceeds the model context after folding; falling back to the normal repair protocol."
