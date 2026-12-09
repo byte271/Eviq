@@ -222,6 +222,31 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
     while limit.is_none_or(|n| ran < n) {
         let Some(work) = claim(data, sessions, root, &attempted, &[])? else { break };
         attempted.push(work.id);
+        if work.writes.is_some() || work.checks.is_some() {
+            // A scoped task can be approved after a legacy serial runner starts. Never fall back
+            // to live writes for it: run just this task through the same isolated merge path.
+            let work_id = work.id;
+            match start_parallel(root, data, worker, work) {
+                Ok(mut isolated) => {
+                    println!("task {} started in isolated session {}", isolated.work.id, isolated.work.session);
+                    let status = isolated.child.wait().with_context(|| format!("waiting for worker {}", worker.program.display()))?;
+                    let root_store = Store::open(root, data)?;
+                    match finish_parallel(&isolated, status, data, &root_store, worker)? {
+                        ParallelOutcome::WorkerFailed | ParallelOutcome::MergeConflict => failed += 1,
+                        ParallelOutcome::Done | ParallelOutcome::Detached | ParallelOutcome::Stopped => {}
+                    }
+                }
+                Err(e) => {
+                    let note = format!("isolated worker could not start: {e:#}");
+                    let mut tasks = Tasks::open(data)?;
+                    let _ = tasks.finish_active(work_id, Status::Queued, &note)?;
+                    eprintln!("task {work_id} requeued: {note}");
+                    failed += 1;
+                }
+            }
+            ran += 1;
+            continue;
+        }
         println!("task {} started in session {}", work.id, work.session);
         let mut prompt = format!(
             "Task #{}: {}\n\nThis is persistent workspace task #{}. When the task is fully complete, use the `tasks` tool to mark task {} done before your final answer. If it is not complete, leave it active and explain why.",
@@ -2146,6 +2171,33 @@ PY
         let task = tasks.list.iter().find(|t| t.id == id).unwrap();
         assert_eq!(task.status, Status::Queued);
         assert!(task.note.contains("validation commands must not implement"), "{}", task.note);
+    }
+
+    #[test]
+    fn serial_runner_still_isolates_scoped_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "exact output",
+                vec!["task-1.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "task 1".into() }],
+                    shell: String::new(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let ran = run_ready(root.path(), data.path(), &sessions, &worker, None).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "task 1");
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, Status::Done);
     }
 
     #[test]
