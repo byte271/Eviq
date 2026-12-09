@@ -207,7 +207,23 @@ impl Agent {
         };
         relay.abort();
         result?;
-        let report = sub.session.messages.last().map(Message::text).unwrap_or_default();
+        let mut report = sub.session.messages.last().map(Message::text).unwrap_or_default();
+        let verdict_missing =
+            !matches!(report.trim().lines().next_back().map(str::trim), Some("VERDICT: approve" | "VERDICT: changes needed"));
+        if role.name == "review" && verdict_missing {
+            sub.session.record(Record::Msg {
+                m: Message::user_text(
+                    "[Eviq] Your review ended without the required verdict. Reply with exactly one line: `VERDICT: approve` or `VERDICT: changes needed`. Use changes needed only for a concrete verified problem.",
+                ),
+            })?;
+            sub.run(&mut Silent, None, false, None).await?;
+            let verdict_report = sub.session.messages.last().map(Message::text).unwrap_or_default();
+            if verdict_report.trim().lines().count() == 1 && verdict_report.trim().starts_with("VERDICT:") && !report.trim().is_empty() {
+                report = format!("{}\n{}", report.trim(), verdict_report.trim());
+            } else {
+                report = verdict_report;
+            }
+        }
         if report.trim().is_empty() {
             bail!("{} finished without a report", role.name);
         }
