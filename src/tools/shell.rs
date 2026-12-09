@@ -17,6 +17,51 @@ use crate::message::ToolSpec;
 use crate::sandbox::Grant;
 
 const OUTPUT_CHARS: usize = 30_000;
+const WATCH_KEEP: usize = 1 << 20;
+
+/// Bounded rolling output used only for early-stop matching. The final tool result remains capped
+/// separately, so matches after that cap still reach the watcher. Output boundaries are not stable
+/// until a newline arrives; regexes with anchors or word boundaries therefore scan only complete
+/// lines unless the stream has closed.
+#[derive(Default)]
+pub(crate) struct StreamWatch {
+    data: Vec<u8>,
+    writes: usize,
+}
+
+impl StreamWatch {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        self.writes += 1;
+        if self.data.len() > 2 * WATCH_KEEP {
+            let cut = self.data.len() - WATCH_KEEP;
+            self.data.drain(..cut);
+        }
+    }
+
+    pub(crate) fn writes(&self) -> usize {
+        self.writes
+    }
+
+    pub(crate) fn contains(&self, regex: &Regex, pattern: &str, closed: bool) -> bool {
+        let end = if closed || !boundary_sensitive(pattern) {
+            self.data.len()
+        } else {
+            self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1)
+        };
+        regex.is_match(&String::from_utf8_lossy(&self.data[..end]))
+    }
+}
+
+fn boundary_sensitive(pattern: &str) -> bool {
+    pattern.contains('^')
+        || pattern.contains('$')
+        || pattern.contains("\\b")
+        || pattern.contains("\\B")
+        || pattern.contains("\\A")
+        || pattern.contains("\\z")
+        || pattern.contains("\\Z")
+}
 
 pub struct Shell;
 
@@ -27,22 +72,21 @@ fn compile_stop(pattern: Option<&str>) -> Result<Option<(Regex, String)>> {
 }
 
 fn spawn_buffer_watch(
-    buf: Arc<Mutex<Vec<u8>>>,
+    watch: Arc<Mutex<StreamWatch>>,
     pgid: Option<i32>,
     rule: (Regex, String),
     stopped: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut scanned_end = 0;
+        let mut scanned_write = 0;
         loop {
             let matched = {
-                let bytes = buf.lock().unwrap();
-                if bytes.len() == scanned_end {
+                let output = watch.lock().unwrap();
+                if output.writes() == scanned_write {
                     false
                 } else {
-                    let start = if bytes.len() <= 1 << 20 { 0 } else { bytes.len().saturating_sub(64 * 1024) };
-                    scanned_end = bytes.len();
-                    rule.0.is_match(&String::from_utf8_lossy(&bytes[start..]))
+                    scanned_write = output.writes();
+                    output.contains(&rule.0, &rule.1, false)
                 }
             };
             if matched {
@@ -85,8 +129,9 @@ impl Tool for Shell {
              `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Output is \
              streamed while the process runs. Set `stop_on` to a precise regular expression for output \
              that proves the run cannot succeed (for example a compiler's exact error marker): the whole \
-             process group is killed as soon as it appears, instead of waiting for the timeout. Do not \
-             use broad words like `error` when a passing run may print them. For servers, use \
+             process group is killed as soon as it appears, instead of waiting for the timeout. Anchors \
+             and word boundaries are matched only on completed lines, so a partial flush cannot trigger \
+             them. Do not use broad words like `error` when a passing run may print them. For servers, use \
              `background: true` and `jobs` with an output `pattern` rather than fixed sleeps. Commands are \
              sandboxed: they can write only the workspace, temp and package-cache directories, `.git` is \
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
@@ -136,12 +181,13 @@ impl Tool for Shell {
             let _tracked = crate::reaper::Tracked::new(child.id());
             let pgid = child.id().map(|p| p as i32);
             let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
             let stopped = Arc::new(AtomicBool::new(false));
             let stop_pattern = stop.as_ref().map(|(_, pattern)| pattern.clone());
-            let monitor = stop.map(|rule| spawn_buffer_watch(buf.clone(), pgid, rule, stopped.clone()));
+            let monitor = stop.map(|rule| spawn_buffer_watch(watch.clone().expect("stop watcher"), pgid, rule, stopped.clone()));
             let readers = [
-                tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone())),
-                tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone())),
+                tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone())),
+                tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone())),
             ];
 
             let status = tokio::select! {
@@ -235,11 +281,14 @@ fn short(cmd: &str) -> String {
     cmd.lines().next().unwrap_or("").chars().take(80).collect()
 }
 
-async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
+async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>, watch: Option<Arc<Mutex<StreamWatch>>>) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = r.read(&mut chunk).await {
         if n == 0 {
             break;
+        }
+        if let Some(watch) = &watch {
+            watch.lock().unwrap().push(&chunk[..n]);
         }
         let mut b = buf.lock().unwrap();
         if b.len() < 8 << 20 {
@@ -273,6 +322,34 @@ mod tests {
         let started = Instant::now();
         let o = Shell.run(json!({"command": "echo fatal-marker; sleep 30", "timeout": 10, "stop_on": "fatal-marker"}), &cx).await.unwrap();
         assert!(o.error, "{}", o.content);
+        assert!(o.content.contains("stopped early"), "{}", o.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn stop_on_sees_output_after_the_result_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let started = Instant::now();
+        let command = "python3 -c 'import sys,time; sys.stdout.write(\"x\"*9000000+\"\\n\"); print(\"fatal-late-marker\"); sys.stdout.flush(); time.sleep(30)'";
+        let o = Shell.run(json!({"command": command, "timeout": 10, "stop_on": "fatal-late-marker"}), &cx).await.unwrap();
+        assert!(o.error && o.content.contains("stopped early"), "{}", o.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn anchored_stop_on_waits_for_the_line_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let o = Shell
+            .run(json!({"command": "printf fatal; sleep 0.2; echo x; sleep 30", "timeout": 1, "stop_on": "(?m)^fatal$"}), &cx)
+            .await
+            .unwrap();
+        assert!(o.content.contains("timed out"), "{}", o.content);
+        assert!(!o.content.contains("stopped early"), "{}", o.content);
+
+        let started = Instant::now();
+        let o = Shell.run(json!({"command": "echo fatal; sleep 30", "timeout": 10, "stop_on": "(?m)^fatal$"}), &cx).await.unwrap();
         assert!(o.content.contains("stopped early"), "{}", o.content);
         assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
     }

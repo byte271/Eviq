@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
 
-use super::shell::{clean, command};
+use super::shell::{StreamWatch, clean, command};
 use super::{Ctx, Effect, Outcome, Tool, args, clip, spec};
 use crate::message::ToolSpec;
 
@@ -113,36 +113,45 @@ impl Jobs {
         let mut child = command(cx, cmd, grant).spawn()?;
         crate::reaper::track(child.id());
         let out = Arc::new(Mutex::new(Tail::default()));
+        let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
         let pipes_open = Arc::new(AtomicUsize::new(2));
-        tokio::spawn(pump(child.stdout.take().unwrap(), out.clone(), pipes_open.clone()));
-        tokio::spawn(pump(child.stderr.take().unwrap(), out.clone(), pipes_open.clone()));
+        tokio::spawn(pump(child.stdout.take().unwrap(), out.clone(), pipes_open.clone(), watch.clone()));
+        tokio::spawn(pump(child.stderr.take().unwrap(), out.clone(), pipes_open.clone(), watch.clone()));
         let pgid = child.id().map(|p| p as i32);
         let stopped = Arc::new(AtomicBool::new(false));
-        if let Some((pattern, _)) = stop {
-            let watched = out.clone();
+        if let Some((regex, raw_pattern)) = stop {
+            let watched = watch.clone().expect("stop watcher");
             let stopped = stopped.clone();
             let pipes_open = pipes_open.clone();
             tokio::spawn(async move {
-                let mut scanned_end = 0;
+                let mut scanned_write = 0;
+                let mut matched = false;
                 while pipes_open.load(Ordering::SeqCst) != 0 {
-                    let matched = {
+                    matched = {
                         let output = watched.lock().unwrap();
-                        let end = output.end();
-                        if end == scanned_end {
+                        if output.writes() == scanned_write {
                             false
                         } else {
-                            scanned_end = end;
-                            output.contains(&pattern)
+                            scanned_write = output.writes();
+                            output.contains(&regex, &raw_pattern, false)
                         }
                     };
                     if matched {
-                        stopped.store(true, Ordering::SeqCst);
-                        if let Some(pgid) = pgid {
-                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
-                        }
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if !matched {
+                    // Redirection can close both streams before the next polling tick. Once they are
+                    // closed no bytes can still extend an unfinished line, so the final partial output
+                    // is stable enough to scan before deciding the watch missed the failure.
+                    matched = watched.lock().unwrap().contains(&regex, &raw_pattern, true);
+                }
+                if matched {
+                    stopped.store(true, Ordering::SeqCst);
+                    if let Some(pgid) = pgid {
+                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    }
                 }
             });
         }
@@ -214,11 +223,14 @@ impl Jobs {
     }
 }
 
-async fn pump(mut r: impl AsyncRead + Unpin, out: Arc<Mutex<Tail>>, pipes_open: Arc<AtomicUsize>) {
+async fn pump(mut r: impl AsyncRead + Unpin, out: Arc<Mutex<Tail>>, pipes_open: Arc<AtomicUsize>, watch: Option<Arc<Mutex<StreamWatch>>>) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = r.read(&mut chunk).await {
         if n == 0 {
             break;
+        }
+        if let Some(watch) = &watch {
+            watch.lock().unwrap().push(&chunk[..n]);
         }
         out.lock().unwrap().push(&chunk[..n]);
     }
@@ -337,6 +349,26 @@ mod tests {
             )
             .unwrap();
         cx.jobs.wait(id, Duration::from_secs(2), &cx).await;
+        let (_, state) = cx.jobs.read(id, false).unwrap();
+        assert!(state.contains("stopped early"), "{state}");
+    }
+
+    #[tokio::test]
+    async fn stop_on_scans_final_output_when_streams_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let id = cx
+            .jobs
+            .start(
+                &cx,
+                "echo fatal-close-marker; exec sleep 30 >/dev/null 2>&1",
+                Default::default(),
+                Some((Regex::new("fatal-close-marker").unwrap(), "fatal-close-marker".into())),
+            )
+            .unwrap();
+        let started = Instant::now();
+        cx.jobs.wait(id, Duration::from_secs(2), &cx).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
         let (_, state) = cx.jobs.read(id, false).unwrap();
         assert!(state.contains("stopped early"), "{state}");
     }
