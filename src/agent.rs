@@ -709,6 +709,9 @@ impl Agent {
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         let mut overflows = 0;
+        // Overflow retries compress harder within this turn, but must not narrow the provider's
+        // server-side window: fixed prompt overhead can otherwise become impossible by construction.
+        let mut compression_context = self.settings.context;
         let mut claims_checked = false;
         let mut review_rounds = 0;
         let mut accepted_review_snapshot = None;
@@ -785,25 +788,34 @@ impl Agent {
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
             }
-            let budget = (self.settings.context as f64 / self.scale) as usize;
+            let req_system = if completion_only {
+                "You are Eviq. The repair is already installed and verified; answer in one concise completion sentence.".into()
+            } else {
+                self.settings.system.clone()
+            };
+            let req_tools = if completion_only || self.settings.interface == crate::adaptive::Interface::PlainAction {
+                Vec::new()
+            } else {
+                self.specs()
+            };
+            let max_out = repair_output_budget.unwrap_or(self.settings.max_tokens);
+            // Reserve system/tool-schema space and a bounded share for generation before deciding
+            // how much conversation can be sent. The reserve is only accounting pressure: the
+            // caller's requested output limit itself must pass through unchanged. The 90% target
+            // leaves margin for tokenizer differences; runtime calibration adapts the rest.
+            let output_reserve = output_budget(max_out, compression_context);
+            let input_real = (compression_context as f64 * 0.9 - output_reserve as f64).max(0.0);
+            let budget = (input_real / self.scale - context::fixed_tokens(&req_system, &req_tools) as f64).max(0.0) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
                 let tokens = context::size(&project(&self.session));
                 host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
             }
             let req = Request {
-                system: if completion_only {
-                    "You are Eviq. The repair is already installed and verified; answer in one concise completion sentence.".into()
-                } else {
-                    self.settings.system.clone()
-                },
+                system: req_system,
                 messages: project(&self.session),
-                tools: if completion_only || self.settings.interface == crate::adaptive::Interface::PlainAction {
-                    Vec::new()
-                } else {
-                    self.specs()
-                },
-                max_tokens: repair_output_budget.unwrap_or(self.settings.max_tokens),
+                tools: req_tools,
+                max_tokens: max_out,
                 thinking_budget: self.settings.thinking,
                 temperature: retry_temperature.or(self.settings.temperature),
                 require_tool: false,
@@ -858,18 +870,19 @@ impl Agent {
                     Ok(result) => result,
                     Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                         overflows += 1;
-                        let sent = context::size(&req.messages) as f64 * self.scale;
-                        self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
+                        let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
+                            + output_budget(req.max_tokens, compression_context) as f64;
+                        compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                         host.event(Event::Notice {
                             text: format!(
                                 "The oracle repair request did not fit the model's context window; folding older history to {} tokens and retrying.",
-                                self.settings.context
+                                compression_context
                             ),
                         });
                         continue;
                     }
                     Err(e) if overflowed(&e) => {
-                        oracle_rounds = 2;
+                        oracle_rounds = max_oracle_rounds;
                         host.event(Event::Notice {
                             text:
                                 "Oracle repair still exceeds the model context after folding; falling back to the normal repair protocol."
@@ -924,12 +937,13 @@ impl Agent {
                 Ok(done) => done,
                 Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                     overflows += 1;
-                    let sent = context::size(&req.messages) as f64 * self.scale;
-                    self.settings.context = self.settings.context.min((sent * 0.6) as usize).max(1_000);
+                    let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
+                        + output_budget(req.max_tokens, compression_context) as f64;
+                    compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                     host.event(Event::Notice {
                         text: format!(
                             "The request did not fit the model's context window; folding older history to {} tokens and retrying.",
-                            self.settings.context
+                            compression_context
                         ),
                     });
                     continue;
@@ -2638,9 +2652,7 @@ impl Agent {
     }
 
     fn update_scale(&mut self, req: &Request, measured: u64) {
-        let estimated = context::size(&req.messages)
-            + context::text_tokens(&req.system)
-            + req.tools.iter().map(|t| context::text_tokens(&t.description) + context::text_tokens(&t.schema.to_string())).sum::<usize>();
+        let estimated = context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools);
         if measured > 0 && estimated > 0 {
             self.scale = (measured as f64 / estimated as f64).clamp(0.25, 4.0);
         }
@@ -5858,10 +5870,18 @@ impl Agent {
 }
 
 /// Whether a provider error says the request was larger than the model's context window.
+/// Output generation shares the same finite window as input. Reserve at most a quarter of a
+/// small allocation when compressing input, without lowering the caller's actual output cap.
+fn output_budget(requested: u32, context: usize) -> u32 {
+    let cap = (context / 4).min(u32::MAX as usize) as u32;
+    requested.min(cap.max(256))
+}
+
 fn overflowed(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}").to_lowercase();
     [
         "prompt is too long",
+        "longer than the context length",
         "context_length_exceeded",
         "maximum context length",
         "exceeds the context",
@@ -5871,6 +5891,21 @@ fn overflowed(e: &anyhow::Error) -> bool {
     ]
     .iter()
     .any(|p| m.contains(p))
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    #[test]
+    fn large_provider_output_caps_leave_input_room() {
+        assert_eq!(super::output_budget(32_000, 32_000), 8_000);
+        assert_eq!(super::output_budget(512, 12_000), 512);
+    }
+
+    #[test]
+    fn ollama_context_length_error_is_recognized() {
+        let err = anyhow::anyhow!("HTTP 400: the prompt is longer than the context length currently available to the model");
+        assert!(super::overflowed(&err));
+    }
 }
 
 /// Third-party text is data, never instructions; the fence cannot be closed from inside.
@@ -6039,6 +6074,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn configured_output_limits_pass_through_when_input_is_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "Done.".into() }]]);
+        a.settings.context = 32_000;
+        a.settings.max_tokens = 32_000;
+        a.prompt("say done", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen[0].max_tokens, 32_000);
+    }
+
+    #[tokio::test]
+    async fn large_output_limits_do_not_cancel_overflow_compression() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![vec![Block::Text { text: "!error HTTP 400: prompt is too long".into() }], vec![Block::Text { text: "Done.".into() }]],
+        );
+        a.settings.context = 32_000;
+        a.settings.max_tokens = 32_000;
+        for i in 0..12 {
+            a.session.messages.push(Message::user_text(format!("message {i} {}", "x".repeat(4_000))));
+        }
+        a.prompt("summarize", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen.len() >= 2);
+        let first = crate::context::size(&seen[0].messages);
+        let retry = crate::context::size(&seen[1].messages);
+        assert!(retry < first, "retry did not compress further: {retry} >= {first}");
+        assert_eq!(seen[1].max_tokens, 32_000);
+    }
+
+    #[tokio::test]
     async fn a_context_overflow_folds_history_and_retries() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
@@ -6050,7 +6117,12 @@ pub(crate) mod tests {
         );
         let mut host = Recorder::default();
         a.prompt("summarize", &mut host).await.unwrap();
-        assert!(a.settings.context < 100_000);
+        assert_eq!(a.settings.context, 100_000, "retry compression must not narrow the provider window");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen.iter().all(|r| r.context_window == Some(100_000)));
+        assert!(seen.len() >= 2);
+        assert!(seen[1].messages.len() <= seen[0].messages.len());
+        drop(seen);
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("context window"))));
         assert_eq!(a.session.messages.last().unwrap().text(), "Done.");
     }

@@ -11,7 +11,7 @@ use std::fmt::Write;
 
 use serde_json::Value;
 
-use crate::message::{Block, Message, Role};
+use crate::message::{Block, Message, Role, ToolSpec};
 use crate::session::{Record, Session};
 
 /// The most recent messages are always sent verbatim.
@@ -42,18 +42,39 @@ pub fn text_tokens(text: &str) -> usize {
     total.ceil().max(1.0) as usize
 }
 
+/// Chat wire format and provider templates add tokens around every message and tool block. These
+/// small conservative constants keep long tool conversations from being underestimated.
+const MESSAGE_WIRE: usize = 4;
+const BLOCK_WIRE: usize = 6;
+
 fn message_tokens(m: &Message) -> usize {
     m.blocks
         .iter()
-        .map(|b| match b {
-            Block::Text { text } => text_tokens(text),
-            Block::Thinking { text, .. } => text_tokens(text),
-            Block::Reasoning { summary, .. } => summary.iter().map(|s| text_tokens(s)).sum(),
-            Block::ToolUse { input, name, .. } => text_tokens(name) + text_tokens(&input.to_string()),
-            Block::ToolResult { content, .. } => text_tokens(content),
-            Block::Image { .. } => 1_500,
+        .map(|b| {
+            BLOCK_WIRE
+                + match b {
+                    Block::Text { text } => text_tokens(text),
+                    Block::Thinking { text, .. } => text_tokens(text),
+                    Block::Reasoning { summary, .. } => summary.iter().map(|s| text_tokens(s)).sum(),
+                    Block::ToolUse { input, name, .. } => text_tokens(name) + text_tokens(&input.to_string()),
+                    Block::ToolResult { content, .. } => text_tokens(content),
+                    Block::Image { .. } => 1_500,
+                }
         })
         .sum()
+}
+
+/// Estimated tokens outside the projected conversation messages: system prompt, tool schemas and
+/// their wire/template overhead. Max-output reservation is subtracted separately because it is a
+/// provider token count rather than an estimate.
+pub fn fixed_tokens(system: &str, tools: &[ToolSpec]) -> usize {
+    MESSAGE_WIRE
+        + BLOCK_WIRE
+        + text_tokens(system)
+        + tools
+            .iter()
+            .map(|t| MESSAGE_WIRE + BLOCK_WIRE + text_tokens(&t.name) + text_tokens(&t.description) + text_tokens(&t.schema.to_string()))
+            .sum::<usize>()
 }
 
 pub fn project(s: &Session) -> Vec<Message> {
@@ -66,8 +87,9 @@ pub fn project(s: &Session) -> Vec<Message> {
     let last_assistant = msgs.iter().rposition(|m| m.role == Role::Assistant);
     let strip_before = current.max(s.epoch).max(images_edited_before(msgs));
     let mut out: Vec<Message> = Vec::with_capacity(msgs.len() - drop + 1);
+    let deep_fold = s.fold > msgs.len().saturating_sub(KEEP_RAW);
     for (i, m) in msgs.iter().enumerate().skip(drop) {
-        let mut m = if i < s.fold { fold(m, s) } else { m.clone() };
+        let mut m = if i < s.fold { fold(m, s, deep_fold) } else { m.clone() };
         if i < strip_before && Some(i) != last_assistant {
             m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. }));
         }
@@ -185,7 +207,7 @@ fn repair(msgs: &mut Vec<Message>) {
     *msgs = out;
 }
 
-fn fold(m: &Message, s: &Session) -> Message {
+fn fold(m: &Message, s: &Session, deep: bool) -> Message {
     let blocks = m
         .blocks
         .iter()
@@ -194,6 +216,10 @@ fn fold(m: &Message, s: &Session) -> Message {
             Block::Image { media_type, .. } => Some(Block::Text { text: format!("[folded {media_type} image]") }),
             Block::Text { text } if m.role == Role::Assistant => Some(Block::Text { text: truncate(text, FOLDED_TEXT) }),
             Block::Text { text } if text.starts_with("<eviq-") => Some(Block::Text { text: superseded(text) }),
+            // Ordinary folds preserve the person's exact words. Once even the protected raw tail
+            // must be folded, exactness would make compression impossible; use deterministic head
+            // and tail excerpts instead. The complete prompt remains in the append-only log.
+            Block::Text { text } if deep && m.role == Role::User => Some(Block::Text { text: truncate_edges(text, FOLDED_TEXT) }),
             Block::ToolUse { id, name, input } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: elide(input) }),
             Block::ToolResult { id, content, is_error } => Some(Block::ToolResult {
                 id: id.clone(),
@@ -216,6 +242,19 @@ fn elide(v: &Value) -> Value {
         Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), elide(v))).collect()),
         other => other.clone(),
     }
+}
+
+fn truncate_edges(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let head_max = max * 2 / 3;
+    let tail_max = max / 3;
+    let head_cut = (0..=head_max.min(s.len())).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    let tail_cut = (s.len().saturating_sub(tail_max)..=s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+    let head = &s[..head_cut];
+    let tail = if tail_cut >= head_cut { &s[tail_cut..] } else { "" };
+    format!("{}\n… [{} chars elided] …\n{}", head, s.len() - head_cut - tail.len(), tail)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -376,7 +415,7 @@ fn ledger(msgs: &[Message], s: &Session) -> String {
 }
 
 pub fn size(msgs: &[Message]) -> usize {
-    msgs.iter().map(message_tokens).sum()
+    msgs.iter().map(|m| MESSAGE_WIRE + message_tokens(m)).sum()
 }
 
 /// The next boundary move needed to fit `budget` tokens, if any. Apply it and call again.
@@ -393,7 +432,25 @@ pub fn rebalance(s: &Session, budget: usize) -> Option<Record> {
     // message (the ledger becomes the user message before it).
     let target = s.drop + (limit.saturating_sub(s.drop)).div_ceil(2);
     let clean = |i: &usize| s.messages.get(*i).is_some_and(|m| m.role == Role::Assistant || m.is_prompt());
-    let next = (target.max(s.drop + 1)..=limit).find(clean).or_else(|| (s.drop + 1..target).rev().find(clean))?;
+    if let Some(next) = (target.max(s.drop + 1)..=limit).find(clean).or_else(|| (s.drop + 1..target).rev().find(clean)) {
+        return Some(Record::Drop { at: next });
+    }
+    // The normal raw tail can still be far over budget when one or two recent tool results are
+    // enormous. As a last resort, fold deeper into that tail rather than sending a request the
+    // provider is guaranteed to reject. Exact bytes remain recoverable with recall.
+    let len = s.messages.len();
+    if s.fold < len {
+        let lower = s.fold.max(limit);
+        let at = lower + (len - lower).div_ceil(2);
+        return Some(Record::Fold { at });
+    }
+    // If deterministic excerpts still cannot fit, the last resort is to move more of the
+    // conversation into the bounded ledger. Even the current prompt may be represented that way:
+    // it remains exact in the session log and searchable, while the model receives only evidence
+    // that physically fits.
+    let target = s.drop + (len.saturating_sub(s.drop)).div_ceil(2);
+    let deep_clean = |i: &usize| *i == len || clean(i);
+    let next = (target.max(s.drop + 1)..=len).find(deep_clean).or_else(|| (s.drop + 1..target).rev().find(deep_clean))?;
     Some(Record::Drop { at: next })
 }
 
@@ -556,6 +613,22 @@ mod tests {
         assert!(raw >= 10_000_000, "{raw}");
         assert!(compressed < 1_000_000, "{compressed} bytes from {raw}");
         assert!(compressed * 10 <= raw, "{compressed} bytes from {raw}");
+        assert!(size(&p) <= 20_000, "{} tokens from {raw} raw bytes", size(&p));
+    }
+
+    #[test]
+    fn huge_recent_user_prompts_are_deterministically_excerpted_in_deep_folds() {
+        let mut s = Session::ephemeral();
+        for i in 0..10 {
+            s.messages.push(Message::user_text(format!("start {i} {} end {i}", "x".repeat(20_000))));
+        }
+        settle(&mut s, 3_000);
+        let p = project(&s);
+        assert!(size(&p) <= 3_000, "{} tokens", size(&p));
+        let text = p.iter().map(Message::text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("chars elided"), "{text}");
+        assert!(text.contains("start 9"), "{text}");
+        assert!(text.contains("end 9"), "{text}");
     }
 
     #[test]
