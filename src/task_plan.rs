@@ -250,9 +250,9 @@ fn prompt(objective: &str, existing: &[crate::tasks::Task], files: Vec<String>, 
 /// never repaired into semantics Eviq cannot verify.
 pub(crate) async fn propose(agent: &mut Agent, objective: &str, existing: &[crate::tasks::Task]) -> Result<Vec<PlannedTask>> {
     let files = workspace_inventory(agent.root());
-    let custom = agent.settings.system_custom.as_deref().filter(|text| !text.trim().is_empty()).map(|text| crate::tools::clip(text, 4_000));
-    let custom = custom.as_deref();
-    let mut messages = vec![Message::user_text(prompt(objective, existing, files, custom))];
+    let project = crate::prompt::project_instruction(agent.root()).map(|(_, text)| crate::tools::clip(&text, 4_000));
+    let project = project.as_deref();
+    let mut messages = vec![Message::user_text(prompt(objective, existing, files, project))];
     let schema = schema();
     let structured = agent.provider.supports_structured_outputs();
     let output_cap = if agent.provider.is_local() { 1_024 } else { 2_048 };

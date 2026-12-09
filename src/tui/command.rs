@@ -1355,6 +1355,7 @@ mod tests {
         ]}"#;
         let mut agent = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: output.into() }]]);
         agent.ctx.project = Some(dir.path().join("data"));
+        std::fs::write(agent.root().join("EVIQ.md"), "Workspace rule: keep API ownership explicit.").unwrap();
         let stale = crate::cancel::Cancel::default();
         stale.fire();
         agent.use_cancel(stale);
@@ -1384,6 +1385,7 @@ mod tests {
         let planner_prompt = seen[0].messages[0].text();
         assert!(planner_prompt.contains("Output shape exactly"), "{planner_prompt}");
         assert!(planner_prompt.contains("self-contained"), "{planner_prompt}");
+        assert!(planner_prompt.contains("Workspace rule: keep API ownership explicit."), "{planner_prompt}");
         assert!(!agent.ctx.cancel.is_fired(), "planning arms a fresh cancellation token");
         drop(seen);
         drop(io);

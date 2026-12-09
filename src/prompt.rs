@@ -120,6 +120,11 @@ something is broken in production, or the topic is security. Substance always co
 /// Instruction files read from the project root, in order. The first found per directory wins.
 const PROJECT_FILES: [&str; 3] = ["EVIQ.md", "AGENTS.md", "CLAUDE.md"];
 
+/// The first project instruction file in the same precedence order as the normal system prompt.
+pub(crate) fn project_instruction(root: &Path) -> Option<(&'static str, String)> {
+    PROJECT_FILES.iter().find_map(|n| fs::read_to_string(root.join(n)).ok().map(|text| (*n, text)))
+}
+
 /// The full system prompt. Nothing is sent that this function does not return; `eviq prompt`
 /// prints it verbatim.
 pub fn system(
@@ -170,7 +175,7 @@ pub fn system(
             );
         }
     }
-    if let Some((name, text)) = PROJECT_FILES.iter().find_map(|n| fs::read_to_string(root.join(n)).ok().map(|t| (n, t))) {
+    if let Some((name, text)) = project_instruction(root) {
         let _ = write!(out, "\n\n# Project instructions ({name})\n{}", text.trim());
     }
     out
