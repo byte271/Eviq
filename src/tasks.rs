@@ -367,6 +367,10 @@ impl Tasks {
     /// the user or a runner has touched since the requeue is left alone.
     pub(crate) fn restore_requeued(&mut self, entries: &[RequeuedCompletion]) -> Result<Vec<usize>> {
         let mut restored = Vec::new();
+        // Redo makes the work present in the live workspace now. Keeping the original completion
+        // time would make a later rewind to the pre-redo checkpoint miss that the files were gone there.
+        let redone_ns = crate::session::now_ns();
+        let redone = crate::session::now();
         for entry in entries {
             let Some(task) = self.list.iter_mut().find(|t| t.id == entry.before.id) else { continue };
             let untouched = task.status == entry.after.status
@@ -381,9 +385,9 @@ impl Tasks {
                 task.note = entry.before.note.clone();
                 task.completed_by_agent = entry.before.completed_by_agent;
                 task.runner_done = entry.before.runner_done;
-                task.runner_merged_ns = entry.before.runner_merged_ns;
-                task.updated = entry.before.updated;
-                task.updated_ns = entry.before.updated_ns;
+                task.runner_merged_ns = if entry.before.runner_done { redone_ns } else { 0 };
+                task.updated = redone;
+                task.updated_ns = redone_ns;
                 restored.push(task.id);
             }
         }

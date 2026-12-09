@@ -6135,6 +6135,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rewinding_before_redo_requeues_redone_task_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let data = dir.path().join("data");
+        a.ctx.project = Some(data.clone());
+        let mut host = Recorder::default();
+        a.begin_direct_change("change a").unwrap();
+        std::fs::write(a.root().join("foreground.txt"), "foreground\n").unwrap();
+        a.finish_direct_change("changed".into(), &mut host).unwrap();
+
+        let id = {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            let id = tasks.add("runner work", vec![]).unwrap();
+            tasks.claim(id, "runner-session").unwrap();
+            id
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(a.root().join("runner.txt"), "runner\n").unwrap();
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            assert!(tasks.finish_active(id, crate::tasks::Status::Done, "merged").unwrap());
+        }
+        assert_eq!(a.undo().unwrap().requeued_tasks, vec![id]);
+        assert!(a.redo().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(a.root().join("runner.txt")).unwrap(), "runner\n");
+        let before_redo = a.session.checkpoints.iter().rev().find(|checkpoint| checkpoint.label == "before redo").unwrap().n;
+
+        let rewind = a.rewind(before_redo, true, false).unwrap();
+        assert_eq!(rewind.requeued_tasks, vec![id]);
+        assert!(!a.root().join("runner.txt").exists());
+        let tasks = crate::tasks::Tasks::open(&data).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, crate::tasks::Status::Queued);
+    }
+
+    #[test]
     fn redo_requeues_task_work_completed_after_the_undo_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(dir.path(), vec![]);
