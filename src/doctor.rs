@@ -96,7 +96,7 @@ fn sandbox(_: &Path) {
     let Ok(exe) = std::env::current_exe() else { return bad("sandbox", "cannot find the eviq binary") };
     let Ok(root) = tempfile::tempdir() else { return bad("sandbox", "no temp directory") };
     // The sandbox says so on stderr when the kernel does not enforce Landlock.
-    let out = std::process::Command::new(exe).arg("__sandbox").arg(root.path()).args(["0", "none", "true"]).output();
+    let out = std::process::Command::new(exe).arg("__sandbox").arg(root.path()).args(["0", "none", "", "true"]).output();
     match out {
         Ok(o) if String::from_utf8_lossy(&o.stderr).contains("Landlock is unavailable") => {
             bad("sandbox", "Landlock is not enforced on this kernel; commands can write anywhere (needs Linux 5.13+)")
