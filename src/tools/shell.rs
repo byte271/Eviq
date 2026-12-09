@@ -148,6 +148,10 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Comm
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("EVIQ", "1")
+        // Worker-result capture is process-to-runner control state, not input for commands the
+        // worker happens to run. Keeping it out of shells prevents a nested accidental `eviq` call
+        // from overwriting the exact evidence for the real worker invocation.
+        .env_remove("EVIQ_WORKER_RESULT")
         .process_group(0)
         .kill_on_drop(true);
     if let Some(home) = &cx.home {

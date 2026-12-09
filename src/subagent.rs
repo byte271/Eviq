@@ -219,6 +219,7 @@ impl Agent {
             completion_proof: false,
             artifact_base: self.artifact_base.clone(),
             parallel_task: None,
+            worker_result: None,
             no_sandbox: self.no_sandbox,
             merge_lock: Arc::default(),
         };

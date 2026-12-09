@@ -843,6 +843,7 @@ async fn run(cli: Cli) -> Result<()> {
         if prompt.trim().is_empty() {
             bail!("empty prompt");
         }
+        agent.worker_result = std::env::var_os("EVIQ_WORKER_RESULT").map(std::path::PathBuf::from);
         let mut host = ui::Headless { json: cli.json, auto: mode == Mode::Full, usage: Default::default(), open: false };
         let cancel = agent.arm();
         let cancel_for_race = cancel.clone();
@@ -856,6 +857,13 @@ async fn run(cli: Cli) -> Result<()> {
             (n, max) => race(&mut agent, n.map_or(4, usize::from), &prompt, max, &cancel_for_race, &mut host).await,
         };
         watch.abort();
+        if let Some(path) = agent.worker_result.clone()
+            && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == 0)
+            && let Some(text) = orchestrate::final_invocation_assistant_text(&agent.session, &prompt)
+            && let Err(e) = snapshot::durable_write(&path, text.as_bytes(), Some(0o600))
+        {
+            eprintln!("eviq: warning: could not write worker result {}: {e:#}", path.display());
+        }
         if host.open {
             println!();
         }

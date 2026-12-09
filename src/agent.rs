@@ -190,6 +190,9 @@ pub struct Agent {
     pub(crate) artifact_base: Option<std::path::PathBuf>,
     /// The parallel queue task this worker must prove complete, captured once from its process env.
     pub(crate) parallel_task: Option<usize>,
+    /// Exact output capture for a print-mode persistent worker. This is explicit state rather than
+    /// ambient tool behavior so nested interactive sessions do not overwrite another worker's evidence.
+    pub(crate) worker_result: Option<std::path::PathBuf>,
     /// Whether this process was started with command sandboxing explicitly disabled. Interactive
     /// task orchestration must pass that same trust decision to its runner child.
     pub(crate) no_sandbox: bool,
@@ -288,6 +291,7 @@ impl Agent {
             completion_proof: true,
             artifact_base: None,
             parallel_task: std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse().ok()),
+            worker_result: None,
             no_sandbox: false,
             merge_lock: Arc::default(),
         }
@@ -1398,6 +1402,21 @@ impl Agent {
                     continue;
                 }
                 let completion_claimed = claims_task_completion(&text);
+                let exact_parallel_completion =
+                    self.parallel_task.is_some_and(|task_id| textual_parallel_completion(&text, &task_id.to_string()));
+                let parallel_completion_recorded =
+                    self.parallel_task.is_some() && self.root().join(crate::snapshot::COMPLETION_MARKER).exists();
+                if self.depth == 0
+                    && !text.trim().is_empty()
+                    && !exact_parallel_completion
+                    && let Some(path) = self.worker_result.clone()
+                    && (!parallel_completion_recorded || std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == 0))
+                    && let Err(e) = crate::snapshot::durable_write(&path, text.as_bytes(), Some(0o600))
+                {
+                    host.event(Event::Notice {
+                        text: format!("warning: could not preserve exact worker output {}: {e:#}", path.display()),
+                    });
+                }
                 if self.depth == 0
                     && let Some(task_id) = self.parallel_task
                     && textual_parallel_completion(&text, &task_id.to_string())
@@ -6460,6 +6479,29 @@ pub(crate) mod tests {
         for p in ["AGENTS.md", ".eviq/agents/review.md", ".claude/skills/x/SKILL.md"] {
             assert_eq!(a.effect("write", &json!({"path": p})), Effect::Exec, "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn print_worker_result_preserves_the_validated_final_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "Done with exact token.".into() }]]);
+        let result = dir.path().join("worker-result.txt");
+        a.worker_result = Some(result.clone());
+        a.prompt("say done", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(result).unwrap(), "Done with exact token.");
+    }
+
+    #[tokio::test]
+    async fn completion_bookkeeping_does_not_overwrite_worker_result_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "task completion recorded for the parallel runner".into() }]]);
+        a.parallel_task = Some(1);
+        std::fs::write(dir.path().join("ws").join(crate::snapshot::COMPLETION_MARKER), "done").unwrap();
+        let result = dir.path().join("worker-result.txt");
+        std::fs::write(&result, "substantive dependency output").unwrap();
+        a.worker_result = Some(result.clone());
+        a.prompt("finish", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(result).unwrap(), "substantive dependency output");
     }
 
     #[tokio::test]

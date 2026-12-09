@@ -5,8 +5,7 @@
 //! copies, then conservatively merges each completed copy back one at a time.
 
 use std::fs;
-use std::io::{BufRead, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -86,6 +85,18 @@ fn instructions(task: &crate::tasks::Task) -> String {
     if brief.is_empty() || brief == task.title.trim() { task.title.clone() } else { format!("{}\n\n{brief}", task.title) }
 }
 
+fn session_for_claim(data: &Path, sessions: &Path, root: &Path, attached: Option<&str>) -> Result<String> {
+    if let Some(session) = attached
+        && dependency_session_path(data, session).is_some()
+    {
+        return Ok(session.to_string());
+    }
+    // A deleted log cannot be resumed. Requeue recovery intentionally keeps the attachment for
+    // ordinary interrupts, but claiming must replace it once the transcript itself is gone instead
+    // of failing every retry before later ready tasks can start.
+    Ok(Session::create(sessions, root)?.id)
+}
+
 fn enforcement_instructions(work: &Claim) -> String {
     let mut out = String::new();
     if let Some(writes) = &work.writes {
@@ -136,11 +147,6 @@ fn bounded_exact_tail(raw: &str, max_bytes: usize) -> Option<String> {
             start += 1;
         }
         tail = &tail[start..];
-        // Do not begin evidence in the middle of a line: a credential or command clipped at the
-        // left edge would lose the context both redaction and the receiving model need.
-        if let Some((_, rest)) = tail.split_once('\n') {
-            tail = rest;
-        }
     }
     let trimmed = tail.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -168,19 +174,48 @@ fn worker_result_path(data: &Path, task: usize, session: &str) -> PathBuf {
     data.join("worker-results").join(format!("{task}-{}.txt", if session_part.is_empty() { "worker" } else { &session_part }))
 }
 
-fn final_assistant_text(session: &Session) -> Option<String> {
-    session
-        .messages
-        .iter()
-        .rev()
-        .filter(|message| message.role == crate::message::Role::Assistant)
-        .map(crate::message::Message::text)
-        .find(|text| !text.trim().is_empty())
+fn final_assistant_text_after(session: &Session, start: usize) -> Option<String> {
+    for index in (start..session.messages.len()).rev() {
+        let message = &session.messages[index];
+        if message.role != crate::message::Role::Assistant {
+            continue;
+        }
+        let text = message.text();
+        if text.trim().is_empty() {
+            continue;
+        }
+        // Parallel workers can be asked one final internal completion-proof question after the
+        // substantive answer. That bookkeeping reply is not dependency evidence, so look through it
+        // to the answer that caused the runner to ask for completion proof.
+        let completion_bookkeeping =
+            session.messages[start..index].iter().rev().find(|message| message.role == crate::message::Role::User).is_some_and(|message| {
+                let text = message.text();
+                text.starts_with("[Eviq] The parallel task is ending without completion proof.")
+                    || text.starts_with("[Eviq] The implementation work appears finished, but completion proof is missing.")
+            });
+        if !completion_bookkeeping {
+            return Some(text);
+        }
+    }
+    None
 }
 
-/// Opens the exact stdout capture for one worker invocation, truncated so output from an earlier
-/// run or a previously deleted session cannot be mistaken for this run. The filename uses the
-/// canonical session id rather than a reusable display name.
+pub(crate) fn final_assistant_text(session: &Session) -> Option<String> {
+    final_assistant_text_after(session, 0)
+}
+
+/// The final substantive assistant text for one print-mode invocation. The exact prompt is the
+/// invocation boundary: a resumed worker session must not contribute an earlier run's reply when
+/// this run ended through internal completion bookkeeping.
+pub(crate) fn final_invocation_assistant_text(session: &Session, prompt: &str) -> Option<String> {
+    let start =
+        session.messages.iter().rposition(|message| message.role == crate::message::Role::User && message.text().starts_with(prompt))?;
+    final_assistant_text_after(session, start)
+}
+
+/// Prepares the exact final-response capture for one worker invocation, emptying output from an
+/// earlier run or a previously deleted session. The filename uses the canonical session id rather
+/// than a reusable display name.
 fn worker_result_meta_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{}.meta", path.file_name().unwrap_or_default().to_string_lossy()))
 }
@@ -193,7 +228,7 @@ fn write_worker_result_meta(path: &Path, prompt: &str) -> Result<()> {
     crate::snapshot::durable_write(&worker_result_meta_path(path), invocation_fingerprint(prompt).as_bytes(), Some(0o600))
 }
 
-fn open_worker_result(data: &Path, task: usize, session_ref: &str, prompt: &str) -> Result<(PathBuf, fs::File)> {
+fn prepare_worker_result(data: &Path, task: usize, session_ref: &str, prompt: &str) -> Result<PathBuf> {
     let session_path =
         dependency_session_path(data, session_ref).with_context(|| format!("worker session `{session_ref}` does not exist"))?;
     let session = Session::open(&session_path).with_context(|| format!("reading worker session {}", session_path.display()))?;
@@ -202,12 +237,11 @@ fn open_worker_result(data: &Path, task: usize, session_ref: &str, prompt: &str)
         fs::create_dir_all(parent)?;
     }
     write_worker_result_meta(&path, prompt)?;
-    let file = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok((path, file))
+    crate::snapshot::durable_write(&path, b"", Some(0o600))?;
+    Ok(path)
 }
 
-/// Validates that captured stdout came from a worker prompt present in this exact session log.
+/// Validates that the captured final response came from a worker prompt present in this exact session log.
 /// The raw log is append-only, so later folds or truncations do not erase the invocation evidence;
 /// a deleted and recreated session does not contain it.
 fn valid_worker_result_invocation(session_path: &Path, result_path: &Path) -> Result<bool> {
@@ -237,24 +271,6 @@ fn valid_worker_result_invocation(session_path: &Path, result_path: &Path) -> Re
     Ok(false)
 }
 
-fn tee_worker_stdout(mut input: std::process::ChildStdout, mut file: fs::File) -> std::thread::JoinHandle<Result<()>> {
-    std::thread::spawn(move || {
-        let mut bytes = [0; 8192];
-        loop {
-            let n = input.read(&mut bytes)?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&bytes[..n])?;
-            let mut out = std::io::stdout();
-            let _ = out.write_all(&bytes[..n]);
-            let _ = out.flush();
-        }
-        file.sync_all()?;
-        Ok(())
-    })
-}
-
 fn captured_worker_output(data: &Path, task: usize, session_id: &str, max_bytes: usize) -> Result<Option<String>> {
     let path = worker_result_path(data, task, session_id);
     let text = match fs::read_to_string(&path) {
@@ -265,8 +281,8 @@ fn captured_worker_output(data: &Path, task: usize, session_id: &str, max_bytes:
     Ok(bounded_exact_tail(&text, max_bytes))
 }
 
-/// Exact evidence from one worker invocation. Captured stdout is primary evidence because it is
-/// tied to the process invocation rather than whatever a reused session later contains; for older
+/// Exact evidence from one worker invocation. The captured final response is primary evidence
+/// because it is tied to the process invocation rather than whatever a reused session later contains; for older
 /// unshared sessions the transcript final response remains compatible evidence. The headless output
 /// log is only a fallback because it also contains tool progress. If the session itself was deleted,
 /// its output must not reenter a later model prompt.
@@ -280,10 +296,14 @@ fn dependency_worker_output(
     let Some(session_path) = dependency_session_path(data, session_id) else { return Ok(None) };
     let session = Session::open(&session_path).with_context(|| format!("reading dependency session {}", session_path.display()))?;
     let result = worker_result_path(data, task.id, &session.id);
-    if result.is_file() && valid_worker_result_invocation(&session_path, &result)? {
-        // A capture exists for this exact worker invocation. Even an empty capture is authoritative:
-        // falling through to the transcript could resurrect an unrelated reply from reused history.
-        return captured_worker_output(data, task.id, &session.id, max_bytes);
+    if result.is_file() {
+        // A capture exists for this task/session incarnation. Even an empty or invalid capture is
+        // authoritative: falling through to the transcript could resurrect an unrelated reply.
+        return if valid_worker_result_invocation(&session_path, &result)? {
+            captured_worker_output(data, task.id, &session.id, max_bytes)
+        } else {
+            Ok(None)
+        };
     }
     if !shared_session && let Some(text) = final_assistant_text(&session).and_then(|text| bounded_exact_tail(&text, max_bytes)) {
         return Ok(Some(text));
@@ -350,10 +370,7 @@ fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize], busy_session
     let instructions = instructions_with_handoff(data, &tasks, task);
     let writes = task.writes.clone();
     let checks = task.checks.clone();
-    let session = match &task.session {
-        Some(s) => s.clone(),
-        None => Session::create(sessions, root)?.id,
-    };
+    let session = session_for_claim(data, sessions, root, task.session.as_deref())?;
     tasks.claim(id, &session)?;
     Ok(Some(Claim { id, instructions, session, writes, checks }))
 }
@@ -376,10 +393,7 @@ fn claim_specific(data: &Path, sessions: &Path, root: &Path, id: usize) -> Resul
     let instructions = instructions_with_handoff(data, &tasks, task);
     let writes = task.writes.clone();
     let checks = task.checks.clone();
-    let session = match &task.session {
-        Some(s) => s.clone(),
-        None => Session::create(sessions, root)?.id,
-    };
+    let session = session_for_claim(data, sessions, root, task.session.as_deref())?;
     tasks.claim(id, &session)?;
     Ok(Some(Claim { id, instructions, session, writes, checks }))
 }
@@ -510,24 +524,17 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
         prompt.push_str(&enforcement_instructions(&work));
         // The prompt travels on stdin rather than argv: task titles can be private, while process
         // command lines are visible to other local users on many systems.
-        let (_result_path, result_file) = open_worker_result(data, work.id, &work.session, &prompt)?;
+        let result_path = prepare_worker_result(data, work.id, &work.session, &prompt)?;
         let mut cmd = worker.command(root, &work.session);
+        cmd.env("EVIQ_WORKER_RESULT", result_path.as_os_str());
         cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
         let mut child = cmd.spawn().with_context(|| format!("starting worker {}", worker.program.display()))?;
-        let stdout = child.stdout.take().context("capturing worker stdout")?;
-        let tee = tee_worker_stdout(stdout, result_file);
         let input_result = child.stdin.take().map(|mut input| {
             let result = input.write_all(prompt.as_bytes());
             drop(input);
             result
         });
         let status = child.wait().with_context(|| format!("waiting for worker {}", worker.program.display()))?;
-        match tee.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("warning: could not preserve exact worker output for task {}: {e:#}", work.id),
-            Err(_) => eprintln!("warning: could not preserve exact worker output for task {}: output thread panicked", work.id),
-        }
         if let Some(result) = input_result {
             result.context("sending the task to the worker")?;
         }
@@ -618,9 +625,10 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     fs::create_dir_all(&logs)?;
     let log = worker_log_path(data, work.id, &work.session);
     let output = fs::OpenOptions::new().create(true).append(true).open(&log)?;
-    let (_result_path, result_output) = open_worker_result(data, work.id, &work.session, &prompt)?;
+    let result_path = prepare_worker_result(data, work.id, &work.session, &prompt)?;
     let mut cmd = worker.command(&copy, &work.session);
     cmd.env("EVIQ_PROJECT_DIR", data);
+    cmd.env("EVIQ_WORKER_RESULT", result_path.as_os_str());
     cmd.env("EVIQ_TASKS_DIR", dir.path().join("queue"));
     cmd.env("EVIQ_PARALLEL_TASK", work.id.to_string());
     if let Some(checks) = work.checks.as_ref().filter(|checks| !checks.is_empty()) {
@@ -635,7 +643,7 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
         cmd.env("EVIQ_PARALLEL_ROOT", copy);
     }
     cmd.stdin(Stdio::piped());
-    cmd.stdout(Stdio::from(result_output));
+    cmd.stdout(Stdio::from(output.try_clone()?));
     cmd.stderr(Stdio::from(output));
     let mut child = cmd.spawn().with_context(|| format!("starting worker {}", worker.program.display()))?;
     let write_result = child.stdin.take().map(|mut input| {
@@ -1919,6 +1927,7 @@ Verification: the focused test passes."
 
         let mut replacement = Session::create(&sessions, &root).unwrap();
         replacement.record(crate::session::Record::Name { name: "reused result".into() }).unwrap();
+        record_text(&mut replacement, crate::message::Role::Assistant, "replacement session reply");
         drop(replacement);
         {
             let task = tasks.list.iter_mut().find(|task| task.id == dependency).unwrap();
@@ -1929,6 +1938,7 @@ Verification: the focused test passes."
         let task = tasks.list.iter().find(|task| task.id == dependent).unwrap();
         let handoff = dependency_handoff(&data, &tasks, task);
         assert!(!handoff.contains("deleted session output"), "{handoff}");
+        assert!(!handoff.contains("replacement session reply"), "{handoff}");
     }
 
     #[test]
@@ -1956,6 +1966,78 @@ Verification: the focused test passes."
         let task = tasks.list.iter().find(|task| task.id == dependent).unwrap();
         let handoff = dependency_handoff(&data, &tasks, task);
         assert!(!handoff.contains("earlier unrelated reply"), "{handoff}");
+    }
+
+    #[test]
+    fn worker_result_skips_parallel_completion_bookkeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::create(&sessions, &root).unwrap();
+        record_text(&mut session, crate::message::Role::Assistant, "substantive result HANDOFF-ALPHA-941");
+        record_text(
+            &mut session,
+            crate::message::Role::User,
+            "[Eviq] The parallel task is ending without completion proof. If and only if the task is fully complete, reply with proof.",
+        );
+        record_text(&mut session, crate::message::Role::Assistant, "task completion recorded for the parallel runner");
+        assert_eq!(final_assistant_text(&session).as_deref(), Some("substantive result HANDOFF-ALPHA-941"));
+    }
+
+    #[test]
+    fn invocation_result_does_not_cross_the_current_worker_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::create(&sessions, &root).unwrap();
+        record_text(&mut session, crate::message::Role::User, "worker prompt");
+        record_text(&mut session, crate::message::Role::Assistant, "older invocation reply");
+        record_text(
+            &mut session,
+            crate::message::Role::User,
+            "worker prompt
+
+[Eviq] appended runtime evidence",
+        );
+        record_text(
+            &mut session,
+            crate::message::Role::User,
+            "[Eviq] The parallel task is ending without completion proof. If and only if the task is fully complete, reply with proof.",
+        );
+        record_text(&mut session, crate::message::Role::Assistant, "task completion recorded for the parallel runner");
+        assert_eq!(final_invocation_assistant_text(&session, "worker prompt"), None);
+    }
+
+    #[test]
+    fn bounded_exact_tail_keeps_long_single_line_answers() {
+        let answer = "x".repeat(2400);
+        let excerpt = bounded_exact_tail(&format!("{answer}\n"), 1600).unwrap();
+        assert_eq!(excerpt, "x".repeat(1599));
+    }
+
+    #[test]
+    fn claims_replace_deleted_attached_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let sessions = data.join("sessions");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tasks = Tasks::open(&data).unwrap();
+        let id = tasks.add("task with deleted session", vec![]).unwrap();
+        let session = Session::create(&sessions, &root).unwrap();
+        let old_id = session.id.clone();
+        let old_path = session.path().unwrap();
+        drop(session);
+        tasks.claim(id, &old_id).unwrap();
+        tasks.finish_active(id, Status::Queued, "interrupted").unwrap();
+        std::fs::remove_file(old_path).unwrap();
+        drop(tasks);
+
+        let claimed = claim(&data, &sessions, &root, &[], &[]).unwrap().unwrap();
+        assert!(sessions.join(format!("{}.jsonl", claimed.session)).is_file());
+        assert!(Session::open(&sessions.join(format!("{}.jsonl", claimed.session))).unwrap().messages.is_empty());
     }
 
     #[test]
