@@ -249,14 +249,22 @@ fn lines(s: &Session, active_message: Option<usize>) -> Vec<Line<'_>> {
 /// Logs searched by recall: the same newest direct sessions as before, plus an equal bounded
 /// budget of durable subagent artifacts. Keeping the budgets separate prevents a busy team run
 /// from pushing ordinary user sessions out of recall.
-fn searchable_logs(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = session::list(dir).into_iter().take(SESSIONS).collect();
-    let mut artifacts = Vec::new();
-    for parent in std::fs::read_dir(dir.join("subagents")).into_iter().flatten().flatten() {
-        if parent.path().is_dir() {
-            artifacts.extend(session::list(&parent.path()));
+pub(crate) fn searchable_logs(dir: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|x| x == "jsonl") {
+                out.push(path);
+            }
         }
     }
+
+    let mut out: Vec<PathBuf> = session::list(dir).into_iter().take(SESSIONS).collect();
+    let mut artifacts = Vec::new();
+    collect(&dir.join("subagents"), &mut artifacts);
     artifacts.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     out.extend(artifacts.into_iter().take(SESSIONS));
     out
@@ -351,7 +359,7 @@ mod tests {
     fn recall_searches_durable_subagent_artifacts() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = dir.path().join("sessions");
-        let artifacts = sessions.join("subagents/main-session");
+        let artifacts = sessions.join("subagents/main-session/worker-1");
         let mut artifact = Session::create(&artifacts, Path::new("/w")).unwrap();
         artifact.record(crate::session::Record::Msg { m: Message::user_text("artifact-only exact evidence") }).unwrap();
         drop(artifact);
