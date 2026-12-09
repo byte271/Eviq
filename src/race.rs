@@ -132,6 +132,9 @@ pub struct Attempt {
     pub checked: bool,
     pub report: String,
     pub error: Option<String>,
+    /// The logical delta itself is unsafe to adopt. Objective acceptance can rescue weak-model
+    /// execution/reporting failures, but it can never make an unsafe manifest safe.
+    adoption_unsafe: bool,
     staging: Option<PathBuf>,
     _artifact_lock: Option<FileLock>,
     _dir: WorkspaceCopy,
@@ -156,6 +159,25 @@ fn propagate_parallel_completion(attempt_root: &Path, dest: &Store, expected: us
     Ok(())
 }
 
+/// Chooses the best attempt that objective acceptance evidence proves correct. Completion proof
+/// still improves rank, but deterministic approval is stronger than small-model bookkeeping and
+/// review/reporting failures. Only an unsafe adoption delta is unconditionally disqualifying.
+pub(crate) fn best_verified<'a>(
+    attempts: &'a [Attempt],
+    mut validate: impl FnMut(&'a Attempt) -> Result<Option<String>>,
+) -> Result<Option<&'a Attempt>> {
+    let mut passing = Vec::new();
+    for attempt in attempts {
+        if attempt.adoption_unsafe {
+            continue;
+        }
+        if validate(attempt)?.is_none() {
+            passing.push(attempt);
+        }
+    }
+    Ok(passing.into_iter().min_by_key(|attempt| attempt.rank()))
+}
+
 /// Chooses the best adoptable attempt. Persistent parallel workers require exact completion proof,
 /// even when the correct task outcome is proof-only; ordinary races still require a workspace change.
 pub(crate) fn best_for_adoption(attempts: &[Attempt], require_completion: bool) -> Option<&Attempt> {
@@ -166,8 +188,12 @@ pub(crate) fn best_for_adoption(attempts: &[Attempt], require_completion: bool) 
 }
 
 impl Attempt {
+    pub(crate) fn store(&self) -> &Store {
+        &self.source
+    }
+
     /// Completed attempts first, then real changes, then the smallest diff.
-    fn rank(&self) -> (bool, bool, bool, usize) {
+    pub(crate) fn rank(&self) -> (bool, bool, bool, usize) {
         // Exact task completion is more important than diff size. In ordinary races no completion
         // proof exists, so this extra key does not change their ordering.
         (self.error.is_some(), !self.completed, self.changes.is_empty(), self.added + self.removed)
@@ -179,7 +205,20 @@ impl Attempt {
     }
 
     pub fn apply(&self, dest: &Store) -> Result<()> {
-        if let Some(e) = &self.error {
+        self.apply_inner(dest, false)
+    }
+
+    /// Adopts work whose objective acceptance evidence was checked by the caller. Process/report
+    /// errors may be weak-model bookkeeping failures; an unsafe adoption delta still cannot apply.
+    pub(crate) fn apply_verified(&self, dest: &Store) -> Result<()> {
+        self.apply_inner(dest, true)
+    }
+
+    fn apply_inner(&self, dest: &Store, verified: bool) -> Result<()> {
+        if self.adoption_unsafe {
+            bail!("Cannot adopt an unsafe attempt: {}", self.error.as_deref().unwrap_or("unsafe workspace delta"));
+        }
+        if !verified && let Some(e) = &self.error {
             bail!("Cannot adopt an incomplete attempt: {e}");
         }
         // Ignore-rule changes are not deletions. A newly ignored file that still exists unchanged
@@ -200,9 +239,6 @@ impl Attempt {
     /// Moves this attempt's durable subagent artifacts beside the session that adopted it. They
     /// are staged in protected central storage, never in the command-writable temporary workspace.
     pub(crate) fn preserve_artifacts(&self, parent: &Session) -> Result<bool> {
-        if self.error.is_some() {
-            return Ok(false);
-        }
         let Some(staging) = &self.staging else { return Ok(false) };
         let source = staging.join("artifacts");
         if !source.is_dir() {
@@ -500,8 +536,8 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     };
     // Reject attempts whose logical adoption delta is unsafe before ranking. Otherwise a winner
     // can fail only during final adoption and hide a different valid attempt.
-    let adoption_error =
-        if result.is_ok() { crate::snapshot::manifest_preserving_untouched_ignored(source.root(), &before, &after).err() } else { None };
+    let adoption_error = crate::snapshot::manifest_preserving_untouched_ignored(source.root(), &before, &after).err();
+    let adoption_unsafe = adoption_error.is_some();
     let session_id = agent.session.id.clone();
     let parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
     let completed =
@@ -520,6 +556,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         checked: result.is_ok() && main.settings.check.is_some(),
         report,
         error: result.err().or(adoption_error).map(|e| format!("{e:#}")),
+        adoption_unsafe,
         staging,
         _artifact_lock: artifact_lock,
         _dir: dir,
@@ -670,6 +707,62 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn synthetic_attempt(n: usize) -> Attempt {
+        let copy = tempfile::tempdir().unwrap();
+        let ws = copy.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let source = Store::open(&ws, &copy.path().join("data")).unwrap();
+        Attempt {
+            n,
+            session: format!("synthetic-{n}"),
+            root: ws,
+            completed: false,
+            source,
+            before: Default::default(),
+            after: Default::default(),
+            changes: Vec::new(),
+            added: 0,
+            removed: 0,
+            checked: false,
+            report: String::new(),
+            error: None,
+            adoption_unsafe: false,
+            staging: None,
+            _artifact_lock: None,
+            _dir: WorkspaceCopy::Temporary(copy),
+        }
+    }
+
+    #[test]
+    fn verified_selection_prefers_a_passing_attempt_over_a_smaller_failing_one() {
+        let mut small_wrong = synthetic_attempt(1);
+        small_wrong.completed = true;
+        small_wrong.changes = vec![Change { path: "wrong.txt".into(), kind: crate::snapshot::ChangeKind::Added }];
+        small_wrong.added = 1;
+        let mut large_correct = synthetic_attempt(2);
+        large_correct.changes = vec![Change { path: "correct.txt".into(), kind: crate::snapshot::ChangeKind::Added }];
+        large_correct.added = 100;
+        assert!(small_wrong.rank() < large_correct.rank(), "the unchecked ranking would choose the wrong smaller diff");
+        let attempts = vec![small_wrong, large_correct];
+        let chosen =
+            best_verified(&attempts, |attempt| Ok(if attempt.n == 2 { None } else { Some("wrong bytes".into()) })).unwrap().unwrap();
+        assert_eq!(chosen.n, 2);
+    }
+
+    #[test]
+    fn verified_selection_rejects_failed_attempts_but_can_rescue_errored_passing_work() {
+        let mut failed = synthetic_attempt(1);
+        failed.changes = vec![Change { path: "failed.txt".into(), kind: crate::snapshot::ChangeKind::Added }];
+        let mut errored_correct = synthetic_attempt(2);
+        errored_correct.error = Some("reviewer stopped".into());
+        errored_correct.changes = vec![Change { path: "correct.txt".into(), kind: crate::snapshot::ChangeKind::Added }];
+        let attempts = vec![failed, errored_correct];
+        let chosen =
+            best_verified(&attempts, |attempt| Ok(if attempt.n == 2 { None } else { Some("wrong bytes".into()) })).unwrap().unwrap();
+        assert_eq!(chosen.n, 2);
+        assert!(best_verified(&attempts, |_| Ok(Some("wrong bytes".into()))).unwrap().is_none());
+    }
+
     #[test]
     fn protected_copies_live_under_central_storage_and_clean_up() {
         let sessions = tempfile::tempdir().unwrap();
@@ -722,6 +815,56 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn verified_selection_and_apply_never_bypass_an_unsafe_delta() {
+        let mut unsafe_attempt = synthetic_attempt(1);
+        unsafe_attempt.adoption_unsafe = true;
+        unsafe_attempt.error = Some("unsafe workspace delta".into());
+        let attempts = vec![unsafe_attempt];
+        assert!(best_verified(&attempts, |_| Ok(None)).unwrap().is_none());
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let dest = Store::open(root.path(), data.path()).unwrap();
+        assert!(attempts[0].apply_verified(&dest).unwrap_err().to_string().contains("unsafe"));
+    }
+
+    #[tokio::test]
+    async fn verified_apply_can_adopt_objectively_correct_work_despite_process_error() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        copy_tree(root.path(), &ws).await.unwrap();
+        let store = Store::open(&ws, &dir.path().join("data")).unwrap();
+        let (_, before) = store.snapshot().unwrap();
+        fs::write(ws.join("alpha.txt"), "alpha").unwrap();
+        let (_, after) = store.snapshot().unwrap();
+        let attempt = Attempt {
+            n: 1,
+            session: "attempt-session".into(),
+            root: ws,
+            completed: false,
+            changes: snapshot::changes(&before, &after),
+            source: store,
+            before,
+            after,
+            added: 1,
+            removed: 0,
+            checked: false,
+            report: String::new(),
+            error: Some("reviewer stopped".into()),
+            adoption_unsafe: false,
+            staging: None,
+            _artifact_lock: None,
+            _dir: WorkspaceCopy::Temporary(dir),
+        };
+        let data = tempfile::tempdir().unwrap();
+        let dest = Store::open(root.path(), data.path()).unwrap();
+        assert!(attempt.apply(&dest).is_err());
+        attempt.apply_verified(&dest).unwrap();
+        assert_eq!(fs::read_to_string(root.path().join("alpha.txt")).unwrap(), "alpha");
     }
 
     #[tokio::test]
@@ -801,6 +944,7 @@ mod tests {
             checked: false,
             report: String::new(),
             error: None,
+            adoption_unsafe: false,
             staging: None,
             _artifact_lock: None,
             _dir: WorkspaceCopy::Temporary(dir),
@@ -1177,6 +1321,7 @@ VERDICT: approve",
                 checked: false,
                 report: String::new(),
                 error: None,
+                adoption_unsafe: false,
                 staging: None,
                 _artifact_lock: None,
                 _dir: WorkspaceCopy::Temporary(dir),
@@ -1219,6 +1364,7 @@ VERDICT: approve",
             checked: false,
             report: String::new(),
             error: None,
+            adoption_unsafe: false,
             staging: None,
             _artifact_lock: None,
             _dir: WorkspaceCopy::Temporary(copy),

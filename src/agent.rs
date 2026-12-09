@@ -2188,12 +2188,24 @@ impl Agent {
     /// Records `prompt` as answered by work done elsewhere (a race attempt): checkpoints, lets
     /// the selected attempt change the workspace, then checkpoints again so the step can be undone.
     pub fn adopt(&mut self, prompt: &str, attempt: &crate::race::Attempt, host: &mut dyn Host) -> Result<()> {
+        self.adopt_inner(prompt, attempt, host, false)
+    }
+
+    pub(crate) fn adopt_verified(&mut self, prompt: &str, attempt: &crate::race::Attempt, host: &mut dyn Host) -> Result<()> {
+        self.adopt_inner(prompt, attempt, host, true)
+    }
+
+    fn adopt_inner(&mut self, prompt: &str, attempt: &crate::race::Attempt, host: &mut dyn Host, verified: bool) -> Result<()> {
         self.undone.clear();
         let store = self.store.as_ref().context("no workspace store")?;
         let (snap, _) = store.snapshot()?;
         self.session.checkpoint(snap, label(prompt), true)?;
         self.session.record(Record::Baseline { snap })?;
-        attempt.apply(store)?;
+        if verified {
+            attempt.apply_verified(store)?
+        } else {
+            attempt.apply(store)?
+        }
         if let Err(e) = attempt.preserve_artifacts(&self.session) {
             host.event(Event::Notice {
                 text: format!("The attempt was adopted, but its subagent transcripts could not be preserved: {e:#}"),
