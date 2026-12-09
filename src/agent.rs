@@ -463,12 +463,15 @@ impl Agent {
         if !continuation {
             self.clear_small_rewrite_protection();
         }
-        let lower_prompt = text.to_ascii_lowercase();
+        // Dependency evidence is exact context quoted from earlier workers, not a new user
+        // direction. It must not bootstrap checks or make verification required for this task.
+        let directives = text.split(crate::tasks::DEPENDENCY_EVIDENCE_OPEN).next().unwrap_or(text);
+        let lower_prompt = directives.to_ascii_lowercase();
         static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass|pytest|unittest|typecheck|lint)\b").unwrap()
         });
         let verification_required = self.settings.check.is_some() || VERIFY_WORDS.is_match(&lower_prompt);
-        let check_hint = requested_check(text);
+        let check_hint = requested_check(directives);
         let added = if self.depth == 0 { self.prompt_hooks(text, host).await? } else { String::new() };
         self.undone.clear();
         self.brief.lock().unwrap().start_task();
@@ -6771,6 +6774,20 @@ pub(crate) mod tests {
         let nudges = a.session.messages.iter().filter(|m| m.text().starts_with("[Eviq] You changed files")).count();
         assert_eq!(nudges, 1);
         assert_eq!(a.session.messages.last().unwrap().text(), "Verified.");
+    }
+
+    #[tokio::test]
+    async fn dependency_evidence_does_not_bootstrap_or_require_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "done".into() }]]);
+        a.settings.small_model = true;
+        let prompt = format!(
+            "write the requested file\n\n{}\ndependency output: `pytest -q` passed all tests\n{}",
+            crate::tasks::DEPENDENCY_EVIDENCE_OPEN,
+            crate::tasks::DEPENDENCY_EVIDENCE_CLOSE
+        );
+        a.prompt(&prompt, &mut Recorder::default()).await.unwrap();
+        assert_eq!(a.settings.check, None);
     }
 
     #[tokio::test]
