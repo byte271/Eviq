@@ -24,9 +24,18 @@ pub struct Checkpoint {
     /// Taken right before a user prompt (a natural rewind target).
     pub prompt: bool,
     pub time: u64,
+    /// Nanosecond ordering for workspace provenance. Older logs have zero and fall back to `time`.
+    #[serde(default)]
+    pub time_ns: u64,
     /// Whether this snapshot describes an isolated parallel worker copy rather than the live root.
     #[serde(default)]
     pub isolated_workspace: bool,
+}
+
+impl Checkpoint {
+    pub fn time_ns(&self) -> u64 {
+        if self.time_ns == 0 { self.time.saturating_mul(1_000_000_000) } else { self.time_ns }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,6 +238,10 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+pub fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos().min(u64::MAX as u128) as u64)
+}
+
 /// `YYYY-MM-DD HH:MM:SS` in UTC, without pulling in a date library.
 pub fn timestamp(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -373,6 +386,7 @@ impl Session {
             label,
             prompt,
             time: now(),
+            time_ns: now_ns(),
             isolated_workspace: std::env::var_os("EVIQ_PARALLEL_TASK").is_some(),
         };
         self.record(Record::Checkpoint { c })?;

@@ -426,7 +426,7 @@ fn command_detail(topic: &str) -> Option<&'static str> {
             "Usage: /team [ROLE] PROMPT\n\nRuns a writing subagent or subagent team in a private workspace copy, then merges back only completed changes. Default ROLE: `fix` (explore → implement → test → review, with rework). `docs` writes and reviews documentation; custom roles in `.eviq/agents` or the user config are available too. Read-only roles such as `review` are not valid here. Eviq asks before starting because a team uses several times the tokens of a normal prompt. `/undo` reverts the merged result.",
         ),
         "tasks" => Some(
-            "Usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8], /tasks start [1-8], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N\n\nThe persistent queue coordinates work beyond this conversation. `/tasks run` streams a durable runner in the foreground; `/tasks start` detaches the same one-shot runner so this chat remains usable. `/tasks stop` requeues active worker tasks without merging unproven changes, and `/tasks log` inspects background output. Ready tasks get resumable sessions and up to N run at once in isolated workspace copies. Central tasks close only after exact diffs merge and the post-merge check passes. Default: 2 workers; use 1 for serial isolated execution; Eviq asks before starting because workers use model tokens.",
+            "Usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8], /tasks start [1-8], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N\n\nThe persistent queue coordinates work beyond this conversation. `/tasks run` streams a durable runner in the foreground; `/tasks start` detaches the same one-shot runner so this chat remains usable. `/tasks stop` requeues active worker tasks without merging unproven changes, and `/tasks log` inspects background output. Ready tasks get resumable sessions and up to N run at once in isolated workspace copies. Central tasks close only after exact diffs merge and the post-merge check passes. Default: 2 workers; use 1 for serial isolated execution; Eviq asks before starting because workers use model tokens. If `/undo` restores the workspace before a completed task, the task is requeued instead of being silently lost.",
         ),
         "check" => Some(
             "Usage: /check CMD, or /check off\n\nSets the command Eviq runs after changes. The result becomes evidence for repair and verification. Use the fastest command that really proves the change, such as a focused test, type check or project test suite.",
@@ -468,11 +468,11 @@ fn command_detail(topic: &str) -> Option<&'static str> {
             "Usage: /model NAME\n\nSwitches the model and rebuilds Eviq's runtime contract for its capabilities. Explicitly configured token, context, step and temperature limits stay in force.",
         ),
         "undo" => Some(
-            "Usage: /undo\n\nReverts files and conversation to before the last prompt. The prompt is put back in the input so it can be edited instead of retyped.",
+            "Usage: /undo\n\nReverts files and conversation to before the last prompt. The prompt is put back in the input so it can be edited instead of retyped. If this removes work completed by an agent or persistent background task, that task is requeued so the work is not silently lost.",
         ),
         "redo" => Some("Usage: /redo\n\nPuts back what the most recent /undo or /rewind removed."),
         "rewind" => Some(
-            "Usage: /rewind [N] [code|chat|both]\n\nWithout N, lists checkpoints. With N, restores files and conversation to that checkpoint; use code or chat to restore only one side.",
+            "Usage: /rewind [N] [code|chat|both]\n\nWithout N, lists checkpoints. With N, restores files and conversation to that checkpoint; use code or chat to restore only one side. Agent or background-task completions removed by a code restore are requeued.",
         ),
         "diff" => Some("Usage: /diff [N]\n\nShows file changes since checkpoint N. Without N, uses the latest prompt checkpoint."),
         "plan" => Some("Usage: /plan\n\nShows the current checklist Eviq is working through."),

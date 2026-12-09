@@ -49,8 +49,14 @@ pub struct Task {
     /// Whether the current done state was recorded by an agent rather than a direct user command.
     #[serde(default)]
     pub completed_by_agent: bool,
+    /// A persistent runner merged this task's workspace changes and then marked it done.
+    #[serde(default)]
+    pub runner_done: bool,
     pub created: u64,
     pub updated: u64,
+    /// Nanosecond ordering used to compare completion with undo checkpoints.
+    #[serde(default)]
+    pub updated_ns: u64,
 }
 
 /// Where the persistent queue lives. Parallel worker sessions receive EVIQ_TASKS_DIR so their
@@ -75,6 +81,18 @@ pub(crate) fn record_parallel_completion(root: &std::path::Path, id: Option<usiz
         .and_then(|value| value.parse::<usize>().ok())
         .context("parallel task identity is unavailable")?;
     record_parallel_completion_for(root, id, expected)
+}
+
+fn touch(task: &mut Task) {
+    task.updated = crate::session::now();
+    task.updated_ns = crate::session::now_ns();
+}
+
+/// Completion state captured when undo requeues a task, so redo can restore it only if the
+/// requeued row is still untouched.
+pub(crate) struct RequeuedCompletion {
+    pub before: Task,
+    pub after: Task,
 }
 
 pub struct Tasks {
@@ -182,8 +200,10 @@ impl Tasks {
             note: String::new(),
             runner: false,
             completed_by_agent: false,
+            runner_done: false,
             created: now,
             updated: now,
+            updated_ns: crate::session::now_ns(),
         });
         self.save()?;
         Ok(id)
@@ -202,7 +222,7 @@ impl Tasks {
             };
             if let Some(desired) = desired {
                 task.status = desired;
-                task.updated = crate::session::now();
+                touch(task);
             }
         }
     }
@@ -214,7 +234,8 @@ impl Tasks {
             task.runner = false;
         }
         task.completed_by_agent = status == Status::Done && agent;
-        task.updated = crate::session::now();
+        task.runner_done = false;
+        touch(task);
         self.sync_dependency_statuses();
         Ok(())
     }
@@ -251,7 +272,7 @@ impl Tasks {
         task.status = Status::Active;
         task.session = Some(session.into());
         task.runner = true;
-        task.updated = crate::session::now();
+        touch(task);
         self.save()
     }
 
@@ -266,10 +287,64 @@ impl Tasks {
         task.note = note.into();
         task.runner = false;
         task.completed_by_agent = false;
-        task.updated = crate::session::now();
+        task.runner_done = status == Status::Done;
+        touch(task);
         self.sync_dependency_statuses();
         self.save()?;
         Ok(true)
+    }
+
+    /// Requeue agent- or runner-completed tasks whose completion happened after a checkpoint.
+    /// Undo restores the whole workspace, so those completed changes no longer exist even when
+    /// they touched unrelated files; keeping them marked done would lose the work silently.
+    pub(crate) fn requeue_completed_after(&mut self, time_ns: u64, note: &str) -> Result<Vec<RequeuedCompletion>> {
+        let mut requeued = Vec::new();
+        for task in &mut self.list {
+            let completed_ns = if task.updated_ns == 0 { task.updated.saturating_mul(1_000_000_000) } else { task.updated_ns };
+            if task.status == Status::Done && (task.completed_by_agent || task.runner_done) && completed_ns >= time_ns {
+                let before = task.clone();
+                task.status = Status::Queued;
+                task.note = note.into();
+                task.completed_by_agent = false;
+                task.runner_done = false;
+                touch(task);
+                requeued.push(RequeuedCompletion { before, after: task.clone() });
+            }
+        }
+        if !requeued.is_empty() {
+            self.sync_dependency_statuses();
+            self.save()?;
+        }
+        Ok(requeued)
+    }
+
+    /// Restore completions captured by undo when redo puts their workspace changes back. A row
+    /// the user or a runner has touched since the requeue is left alone.
+    pub(crate) fn restore_requeued(&mut self, entries: &[RequeuedCompletion]) -> Result<Vec<usize>> {
+        let mut restored = Vec::new();
+        for entry in entries {
+            let Some(task) = self.list.iter_mut().find(|t| t.id == entry.before.id) else { continue };
+            let untouched = task.status == entry.after.status
+                && task.note == entry.after.note
+                && task.completed_by_agent == entry.after.completed_by_agent
+                && task.runner_done == entry.after.runner_done
+                && task.runner == entry.after.runner
+                && task.updated_ns == entry.after.updated_ns;
+            if untouched {
+                task.status = entry.before.status;
+                task.note = entry.before.note.clone();
+                task.completed_by_agent = entry.before.completed_by_agent;
+                task.runner_done = entry.before.runner_done;
+                task.updated = entry.before.updated;
+                task.updated_ns = entry.before.updated_ns;
+                restored.push(task.id);
+            }
+        }
+        if !restored.is_empty() {
+            self.sync_dependency_statuses();
+            self.save()?;
+        }
+        Ok(restored)
     }
 
     /// Requeue a task a worker marked done when the worker process then failed. The exit status
@@ -282,7 +357,8 @@ impl Tasks {
         task.status = Status::Queued;
         task.note = note.into();
         task.completed_by_agent = false;
-        task.updated = crate::session::now();
+        task.runner_done = false;
+        touch(task);
         self.sync_dependency_statuses();
         self.save()?;
         Ok(true)
@@ -295,7 +371,7 @@ impl Tasks {
         // Manual attachment/detachment takes ownership away from the runner. This prevents
         // automatic recovery from starting a second worker when the detached one may still run.
         task.runner = false;
-        task.updated = crate::session::now();
+        touch(task);
         self.save()
     }
 
@@ -312,7 +388,7 @@ impl Tasks {
             let remaining_done = t.blocked_by.iter().all(|dep| states.iter().any(|(task, status)| task == dep && *status == Status::Done));
             if depended && remaining_done && t.status == Status::Blocked {
                 t.status = Status::Queued;
-                t.updated = crate::session::now();
+                touch(t);
             }
         }
         self.save()
@@ -514,6 +590,20 @@ mod tests {
         tasks.set_status(id, Status::Active).unwrap();
         tasks.set_agent_status(id, Status::Done).unwrap();
         assert!(tasks.requeue_worker_done(id, "session-a", "worker failed").unwrap());
+        assert_eq!(tasks.list[0].status, Status::Queued);
+    }
+
+    #[test]
+    fn redo_does_not_overwrite_a_requeued_task_that_was_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let id = tasks.add("runner work", vec![]).unwrap();
+        tasks.claim(id, "session-a").unwrap();
+        tasks.finish_active(id, Status::Done, "merged").unwrap();
+        let entries = tasks.requeue_completed_after(0, "requeued by undo").unwrap();
+        assert_eq!(entries.len(), 1);
+        tasks.list[0].note = "user changed the requeued row".into();
+        assert!(tasks.restore_requeued(&entries).unwrap().is_empty());
         assert_eq!(tasks.list[0].status, Status::Queued);
     }
 
