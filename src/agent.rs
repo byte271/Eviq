@@ -2174,7 +2174,10 @@ impl Agent {
     async fn self_review(&mut self, host: &mut dyn Host, evidence: Evidence) -> Option<String> {
         let deep = matches!(self.provider.effort_level(), Some(crate::provider::Effort::Xhigh | crate::provider::Effort::Max))
             && !self.settings.small_model;
-        let unverified_small = self.settings.small_model && evidence == Evidence::NeedsCheck;
+        // A successful write-ish shell command is not verification merely because it exited zero.
+        // Only an explicit project/adopted check clears the need for independent review here.
+        let verified_small = evidence == Evidence::Clear && self.settings.check.is_some();
+        let unverified_small = self.settings.small_model && !verified_small;
         if (!deep && !unverified_small) || !self.roles.iter().any(|r| r.name == "review") {
             return None;
         }
@@ -6804,6 +6807,28 @@ def get(self, key):
 {review}"
         );
         assert!(review.contains(crate::redact::MARK), "{review}");
+    }
+
+    #[tokio::test]
+    async fn small_model_shell_writes_still_get_completion_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("s", "shell", json!({"command": "printf alpha > note.txt"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/note.txt")).unwrap(), "alpha");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|request| request.messages.iter().any(|m| m.text().contains("Review this change before it is handed to the user"))),
+            "a successful shell write is not authoritative verification"
+        );
     }
 
     #[tokio::test]
