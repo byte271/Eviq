@@ -6548,6 +6548,8 @@ class LRUCache:
             vec![
                 vec![Block::Text { text: "Fixed:\n```python\ndef get(self, key):\n    return 2\n```".into() }],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         let file = a.root().join("cache.py");
@@ -6568,7 +6570,15 @@ class LRUCache:
 def get(self, key):
     return 2
 </eviq-file>"#;
-        let mut a = agent(dir.path(), vec![vec![Block::Text { text: pasted.into() }], vec![Block::Text { text: "Done.".into() }]]);
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: pasted.into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
         std::fs::write(
             a.root().join("cache.py"),
             "class LRUCache:
@@ -7314,6 +7324,8 @@ MMM"
                 vec![tool("1", "read", json!({"path": "a.txt"}))],
                 vec![Block::Text { text: pasted.into() }],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         a.settings.small_model = true;
