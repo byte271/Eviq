@@ -1785,6 +1785,12 @@ impl Agent {
             };
             let outcome = match allowed {
                 Ok(()) => {
+                    let delegated_write_snapshot =
+                        if self.settings.small_model && name == "task" && self.role(input).is_some_and(|r| r.writes) {
+                            self.snapshot()?
+                        } else {
+                            None
+                        };
                     let o = self.call(name, input.clone()).await;
                     if !o.error && self.settings.small_model {
                         match name.as_str() {
@@ -1798,7 +1804,16 @@ impl Agent {
                                     self.small_unverified_paths.insert(self.ctx.rel(&self.ctx.path(&path)));
                                 }
                             }
-                            "task" | "tasks" | "ask" | "remember" | "revert" => {}
+                            "task" => {
+                                if let Some((_, before)) = delegated_write_snapshot
+                                    && let Some((_, after)) = self.snapshot()?
+                                {
+                                    for change in snapshot::changes(&before, &after) {
+                                        self.small_unverified_paths.insert(change.path);
+                                    }
+                                }
+                            }
+                            "tasks" | "ask" | "remember" | "revert" => {}
                             _ => self.small_unverified_paths.clear(),
                         }
                     }
@@ -7302,6 +7317,26 @@ def get(self, key):
         a.prompt("create a.txt containing alpha and b.txt containing beta", &mut Recorder::default()).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("ws/a.txt")).unwrap(), "alpha\n");
         assert_eq!(std::fs::read_to_string(dir.path().join("ws/b.txt")).unwrap(), "beta\n");
+    }
+
+    #[tokio::test]
+    async fn small_models_cannot_blindly_overwrite_a_subagent_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"}))],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![tool("w2", "write", json!({"path": "b.txt", "content": "one"}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+                vec![Block::Text { text: "No project test exists.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.roles.retain(|r| r.name != "review");
+        a.prompt("delegate creation of b.txt containing exactly two", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
     }
 
     #[test]
