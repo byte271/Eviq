@@ -213,7 +213,7 @@ impl Agent {
             scout: None,
             route: false,
             adopted_check: false,
-            review_feedback_snapshot: None,
+            small_unverified_paths: std::collections::BTreeSet::new(),
             adopted_check_incomplete: false,
             oracle_fast_failures: self.oracle_fast_failures,
             completion_proof: false,

@@ -174,9 +174,10 @@ pub struct Agent {
     pub route: bool,
     /// Whether `settings.check` was adopted from one prompt rather than configured for the project.
     pub(crate) adopted_check: bool,
-    /// Workspace state for which independent completion review requested changes. That negative
-    /// feedback is evidence, so the next correction is not a blind unverified rewrite.
-    pub(crate) review_feedback_snapshot: Option<Digest>,
+    /// Files a small model changed without any intervening information-bearing action. The set is
+    /// deliberately narrow: it stops immediate blind rewrites, while reads, checks, user steering,
+    /// type errors or review feedback make the next correction legitimate again.
+    pub(crate) small_unverified_paths: BTreeSet<String>,
     /// Whether the repair that adopted the check ended before completion.
     pub(crate) adopted_check_incomplete: bool,
     /// Consecutive oracle candidates from the fast draft model that were rejected or failed verification.
@@ -278,7 +279,7 @@ impl Agent {
             scout: None,
             route: false,
             adopted_check: false,
-            review_feedback_snapshot: None,
+            small_unverified_paths: BTreeSet::new(),
             adopted_check_incomplete: false,
             oracle_fast_failures: 0,
             completion_proof: true,
@@ -452,7 +453,7 @@ impl Agent {
             self.adopted_check = false;
         }
         if !continuation {
-            self.review_feedback_snapshot = None;
+            self.small_unverified_paths.clear();
         }
         let lower_prompt = text.to_ascii_lowercase();
         static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -756,6 +757,7 @@ impl Agent {
                 fast_oracle_provider = fast_local_oracle_provider(&self.provider).await;
             }
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
+                self.small_unverified_paths.clear();
                 self.session.record(Record::Append { text: note })?;
             }
             for text in self.context_update()? {
@@ -1228,6 +1230,7 @@ impl Agent {
             }
             if calls.is_empty() {
                 if let Some(note) = steering(host) {
+                    self.small_unverified_paths.clear();
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
@@ -1313,6 +1316,7 @@ impl Agent {
                 }
                 // The last type check must be in before the task is reported done.
                 if let Some(note) = self.type_feedback(true, &cancel, host).await {
+                    self.small_unverified_paths.clear();
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
@@ -1326,7 +1330,7 @@ impl Agent {
                             CompletionReview::NotNeeded | CompletionReview::Approved => accepted_review_snapshot = review_snapshot,
                             CompletionReview::Changes(note) => {
                                 review_rounds += 1;
-                                self.review_feedback_snapshot = review_snapshot;
+                                self.small_unverified_paths.clear();
                                 rejected_review_snapshot = review_snapshot;
                                 if review_rounds >= 3 {
                                     bail!("Incomplete: independent review still requests changes after three rounds.");
@@ -1716,10 +1720,15 @@ impl Agent {
                     }
                 }))
                 .await;
+                let mut informed = false;
                 for ((id, name, input), outcome) in batch.iter().zip(outs) {
+                    informed |= !outcome.error && !matches!(name.as_str(), "task" | "ask" | "remember");
                     let title = self.title(name, input);
                     host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
                     results.push((id.clone(), title, outcome));
+                }
+                if informed && self.settings.small_model {
+                    self.small_unverified_paths.clear();
                 }
                 i = end;
                 continue;
@@ -1763,17 +1772,10 @@ impl Agent {
             } else {
                 allowed
             };
+            let mutation_path = input.get("path").and_then(Value::as_str).map(|path| self.ctx.rel(&self.ctx.path(path)));
             let unverified_rewrite = self.settings.small_model
-                && *evidence == Evidence::NeedsCheck
                 && matches!(name.as_str(), "edit" | "write")
-                && input.get("path").and_then(Value::as_str).is_some_and(|path| {
-                    let rel = self.ctx.rel(&self.ctx.path(path));
-                    let already_changed = self.task_changes(None).ok().is_some_and(|(.., changes)| changes.iter().any(|c| c.path == rel));
-                    let negative_review_of_this_state = self
-                        .review_feedback_snapshot
-                        .is_some_and(|feedback| self.snapshot().ok().flatten().is_some_and(|(current, _)| current == feedback));
-                    already_changed && !negative_review_of_this_state
-                });
+                && mutation_path.as_ref().is_some_and(|path| self.small_unverified_paths.contains(path));
             let allowed = if allowed.is_ok() && unverified_rewrite {
                 Err(Outcome::fail(
                     "STOP: this file already changed in this task and the change has not been verified. Do not rewrite it blindly; run a relevant check or finish by explaining why verification is impossible.",
@@ -1784,6 +1786,22 @@ impl Agent {
             let outcome = match allowed {
                 Ok(()) => {
                     let o = self.call(name, input.clone()).await;
+                    if !o.error && self.settings.small_model {
+                        match name.as_str() {
+                            "edit" | "write" => {
+                                if let Some(path) = &mutation_path {
+                                    self.small_unverified_paths.insert(path.clone());
+                                }
+                            }
+                            "apply_patch" => {
+                                for path in crate::tools::patch_paths(crate::tools::patch_text(input)) {
+                                    self.small_unverified_paths.insert(self.ctx.rel(&self.ctx.path(&path)));
+                                }
+                            }
+                            "task" | "tasks" | "ask" | "remember" | "revert" => {}
+                            _ => self.small_unverified_paths.clear(),
+                        }
+                    }
                     if !o.error || !matches!(name.as_str(), "edit" | "write") {
                         changed = true;
                     }
@@ -7242,6 +7260,48 @@ def get(self, key):
         a.roles.clear();
         a.prompt("create b.txt containing exactly two", &mut Recorder::default()).await.unwrap();
         assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
+    }
+
+    #[tokio::test]
+    async fn small_models_can_edit_after_reading_fresh_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "wrong"}))],
+                vec![tool("r1", "read", json!({"path": "b.txt"}))],
+                vec![tool("w2", "write", json!({"path": "b.txt", "content": "alpha"}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+                vec![Block::Text { text: "No project test exists.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.roles.clear();
+        a.prompt("create b.txt containing exactly alpha", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "alpha");
+    }
+
+    #[tokio::test]
+    async fn one_negative_review_allows_corrections_to_every_flagged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("wa", "write", json!({"path": "a.txt", "content": "wrong\n"}))],
+                vec![tool("wb", "write", json!({"path": "b.txt", "content": "wrong\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Both files are wrong.\nVERDICT: changes needed".into() }],
+                vec![tool("wa2", "write", json!({"path": "a.txt", "content": "alpha\n"}))],
+                vec![tool("wb2", "write", json!({"path": "b.txt", "content": "beta\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create a.txt containing alpha and b.txt containing beta", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/a.txt")).unwrap(), "alpha\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/b.txt")).unwrap(), "beta\n");
     }
 
     #[test]
