@@ -188,6 +188,12 @@ pub struct Agent {
     pub(crate) parallel_task: Option<usize>,
 }
 
+enum CompletionReview {
+    NotNeeded,
+    Approved,
+    Changes(String),
+}
+
 type Errors = Vec<(String, String)>;
 
 /// The project's type checker as automatic feedback: what it reported when the task started, so
@@ -687,7 +693,9 @@ impl Agent {
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         let mut overflows = 0;
         let mut claims_checked = false;
-        let mut reviewed = false;
+        let mut review_rounds = 0;
+        let mut accepted_review_snapshot = None;
+        let mut rejected_review_snapshot = None;
         let mut task_completion_nudges = 0;
         let mut sent_back = 0;
         let mut retry_temperature = None;
@@ -1232,16 +1240,26 @@ impl Agent {
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
-                if self.depth == 0
-                    && !reviewed
-                    && !cancel.is_fired()
-                    && let Some(note) = self.self_review(host).await
-                {
-                    reviewed = true;
-                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
-                    continue;
+                let review_snapshot = if self.depth == 0 && !cancel.is_fired() { self.snapshot()?.map(|(digest, _)| digest) } else { None };
+                if self.depth == 0 && !cancel.is_fired() {
+                    if review_snapshot.is_some() && review_snapshot == rejected_review_snapshot {
+                        bail!("Incomplete: independent review found problems that were not fixed.");
+                    }
+                    if review_snapshot != accepted_review_snapshot {
+                        match self.self_review(host, evidence).await {
+                            CompletionReview::NotNeeded | CompletionReview::Approved => accepted_review_snapshot = review_snapshot,
+                            CompletionReview::Changes(note) => {
+                                review_rounds += 1;
+                                rejected_review_snapshot = review_snapshot;
+                                if review_rounds >= 3 {
+                                    bail!("Incomplete: independent review still requests changes after three rounds.");
+                                }
+                                self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                                continue;
+                            }
+                        }
+                    }
                 }
-                reviewed = true;
                 if self.depth == 0 && self.completion_proof && self.session.dir.is_some() && evidence == Evidence::Clear {
                     let receipt = self.verify(self.settings.check.as_deref()).await?;
                     if !receipt.changed.is_empty() {
@@ -2168,33 +2186,70 @@ impl Agent {
         crate::diff::since(self.store.as_ref()?, start, limit)
     }
 
-    /// At the deepest thinking levels, a fresh read-only reviewer checks a substantial change once
-    /// before the task is reported done. Returns a note for the model when it found problems.
-    async fn self_review(&mut self, host: &mut dyn Host) -> Option<String> {
-        let deep = matches!(self.provider.effort_level(), Some(crate::provider::Effort::Xhigh | crate::provider::Effort::Max));
-        if !deep || self.settings.small_model || !self.roles.iter().any(|r| r.name == "review") {
-            return None;
+    /// At the deepest thinking levels, a fresh read-only reviewer checks substantial workspace
+    /// states before the task is reported done. Small models get the same independent check whenever they
+    /// are about to complete unverified workspace changes: their own claim is not evidence.
+    async fn self_review(&mut self, host: &mut dyn Host, evidence: Evidence) -> CompletionReview {
+        let deep = matches!(self.provider.effort_level(), Some(crate::provider::Effort::Xhigh | crate::provider::Effort::Max))
+            && !self.settings.small_model;
+        // A successful write-ish shell command is not verification merely because it exited zero.
+        // Only an explicit project/adopted check clears the need for independent review here.
+        let verified_small = evidence == Evidence::Clear && self.settings.check.is_some();
+        let unverified_small = self.settings.small_model && !verified_small;
+        if (!deep && !unverified_small) || !self.roles.iter().any(|r| r.name == "review") {
+            return CompletionReview::NotNeeded;
         }
-        let (diff, files, lines) = self.task_diff(24_000)?;
-        if files < 3 && lines < 40 {
-            return None;
+        let Some((diff, files, lines)) = self.task_diff(24_000) else {
+            return CompletionReview::NotNeeded;
+        };
+        let diff = crate::redact::redact(&diff);
+        if deep && files < 3 && lines < 40 {
+            return CompletionReview::NotNeeded;
         }
-        let request = self.session.messages.iter().rev().find(|m| m.is_prompt()).map(Message::words).unwrap_or_default();
+        let prompt_start = self.session.checkpoints.iter().rev().find(|c| c.prompt).map_or(0, |c| c.at_msg);
+        let live_prefix = "[Eviq] The user added while you worked: ";
+        let mut directions = Vec::new();
+        for m in &self.session.messages[prompt_start.min(self.session.messages.len())..] {
+            let has_tool_result = m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+            if !has_tool_result && m.is_user_direction() {
+                if let Some(text) = m.blocks.iter().find_map(|b| match b {
+                    Block::Text { text } => Some(text.as_str()),
+                    _ => None,
+                }) {
+                    directions.push(text.strip_prefix(live_prefix).unwrap_or(text).to_string());
+                }
+                continue;
+            }
+            for text in m.blocks.iter().filter_map(|b| match b {
+                Block::Text { text } => text.strip_prefix(live_prefix),
+                _ => None,
+            }) {
+                directions.push(text.to_string());
+            }
+        }
+        directions.dedup();
+        let request = directions.join("\n");
         host.event(Event::Notice { text: format!("Reviewing the change before finishing ({files} files, {lines} lines)…") });
+        let unverified = if unverified_small {
+            " The change has no authoritative passing verification, so judge the exact files rather than the worker's claims. A missing build or test is not by itself a defect when no relevant project check exists; report only concrete mismatches you verified."
+        } else {
+            ""
+        };
         let prompt = format!(
             "Review this change before it is handed to the user. The request was:\n{request}\n\nThe diff:\n```diff\n{diff}```\n\
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
-             Read the surrounding code to verify each finding."
+             Read the surrounding code to verify each finding.{unverified}"
         );
         let out = self.review("self-review", prompt).await;
-        if out.error || out.content.contains("VERDICT: approve") {
+        let verdict = out.content.trim().lines().next_back().map(str::trim);
+        if out.error || verdict == Some("VERDICT: approve") {
             if !out.error {
                 host.event(Event::Notice { text: "Review: approved.".into() });
             }
-            return None;
+            return CompletionReview::Approved;
         }
         host.event(Event::Notice { text: "Review found problems; the model is addressing them.".into() });
-        Some(format!(
+        CompletionReview::Changes(format!(
             "[Eviq] A fresh reviewer checked your change before you finish and found problems. Fix each real one and \
              verify again; if one is not a problem, say why in your summary.\n\n{}",
             out.content
@@ -6493,6 +6548,8 @@ class LRUCache:
             vec![
                 vec![Block::Text { text: "Fixed:\n```python\ndef get(self, key):\n    return 2\n```".into() }],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         let file = a.root().join("cache.py");
@@ -6513,7 +6570,15 @@ class LRUCache:
 def get(self, key):
     return 2
 </eviq-file>"#;
-        let mut a = agent(dir.path(), vec![vec![Block::Text { text: pasted.into() }], vec![Block::Text { text: "Done.".into() }]]);
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: pasted.into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
         std::fs::write(
             a.root().join("cache.py"),
             "class LRUCache:
@@ -6721,6 +6786,210 @@ def get(self, key):
     }
 
     #[tokio::test]
+    async fn small_model_unverified_completion_gets_an_independent_diff_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = || tool("w", "write", json!({"path": "note.txt", "content": "wrong\n"}));
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![write()],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "note.txt does not satisfy the request.\nVERDICT: changes needed".into() }],
+                vec![tool("w2", "write", json!({"path": "note.txt", "content": "alpha\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/note.txt")).unwrap(), "alpha\n");
+        let seen = script(&a).seen.lock().unwrap();
+        let reviews = seen
+            .iter()
+            .filter(|request| request.messages.iter().any(|m| m.text().contains("Review this change before it is handed to the user")))
+            .count();
+        assert_eq!(reviews, 2, "unverified small-model completion must review the corrected final state too");
+        assert!(
+            seen.iter().any(|request| request
+                .messages
+                .iter()
+                .any(|m| m.text().contains("The request was:\ncreate note.txt containing exactly alpha"))),
+            "the reviewer must receive the original user request rather than an internal verification nudge"
+        );
+        assert!(a.session.messages.iter().any(|m| m.text().contains("A fresh reviewer checked your change")));
+    }
+
+    #[tokio::test]
+    async fn completion_review_redacts_credentials_in_the_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "hunter2hunter2";
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w", "write", json!({"path": ".env", "content": format!("API_KEY={secret}\n")}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create the env file", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let review = seen
+            .iter()
+            .flat_map(|request| request.messages.iter())
+            .map(Message::text)
+            .find(|text| text.contains("Review this change before it is handed to the user"))
+            .expect("completion review prompt");
+        assert!(
+            !review.contains(secret),
+            "credential leaked to reviewer:
+{review}"
+        );
+        assert!(review.contains(crate::redact::MARK), "{review}");
+    }
+
+    #[tokio::test]
+    async fn small_model_shell_writes_still_get_completion_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("s", "shell", json!({"command": "printf alpha > note.txt"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/note.txt")).unwrap(), "alpha");
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|request| request.messages.iter().any(|m| m.text().contains("Review this change before it is handed to the user"))),
+            "a successful shell write is not authoritative verification"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_model_cannot_finish_the_same_rejected_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w", "write", json!({"path": "note.txt", "content": "wrong\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "note.txt is wrong.\nVERDICT: changes needed".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        let err = a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap_err();
+        assert!(err.to_string().contains("independent review found problems"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn third_negative_completion_review_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |n: usize, id: &str| tool(id, "write", json!({"path": "note.txt", "content": format!("wrong{n}\n")}));
+        let negative = |n: usize| vec![Block::Text { text: format!("note.txt is wrong in round {n}.\nVERDICT: changes needed") }];
+        let done = || vec![Block::Text { text: "Done.".into() }];
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![write(1, "w1")],
+                done(),
+                done(),
+                negative(1),
+                vec![write(2, "w2")],
+                done(),
+                negative(2),
+                vec![write(3, "w3")],
+                done(),
+                negative(3),
+            ],
+        );
+        a.settings.small_model = true;
+        let err = a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap_err();
+        assert!(err.to_string().contains("after three rounds"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn completion_review_includes_live_directions_from_tool_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w", "write", json!({"path": "note.txt", "content": "alpha\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        let mut host = Recorder { typed: vec!["use beta instead".into()], ..Default::default() };
+        a.prompt("create note.txt containing exactly alpha", &mut host).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let review = seen
+            .iter()
+            .flat_map(|request| request.messages.iter())
+            .map(Message::text)
+            .find(|text| text.contains("Review this change before it is handed to the user"))
+            .expect("completion review prompt");
+        assert!(review.contains("create note.txt containing exactly alpha"), "{review}");
+        assert!(
+            review.contains("use beta instead"),
+            "live direction missing:
+{review}"
+        );
+        assert!(
+            !review.contains("[Eviq] The user added while you worked"),
+            "transport prefix should not replace the direction:
+{review}"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_model_review_recovers_a_missing_verdict_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w", "write", json!({"path": "note.txt", "content": "alpha\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "The file contains exactly alpha and satisfies the request.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/note.txt")).unwrap(), "alpha\n");
+        assert!(!a.session.messages.iter().any(|m| m.text().contains("A fresh reviewer checked your change")));
+    }
+
+    #[tokio::test]
+    async fn small_model_verified_completion_skips_the_independent_diff_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![vec![tool("w", "write", json!({"path": "note.txt", "content": "alpha\n"}))], vec![Block::Text { text: "Done.".into() }]],
+        );
+        a.settings.small_model = true;
+        a.settings.check = Some("true".into());
+        a.prompt("create note.txt containing exactly alpha", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(
+            !seen
+                .iter()
+                .any(|request| request.messages.iter().any(|m| m.text().contains("Review this change before it is handed to the user"))),
+            "verified small-model completion must not pay for another review"
+        );
+    }
+
+    #[tokio::test]
     async fn repeated_writes_outside_a_repair_do_not_trigger_a_repair_reset() {
         let dir = tempfile::tempdir().unwrap();
         let write = || tool("w", "write", json!({"path": "note.txt", "content": "alpha\n"}));
@@ -6758,6 +7027,8 @@ def get(self, key):
             vec![
                 vec![tool("1", "write", json!({"path": "b.txt", "content": "two\n"})), tool("2", "find", json!({"pattern": "*.txt"}))],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         a.settings.small_model = true;
@@ -7023,6 +7294,8 @@ MMM"
                     tool("1", "shell", json!({"command": "echo wrong > a.txt"})),
                 ],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         a.settings.small_model = true;
@@ -7051,6 +7324,8 @@ MMM"
                 vec![tool("1", "read", json!({"path": "a.txt"}))],
                 vec![Block::Text { text: pasted.into() }],
                 vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
             ],
         );
         a.settings.small_model = true;
