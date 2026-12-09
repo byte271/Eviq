@@ -3,7 +3,7 @@
 //! land in the real workspace as a single rewindable step.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
@@ -26,7 +26,19 @@ pub struct Attempt {
     pub checked: bool,
     pub report: String,
     pub error: Option<String>,
+    artifacts: Option<PathBuf>,
     _dir: tempfile::TempDir,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        // Rejected or never-adopted attempts must not leave worker evidence where exact recall can
+        // find it. Pending staging is outside the searchable parent artifact tree; removing it here
+        // is cleanup, not history rewriting.
+        if let Some(artifacts) = &self.artifacts {
+            let _ = fs::remove_dir_all(artifacts);
+        }
+    }
 }
 
 impl Attempt {
@@ -48,40 +60,33 @@ impl Attempt {
         Ok(())
     }
 
-    /// Copies this attempt's durable subagent artifacts beside the session that adopted it.
-    /// Attempt workspaces are temporary, so without this even the winning team's exact review
-    /// transcript would be discarded with the private copy.
-    pub(crate) fn copy_artifacts(&self, parent: &Session) -> Result<usize> {
-        let Some(parent_sessions) = &parent.dir else { return Ok(0) };
-        let source = self._dir.path().join("sessions/subagents").join(&self.session);
+    /// Moves this attempt's durable subagent artifacts beside the session that adopted it. They
+    /// are staged in protected central storage, never in the command-writable temporary workspace.
+    pub(crate) fn preserve_artifacts(&self, parent: &Session) -> Result<bool> {
+        if self.error.is_some() {
+            return Ok(false);
+        }
+        let Some(source) = &self.artifacts else { return Ok(false) };
         if !source.is_dir() {
-            return Ok(0);
+            return Ok(false);
         }
-        let dest = parent_sessions.join("subagents").join(&parent.id);
-        copy_missing(&source, &dest)
-    }
-}
-
-fn copy_missing(source: &Path, dest: &Path) -> Result<usize> {
-    let mut copied = 0;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dest.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            fs::create_dir_all(&to)?;
-            copied += copy_missing(&from, &to)?;
-        } else if kind.is_file() {
-            fs::create_dir_all(to.parent().unwrap())?;
-            let mut input = fs::File::open(&from)?;
-            let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
-            std::io::copy(&mut input, &mut output)?;
-            fs::set_permissions(&to, entry.metadata()?.permissions())?;
-            copied += 1;
+        let Some(parent_sessions) = &parent.dir else { return Ok(false) };
+        let dest_base = parent_sessions.join("subagents").join(&parent.id);
+        fs::create_dir_all(&dest_base)?;
+        let artifact_root = dest_base.parent().unwrap_or(parent_sessions);
+        crate::snapshot::sync_dir(parent_sessions);
+        crate::snapshot::sync_dir(artifact_root);
+        let dest = dest_base.join(format!("attempt-{}-{}", self.n, self.session));
+        if dest.exists() {
+            bail!("subagent artifact destination already exists: {}", dest.display());
         }
+        fs::rename(source, &dest)?;
+        crate::snapshot::sync_dir(&dest_base);
+        if let Some(parent) = source.parent() {
+            crate::snapshot::sync_dir(parent);
+        }
+        Ok(true)
     }
-    Ok(copied)
 }
 
 /// What each Eviq Max attempt is told on top of the user's request.
@@ -194,14 +199,12 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         settings.max_steps = settings.max_steps.saturating_mul(2);
     }
     settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
-    let mut agent = Agent::new(
-        main.provider.clone(),
-        store,
-        Session::create(&dir.path().join("sessions"), &ws)?,
-        Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []),
-        settings,
-    );
+    let session = Session::create(&dir.path().join("sessions"), &ws)?;
+    let artifact_base = main.session.dir.as_ref().map(|sessions| sessions.join("pending-subagents").join(format!("{}-{n}", session.id)));
+    let mut agent =
+        Agent::new(main.provider.clone(), store, session, Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []), settings);
     agent.completion_proof = false;
+    agent.artifact_base = artifact_base.clone();
     agent.tools = main.tools.for_worker(true);
     agent.roles = main.roles.clone();
     let mine = agent.arm();
@@ -236,6 +239,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         checked: result.is_ok() && main.settings.check.is_some(),
         report,
         error: result.err().map(|e| format!("{e:#}")),
+        artifacts: artifact_base,
         _dir: dir,
     };
     for c in &a.changes {
@@ -320,6 +324,7 @@ mod tests {
             checked: false,
             report: String::new(),
             error: None,
+            artifacts: None,
             _dir: dir,
         };
         let data = tempfile::tempdir().unwrap();
@@ -338,14 +343,18 @@ mod tests {
         assert!(!root.path().join("gone.txt").exists());
         assert_eq!(fs::read_to_string(root.path().join("keep.txt")).unwrap(), "same\n");
 
-        let artifact = a._dir.path().join("sessions/subagents/attempt-session/worker-1/review.jsonl");
+        let pending = tempfile::tempdir().unwrap();
+        let staged = pending.path().join("pending/attempt-session");
+        let artifact = staged.join("worker-1/review.jsonl");
         fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         fs::write(&artifact, "exact review\n").unwrap();
+        a.artifacts = Some(staged.clone());
         let parent_sessions = tempfile::tempdir().unwrap();
         let parent = Session::create(parent_sessions.path(), root.path()).unwrap();
-        assert_eq!(a.copy_artifacts(&parent).unwrap(), 1);
-        let copied = parent_sessions.path().join(format!("subagents/{}/worker-1/review.jsonl", parent.id));
+        assert!(a.preserve_artifacts(&parent).unwrap());
+        let copied = parent_sessions.path().join(format!("subagents/{}/attempt-1-attempt-session/worker-1/review.jsonl", parent.id));
         assert_eq!(fs::read_to_string(copied).unwrap(), "exact review\n");
+        assert!(!staged.exists(), "preserving moves artifacts out of pending staging");
     }
 
     #[tokio::test]
@@ -374,6 +383,12 @@ mod tests {
         let review = seen[1].messages[0].text();
         assert!(review.contains("Review this Eviq Max change") && review.contains("```diff"), "{review}");
         assert!(!review.contains("[Eviq Max: attempt"), "the reviewer sees the user request, not the worker brief: {review}");
+        let staged = got[0].artifacts.as_ref().expect("max review artifacts are staged");
+        assert!(staged.starts_with(dir.path().join("data/sessions/pending-subagents")), "{}", staged.display());
+        assert!(staged.is_dir(), "review transcript stayed out of the command-writable attempt copy");
+        assert!(got[0].preserve_artifacts(&main.session).unwrap());
+        assert!(!staged.exists());
+        assert!(dir.path().join("data/sessions/subagents").join(&main.session.id).is_dir());
         assert!(!brief(2, 3, "x").contains("most direct sound approach."));
     }
 

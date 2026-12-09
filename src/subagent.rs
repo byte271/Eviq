@@ -22,14 +22,25 @@ const TASK_LIMIT: usize = 24_000;
 
 /// A per-worker artifact directory. Each writing subagent can run against a different private
 /// workspace copy, so sibling workers must not recall one another's copy-local evidence.
-fn new_artifact_dir(parent_sessions: &Path, parent_id: &str) -> Result<PathBuf> {
-    let base = parent_sessions.join("subagents").join(parent_id);
-    std::fs::create_dir_all(&base)?;
+fn new_artifact_dir(base: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(base)?;
+    // A directory entry is only durable once its parent is synced. The sessions root already
+    // exists, so syncing the two created levels here keeps worker artifacts meaningful after a
+    // power loss rather than merely present in the running filesystem.
+    if let Some(parent) = base.parent() {
+        if let Some(grandparent) = parent.parent() {
+            crate::snapshot::sync_dir(grandparent);
+        }
+        crate::snapshot::sync_dir(parent);
+    }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     for n in 0..100 {
         let dir = base.join(format!("worker-{stamp}-{n}"));
         match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                crate::snapshot::sync_dir(base);
+                return Ok(dir);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
         }
@@ -139,8 +150,9 @@ impl Agent {
         // Keep subagent logs beside the parent session as audit artifacts. They are not top-level
         // resumable sessions: writing roles ran in a private copy that is intentionally temporary.
         let ephemeral_dir;
-        let session_dir = if let Some(parent) = &self.session.dir {
-            new_artifact_dir(parent, &self.session.id)?
+        let default_base = self.session.dir.as_ref().map(|parent| parent.join("subagents").join(&self.session.id));
+        let session_dir = if let Some(base) = self.artifact_base.as_ref().or(default_base.as_ref()) {
+            new_artifact_dir(base)?
         } else {
             ephemeral_dir = tempfile::Builder::new().prefix("eviq-subagent-session-").tempdir()?;
             ephemeral_dir.path().to_path_buf()
@@ -179,6 +191,7 @@ impl Agent {
             adopted_check_incomplete: false,
             oracle_fast_failures: self.oracle_fast_failures,
             completion_proof: false,
+            artifact_base: self.artifact_base.clone(),
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
         let relay = tokio::spawn(async move {
@@ -374,8 +387,8 @@ mod tests {
     #[test]
     fn artifact_dirs_are_unique_per_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let first = new_artifact_dir(dir.path(), "parent").unwrap();
-        let second = new_artifact_dir(dir.path(), "parent").unwrap();
+        let first = new_artifact_dir(dir.path()).unwrap();
+        let second = new_artifact_dir(dir.path()).unwrap();
         assert_ne!(first, second);
         assert_eq!(first.parent(), second.parent());
     }

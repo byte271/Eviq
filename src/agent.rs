@@ -181,6 +181,9 @@ pub struct Agent {
     /// Whether completion proof runs for this agent. Race attempts already run inside private
     /// verification copies, so repeating proof there would duplicate work.
     pub(crate) completion_proof: bool,
+    /// Where subagent transcript artifacts are staged. Race attempts override this to protected
+    /// central storage because commands may write their temporary workspace directories.
+    pub(crate) artifact_base: Option<std::path::PathBuf>,
 }
 
 type Errors = Vec<(String, String)>;
@@ -256,6 +259,7 @@ impl Agent {
             adopted_check_incomplete: false,
             oracle_fast_failures: 0,
             completion_proof: true,
+            artifact_base: None,
         }
     }
 
@@ -1910,13 +1914,17 @@ impl Agent {
     /// Records `prompt` as answered by work done elsewhere (a race attempt): checkpoints, lets
     /// the selected attempt change the workspace, then checkpoints again so the step can be undone.
     pub fn adopt(&mut self, prompt: &str, attempt: &crate::race::Attempt, host: &mut dyn Host) -> Result<()> {
-        attempt.copy_artifacts(&self.session)?;
         self.undone.clear();
         let store = self.store.as_ref().context("no workspace store")?;
         let (snap, _) = store.snapshot()?;
         self.session.checkpoint(snap, label(prompt), true)?;
         self.session.record(Record::Baseline { snap })?;
         attempt.apply(store)?;
+        if let Err(e) = attempt.preserve_artifacts(&self.session) {
+            host.event(Event::Notice {
+                text: format!("The attempt was adopted, but its subagent transcripts could not be preserved: {e:#}"),
+            });
+        }
         self.session.record(Record::Msg { m: Message::user_text(prompt) })?;
         self.session
             .record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![Block::Text { text: attempt.report.clone() }] } })?;

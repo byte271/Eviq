@@ -113,8 +113,10 @@ then exits nonzero, that agent-recorded completion is rolled back; a direct user
 transcripts no longer vanish with the temporary worker. They are stored as bounded recall artifacts
 attached to the parent session, not as resumable top-level sessions, because writing roles run in
 temporary workspace copies. Ordinary sessions keep their existing recall budget and artifacts get a
-separate equal budget, so a busy team cannot push user conversations out of exact recall. Removing
-the parent session removes its artifacts.
+separate equal budget, so a busy team cannot push user conversations out of exact recall. Race and
+Max workers stage transcripts in protected central storage outside the searchable tree; only an
+adopted attempt moves them beside its parent, while rejected attempts discard them. Removing the
+parent session removes its artifacts.
 
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted

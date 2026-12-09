@@ -186,7 +186,8 @@ server-reported native tools, and `plain-action` for small, quantized or narrow-
 Writing subagents get a private workspace copy and a private HOME for shell commands; teams merge
 back only reviewed file changes. Subagent transcripts remain as exact recall artifacts attached to
 the parent session. They are audit evidence rather than resumable sessions because writing copies
-are temporary; deleting the parent session deletes its artifacts.
+are temporary; deleting the parent session deletes its artifacts. Rejected race attempts do not
+contribute transcripts to recall.
 
 `eviq task` manages the durable local task queue (`add`, `status`, `attach`, `run`, `rm`), while the model
 can inspect and update it through the `tasks` tool. Tasks can point at the session and checkpoint
