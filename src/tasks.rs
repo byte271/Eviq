@@ -178,7 +178,7 @@ impl Tasks {
     fn apply_status(&mut self, id: usize, status: Status, agent: bool) -> Result<()> {
         let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
         task.status = status;
-        if status == Status::Active {
+        if status == Status::Active && !agent {
             task.runner = false;
         }
         task.completed_by_agent = status == Status::Done && agent;
@@ -482,6 +482,18 @@ mod tests {
         tasks.attach(id, None, None).unwrap();
         assert!(!tasks.finish_active(id, Status::Queued, "worker exited").unwrap());
         assert_eq!(tasks.list[0].status, Status::Active);
+    }
+
+    #[test]
+    fn worker_active_update_keeps_runner_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let id = tasks.add("worker progress", vec![]).unwrap();
+        tasks.claim(id, "session-a").unwrap();
+        tasks.set_agent_status(id, Status::Active).unwrap();
+        assert!(tasks.list[0].runner);
+        assert!(tasks.finish_active(id, Status::Queued, "worker exited").unwrap());
+        assert_eq!(tasks.list[0].status, Status::Queued);
     }
 
     #[test]
