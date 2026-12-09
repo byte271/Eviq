@@ -14,6 +14,16 @@ fn kind(kind: Kind) -> &'static str {
     }
 }
 
+fn push_patch(out: &mut String, lines: &mut usize, path: &str, a: &[u8], b: &[u8], limit: usize) {
+    let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let (added, removed) = crate::tools::line_delta(&a, &b);
+    *lines += added + removed;
+    if out.len() < limit {
+        let d = similar::TextDiff::from_lines(a.as_ref(), b.as_ref());
+        out.push_str(&d.unified_diff().context_radius(3).header(&format!("a/{path}"), &format!("b/{path}")).to_string());
+    }
+}
+
 /// The changes since snapshot `start` as a unified diff of at most `limit` characters, plus how
 /// many files and added/removed lines they touch. Changes a patch cannot show (binary content,
 /// permissions, symlinks and empty files) are called out explicitly instead of disappearing.
@@ -38,8 +48,15 @@ pub(crate) fn since(store: &Store, start: Digest, limit: usize) -> Option<(Strin
     for c in changes.iter().take(shown) {
         let (old, new) = (before.get(&c.path), now.get(&c.path));
         let (a, b) = (read(&before, &c.path), read(&now, &c.path));
-        let binary = crate::tools::is_binary(&a) || crate::tools::is_binary(&b);
-        let linked = old.is_some_and(|e| e.kind == Kind::Link) || new.is_some_and(|e| e.kind == Kind::Link);
+        let old_link = old.is_some_and(|e| e.kind == Kind::Link);
+        let new_link = new.is_some_and(|e| e.kind == Kind::Link);
+        let linked = old_link || new_link;
+        let link_transition = c.kind == ChangeKind::Modified && old_link != new_link;
+        let binary = if link_transition {
+            if new_link { crate::tools::is_binary(&a) } else { crate::tools::is_binary(&b) }
+        } else {
+            crate::tools::is_binary(&a) || crate::tools::is_binary(&b)
+        };
         match c.kind {
             ChangeKind::Added => {
                 if let Some(e) = new {
@@ -69,28 +86,51 @@ pub(crate) fn since(store: &Store, start: Digest, limit: usize) -> Option<(Strin
             }
             ChangeKind::Modified => {
                 if let (Some(x), Some(y)) = (old, new) {
-                    if x.kind != y.kind {
-                        out.push_str(&format!("# kind changed: {} {} -> {}\n", c.path, kind(x.kind), kind(y.kind)));
-                    }
-                    if mode(x) != mode(y) {
-                        out.push_str(&format!("# mode changed: {} {:03o} -> {:03o}\n", c.path, mode(x), mode(y)));
-                    }
-                    if binary {
-                        out.push_str(&format!("# binary file modified: {} ({} -> {} bytes)\n", c.path, a.len(), b.len()));
+                    if old_link && new_link {
+                        if a != b {
+                            out.push_str(&format!(
+                                "# symlink retargeted: {} {} -> {}\n",
+                                c.path,
+                                String::from_utf8_lossy(&a),
+                                String::from_utf8_lossy(&b)
+                            ));
+                        }
+                    } else {
+                        if x.kind != y.kind {
+                            out.push_str(&format!("# kind changed: {} {} -> {}\n", c.path, kind(x.kind), kind(y.kind)));
+                        }
+                        if mode(x) != mode(y) {
+                            out.push_str(&format!("# mode changed: {} {:03o} -> {:03o}\n", c.path, mode(x), mode(y)));
+                        }
+                        if link_transition {
+                            if old_link {
+                                out.push_str(&format!("# old symlink target: {} -> {}\n", c.path, String::from_utf8_lossy(&a)));
+                            }
+                            if new_link {
+                                out.push_str(&format!("# symlink target: {} -> {}\n", c.path, String::from_utf8_lossy(&b)));
+                            }
+                            if binary {
+                                out.push_str(&format!("# binary file replaced: {}\n", c.path));
+                            }
+                        } else if binary {
+                            out.push_str(&format!("# binary file modified: {} ({} -> {} bytes)\n", c.path, a.len(), b.len()));
+                        }
                     }
                 }
             }
         }
-        if binary || linked {
+        if binary || (linked && !link_transition) {
             continue;
         }
-        let (a, b) = (String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
-        let (added, removed) = crate::tools::line_delta(&a, &b);
-        lines += added + removed;
-        if out.len() < patch_limit {
-            let d = similar::TextDiff::from_lines(a.as_ref(), b.as_ref());
-            out.push_str(&d.unified_diff().context_radius(3).header(&format!("a/{}", c.path), &format!("b/{}", c.path)).to_string());
-        }
+        let empty = Vec::new();
+        let (patch_a, patch_b) = if link_transition && new_link {
+            (a.as_slice(), empty.as_slice())
+        } else if link_transition && old_link {
+            (empty.as_slice(), b.as_slice())
+        } else {
+            (a.as_slice(), b.as_slice())
+        };
+        push_patch(&mut out, &mut lines, &c.path, patch_a, patch_b, patch_limit);
     }
     if out.len() > patch_limit {
         let cut = (0..=patch_limit).rev().find(|&i| out.is_char_boundary(i)).unwrap_or(0);
@@ -123,6 +163,25 @@ mod tests {
         assert!(diff.contains("# binary file added: bin.dat"), "{diff}");
         assert!(diff.contains("# empty file added: empty.txt"), "{diff}");
         assert!(diff.contains("# mode changed: script.sh 644 -> 755"), "{diff}");
+    }
+
+    #[test]
+    fn symlink_retargets_and_type_replacements_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("old-target", dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join("file.txt"), "old text\n").unwrap();
+        let store = Store::open(dir.path(), data.path()).unwrap();
+        let (start, _) = store.snapshot().unwrap();
+        std::fs::remove_file(dir.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("new-target", dir.path().join("link")).unwrap();
+        std::fs::remove_file(dir.path().join("file.txt")).unwrap();
+        std::os::unix::fs::symlink("file-target", dir.path().join("file.txt")).unwrap();
+        let (diff, _, _) = since(&store, start, 20_000).unwrap();
+        assert!(diff.contains("# symlink retargeted: link old-target -> new-target"), "{diff}");
+        assert!(diff.contains("# kind changed: file.txt file -> symlink"), "{diff}");
+        assert!(diff.contains("# symlink target: file.txt -> file-target"), "{diff}");
+        assert!(diff.contains("-old text"), "{diff}");
     }
 
     #[test]
