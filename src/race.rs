@@ -181,6 +181,13 @@ fn lock_staging(sessions: &Path, key: &str) -> Result<FileLock> {
     FileLock::try_acquire(&staging_lock(sessions, key), "preparing race artifacts")
 }
 
+/// Acquires a dead lock for cleanup. The publish critical section ends as soon as the individual
+/// lock is held; deleting a large workspace copy does not block concurrent creators.
+fn clean_lock(sessions: &Path, lock: &Path, activity: &str) -> Result<FileLock> {
+    let _publish = FileLock::try_acquire(&publish_lock(sessions), activity)?;
+    FileLock::try_acquire(lock, activity)
+}
+
 /// Removes interrupted race staging. A live attempt holds its lock, so concurrent Eviq processes
 /// are left alone; after a terminal closes or a process crashes, the kernel releases the lock and
 /// the next Eviq command can reclaim the temporary transcripts.
@@ -188,7 +195,6 @@ pub(crate) fn clean_staging(sessions: &Path) {
     if !cfg!(unix) {
         return;
     }
-    let Ok(_publish) = FileLock::try_acquire(&publish_lock(sessions), "cleaning interrupted race artifact locks") else { return };
     let pending = sessions.join("pending-subagents");
     for entry in fs::read_dir(&pending).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -197,7 +203,7 @@ pub(crate) fn clean_staging(sessions: &Path) {
         }
         let key = entry.file_name().to_string_lossy().into_owned();
         let lock = staging_lock(sessions, &key);
-        if let Ok(_guard) = FileLock::try_acquire(&lock, "cleaning interrupted race artifacts") {
+        if let Ok(_guard) = clean_lock(sessions, &lock, "cleaning interrupted race artifacts") {
             let _ = fs::remove_dir_all(&path);
             let _ = fs::remove_file(&lock);
         }
@@ -211,7 +217,7 @@ pub(crate) fn clean_staging(sessions: &Path) {
         if pending.join(&key).exists() {
             continue;
         }
-        if let Ok(_guard) = FileLock::try_acquire(&lock, "cleaning interrupted race artifact locks") {
+        if let Ok(_guard) = clean_lock(sessions, &lock, "cleaning interrupted race artifact locks") {
             let _ = fs::remove_file(&lock);
         }
     }
@@ -231,7 +237,7 @@ fn clean_workspaces(sessions: &Path) {
         }
         let key = entry.file_name().to_string_lossy().into_owned();
         let lock = sessions.join(crate::snapshot::INTERNAL_LOCKS).join(format!("workspace-{key}.lock"));
-        if let Ok(_guard) = FileLock::try_acquire(&lock, "cleaning interrupted workspace copies") {
+        if let Ok(_guard) = clean_lock(sessions, &lock, "cleaning interrupted workspace copies") {
             let _ = fs::remove_dir_all(&path);
             let _ = fs::remove_file(&lock);
         }
