@@ -190,6 +190,9 @@ pub struct Agent {
     pub(crate) artifact_base: Option<std::path::PathBuf>,
     /// The parallel queue task this worker must prove complete, captured once from its process env.
     pub(crate) parallel_task: Option<usize>,
+    /// Whether this process was started with command sandboxing explicitly disabled. Interactive
+    /// task orchestration must pass that same trust decision to its runner child.
+    pub(crate) no_sandbox: bool,
     /// Serializes private-copy merges run by parallel writing subagents in this agent.
     pub(crate) merge_lock: Arc<Mutex<()>>,
 }
@@ -285,6 +288,7 @@ impl Agent {
             completion_proof: true,
             artifact_base: None,
             parallel_task: std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse().ok()),
+            no_sandbox: false,
             merge_lock: Arc::default(),
         }
     }

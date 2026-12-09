@@ -800,6 +800,7 @@ async fn run(cli: Cli) -> Result<()> {
         hooks: cfg.hooks.clone(),
     };
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
+    agent.no_sandbox = cli.no_sandbox;
     agent.ctx.project = Some(data.clone());
     if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !m.is_empty() && runtime.scout_allowed) {
         let mut p = cfg.provider(cli.script.as_deref())?;

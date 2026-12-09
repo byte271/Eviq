@@ -219,6 +219,7 @@ impl Agent {
             completion_proof: false,
             artifact_base: self.artifact_base.clone(),
             parallel_task: None,
+            no_sandbox: self.no_sandbox,
             merge_lock: Arc::default(),
         };
         let (parent, child) = (self.ctx.cancel.clone(), sub.ctx.cancel.clone());
