@@ -465,6 +465,23 @@ fn integration_check(root: &Path, data: &Path, worker: &Worker, task: usize) -> 
     Ok((ok, tail))
 }
 
+pub(crate) const MERGE_CRITICAL: &str = "post-merge-critical";
+
+/// Serializes the non-atomic merge plus post-merge validation interval. A controlling terminal
+/// must hold the same lock before killing the runner, so rejection rollback or completion always
+/// finishes first. The lock file is deliberately never removed: unlinking it while an orphaned
+/// process still holds the old inode would make later locks refer to a different file.
+struct MergeCritical {
+    _lock: FileLock,
+}
+
+impl MergeCritical {
+    fn acquire(data: &Path) -> Result<Self> {
+        let path = data.join(MERGE_CRITICAL);
+        Ok(Self { _lock: FileLock::try_acquire(&path, "validating a merged task")? })
+    }
+}
+
 /// A filesystem state captured immediately before a parallel merge. Snapshot manifests cannot
 /// represent empty directories or files hidden by a newly merged ignore rule, so rollback keeps
 /// its own small backup of only the paths the merge will touch.
@@ -968,6 +985,7 @@ fn finish_parallel(
     } else {
         None
     };
+    let _critical = MergeCritical::acquire(data)?;
     match root_store.merge(&run.store, &run.before, &after) {
         Ok(changes) => {
             if let Err(e) = install_empty_directories(root_store.root(), &empty_dirs) {
@@ -1406,6 +1424,28 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
         Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
+    }
+
+    #[test]
+    fn post_merge_check_runs_inside_the_critical_section() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("critical section task", vec![]).unwrap();
+        drop(tasks);
+
+        let mut worker = isolated_worker(data.path(), &log, "timing");
+        let lock = data.path().join(MERGE_CRITICAL);
+        worker.check = Some(format!(
+            "python3 -c 'import fcntl,sys\nf=open(sys.argv[1],\"a\")\ntry:\n    fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\n    r=\"no\"\nexcept BlockingIOError:\n    r=\"yes\"\nopen(\"critical.txt\",\"w\").write(r)' '{}'",
+            lock.display()
+        ));
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("critical.txt")).unwrap(), "yes");
+        assert!(FileLock::try_acquire(&lock, "test").is_ok(), "the critical lock is released after validation");
     }
 
     #[test]

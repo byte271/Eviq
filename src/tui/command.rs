@@ -400,9 +400,9 @@ fn open_tasks(agent: &Agent) -> Result<crate::tasks::Tasks> {
 /// existing shell view. Worker sessions still apply Eviq's own policy and sandbox; this parent is
 /// only the orchestrator, so it is not itself wrapped in the current workspace sandbox.
 async fn run_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Result<()> {
-    if agent.ctx.project.is_none() {
+    let Some(project) = agent.ctx.project.clone() else {
         bail!("persistent tasks need a workspace data directory");
-    }
+    };
     if !io.ui.confirm(
         "Run persistent tasks?",
         &format!(
@@ -436,21 +436,53 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Resu
     let shown = format!("eviq task run --parallel {parallel}");
     io.ui.send(ToUi::Shell(ShellOut::Start { cmd: shown.clone(), private: true }));
     let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.stdout.take().expect("piped")));
+    let critical = project.join(crate::orchestrate::MERGE_CRITICAL);
+    let mut cancel_requested = false;
+    let mut waiting_for_critical = false;
+    // Keep the critical lock held until the killed runner has been reaped. Otherwise a process
+    // waiting to enter merge validation could start that non-atomic section after we release it.
+    let mut critical_guard: Option<crate::tasks::FileLock> = None;
     let status = loop {
+        let mut finish = false;
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => io.ui.send(ToUi::Shell(ShellOut::Line(l))),
-                _ => break child.wait().await,
+                _ => finish = true,
             },
-            () = cancel.fired() => {
-                if let Some(id) = child.id() {
-                    // SAFETY: signals the process group this runner was started in.
-                    unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+            () = cancel.fired(), if !cancel_requested => {
+                cancel_requested = true;
+                match crate::tasks::FileLock::try_acquire(&critical, "interrupting the task runner") {
+                    Ok(guard) => {
+                        critical_guard = Some(guard);
+                        if let Some(id) = child.id() {
+                            // SAFETY: signals the process group this runner was started in.
+                            unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                        }
+                        finish = true;
+                    }
+                    Err(_) => {
+                        waiting_for_critical = true;
+                        io.ui.note(Tone::Warn, "Merge validation is finishing; interruption is deferred so rejected changes can roll back.");
+                    }
                 }
-                break child.wait().await;
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)), if waiting_for_critical => {
+                let lock_free = crate::tasks::FileLock::try_acquire(&critical, "interrupting the task runner").ok();
+                if lock_free.is_some() || matches!(child.try_wait(), Ok(Some(_))) {
+                    critical_guard = lock_free;
+                    if let Some(id) = child.id() {
+                        // SAFETY: signals the process group this runner was started in.
+                        unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                    }
+                    finish = true;
+                }
             }
         }
+        if finish {
+            break child.wait().await;
+        }
     };
+    drop(critical_guard);
     let code = status.ok().and_then(|s| s.code()).map_or("killed".into(), |c| c.to_string());
     io.ui.send(ToUi::Shell(ShellOut::End(code.clone())));
     io.ui.send(ToUi::Ended { error: None, interrupted: cancel.is_fired() });
