@@ -1066,6 +1066,7 @@ fn finish_parallel(
                 }
                 return Ok(ParallelOutcome::MergeConflict);
             }
+            tasks.mark_runner_merged(run.work.id)?;
             drop(_write);
             // Do not hold the queue lock for a potentially slow test suite. The task remains active,
             // so nobody else can claim it; reopening the queue still honors a user's manual decision.
@@ -1563,6 +1564,7 @@ if os.path.exists(used):
 open(used, 'w').write('used')
 open(os.path.join(root, 'shared.txt'), 'w').write('task 1')
 open(os.path.join(root, '.eviq-task-complete'), 'w').write('done\n')
+open(os.path.join(os.environ['EVIQ_PROJECT_DIR'], 'worker-complete'), 'w').write('done')
 PY
 "#,
         )
@@ -1585,10 +1587,9 @@ PY
         let sessions_path = sessions.clone();
         let runner = std::thread::spawn(move || run_ready_parallel(&root_path, &data_path, &sessions_path, &worker, None, 1));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let worker_done = |data: &Path| {
-            fs::read_dir(data.join(crate::snapshot::INTERNAL_WORKSPACES))
-                .is_ok_and(|entries| entries.flatten().any(|e| e.path().join("ws").join(crate::snapshot::COMPLETION_MARKER).exists()))
-        };
+        // The isolated copy is cleaned up when a busy lock rejects the first merge. Watch a
+        // durable completion signal instead of a file inside that temporary copy.
+        let worker_done = |data: &Path| data.join("worker-complete").exists();
         while !worker_done(data.path()) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

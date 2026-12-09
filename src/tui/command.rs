@@ -840,9 +840,18 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
             io.ui.send(ToUi::Status(super::status(agent)));
         }
         "undo" => {
-            let prompt = agent.undo()?;
+            let rewind = agent.undo()?;
             ui.note(Tone::Good, "Reverted files and conversation to before the last prompt.");
-            if let Some(p) = prompt {
+            if !rewind.requeued_tasks.is_empty() {
+                ui.note(
+                    Tone::Warn,
+                    format!(
+                        "Requeued task(s) {} because undo removed their completed changes.",
+                        rewind.requeued_tasks.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
+            if let Some(p) = rewind.prompt {
                 ui.send(ToUi::Prefill(p));
             }
         }
@@ -858,20 +867,38 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 Some("chat") => (false, true),
                 Some(other) => bail!("unknown rewind target `{other}`; use code, chat or both"),
             };
-            let prompt = agent.rewind(n, code, chat)?;
+            let rewind = agent.rewind(n, code, chat)?;
             let what = match (code, chat) {
                 (true, true) => "files and conversation",
                 (true, false) => "files",
                 _ => "conversation",
             };
             ui.note(Tone::Good, format!("Restored {what} to checkpoint #{n}."));
-            if let Some(p) = prompt {
+            if !rewind.requeued_tasks.is_empty() {
+                ui.note(
+                    Tone::Warn,
+                    format!(
+                        "Requeued task(s) {} because rewind removed their completed changes.",
+                        rewind.requeued_tasks.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
+            if let Some(p) = rewind.prompt {
                 ui.send(ToUi::Prefill(p));
             }
         }
         "redo" => {
-            agent.redo()?;
+            let requeued = agent.redo()?;
             ui.note(Tone::Good, "Put back what the last rewind removed.");
+            if !requeued.is_empty() {
+                ui.note(
+                    Tone::Warn,
+                    format!(
+                        "Requeued task(s) {} because redo removed their newer completed changes.",
+                        requeued.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
         }
         "fork" => {
             let upto = match args.first() {

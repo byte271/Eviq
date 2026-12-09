@@ -211,7 +211,16 @@ pub(crate) struct TypeCheck {
 /// The workspace and conversation tail a rewind replaced.
 pub(crate) struct Undone {
     snap: Option<Digest>,
+    snap_time_ns: u64,
     messages: Vec<Message>,
+    tasks: Vec<crate::tasks::RequeuedCompletion>,
+}
+
+/// The visible result of restoring an earlier checkpoint.
+#[derive(Debug)]
+pub(crate) struct Rewind {
+    pub prompt: Option<String>,
+    pub requeued_tasks: Vec<usize>,
 }
 
 const LOOP_AT: usize = 3;
@@ -1979,20 +1988,40 @@ impl Agent {
         Ok(true)
     }
 
-    /// Restores code and/or conversation to checkpoint `n`. Returns the removed prompt, if any.
-    pub fn rewind(&mut self, n: usize, code: bool, convo: bool) -> Result<Option<String>> {
+    /// Restores code and/or conversation to checkpoint `n`. Background task completions after
+    /// that point are requeued because restoring the whole workspace necessarily removes their
+    /// merged changes; leaving them done would silently lose the work.
+    pub fn rewind(&mut self, n: usize, code: bool, convo: bool) -> Result<Rewind> {
         let c = self.session.checkpoints.iter().find(|c| c.n == n).cloned().ok_or_else(|| anyhow!("no checkpoint #{n}"))?;
-        let mut undone = Undone { snap: None, messages: Vec::new() };
+        let mut undone = Undone { snap: None, snap_time_ns: 0, messages: Vec::new(), tasks: Vec::new() };
+        let mut requeued_tasks = Vec::new();
         if code {
             if c.isolated_workspace && std::env::var_os("EVIQ_PARALLEL_TASK").is_none() {
                 bail!("checkpoints from an isolated parallel worker cannot restore the live workspace");
             }
+            // Keep the same lock order as parallel merges (queue before workspace), while holding
+            // both for the restore. This prevents a merge racing the rewind or straddling its
+            // completion-provenance update.
+            let mut tasks = self.ctx.project.as_ref().map(|project| crate::tasks::Tasks::open(project)).transpose()?;
+            let _write = self.ctx.lock_live_workspace_write()?;
             let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
             let (now, _) = store.snapshot()?;
+            let now_ns = crate::session::now_ns();
             if now != c.snap {
                 self.session.checkpoint(now, format!("before rewind to #{n}"), false)?;
                 store.restore(&store.manifest(c.snap)?)?;
                 undone.snap = Some(now);
+                undone.snap_time_ns = now_ns;
+                if let Some(tasks) = tasks.as_mut() {
+                    requeued_tasks.extend(tasks.requeue_unfinished_merges_after(
+                        c.time_ns(),
+                        "requeued because undo restored the workspace before its merge finished validation",
+                    )?);
+                    undone.tasks =
+                        tasks.requeue_completed_after(c.time_ns(), "requeued because undo restored the workspace before its completion")?;
+                    requeued_tasks.extend(undone.tasks.iter().map(|task| task.before.id));
+                    requeued_tasks.sort_unstable();
+                }
             }
             self.session.record(Record::Baseline { snap: c.snap })?;
         }
@@ -2006,7 +2035,7 @@ impl Agent {
         if undone.snap.is_some() || !undone.messages.is_empty() {
             self.undone.push(undone);
         }
-        Ok(removed)
+        Ok(Rewind { prompt: removed, requeued_tasks })
     }
 
     /// Undoes the last prompt: code and conversation.
@@ -2030,7 +2059,7 @@ impl Agent {
         self.checkpoint_step(host).map(drop)
     }
 
-    pub fn undo(&mut self) -> Result<Option<String>> {
+    pub fn undo(&mut self) -> Result<Rewind> {
         let n = self
             .session
             .checkpoints
@@ -2043,19 +2072,37 @@ impl Agent {
     }
 
     /// Puts back what the last `/undo` or `/rewind` took away, as a new rewindable step.
-    pub fn redo(&mut self) -> Result<()> {
+    pub fn redo(&mut self) -> Result<Vec<usize>> {
         let u = self.undone.pop().ok_or_else(|| anyhow!("nothing to redo"))?;
+        let mut requeued_tasks = Vec::new();
         if let Some(snap) = u.snap {
+            // Match the queue-before-workspace lock order used by task merges and rewind.
+            let mut tasks = self.ctx.project.as_ref().map(|project| crate::tasks::Tasks::open(project)).transpose()?;
+            let _write = self.ctx.lock_live_workspace_write()?;
             let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
             let (now, _) = store.snapshot()?;
             self.session.checkpoint(now, "before redo".into(), false)?;
             store.restore(&store.manifest(snap)?)?;
+            if let Some(tasks) = tasks.as_mut() {
+                // Redo is also a whole-workspace restore. Work completed after the undo snapshot is
+                // not present in the state being put back, so it must be requeued before any older
+                // completion state is restored.
+                requeued_tasks.extend(tasks.requeue_unfinished_merges_after(
+                    u.snap_time_ns,
+                    "requeued because redo restored the workspace before its merge finished validation",
+                )?);
+                let requeued =
+                    tasks.requeue_completed_after(u.snap_time_ns, "requeued because redo restored the workspace before its completion")?;
+                requeued_tasks.extend(requeued.iter().map(|task| task.before.id));
+                requeued_tasks.sort_unstable();
+                tasks.restore_requeued(&u.tasks)?;
+            }
             self.session.record(Record::Baseline { snap })?;
         }
         for m in u.messages {
             self.session.record(Record::Msg { m })?;
         }
-        Ok(())
+        Ok(requeued_tasks)
     }
 
     /// The conversation as Markdown: prompts, replies and the tools each reply called.
@@ -6038,6 +6085,172 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn undo_requeues_agent_work_it_removed_but_not_manual_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let data = dir.path().join("data");
+        a.ctx.project = Some(data.clone());
+        let mut host = Recorder::default();
+        a.begin_direct_change("change a").unwrap();
+        std::fs::write(a.root().join("foreground.txt"), "foreground\n").unwrap();
+        a.finish_direct_change("changed".into(), &mut host).unwrap();
+
+        let (runner_id, agent_id, manual_id) = {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            let runner_id = tasks.add("runner work", vec![]).unwrap();
+            let agent_id = tasks.add("direct agent work", vec![]).unwrap();
+            let manual_id = tasks.add("manual work", vec![]).unwrap();
+            tasks.claim(runner_id, "runner-session").unwrap();
+            (runner_id, agent_id, manual_id)
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(a.root().join("runner.txt"), "runner\n").unwrap();
+        std::fs::write(a.root().join("agent.txt"), "agent\n").unwrap();
+        std::fs::write(a.root().join("manual.txt"), "manual\n").unwrap();
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            assert!(tasks.finish_active(runner_id, crate::tasks::Status::Done, "merged").unwrap());
+            tasks.set_agent_status(agent_id, crate::tasks::Status::Done).unwrap();
+            tasks.set_status(manual_id, crate::tasks::Status::Done).unwrap();
+        }
+
+        let rewind = a.undo().unwrap();
+        assert_eq!(rewind.requeued_tasks, vec![runner_id, agent_id]);
+        assert!(!a.root().join("runner.txt").exists());
+        assert!(!a.root().join("agent.txt").exists());
+        assert!(!a.root().join("manual.txt").exists(), "undo still restores the whole workspace");
+        assert!(!a.root().join("foreground.txt").exists());
+        let tasks = crate::tasks::Tasks::open(&data).unwrap();
+        let status = |tasks: &crate::tasks::Tasks, id| tasks.list.iter().find(|t| t.id == id).unwrap().status;
+        assert_eq!(status(&tasks, runner_id), crate::tasks::Status::Queued);
+        assert_eq!(status(&tasks, agent_id), crate::tasks::Status::Queued);
+        assert_eq!(status(&tasks, manual_id), crate::tasks::Status::Done, "a direct user completion remains authoritative");
+        drop(tasks);
+
+        a.redo().unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("runner.txt")).unwrap(), "runner\n");
+        let tasks = crate::tasks::Tasks::open(&data).unwrap();
+        assert_eq!(status(&tasks, runner_id), crate::tasks::Status::Done);
+        assert_eq!(status(&tasks, agent_id), crate::tasks::Status::Done);
+    }
+
+    #[test]
+    fn rewinding_before_redo_requeues_redone_task_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let data = dir.path().join("data");
+        a.ctx.project = Some(data.clone());
+        let mut host = Recorder::default();
+        a.begin_direct_change("change a").unwrap();
+        std::fs::write(a.root().join("foreground.txt"), "foreground\n").unwrap();
+        a.finish_direct_change("changed".into(), &mut host).unwrap();
+
+        let id = {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            let id = tasks.add("runner work", vec![]).unwrap();
+            tasks.claim(id, "runner-session").unwrap();
+            id
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(a.root().join("runner.txt"), "runner\n").unwrap();
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            assert!(tasks.finish_active(id, crate::tasks::Status::Done, "merged").unwrap());
+        }
+        assert_eq!(a.undo().unwrap().requeued_tasks, vec![id]);
+        assert!(a.redo().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(a.root().join("runner.txt")).unwrap(), "runner\n");
+        let before_redo = a.session.checkpoints.iter().rev().find(|checkpoint| checkpoint.label == "before redo").unwrap().n;
+
+        let rewind = a.rewind(before_redo, true, false).unwrap();
+        assert_eq!(rewind.requeued_tasks, vec![id]);
+        assert!(!a.root().join("runner.txt").exists());
+        let tasks = crate::tasks::Tasks::open(&data).unwrap();
+        assert_eq!(tasks.list.iter().find(|t| t.id == id).unwrap().status, crate::tasks::Status::Queued);
+    }
+
+    #[test]
+    fn redo_requeues_task_work_completed_after_the_undo_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let data = dir.path().join("data");
+        a.ctx.project = Some(data.clone());
+        let mut host = Recorder::default();
+        a.begin_direct_change("change a").unwrap();
+        std::fs::write(a.root().join("foreground.txt"), "foreground\n").unwrap();
+        a.finish_direct_change("changed".into(), &mut host).unwrap();
+
+        let id = {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            let id = tasks.add("runner work", vec![]).unwrap();
+            tasks.claim(id, "runner-session").unwrap();
+            id
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(a.root().join("runner.txt"), "first\n").unwrap();
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            assert!(tasks.finish_active(id, crate::tasks::Status::Done, "first merge").unwrap());
+        }
+        assert_eq!(a.undo().unwrap().requeued_tasks, vec![id]);
+
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            tasks.claim(id, "runner-session").unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(a.root().join("runner-again.txt"), "second\n").unwrap();
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            assert!(tasks.finish_active(id, crate::tasks::Status::Done, "second merge").unwrap());
+        }
+
+        a.redo().unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("runner.txt")).unwrap(), "first\n");
+        assert!(!a.root().join("runner-again.txt").exists());
+        let tasks = crate::tasks::Tasks::open(&data).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, crate::tasks::Status::Queued, "the erased second completion is queued again");
+        assert!(task.note.contains("redo restored"), "{}", task.note);
+    }
+
+    #[test]
+    fn undo_requeues_a_merge_still_waiting_for_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let data = dir.path().join("data");
+        a.ctx.project = Some(data.clone());
+        let mut host = Recorder::default();
+        a.begin_direct_change("change a").unwrap();
+        std::fs::write(a.root().join("foreground.txt"), "foreground\n").unwrap();
+        a.finish_direct_change("changed".into(), &mut host).unwrap();
+
+        let id = {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            let id = tasks.add("validating merge", vec![]).unwrap();
+            tasks.claim(id, "runner-session").unwrap();
+            id
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(a.root().join("merged.txt"), "merged\n").unwrap();
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            tasks.mark_runner_merged(id).unwrap();
+        }
+
+        let rewind = a.undo().unwrap();
+        assert_eq!(rewind.requeued_tasks, vec![id]);
+        assert!(!a.root().join("merged.txt").exists());
+        let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, crate::tasks::Status::Queued);
+        assert!(
+            !tasks.finish_active(id, crate::tasks::Status::Done, "late validation").unwrap(),
+            "a merge invalidated by undo cannot complete afterward"
+        );
+    }
+
+    #[test]
     fn isolated_parallel_checkpoints_do_not_restore_the_live_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(dir.path(), vec![]);
@@ -6289,7 +6502,7 @@ pub(crate) mod tests {
         drop(seen);
 
         let removed = a.undo().unwrap();
-        assert_eq!(removed.as_deref(), Some("append two"));
+        assert_eq!(removed.prompt.as_deref(), Some("append two"));
         assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n");
         assert!(!ws.join("b.txt").exists());
         assert!(a.session.messages.is_empty());
@@ -6508,7 +6721,7 @@ pub(crate) mod tests {
         );
         a.prompt("add b\n\n[Eviq] The user ran `ls`", &mut Recorder::default()).await.unwrap();
         let after = a.session.messages.clone();
-        assert_eq!(a.undo().unwrap().as_deref(), Some("add b"), "notes Eviq appended are not put back in the input line");
+        assert_eq!(a.undo().unwrap().prompt.as_deref(), Some("add b"), "notes Eviq appended are not put back in the input line");
         assert!(!a.root().join("b.txt").exists());
         a.redo().unwrap();
         assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
