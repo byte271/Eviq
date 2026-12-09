@@ -3943,16 +3943,37 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             return Some((name.into(), json!({"query": field("QUERY:")?})));
         }
         if name == "tasks" {
-            let action = field("OP:").unwrap_or_else(|| "status".into()).to_ascii_lowercase();
+            // Task actions have no body, so their fields end at the next action marker. Without
+            // that boundary a missing field can be read from a concatenated later action and then
+            // applied to this action's id.
+            let end = rest
+                .iter()
+                .position(|l| {
+                    let bare = control_line(l);
+                    bare.strip_prefix("ACTION:").is_some()
+                        || bare.strip_prefix("ACTION ").is_some()
+                        || bare.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("action:"))
+                        || bare.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("action "))
+                })
+                .unwrap_or(rest.len());
+            let action_rest = &rest[..end];
+            let task_field = |key: &str| {
+                action_rest
+                    .iter()
+                    .find_map(|l| control_line(l).strip_prefix(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+            };
+            let action = task_field("OP:").unwrap_or_else(|| "status".into()).to_ascii_lowercase();
             let mut input = serde_json::Map::new();
             input.insert("action".into(), Value::String(action.clone()));
-            if let Some(status) = field("STATUS:") {
+            if let Some(status) = task_field("STATUS:") {
                 input.insert("status".into(), Value::String(status.to_ascii_lowercase()));
+            } else if action == "status" {
+                return None;
             }
-            if let Some(title) = field("TITLE:") {
+            if let Some(title) = task_field("TITLE:") {
                 input.insert("title".into(), Value::String(title));
             }
-            if let Some(id) = field("ID:").and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(id) = task_field("ID:").and_then(|v| v.parse::<u64>().ok()) {
                 input.insert("id".into(), json!(id));
             } else if action == "status" {
                 return None;
@@ -6706,6 +6727,18 @@ def get(self, key):
         assert_eq!(input["action"], "status");
         assert_eq!(input["id"], 1);
         assert_eq!(input["status"], "done");
+    }
+
+    #[test]
+    fn concatenated_task_action_does_not_supply_missing_status() {
+        let text = "ACTION: tasks
+OP: status
+ID: 1
+ACTION: tasks
+OP: status
+ID: 2
+STATUS: done";
+        assert_eq!(displayed_plain_action(text), None);
     }
 
     #[test]
