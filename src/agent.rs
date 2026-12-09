@@ -786,7 +786,7 @@ impl Agent {
             // how much conversation can be sent. The reserve is only accounting pressure: the
             // caller's requested output limit itself must pass through unchanged. The 90% target
             // leaves margin for tokenizer differences; runtime calibration adapts the rest.
-            let output_reserve = output_budget(max_out, self.settings.context);
+            let output_reserve = output_budget(max_out, compression_context);
             let input_real = (compression_context as f64 * 0.9 - output_reserve as f64).max(0.0);
             let budget = (input_real / self.scale - context::fixed_tokens(&req_system, &req_tools) as f64).max(0.0) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
@@ -854,7 +854,7 @@ impl Agent {
                     Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                         overflows += 1;
                         let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
-                            + req.max_tokens as f64;
+                            + output_budget(req.max_tokens, compression_context) as f64;
                         compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                         host.event(Event::Notice {
                             text: format!(
@@ -921,7 +921,7 @@ impl Agent {
                 Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                     overflows += 1;
                     let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
-                        + req.max_tokens as f64;
+                        + output_budget(req.max_tokens, compression_context) as f64;
                     compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                     host.event(Event::Notice {
                         text: format!(
@@ -6052,6 +6052,27 @@ pub(crate) mod tests {
         a.prompt("say done", &mut Recorder::default()).await.unwrap();
         let seen = script(&a).seen.lock().unwrap();
         assert_eq!(seen[0].max_tokens, 32_000);
+    }
+
+    #[tokio::test]
+    async fn large_output_limits_do_not_cancel_overflow_compression() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![vec![Block::Text { text: "!error HTTP 400: prompt is too long".into() }], vec![Block::Text { text: "Done.".into() }]],
+        );
+        a.settings.context = 32_000;
+        a.settings.max_tokens = 32_000;
+        for i in 0..12 {
+            a.session.messages.push(Message::user_text(format!("message {i} {}", "x".repeat(4_000))));
+        }
+        a.prompt("summarize", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen.len() >= 2);
+        let first = crate::context::size(&seen[0].messages);
+        let retry = crate::context::size(&seen[1].messages);
+        assert!(retry < first, "retry did not compress further: {retry} >= {first}");
+        assert_eq!(seen[1].max_tokens, 32_000);
     }
 
     #[tokio::test]
