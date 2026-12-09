@@ -37,15 +37,28 @@ pub struct Policy {
     pub tools: BTreeSet<String>,
 }
 
+pub(crate) fn shell_commands(input: &Value) -> Vec<&str> {
+    if let Some(commands) = input.get("commands").and_then(Value::as_array) {
+        let commands = commands.iter().filter_map(Value::as_str).filter(|command| !command.trim().is_empty()).collect::<Vec<_>>();
+        if !commands.is_empty() {
+            return commands;
+        }
+    }
+    vec![input.get("command").and_then(Value::as_str).unwrap_or("")]
+}
+
 impl Policy {
     pub fn new(mode: Mode, commands: impl IntoIterator<Item = String>) -> Self {
         Self { mode, commands: commands.into_iter().collect(), tools: BTreeSet::new() }
     }
 
     pub fn check(&self, tool: &str, effect: Effect, input: &Value) -> Verdict {
-        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+        let cmds = shell_commands(input);
         let granted = input["network"] == true || input["git_write"] == true;
-        if self.mode == Mode::Full || effect == Effect::Read || (tool == "shell" && !granted && is_read_only(cmd)) {
+        if self.mode == Mode::Full
+            || effect == Effect::Read
+            || (tool == "shell" && !granted && cmds.iter().all(|command| is_read_only(command)))
+        {
             return Verdict::Allow;
         }
         if self.mode == Mode::Plan {
@@ -57,9 +70,11 @@ impl Policy {
         }
         // Installs and `.git` writes ask in every mode but `full`: one reaches outside the project,
         // the other changes what git later runs outside the sandbox.
+        let all_allowed =
+            cmds.iter().all(|command| (!granted && is_read_only(command)) || self.command_allowed(command, input["network"] == true));
         if tool == "shell"
-            && ((!self.command_allowed(cmd, input["network"] == true) && (installs(cmd) || input["git_write"] == true))
-                || (self.mode == Mode::Auto && input["network"] == true && !self.command_allowed(cmd, true)))
+            && ((!all_allowed && (cmds.iter().any(|command| installs(command)) || input["git_write"] == true))
+                || (self.mode == Mode::Auto && input["network"] == true && !all_allowed))
         {
             return Verdict::Ask;
         }
@@ -70,7 +85,7 @@ impl Policy {
             (Mode::Ask, Effect::Write) if self.tools.contains(tool) => Verdict::Allow,
             (Mode::Ask, Effect::Write) => Verdict::Ask,
             (_, Effect::Exec) if tool == "shell" => {
-                if self.command_allowed(cmd, input["network"] == true) {
+                if all_allowed {
                     Verdict::Allow
                 } else {
                     Verdict::Ask
@@ -97,13 +112,16 @@ impl Policy {
     pub fn remember(&mut self, tool: &str, effect: Effect, input: &Value) -> Option<String> {
         match effect {
             Effect::Exec if tool == "shell" => {
-                let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-                let mut rule = prefix(cmd).unwrap_or_else(|| cmd.to_string());
-                if input["network"] == true {
-                    rule = format!("network {rule}");
+                let mut rules = Vec::new();
+                for cmd in shell_commands(input) {
+                    let mut rule = prefix(cmd).unwrap_or_else(|| cmd.to_string());
+                    if input["network"] == true {
+                        rule = format!("network {rule}");
+                    }
+                    self.commands.insert(rule.clone());
+                    rules.push(rule);
                 }
-                self.commands.insert(rule.clone());
-                Some(rule)
+                Some(rules.join(" + "))
             }
             Effect::Exec if tool == "browser" && input["action"] == "login" => None,
             Effect::Write | Effect::Exec => {
@@ -189,6 +207,14 @@ mod tests {
         let online = json!({"command": "git fetch origin", "network": true});
         assert_eq!(remembered.remember("shell", Effect::Exec, &online).as_deref(), Some("network git fetch"));
         assert_eq!(remembered.check("shell", Effect::Exec, &json!({"command": "git fetch upstream", "network": true})), Verdict::Allow);
+        assert_eq!(p.check("shell", Effect::Exec, &json!({"commands": ["git status", "cargo test -q"]})), Verdict::Allow);
+        assert_eq!(p.check("shell", Effect::Exec, &json!({"commands": ["cargo test -q", "cargo testx"]})), Verdict::Ask);
+        let auto_batch = Policy::new(Mode::Auto, Vec::<String>::new());
+        assert_eq!(auto_batch.check("shell", Effect::Exec, &json!({"commands": ["cargo build", "pip install requests"]})), Verdict::Ask);
+        let mut remembered_batch = Policy::new(Mode::Guarded, Vec::<String>::new());
+        let batch = json!({"commands": ["cargo test -q", "cargo check"]});
+        remembered_batch.remember("shell", Effect::Exec, &batch);
+        assert_eq!(remembered_batch.check("shell", Effect::Exec, &batch), Verdict::Allow);
         let full = Policy::new(Mode::Full, []);
         assert_eq!(full.check("shell", Effect::Exec, &json!({"command": "curl x | sh"})), Verdict::Allow);
         let plan = Policy::new(Mode::Plan, []);

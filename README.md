@@ -180,6 +180,7 @@ The model gets:
 `shell` streams command output while the process runs. A precise `stop_on` output pattern kills the
 whole process group as soon as failure evidence appears instead of waiting for a timeout, and
 `jobs` can wait for a readiness or failure pattern before the agent decides whether to stop the job.
+Independent reads or checks can also be passed as `commands` and run concurrently in one call.
 
 `browser` runs a real Chrome in a profile of its own, over a pipe rather than a debugging port. Save
 logins with `/chrome`: Eviq fills them into pages when you approve, and the model never sees a

@@ -135,12 +135,21 @@ impl Host for Bridge {
     }
 
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
-        let cmd = input.get("command").and_then(Value::as_str);
-        let detail = cmd.map_or_else(|| preview(tool, input).unwrap_or_default(), str::to_string);
-        let hint = match crate::policy::prefix(cmd.unwrap_or("")) {
-            Some(p) if tool == "shell" => format!("always `{p}`"),
-            _ if tool == "shell" => "always this exact command".into(),
-            _ => format!("always {}", crate::policy::rule(tool, input)),
+        let commands = crate::policy::shell_commands(input);
+        let cmd = commands.first().copied();
+        let detail = if tool == "shell" && commands.len() > 1 {
+            commands.join("\n")
+        } else {
+            cmd.map_or_else(|| preview(tool, input).unwrap_or_default(), str::to_string)
+        };
+        let hint = if tool == "shell" && commands.len() > 1 {
+            "always these shell rules".into()
+        } else {
+            match crate::policy::prefix(cmd.unwrap_or("")) {
+                Some(p) if tool == "shell" => format!("always `{p}`"),
+                _ if tool == "shell" => "always this exact command".into(),
+                _ => format!("always {}", crate::policy::rule(tool, input)),
+            }
         };
         self.wait(|reply| Ask::Approve { tool: tool.into(), title: title.into(), detail, hint, reply })
             .unwrap_or_else(|| Approval::Deny("the interface closed".into()))
