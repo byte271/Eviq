@@ -107,16 +107,15 @@ destinations through RDAP, their public homepages and the configured search back
 for confirmation. Persistent tasks live in one local JSON file per workspace and can reference the
 session/checkpoint where work is happening; `plan` remains the ephemeral checklist inside one task.
 `/tasks plan` is the deliberate entry into multi-session orchestration: the model proposes a bounded graph of
-self-contained worker briefs, deterministic validation rejects malformed or cyclic structure, and the exact plan
-is queued only after user approval. The model's proposal is therefore untrusted input, while queue mutation stays
-atomic and inspectable.
+self-contained worker briefs, narrow write scopes and deterministic read-only acceptance checks. Validation rejects
+malformed, cyclic or unordered overlapping structure; the exact plan is queued only after user approval. The
+model's proposal is therefore untrusted input, while queue mutation stays atomic and inspectable.
 
 `eviq task run` is the first multi-session orchestration layer: it claims ready tasks atomically,
 holds a workspace-wide runner lock, and gives each task a separate resumable session without a
-daemon. Worker prompts are sent on stdin rather than the process command line. The default runner
-is sequential, so workers write directly to the workspace and must explicitly mark their task done
-through the `tasks` tool. `--parallel N` instead materializes each worker in a private copy of the
-workspace. Copies share the logical project's immutable snapshot objects but receive their own
+daemon. Worker prompts are sent on stdin rather than the process command line. Legacy unscoped tasks may run sequentially, but scoped planner tasks always execute in an isolated
+copy so ownership can be enforced before anything merges. `--parallel N` materializes each worker in a
+private copy of the workspace. Copies share the logical project's immutable snapshot objects but receive their own
 scan cache; workers cannot mutate the central queue, and their output goes to per-session logs. A
 parallel worker uses the same `tasks` completion action, but in isolated mode that action writes a
 reserved proof file instead of closing central work. The proof is excluded from checkpoints and
@@ -124,9 +123,12 @@ diffs. With `--max`, each worker first solves the task as a nested Eviq Max race
 adopting an attempt propagates its exact completion proof explicitly, since the reserved proof file
 is not part of the ordinary diff. Nested race attempts get speculative queues of their own;
 only the adopted attempt's exact proof crosses back. The runner compares the copy against its starting manifest and serially merges only exact
-disjoint file changes into the live workspace. The central task becomes done only after that merge
-succeeds and, when a project check is configured, that check passes against the merged live
-workspace. A post-merge check failure reverses the rejected file delta when it is still exactly
+disjoint file changes into the live workspace. The central task becomes done only after the diff
+stays inside its approved write scope, merges, and passes deterministic task checks plus any configured
+project check. Exact evidence is compared byte-for-byte; planner shell evidence runs read-only in a disposable
+validation copy. When that approved evidence already passes in the worker copy, it may substitute for missing
+completion bookkeeping from a weak worker, but never for write-scope or post-merge validation. A post-merge
+validation failure reverses the rejected file delta when it is still exactly
 as the merge left it, then requeues the task for the same serialized retry path because the
 conflict may have been with another parallel change. Overlapping or externally changed files
 requeue the task conservatively rather than invoking a lossy three-way merge; after the parallel

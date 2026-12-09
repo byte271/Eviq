@@ -200,24 +200,25 @@ contribute transcripts to recall.
 
 `eviq task` manages the durable local task queue (`add`, `show`, `status`, `attach`, `run`, `rm`), `/tasks` exposes
 the same queue inside a session, and the model can inspect and update it through the `tasks` tool. `/tasks plan`
-uses the current model to decompose a large objective into self-contained worker briefs and dependency edges;
-the proposed graph is validated, shown exactly, and queued only after approval. Tasks can
+uses the current model to decompose a large objective into self-contained worker briefs, narrow write scopes,
+deterministic read-only checks and dependency edges; the proposed graph is validated, shown exactly, and queued only after approval. Tasks can
 point at the session and checkpoint where their work lives. Detaching a task with `task attach` makes it manual, so the runner never
 risks starting a duplicate worker; set it back to `queued` explicitly to retry it. `eviq task run` works
 through ready tasks in dependency order, giving each its own resumable session. `/tasks run` keeps that
 runner in the foreground of the chat, while `/tasks start` detaches the same one-shot runner so the
 conversation remains usable; `/tasks stop` requeues active workers without merging unproven changes,
-and `/tasks log` inspects runner output. By default the CLI runs
-one at a time directly in the workspace; `eviq task run --parallel N` runs up to 32 independent tasks
-in private workspace copies (including serial isolated execution with `--parallel 1`) and merges completed
-disjoint changes back one at a time. Add `--max` (optionally `--max N` for 2-8 attempts) with isolated execution to make every worker solve its task through Eviq Max:
+and `/tasks log` inspects runner output. Scoped planner tasks always run in private workspace copies so their approved write ownership can be
+enforced before merge. `eviq task run --parallel N` runs up to 32 independent tasks in private workspace
+copies (including serial isolated execution with `--parallel 1`) and merges completed disjoint changes back one at a time. Add `--max` (optionally `--max N` for 2-8 attempts) with isolated execution to make every worker solve its task through Eviq Max:
 parallel reviewed attempts inside the worker's isolated copy, with exact completion proof propagated
 only from the adopted attempt. This deliberately multiplies token use by workers and attempts. Overlapping edits are not guessed
 or force-merged: the later task is retried after the parallel wave, when its copy includes the
-winning work. Workers must explicitly mark the task done through the `tasks` tool. In a parallel
-copy that action records private completion proof instead of closing the central task; the runner
-marks the central task done only after the copy's diff merges. If a project check is configured,
-it is also rerun against the merged live workspace; a post-merge failure rolls back the rejected
+winning work. Workers normally mark the task done through the `tasks` tool. In a parallel
+copy that action records private completion proof instead of closing the central task. For planner-approved
+tasks, passing deterministic acceptance evidence can also complete a candidate when a weak worker cannot
+perform that queue bookkeeping. The runner marks the central task done only after the copy's diff stays
+inside its approved write scope, merges, and passes deterministic task checks plus any configured project check;
+a post-merge failure rolls back the rejected
 merge when it is still untouched and keeps the task open for a serialized retry. Otherwise the task is requeued instead of guessed complete. If a sequential
 worker then fails, its completion is rolled back, while a direct `eviq task status ... done`
 decision remains authoritative. Parallel worker output

@@ -630,7 +630,7 @@ async fn plan_task_queue(agent: &mut Agent, objective: &str, io: &mut Io) -> Res
     if !io.ui.confirm(
         "Add planned tasks?",
         &format!(
-            "Eviq will add {} durable task{} exactly as shown. Dependencies are inside the new graph, and no worker starts until `/tasks run` or `/tasks start`.",
+            "Eviq will add {} durable task{} exactly as shown. Dependencies are inside the new graph, approved shell checks run sandboxed in isolated validation copies, and no worker starts until `/tasks run` or `/tasks start`.",
             planned.len(),
             if planned.len() == 1 { "" } else { "s" }
         ),
@@ -1350,8 +1350,8 @@ mod tests {
     async fn tasks_plan_queues_the_approved_graph_with_briefs() {
         let dir = tempfile::tempdir().unwrap();
         let output = r#"{"tasks":[
-          {"title":"inspect api","brief":"Inspect the API boundaries and report exact ownership.","verification":"the report names the API boundary files","depends_on":[]},
-          {"title":"implement client","brief":"Implement the client using the API report.","verification":"the relevant client tests pass","depends_on":[1]}
+          {"title":"inspect api","brief":"Inspect the API boundaries and report exact ownership.","verification":"the report names the API boundary files","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]},
+          {"title":"implement client","brief":"Implement the client using the API report.","verification":"the relevant client tests pass","writes":["src/client.rs"],"checks":{"files":[],"shell":"cargo test client"},"depends_on":[1]}
         ]}"#;
         let mut agent = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: output.into() }]]);
         agent.ctx.project = Some(dir.path().join("data"));
@@ -1398,19 +1398,23 @@ mod tests {
         );
         assert!(body.contains("1. inspect api"), "{body}");
         assert!(body.contains("2. implement client after 1"), "{body}");
+        assert!(body.contains("writes: src/client.rs"), "{body}");
+        assert!(body.contains("check: shell `cargo test client`"), "{body}");
         let tasks = crate::tasks::Tasks::open(&dir.path().join("data")).unwrap();
         assert_eq!(tasks.list.len(), 2);
         assert_eq!(tasks.list[0].status, crate::tasks::Status::Queued);
         assert_eq!(tasks.list[1].status, crate::tasks::Status::Blocked);
         assert_eq!(tasks.list[1].blocked_by, vec![tasks.list[0].id]);
         assert!(tasks.list[1].brief.contains("Verification: the relevant client tests pass"));
+        assert_eq!(tasks.list[1].writes.as_deref(), Some(&["src/client.rs".to_string()][..]));
+        assert_eq!(tasks.list[1].checks.as_ref().map(|c| c.shell.as_str()), Some("cargo test client"));
         assert!(tasks.detail(tasks.list[1].id).unwrap().contains("Implement the client"));
     }
 
     #[tokio::test]
     async fn tasks_plan_does_not_mutate_the_queue_when_cancelled() {
         let dir = tempfile::tempdir().unwrap();
-        let output = r#"{"tasks":[{"title":"inspect api","brief":"Inspect the API.","verification":"the inspected files are named","depends_on":[]}]}"#;
+        let output = r#"{"tasks":[{"title":"inspect api","brief":"Inspect the API.","verification":"the inspected files are named","writes":[],"checks":{"files":[],"shell":""},"depends_on":[]}]}"#;
         let mut agent = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: output.into() }]]);
         agent.ctx.project = Some(dir.path().join("data"));
         let (tx, rx) = std::sync::mpsc::channel();

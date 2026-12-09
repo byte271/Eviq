@@ -218,7 +218,7 @@ enum TaskAction {
         #[arg(long)]
         checkpoint: Option<usize>,
     },
-    /// Run ready tasks in durable sessions; `--parallel N` uses isolated workspaces.
+    /// Run ready tasks in durable sessions; scoped tasks always use isolated workspaces, and `--parallel N` sets worker count.
     Run {
         /// Stop after N tasks.
         #[arg(long)]
@@ -233,7 +233,7 @@ enum TaskAction {
         #[arg(long, value_name = "CMD")]
         check: Option<String>,
         /// Run every isolated worker prompt through Eviq Max, optionally with 2-8 parallel reviewed attempts.
-        /// This multiplies token use by the number of attempts and workers; requires --parallel.
+        /// This multiplies token use by the number of attempts and workers; scoped tasks isolate automatically, otherwise requires --parallel.
         #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "4", value_parser = clap::value_parser!(u8).range(2..=8))]
         max: Option<u8>,
     },
@@ -445,10 +445,15 @@ async fn run(cli: Cli) -> Result<()> {
                 if matches!(parallel, Some(0) | Some(33..)) {
                     bail!("--parallel must be between 1 and 32");
                 }
+                // Planner-approved write scopes can only be enforced before merge in an isolated
+                // copy, so a scoped queue upgrades the legacy serial runner to one isolated worker.
+                let requires_isolation = tasks.list.iter().any(|task| {
+                    matches!(task.status, crate::tasks::Status::Queued | crate::tasks::Status::Active | crate::tasks::Status::Blocked)
+                        && (task.writes.is_some() || task.checks.is_some())
+                });
+                let parallel = if parallel.is_none() && requires_isolation { Some(1) } else { *parallel };
                 if max.is_some() && parallel.is_none() {
-                    bail!(
-                        "--max requires --parallel so completion proof merges through an isolated worker copy; use --parallel 1 for serial execution"
-                    );
+                    bail!("--max requires an isolated worker copy for completion proof; use --parallel 1 for serial execution");
                 }
                 // Worker processes must be able to claim the queue.
                 drop(tasks);
@@ -477,7 +482,7 @@ async fn run(cli: Cli) -> Result<()> {
                     max: *max,
                 };
                 let (ran, failed) = match parallel {
-                    Some(n) => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,
+                    Some(n) => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, n)?,
                     None => orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?,
                 };
                 if ran == 0 {
@@ -874,7 +879,9 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &can
         );
     };
     let attempts = race::run(agent, n, prompt, max, cancel, &show).await?;
-    let require_completion = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+    let in_parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+    let proof_optional = std::env::var("EVIQ_PARALLEL_PROOF_OPTIONAL").is_ok_and(|value| value == "1");
+    let require_completion = in_parallel_task && !proof_optional;
     let best = race::best_for_adoption(&attempts, require_completion);
     let Some(a) = best else { bail!("no attempt succeeded; the workspace is unchanged") };
     agent.adopt(prompt, a, host)?;

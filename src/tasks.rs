@@ -30,6 +30,98 @@ impl Status {
     }
 }
 
+/// Deterministic acceptance evidence approved with a planned task. Exact file checks are
+/// compared byte-for-byte; `shell` is an optional sandboxed read-only command run in validation copies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Checks {
+    #[serde(default)]
+    pub files: Vec<FileCheck>,
+    #[serde(default)]
+    pub shell: String,
+}
+
+impl Checks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.shell.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileCheck {
+    pub path: String,
+    pub exact: String,
+}
+
+/// Normalizes a planner/workspace control path into the same lexical slash-separated shape used
+/// by snapshots. Parent traversal, absolute paths and empty aliases are rejected because scope
+/// enforcement must mean the same thing in every copied workspace.
+pub(crate) fn normalize_workspace_path(raw: &str, field: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) {
+        bail!("{field} contains control characters");
+    }
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("{field} is empty");
+    }
+    if raw == "." {
+        return Ok(".".into());
+    }
+    if raw.contains('\\') {
+        bail!("{field} must use forward slashes");
+    }
+    let mut parts = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => parts.push(part.to_str().with_context(|| format!("{field} is not UTF-8"))?),
+            std::path::Component::ParentDir => bail!("{field} cannot contain `..`"),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => bail!("{field} must be workspace-relative"),
+        }
+    }
+    if parts.is_empty() {
+        bail!("{field} is empty");
+    }
+    Ok(parts.join("/"))
+}
+
+/// Normalizes one planner-approved write scope. File scopes are exact paths; directory scopes
+/// must end in `/` and cover only descendants. Keeping that distinction explicit prevents a
+/// weak planner from accidentally owning a whole directory when it meant one output file.
+pub(crate) fn normalize_write_scope(raw: &str, field: &str) -> Result<String> {
+    let directory = raw.trim_end().ends_with('/');
+    let base = raw.trim_end().trim_end_matches('/');
+    let path = normalize_workspace_path(base, field)?;
+    if directory && path != "." { Ok(format!("{path}/")) } else { Ok(path) }
+}
+
+/// Exact file write-scope matching. `src/` includes `src/lib.rs` but not `src` itself or
+/// `src2/file`; `src/lib.rs` includes only that file. `.` is an explicit whole-workspace scope.
+pub(crate) fn path_in_write_scope(path: &str, scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == "." || if scope.ends_with('/') { path.starts_with(scope) } else { path == scope })
+}
+
+/// Directory write-scope matching for empty-directory creation or removal. Only `.` and scopes
+/// written with a trailing slash can own directories.
+pub(crate) fn dir_in_write_scope(path: &str, scopes: &[String]) -> bool {
+    let as_descendant = format!("{path}/");
+    scopes.iter().any(|scope| {
+        scope == "."
+            || (scope.ends_with('/') && as_descendant.starts_with(scope.as_str()))
+            // Exact file ownership necessarily includes creating its parent directories, but
+            // not turning the owned file path itself into a directory.
+            || (!scope.ends_with('/') && scope.starts_with(&as_descendant))
+    })
+}
+
+/// Directory replacement deletes whatever file or link previously occupied `path`. It is allowed
+/// only when that same path is owned: `.`, an exact file entry, or a descendant of a trailing-slash
+/// directory entry. Owning children below `path` does not own the incompatible ancestor itself.
+pub(crate) fn dir_replacement_in_write_scope(path: &str, scopes: &[String]) -> bool {
+    scopes
+        .iter()
+        .any(|scope| scope == "." || (!scope.ends_with('/') && scope == path) || (scope.ends_with('/') && path.starts_with(scope.as_str())))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: usize,
@@ -37,6 +129,13 @@ pub struct Task {
     /// Complete worker instruction when a planner produced one; empty means `title` is the whole brief.
     #[serde(default)]
     pub brief: String,
+    /// Planner-approved write ownership. `None` is a legacy/manual unrestricted row; `Some([])`
+    /// means the task is intentionally read-only. File entries are exact; directory entries end in `/` and cover descendants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<Vec<String>>,
+    /// Planner-approved deterministic acceptance checks run by the runner around the merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
     pub status: Status,
     #[serde(default)]
     pub session: Option<String>,
@@ -230,6 +329,8 @@ impl Tasks {
             id,
             title: title.into(),
             brief: brief.trim().into(),
+            writes: None,
+            checks: None,
             status,
             session: None,
             checkpoint: None,
@@ -272,6 +373,8 @@ impl Tasks {
                 id,
                 title: task.title.clone(),
                 brief: task.brief.clone(),
+                writes: Some(task.writes.clone()),
+                checks: Some(task.checks.clone()),
                 status: if blocked_by.is_empty() { Status::Queued } else { Status::Blocked },
                 session: None,
                 checkpoint: None,
@@ -560,6 +663,18 @@ impl Tasks {
         if !t.brief.trim().is_empty() {
             let _ = write!(out, "\nbrief:\n{}", crate::tools::clean_terminal(t.brief.trim()));
         }
+        if let Some(writes) = &t.writes {
+            let shown = if writes.is_empty() { "(read-only)".into() } else { writes.join(", ") };
+            let _ = write!(out, "\nwrites: {}", crate::tools::clean_terminal(&shown));
+        }
+        if let Some(checks) = &t.checks {
+            for file in &checks.files {
+                let _ = write!(out, "\ncheck: exact {} = {:?}", crate::tools::clean_terminal(&file.path), file.exact);
+            }
+            if !checks.shell.trim().is_empty() {
+                let _ = write!(out, "\ncheck: shell `{}`", crate::tools::clean_terminal(checks.shell.trim()));
+            }
+        }
         if !t.blocked_by.is_empty() {
             let _ = write!(out, "\nblocked-by: {}", t.blocked_by.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
         }
@@ -690,6 +805,31 @@ mod tests {
         assert_eq!(queue_dir_choice(project, outer, Some(redirected.to_path_buf()), Some(outer.to_path_buf())), redirected);
         assert_eq!(queue_dir_choice(project, nested, Some(redirected.to_path_buf()), Some(outer.to_path_buf())), project);
         assert_eq!(queue_dir_choice(project, nested, Some(redirected.to_path_buf()), None), redirected);
+    }
+
+    #[test]
+    fn write_scopes_distinguish_files_and_directories() {
+        assert_eq!(normalize_write_scope("src/", "write").unwrap(), "src/");
+        assert_eq!(normalize_write_scope("src/lib.rs", "write").unwrap(), "src/lib.rs");
+        let scopes = vec!["src/".to_string(), "exact.txt".to_string()];
+        assert!(path_in_write_scope("src/lib.rs", &scopes));
+        assert!(!path_in_write_scope("src", &scopes));
+        assert!(!path_in_write_scope("src2/lib.rs", &scopes));
+        assert!(path_in_write_scope("exact.txt", &scopes));
+        assert!(!path_in_write_scope("exact.txt/more", &scopes));
+        assert!(dir_in_write_scope("src/new", &scopes));
+        assert!(!dir_in_write_scope("exact.txt", &scopes));
+        assert!(dir_in_write_scope("src", &["src/new.txt".to_string()]));
+        assert!(dir_in_write_scope("src/nested", &["src/nested/new.txt".to_string()]));
+        assert!(!dir_in_write_scope("src", &["src".to_string()]));
+        assert!(!dir_in_write_scope("src2", &["src/".to_string()]));
+        assert!(dir_replacement_in_write_scope("src", &["src".to_string()]));
+        assert!(dir_replacement_in_write_scope("src", &[".".to_string()]));
+        assert!(!dir_replacement_in_write_scope("src", &["src/".to_string()]));
+        assert!(dir_replacement_in_write_scope("src/new", &["src/".to_string()]));
+        assert!(!dir_replacement_in_write_scope("src", &["src/deep/".to_string()]));
+        assert!(!dir_replacement_in_write_scope("src", &["src/new.txt".to_string()]));
+        assert!(!dir_replacement_in_write_scope("src2", &["src/".to_string()]));
     }
 
     #[test]
