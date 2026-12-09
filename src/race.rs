@@ -582,14 +582,33 @@ pub fn copy_tree_blocking_for_worker(from: &Path, to: &Path, confined: bool) -> 
     fs::create_dir_all(to)?;
     for d in SHARED_DEPENDENCIES {
         let src = from.join(d);
-        if src.is_dir() && !src.is_symlink() {
+        let dst = to.join(d);
+        if src.is_symlink() {
+            // An outer confined copy already represents dependencies as a symlink. Preserve that
+            // link for another confined copy, or dereference it when this copy must be physically
+            // independent. Dependency directories are excluded from snapshot walks, so treating
+            // them like ordinary project symlinks here would silently drop the installed tree.
+            let target = fs::read_link(&src)?;
+            if confined || !src.is_dir() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &dst)?;
+                #[cfg(not(unix))]
+                if src.is_dir() {
+                    std::os::windows::fs::symlink_dir(&target, &dst)?;
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &dst)?;
+                }
+            } else {
+                copy_plain(&src, &dst)?;
+            }
+        } else if src.is_dir() {
             if confined {
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&src, to.join(d))?;
+                std::os::unix::fs::symlink(&src, &dst)?;
                 #[cfg(not(unix))]
-                std::os::windows::fs::symlink_dir(&src, to.join(d))?;
+                std::os::windows::fs::symlink_dir(&src, &dst)?;
             } else {
-                copy_plain(&src, &to.join(d))?;
+                copy_plain(&src, &dst)?;
             }
         }
     }
@@ -1155,5 +1174,15 @@ VERDICT: approve",
         copy_tree_blocking_for_worker(root.path(), &unconfined, false).unwrap();
         assert!(!unconfined.join("node_modules").is_symlink());
         assert_eq!(fs::read_to_string(unconfined.join("node_modules/pkg.js")).unwrap(), "pkg");
+
+        let nested_confined = out.path().join("nested-confined");
+        copy_tree_blocking_for_worker(&confined, &nested_confined, true).unwrap();
+        assert!(nested_confined.join("node_modules").is_symlink());
+        assert_eq!(fs::read_to_string(nested_confined.join("node_modules/pkg.js")).unwrap(), "pkg");
+
+        let nested_unconfined = out.path().join("nested-unconfined");
+        copy_tree_blocking_for_worker(&confined, &nested_unconfined, false).unwrap();
+        assert!(!nested_unconfined.join("node_modules").is_symlink());
+        assert_eq!(fs::read_to_string(nested_unconfined.join("node_modules/pkg.js")).unwrap(), "pkg");
     }
 }
