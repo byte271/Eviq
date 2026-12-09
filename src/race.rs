@@ -34,9 +34,9 @@ impl ProtectedCopy {
             let key = format!("{kind}-{pid}-{nanos}-{sequence}");
             let lock_key = format!("workspace-{key}");
             let lock_path = sessions.join(crate::snapshot::INTERNAL_LOCKS).join(format!("{lock_key}.lock"));
-            // Publish the canonical path only after its inode is locked. A concurrent startup
-            // cleaner must never be able to unlink the path first and leave this copy locked on an
-            // invisible inode while a replacement lock makes it look crash-dead.
+            // Lock publication is serialized with cleanup: a concurrent startup cleaner must
+            // never unlink the canonical path before this flock and leave the copy looking
+            // crash-dead behind a replacement lock.
             let Ok(lock) = lock_staging(sessions, &lock_key) else { continue };
             let path = base.join(&key);
             if path.exists() {
