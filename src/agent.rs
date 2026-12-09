@@ -279,7 +279,7 @@ impl Agent {
             specs.retain(|t| t.name != "recall");
         }
         if self.settings.small_model {
-            const CORE: &[&str] = &["read", "edit", "write", "shell", "recall"];
+            const CORE: &[&str] = &["read", "edit", "write", "shell", "recall", "tasks"];
             specs.retain(|t| CORE.contains(&t.name.as_str()));
             return specs.into_iter().map(compact_spec).collect();
         }
@@ -1079,7 +1079,7 @@ impl Agent {
             if malformed_action && !hit_limit {
                 if malformed_actions < 2 {
                     malformed_actions += 1;
-                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command`; for recall use `ACTION: recall` then `QUERY: words`. No other text.";
+                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command`; for recall use `ACTION: recall` then `QUERY: words`; for task completion use `ACTION: tasks`, `OP: status`, `ID: n`, then `STATUS: done`. No other text.";
                     host.event(Event::Notice { text: "The model wrote a malformed ACTION block; asking for the exact protocol.".into() });
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
@@ -2264,6 +2264,7 @@ fn compact_spec(mut t: ToolSpec) -> ToolSpec {
         "write" => "Create a file, or rewrite one only after reading it fully.",
         "shell" => "Run a shell command; use background only for long-running servers.",
         "recall" => "Search exact session records by words.",
+        "tasks" => "Inspect or update persistent workspace tasks.",
         _ => t.description.as_str(),
     }
     .to_string();
@@ -3832,7 +3833,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
         } else {
             continue;
         };
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks") {
             continue;
         }
         let rest = &lines[i + 1..];
@@ -3924,9 +3925,9 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 let t = control_line(l);
                 t == "<<<"
                     || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
-                    || t.strip_prefix("ACTION:")
-                        .or_else(|| t.strip_prefix("ACTION "))
-                        .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall"))
+                    || t.strip_prefix("ACTION:").or_else(|| t.strip_prefix("ACTION ")).is_some_and(|name| {
+                        matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks")
+                    })
                     || t.starts_with("Expectation:")
                     || t.starts_with("Requirements:")
                     || t.starts_with("Cause:")
@@ -3940,6 +3941,23 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
         }
         if name == "recall" {
             return Some((name.into(), json!({"query": field("QUERY:")?})));
+        }
+        if name == "tasks" {
+            let action = field("OP:").unwrap_or_else(|| "status".into()).to_ascii_lowercase();
+            let mut input = serde_json::Map::new();
+            input.insert("action".into(), Value::String(action.clone()));
+            if let Some(status) = field("STATUS:") {
+                input.insert("status".into(), Value::String(status.to_ascii_lowercase()));
+            }
+            if let Some(title) = field("TITLE:") {
+                input.insert("title".into(), Value::String(title));
+            }
+            if let Some(id) = field("ID:").and_then(|v| v.parse::<u64>().ok()) {
+                input.insert("id".into(), json!(id));
+            } else if action == "status" {
+                return None;
+            }
+            return Some((name.into(), Value::Object(input)));
         }
         if name == "read" {
             return Some((name.into(), json!({"path": field("PATH:")?})));
@@ -3956,7 +3974,7 @@ fn has_plain_action_marker(text: &str) -> bool {
         let line = line.trim();
         line.strip_prefix("ACTION:")
             .or_else(|| line.strip_prefix("ACTION "))
-            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall"))
+            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks"))
     })
 }
 
@@ -3968,7 +3986,7 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     for (i, line) in trimmed.lines().enumerate() {
         let Some(raw_name) = line.strip_prefix("Tool:") else { continue };
         let name = raw_name.trim().trim_matches('`');
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks") {
             continue;
         }
         let rest = trimmed.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
@@ -3988,7 +4006,7 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let value: Value = serde_json::from_str(&completed).ok()?;
     let obj = value.as_object()?;
     if let Some(name) = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str) {
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks") {
             return None;
         }
         let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
@@ -6528,7 +6546,7 @@ def get(self, key):
         let mut a = agent(dir.path(), vec![]);
         a.settings.small_model = true;
         let specs = a.specs();
-        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "recall", "edit", "write", "shell"]);
+        assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "recall", "edit", "write", "shell", "tasks"]);
         for t in &specs {
             assert!(!serde_json::to_string(&t.schema).unwrap().contains("description"), "{}", t.name);
         }
@@ -6682,6 +6700,12 @@ def get(self, key):
         let (name, input) = displayed_plain_action("ACTION: recall\nQUERY: exact constraint").unwrap();
         assert_eq!(name, "recall");
         assert_eq!(input["query"], "exact constraint");
+
+        let (name, input) = displayed_plain_action("ACTION: tasks\nOP: status\nID: 1\nSTATUS: done").unwrap();
+        assert_eq!(name, "tasks");
+        assert_eq!(input["action"], "status");
+        assert_eq!(input["id"], 1);
+        assert_eq!(input["status"], "done");
     }
 
     #[test]
