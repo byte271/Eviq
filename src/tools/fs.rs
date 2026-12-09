@@ -403,6 +403,7 @@ impl Tool for Edit {
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let mut a: EditArgs = args(input)?;
+            let write_lock = cx.lock_live_workspace_write()?;
             if cx.small && a.edits.len() > 1 {
                 a.edits.truncate(1);
             }
@@ -445,6 +446,7 @@ impl Tool for Edit {
             }
             replace_file(&path, applied.text.as_bytes())?;
             invalidate_python_cache(&path);
+            drop(write_lock);
             {
                 let mut st = cx.state.lock().unwrap();
                 if st.seen.remove(&path) == Some(Digest::of(before.as_bytes())) {
@@ -504,6 +506,7 @@ impl Tool for Write {
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let mut a: WriteArgs = args(input)?;
+            let write_lock = cx.lock_live_workspace_write()?;
             a.content = anchor::strip_display_prefixes(&a.content);
             if a.content.len() as u64 > MAX_FILE {
                 bail!("content exceeds the snapshot size limit");
@@ -544,6 +547,7 @@ impl Tool for Write {
                 "Created"
             };
             invalidate_python_cache(&path);
+            drop(write_lock);
             let broken = super::syntax::check(&path).await;
             cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
             let lines = a.content.lines().count();

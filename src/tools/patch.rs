@@ -269,6 +269,7 @@ impl Tool for ApplyPatch {
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
+            let _write_lock = cx.lock_live_workspace_write()?;
             let ops = parse(patch_text(&input))?;
             if ops.is_empty() {
                 bail!("the patch changes nothing");

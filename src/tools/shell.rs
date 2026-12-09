@@ -84,6 +84,7 @@ impl Tool for Shell {
                     format!("$ {} → job {id} {state}", short(&a.command)),
                 ));
             }
+            let _write_lock = if super::is_read_only(&a.command) { None } else { cx.lock_live_workspace_write()? };
             let mut child = command(cx, &a.command, Grant { network: a.network, git_write: a.git_write }).spawn()?;
             let _tracked = crate::reaper::Tracked::new(child.id());
             let pgid = child.id().map(|p| p as i32);

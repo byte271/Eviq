@@ -1038,6 +1038,26 @@ fn finish_parallel(
             return Ok(ParallelOutcome::Stopped);
         }
     }
+    // Snapshot validation and replacement are one critical write interval. Live Eviq edits take
+    // the same lock, so a foreground write either happens before validation (and conflicts) or
+    // after replacement instead of being overwritten in between.
+    let _write = match crate::tasks::lock_workspace_write(data) {
+        Ok(lock) => lock,
+        Err(e) => {
+            let note = format!("live workspace was busy with another write: {e:#}");
+            if tasks.finish_active(run.work.id, Status::Queued, &note)? {
+                eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+            }
+            return Ok(ParallelOutcome::MergeConflict);
+        }
+    };
+    {
+        let _order = FileLock::acquire(&data.join(RUNNER_STOP_ORDER), "ordering a task stop request")?;
+        if stop_requested(data) {
+            requeue_stopped(run, data)?;
+            return Ok(ParallelOutcome::Stopped);
+        }
+    }
     match root_store.merge(&run.store, &run.before, &after) {
         Ok(changes) => {
             if let Err(e) = install_empty_directories(root_store.root(), &empty_dirs) {
@@ -1055,6 +1075,7 @@ fn finish_parallel(
                 }
                 return Ok(ParallelOutcome::MergeConflict);
             }
+            drop(_write);
             // Do not hold the queue lock for a potentially slow test suite. The task remains active,
             // so nobody else can claim it; reopening the queue still honors a user's manual decision.
             drop(tasks);
@@ -1521,6 +1542,81 @@ mod tests {
         assert!(task.note.contains("stop requested"), "{}", task.note);
         assert!(!root.path().join("slow-started.txt").exists(), "unproven isolated work must not merge");
         assert!(!data.path().join(RUNNER_STOP).exists(), "the stop request is consumed");
+    }
+
+    #[test]
+    fn merge_waits_for_live_workspace_writes_and_then_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        std::fs::write(root.path().join("shared.txt"), "base").unwrap();
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks.add("shared write", vec![]).unwrap();
+        drop(tasks);
+
+        let write_lock = crate::tasks::lock_workspace_write(data.path()).unwrap();
+        let script = data.path().join("once-worker");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat >/dev/null
+exec python3 - "$@" <<'PY'
+import os, sys
+root = sys.argv[sys.argv.index('--dir') + 1]
+used = os.path.join(os.environ['EVIQ_PROJECT_DIR'], 'worker-used')
+if os.path.exists(used):
+    sys.exit(9)
+open(used, 'w').write('used')
+open(os.path.join(root, 'shared.txt'), 'w').write('task 1')
+open(os.path.join(root, '.eviq-task-complete'), 'w').write('done\n')
+PY
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let worker = Worker {
+            program: script,
+            mode: None,
+            model: None,
+            check: None,
+            check_off: false,
+            script: None,
+            no_sandbox: false,
+            sandbox: true,
+        };
+        let root_path = root.path().to_path_buf();
+        let data_path = data.path().to_path_buf();
+        let sessions_path = sessions.clone();
+        let runner = std::thread::spawn(move || run_ready_parallel(&root_path, &data_path, &sessions_path, &worker, None, 1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let worker_done = |data: &Path| {
+            fs::read_dir(data.join(crate::snapshot::INTERNAL_WORKSPACES))
+                .is_ok_and(|entries| entries.flatten().any(|e| e.path().join("ws").join(crate::snapshot::COMPLETION_MARKER).exists()))
+        };
+        while !worker_done(data.path()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(worker_done(data.path()), "worker did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("shared.txt")).unwrap(),
+            "base",
+            "merge must wait for the live-workspace write lock"
+        );
+        std::fs::write(root.path().join("shared.txt"), "foreground").unwrap();
+        drop(write_lock);
+        let ran = runner.join().expect("runner thread").unwrap();
+        assert_eq!(ran, (1, 1));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("shared.txt")).unwrap(),
+            "foreground",
+            "the later foreground edit must not be overwritten"
+        );
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
     }
 
     #[test]
