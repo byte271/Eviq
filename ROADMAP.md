@@ -50,6 +50,7 @@ Community
 - [x] Multi-session task runner with durable per-task sessions and isolated parallel workspaces
 - [x] Private HOME and workspace copies for writing subagents
 - [x] Parallel writing subagents in separate copies with conservative disjoint merges
+- [x] Compact small-model subagent delegation with unverified-rewrite protection
 - [x] Exact recall artifacts for subagent transcripts, tied to parent-session cleanup
 - [x] Verified repair execution: isolated candidate validation, compatibility checks, and adaptive model fallback
 - [x] External reputation research for skill domains (RDAP ownership/registration, service evidence, search/community reports)

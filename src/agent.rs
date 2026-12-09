@@ -174,6 +174,10 @@ pub struct Agent {
     pub route: bool,
     /// Whether `settings.check` was adopted from one prompt rather than configured for the project.
     pub(crate) adopted_check: bool,
+    /// Files a small model changed without any intervening information-bearing action. The set is
+    /// deliberately narrow: it stops immediate blind rewrites, while reads, checks, user steering,
+    /// type errors or review feedback make the next correction legitimate again.
+    pub(crate) small_unverified_paths: BTreeSet<String>,
     /// Whether the repair that adopted the check ended before completion.
     pub(crate) adopted_check_incomplete: bool,
     /// Consecutive oracle candidates from the fast draft model that were rejected or failed verification.
@@ -275,6 +279,7 @@ impl Agent {
             scout: None,
             route: false,
             adopted_check: false,
+            small_unverified_paths: BTreeSet::new(),
             adopted_check_incomplete: false,
             oracle_fast_failures: 0,
             completion_proof: true,
@@ -298,15 +303,26 @@ impl Agent {
         &self.ctx.root
     }
 
+    fn clear_small_rewrite_protection(&mut self) {
+        self.small_unverified_paths.clear();
+    }
+
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = self.tools.specs();
+        if self.ctx.project.is_none() {
+            specs.retain(|t| t.name != "tasks");
+        }
         if self.session.dir.is_none() {
             specs.retain(|t| t.name != "recall");
         }
         if self.settings.small_model {
             const CORE: &[&str] = &["read", "edit", "write", "shell", "recall", "tasks"];
             specs.retain(|t| CORE.contains(&t.name.as_str()));
-            return specs.into_iter().map(compact_spec).collect();
+            let mut specs: Vec<_> = specs.into_iter().map(compact_spec).collect();
+            if self.settings.interface == crate::adaptive::Interface::HybridCompact {
+                specs.extend(self.task_spec().map(compact_spec));
+            }
+            return specs;
         }
         if self.depth == 0 {
             specs.push(spec(
@@ -395,11 +411,9 @@ impl Agent {
     fn title(&self, name: &str, input: &Value) -> String {
         match self.tools.get(name) {
             Some(t) => t.title(input),
-            None if name == "task" => format!(
-                "task {}: {}",
-                input.get("agent").and_then(Value::as_str).unwrap_or("explore"),
-                input.get("description").and_then(Value::as_str).unwrap_or("")
-            ),
+            None if name == "task" => {
+                format!("task {}: {}", input.get("agent").and_then(Value::as_str).unwrap_or("explore"), crate::subagent::task_label(input))
+            }
             None => name.to_string(),
         }
     }
@@ -441,6 +455,9 @@ impl Agent {
         if !continuation && self.adopted_check && !self.adopted_check_incomplete {
             self.settings.check = None;
             self.adopted_check = false;
+        }
+        if !continuation {
+            self.clear_small_rewrite_protection();
         }
         let lower_prompt = text.to_ascii_lowercase();
         static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -500,6 +517,7 @@ impl Agent {
             }
             let mut e = Evidence::NeedsCheck;
             let check_note = self.check(&cmd, &mut e, host).await;
+            self.clear_small_rewrite_protection();
             let unavailable = check_note.contains("could not run: the shell could not find or execute its command");
             let _ = write!(text, "\n\n{check_note}");
             if e == Evidence::CheckFailed {
@@ -744,6 +762,7 @@ impl Agent {
                 fast_oracle_provider = fast_local_oracle_provider(&self.provider).await;
             }
             if let Some(note) = self.type_feedback(false, &cancel, host).await {
+                self.clear_small_rewrite_protection();
                 self.session.record(Record::Append { text: note })?;
             }
             for text in self.context_update()? {
@@ -1216,6 +1235,7 @@ impl Agent {
             }
             if calls.is_empty() {
                 if let Some(note) = steering(host) {
+                    self.clear_small_rewrite_protection();
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
@@ -1224,6 +1244,7 @@ impl Agent {
                 {
                     let cmd = cmd.as_str();
                     let note = self.check(cmd, &mut evidence, host).await;
+                    self.clear_small_rewrite_protection();
                     self.checkpoint_step(host)?;
                     if cancel.is_fired() {
                         bail!("interrupted");
@@ -1301,6 +1322,7 @@ impl Agent {
                 }
                 // The last type check must be in before the task is reported done.
                 if let Some(note) = self.type_feedback(true, &cancel, host).await {
+                    self.clear_small_rewrite_protection();
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
@@ -1314,6 +1336,7 @@ impl Agent {
                             CompletionReview::NotNeeded | CompletionReview::Approved => accepted_review_snapshot = review_snapshot,
                             CompletionReview::Changes(note) => {
                                 review_rounds += 1;
+                                self.clear_small_rewrite_protection();
                                 rejected_review_snapshot = review_snapshot;
                                 if review_rounds >= 3 {
                                     bail!("Incomplete: independent review still requests changes after three rounds.");
@@ -1525,6 +1548,7 @@ impl Agent {
                 // here instead of asking the small model for another turn it often fumbles.
                 if let Some(cmd) = self.settings.check.clone() {
                     let note = self.check(&cmd, &mut evidence, host).await;
+                    self.clear_small_rewrite_protection();
                     self.session.record(Record::Append { text: note })?;
                 }
             }
@@ -1703,10 +1727,15 @@ impl Agent {
                     }
                 }))
                 .await;
+                let mut informed = false;
                 for ((id, name, input), outcome) in batch.iter().zip(outs) {
+                    informed |= !outcome.error && !matches!(name.as_str(), "task" | "ask" | "remember");
                     let title = self.title(name, input);
                     host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
                     results.push((id.clone(), title, outcome));
+                }
+                if informed && self.settings.small_model {
+                    self.clear_small_rewrite_protection();
                 }
                 i = end;
                 continue;
@@ -1750,9 +1779,37 @@ impl Agent {
             } else {
                 allowed
             };
+            let mutation_path = input.get("path").and_then(Value::as_str).map(|path| self.ctx.rel(&self.ctx.path(path)));
+            let unverified_rewrite = self.settings.small_model
+                && matches!(name.as_str(), "edit" | "write")
+                && *evidence == Evidence::NeedsCheck
+                && mutation_path.as_ref().is_some_and(|path| self.small_unverified_paths.contains(path));
+            let allowed = if allowed.is_ok() && unverified_rewrite {
+                Err(Outcome::fail(
+                    "STOP: this file already changed in this task and the change has not been verified. Do not rewrite it blindly; run a relevant check or finish by explaining why verification is impossible.",
+                ))
+            } else {
+                allowed
+            };
             let outcome = match allowed {
                 Ok(()) => {
                     let o = self.call(name, input.clone()).await;
+                    if !o.error && self.settings.small_model {
+                        match name.as_str() {
+                            "edit" | "write" => {
+                                if let Some(path) = &mutation_path {
+                                    self.small_unverified_paths.insert(path.clone());
+                                }
+                            }
+                            "apply_patch" => {
+                                for path in crate::tools::patch_paths(crate::tools::patch_text(input)) {
+                                    self.small_unverified_paths.insert(self.ctx.rel(&self.ctx.path(&path)));
+                                }
+                            }
+                            "task" | "tasks" | "ask" | "remember" | "revert" => {}
+                            _ => self.clear_small_rewrite_protection(),
+                        }
+                    }
                     if !o.error || !matches!(name.as_str(), "edit" | "write") {
                         changed = true;
                     }
@@ -1826,21 +1883,23 @@ impl Agent {
         {
             blocks.push(Block::Text { text: note });
         }
+        let project_check = self.settings.check.clone();
         if (changed || self.ctx.jobs.any_running())
             && !cancel.is_fired()
-            && let Some(cmd) = &self.settings.check
+            && let Some(cmd) = project_check
             && let Some((snap, now_manifest)) = self.snapshot()?
             && Some(snap) != self.session.baseline
         {
             let prior_check = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).cloned();
             let prior_failures = prior_check.as_ref().and_then(|c| c.failures);
-            let note = self.check(cmd, evidence, host).await;
+            let note = self.check(&cmd, evidence, host).await;
             let mut note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
             let current_failures = {
                 let brief = self.brief.lock().unwrap();
-                let check = brief.checks.iter().find(|c| c.cmd == *cmd);
+                let check = brief.checks.iter().find(|c| c.cmd == cmd);
                 check.and_then(|c| c.failures)
             };
+            self.clear_small_rewrite_protection();
             let rollback_target = match (&self.store, self.session.baseline) {
                 (Some(store), Some(base)) => store.manifest(base).ok().and_then(|before_manifest| {
                     let mut target = now_manifest.clone();
@@ -1884,7 +1943,8 @@ impl Agent {
                     }
                 }
                 self.invalidate_file_views();
-                note = self.check(cmd, evidence, host).await;
+                note = self.check(&cmd, evidence, host).await;
+                self.clear_small_rewrite_protection();
                 note.push_str(
                     &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation. {scan_before_unwrap}{rollback_delimiter_hint}"),
                 );
@@ -1893,7 +1953,10 @@ impl Agent {
         } else if changed && !cancel.is_fired() {
             self.kick_typecheck();
         }
-        blocks.extend(steering(host).map(|text| Block::Text { text }));
+        if let Some(text) = steering(host) {
+            self.clear_small_rewrite_protection();
+            blocks.push(Block::Text { text });
+        }
         self.session.record(Record::Msg { m: Message { role: Role::User, blocks } })?;
         if let Some(snap) = rollback_snap {
             self.session.checkpoint(snap, "after oracle rollback".into(), false)?;
@@ -2490,6 +2553,16 @@ impl Agent {
 
 /// Small-model tool schemas keep the machine-checkable shape but drop explanatory repetition.
 fn compact_spec(mut t: ToolSpec) -> ToolSpec {
+    if t.name == "task" {
+        // Compact delegation is deliberately one instruction field. A separate display label makes
+        // weak models choose between `description` and `prompt` and often omit the actual brief.
+        if let Some(props) = t.schema.pointer_mut("/properties").and_then(Value::as_object_mut) {
+            props.remove("description");
+        }
+        if let Some(required) = t.schema.pointer_mut("/required").and_then(Value::as_array_mut) {
+            *required = vec!["prompt".into()];
+        }
+    }
     if t.name == "edit" {
         // Nested arrays of operation objects are reliably hard for small local models even when
         // they can use tools. The compact contract is one flat anchored range replacement; the
@@ -2513,6 +2586,7 @@ fn compact_spec(mut t: ToolSpec) -> ToolSpec {
         "shell" => "Run a shell command; use background only for long-running servers.",
         "recall" => "Search exact session records by words.",
         "tasks" => "Inspect or update persistent workspace tasks.",
+        "task" => "Delegate one self-contained job to a subagent. `prompt` is all it sees.",
         _ => t.description.as_str(),
     }
     .to_string();
@@ -7171,6 +7245,7 @@ def get(self, key):
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(dir.path(), vec![]);
         a.settings.small_model = true;
+        a.ctx.project = Some(dir.path().join("data"));
         let specs = a.specs();
         assert_eq!(specs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read", "recall", "edit", "write", "shell", "tasks"]);
         for t in &specs {
@@ -7181,6 +7256,144 @@ def get(self, key):
             edit.contains("start_anchor") && edit.contains("end_anchor") && edit.contains("text") && !edit.contains("\"edits\""),
             "{edit}"
         );
+    }
+
+    #[tokio::test]
+    async fn small_models_cannot_blindly_rewrite_an_unverified_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
+                vec![tool("w2", "write", json!({"path": "b.txt", "content": "one"}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+                vec![Block::Text { text: "No project test exists; the write result is the available evidence.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.roles.clear();
+        a.prompt("create b.txt containing exactly two", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
+    }
+
+    #[tokio::test]
+    async fn small_models_can_edit_after_reading_fresh_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "wrong"}))],
+                vec![tool("r1", "read", json!({"path": "b.txt"}))],
+                vec![tool("w2", "write", json!({"path": "b.txt", "content": "alpha"}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+                vec![Block::Text { text: "No project test exists.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.roles.clear();
+        a.prompt("create b.txt containing exactly alpha", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "alpha");
+    }
+
+    #[tokio::test]
+    async fn one_negative_review_allows_corrections_to_every_flagged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("wa", "write", json!({"path": "a.txt", "content": "wrong\n"}))],
+                vec![tool("wb", "write", json!({"path": "b.txt", "content": "wrong\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Both files are wrong.\nVERDICT: changes needed".into() }],
+                vec![tool("wa2", "write", json!({"path": "a.txt", "content": "alpha\n"}))],
+                vec![tool("wb2", "write", json!({"path": "b.txt", "content": "beta\n"}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create a.txt containing alpha and b.txt containing beta", &mut Recorder::default()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/a.txt")).unwrap(), "alpha\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("ws/b.txt")).unwrap(), "beta\n");
+    }
+
+    #[tokio::test]
+    async fn typed_steering_allows_correction_of_a_subagent_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"}))],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![Block::Text { text: "Verified creation is impossible without a project check.".into() }],
+                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.roles.retain(|r| r.name != "review");
+        let mut host = Recorder { typed: vec!["change it to one".into()], ..Default::default() };
+        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
+        assert!(
+            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
+            "parent correction was never attempted: {:#?}",
+            host.events
+        );
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "one", "events: {:#?}", host.events);
+    }
+
+    #[tokio::test]
+    async fn project_check_feedback_allows_correction_of_a_subagent_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"}))],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.settings.check = Some("test -f b.txt".into());
+        a.roles.retain(|r| r.name != "review");
+        let mut host = Recorder::default();
+        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
+        assert!(
+            host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id == "w2")),
+            "parent correction was never attempted: {:#?}",
+            host.events
+        );
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "one", "events: {:#?}", host.events);
+    }
+
+    #[test]
+    fn unavailable_persistent_tasks_are_not_advertised() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        a.settings.small_model = true;
+        assert!(!a.specs().iter().any(|t| t.name == "tasks"));
+        a.ctx.project = Some(dir.path().join("data"));
+        assert!(a.specs().iter().any(|t| t.name == "tasks"));
+    }
+
+    #[test]
+    fn hybrid_small_model_specs_include_subagent_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        a.settings.small_model = true;
+        a.settings.interface = crate::adaptive::Interface::HybridCompact;
+        a.ctx.project = Some(dir.path().join("data"));
+        let specs = a.specs();
+        let task = specs.iter().find(|t| t.name == "task").expect("hybrid models can delegate");
+        assert_eq!(task.description, "Delegate one self-contained job to a subagent. `prompt` is all it sees.");
+        let schema = serde_json::to_string(&task.schema).unwrap();
+        assert!(schema.contains("implement") && schema.contains("prompt"), "{schema}");
+        assert!(task.schema.pointer("/properties/prompt").is_some(), "{schema}");
+        assert!(task.schema.pointer("/properties/description").is_none(), "compact delegation has one instruction field: {schema}");
     }
 
     #[tokio::test]
