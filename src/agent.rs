@@ -6777,6 +6777,36 @@ def get(self, key):
     }
 
     #[tokio::test]
+    async fn completion_review_redacts_credentials_in_the_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "hunter2hunter2";
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w", "write", json!({"path": ".env", "content": format!("API_KEY={secret}\n")}))],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "Done.".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.prompt("create the env file", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        let review = seen
+            .iter()
+            .flat_map(|request| request.messages.iter())
+            .map(Message::text)
+            .find(|text| text.contains("Review this change before it is handed to the user"))
+            .expect("completion review prompt");
+        assert!(
+            !review.contains(secret),
+            "credential leaked to reviewer:
+{review}"
+        );
+        assert!(review.contains(crate::redact::MARK), "{review}");
+    }
+
+    #[tokio::test]
     async fn small_model_review_recovers_a_missing_verdict_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
