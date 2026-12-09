@@ -23,7 +23,7 @@ static SHAPES: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `NAME=value` / `name: value` where the name says it holds a secret and the value is a literal.
 static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?im)^(\s*(?:export\s+)?["']?[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|api[_-]?key|private[_-]?key|credential)[A-Za-z0-9_.-]*["']?\s*[=:]\s*)(["']?)([A-Za-z0-9_\-+/=.~!@#$%^&*]{8,})(["']?)\s*$"#).unwrap()
+    Regex::new(r#"(?im)^([+-]?\s*(?:export\s+)?["']?[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|api[_-]?key|private[_-]?key|credential)[A-Za-z0-9_.-]*["']?\s*[=:]\s*)(["']?)([A-Za-z0-9_\-+/=.~!@#$%^&*]{8,})(["']?)\s*$"#).unwrap()
 });
 
 static ENV: LazyLock<Vec<String>> = LazyLock::new(|| {
@@ -108,5 +108,14 @@ let skip = 3;";
         assert!(r.contains("password = get_password()"));
         assert!(r.contains("api_token: settings.api_token"));
         assert!(r.contains("let skip = 3;"));
+    }
+
+    #[test]
+    fn scrubs_credentials_inside_unified_diffs() {
+        let r =
+            redact("+export OPENAI_API_KEY=hunter2hunter2\n-DB_PASSWORD=correctHorse123\n token: abcdefghijklmnopqrstuvwxyz1234567890\n");
+        assert!(!r.contains("hunter2") && !r.contains("correctHorse") && !r.contains("abcdefghijklmnopqrstuvwxyz1234567890"), "{r}");
+        assert!(r.contains("+export OPENAI_API_KEY=[redacted secret]"), "{r}");
+        assert!(r.contains("-DB_PASSWORD=[redacted secret]"), "{r}");
     }
 }

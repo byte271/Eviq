@@ -79,6 +79,13 @@ pub struct Entry {
     mode: Option<u32>,
 }
 
+impl Entry {
+    /// Permission bits captured with the entry, with the historical kind default when absent.
+    pub(crate) fn permissions(&self) -> u32 {
+        self.mode.unwrap_or(if self.kind == Kind::Exec { 0o700 } else { 0o600 }) & 0o777
+    }
+}
+
 /// Workspace-relative path (always `/`-separated) to entry.
 pub type Manifest = BTreeMap<String, Entry>;
 

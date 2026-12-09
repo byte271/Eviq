@@ -10,6 +10,7 @@ mod chatgpt;
 mod claim;
 mod config;
 mod context;
+mod diff;
 mod doctor;
 mod hook;
 mod html;
