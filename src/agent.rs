@@ -522,6 +522,7 @@ impl Agent {
             }
             let mut e = Evidence::NeedsCheck;
             let check_note = self.check(&cmd, &mut e, host).await;
+            self.clear_small_rewrite_protection();
             let unavailable = check_note.contains("could not run: the shell could not find or execute its command");
             let _ = write!(text, "\n\n{check_note}");
             if e == Evidence::CheckFailed {
@@ -1248,6 +1249,7 @@ impl Agent {
                 {
                     let cmd = cmd.as_str();
                     let note = self.check(cmd, &mut evidence, host).await;
+                    self.clear_small_rewrite_protection();
                     self.checkpoint_step(host)?;
                     if cancel.is_fired() {
                         bail!("interrupted");
@@ -1551,6 +1553,7 @@ impl Agent {
                 // here instead of asking the small model for another turn it often fumbles.
                 if let Some(cmd) = self.settings.check.clone() {
                     let note = self.check(&cmd, &mut evidence, host).await;
+                    self.clear_small_rewrite_protection();
                     self.session.record(Record::Append { text: note })?;
                 }
             }
@@ -1912,21 +1915,23 @@ impl Agent {
         {
             blocks.push(Block::Text { text: note });
         }
+        let project_check = self.settings.check.clone();
         if (changed || self.ctx.jobs.any_running())
             && !cancel.is_fired()
-            && let Some(cmd) = &self.settings.check
+            && let Some(cmd) = project_check
             && let Some((snap, now_manifest)) = self.snapshot()?
             && Some(snap) != self.session.baseline
         {
             let prior_check = self.brief.lock().unwrap().checks.iter().find(|c| c.cmd == *cmd).cloned();
             let prior_failures = prior_check.as_ref().and_then(|c| c.failures);
-            let note = self.check(cmd, evidence, host).await;
+            let note = self.check(&cmd, evidence, host).await;
             let mut note = if self.settings.small_model { guided_check_note(&self.session, &note) } else { note };
             let current_failures = {
                 let brief = self.brief.lock().unwrap();
-                let check = brief.checks.iter().find(|c| c.cmd == *cmd);
+                let check = brief.checks.iter().find(|c| c.cmd == cmd);
                 check.and_then(|c| c.failures)
             };
+            self.clear_small_rewrite_protection();
             let rollback_target = match (&self.store, self.session.baseline) {
                 (Some(store), Some(base)) => store.manifest(base).ok().and_then(|before_manifest| {
                     let mut target = now_manifest.clone();
@@ -1970,7 +1975,8 @@ impl Agent {
                     }
                 }
                 self.invalidate_file_views();
-                note = self.check(cmd, evidence, host).await;
+                note = self.check(&cmd, evidence, host).await;
+                self.clear_small_rewrite_protection();
                 note.push_str(
                     &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation. {scan_before_unwrap}{rollback_delimiter_hint}"),
                 );
@@ -7339,6 +7345,27 @@ def get(self, key):
         a.prompt("create a.txt containing alpha and b.txt containing beta", &mut Recorder::default()).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("ws/a.txt")).unwrap(), "alpha\n");
         assert_eq!(std::fs::read_to_string(dir.path().join("ws/b.txt")).unwrap(), "beta\n");
+    }
+
+    #[tokio::test]
+    async fn project_check_feedback_allows_correction_of_a_subagent_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "implement", "prompt": "create only b.txt"}))],
+                vec![tool("w1", "write", json!({"path": "b.txt", "content": "two"}))],
+                vec![Block::Text { text: "Created b.".into() }],
+                vec![tool("w2", "edit", json!({"path": "b.txt", "edits": [{"old": "two", "new": "one"}]}))],
+                vec![Block::Text { text: "Created b.txt.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.settings.check = Some("true".into());
+        a.roles.retain(|r| r.name != "review");
+        let mut host = Recorder::default();
+        a.prompt("delegate creation of b.txt containing exactly two", &mut host).await.unwrap();
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "one", "events: {:#?}", host.events);
     }
 
     #[tokio::test]
