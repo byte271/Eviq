@@ -781,11 +781,13 @@ impl Agent {
             } else {
                 self.specs()
             };
-            let max_out = output_budget(repair_output_budget.unwrap_or(self.settings.max_tokens), self.settings.context);
-            // Reserve system/tool-schema space and generation tokens before deciding how much
-            // conversation can be sent. The 90% target leaves margin for tokenizer differences;
-            // runtime calibration then adapts the remaining error per provider.
-            let input_real = (compression_context as f64 * 0.9 - max_out as f64).max(0.0);
+            let max_out = repair_output_budget.unwrap_or(self.settings.max_tokens);
+            // Reserve system/tool-schema space and a bounded share for generation before deciding
+            // how much conversation can be sent. The reserve is only accounting pressure: the
+            // caller's requested output limit itself must pass through unchanged. The 90% target
+            // leaves margin for tokenizer differences; runtime calibration adapts the rest.
+            let output_reserve = output_budget(max_out, self.settings.context);
+            let input_real = (compression_context as f64 * 0.9 - output_reserve as f64).max(0.0);
             let budget = (input_real / self.scale - context::fixed_tokens(&req_system, &req_tools) as f64).max(0.0) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
@@ -5851,8 +5853,8 @@ impl Agent {
 }
 
 /// Whether a provider error says the request was larger than the model's context window.
-/// Output generation shares the same finite window as input. Keep at most a quarter of a small
-/// allocation for output so a provider's large default cap cannot leave no room for conversation.
+/// Output generation shares the same finite window as input. Reserve at most a quarter of a
+/// small allocation when compressing input, without lowering the caller's actual output cap.
 fn output_budget(requested: u32, context: usize) -> u32 {
     let cap = (context / 4).min(u32::MAX as usize) as u32;
     requested.min(cap.max(256))
@@ -6039,6 +6041,17 @@ pub(crate) mod tests {
         for p in ["AGENTS.md", ".eviq/agents/review.md", ".claude/skills/x/SKILL.md"] {
             assert_eq!(a.effect("write", &json!({"path": p})), Effect::Exec, "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn configured_output_limits_pass_through_when_input_is_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: "Done.".into() }]]);
+        a.settings.context = 32_000;
+        a.settings.max_tokens = 32_000;
+        a.prompt("say done", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen[0].max_tokens, 32_000);
     }
 
     #[tokio::test]
