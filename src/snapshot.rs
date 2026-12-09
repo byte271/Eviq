@@ -84,6 +84,11 @@ impl Entry {
     pub(crate) fn permissions(&self) -> u32 {
         self.mode.unwrap_or(if self.kind == Kind::Exec { 0o700 } else { 0o600 }) & 0o777
     }
+
+    pub(crate) fn with_permissions(mut self, mode: u32) -> Self {
+        self.mode = Some(mode & 0o777);
+        self
+    }
 }
 
 /// Workspace-relative path (always `/`-separated) to entry.
@@ -122,7 +127,16 @@ struct Stat {
 pub struct Store {
     root: PathBuf,
     dir: PathBuf,
+    index_path: PathBuf,
     index: Mutex<HashMap<String, Stat>>,
+}
+
+fn index_path(data_dir: &Path, root: &Path) -> PathBuf {
+    // Several isolated copies of one logical project can share the same immutable object store.
+    // The scan cache cannot share that namespace: paths are workspace-relative and mtimes from one
+    // copy say nothing about another, so each physical root gets its own cache file.
+    let key = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex().to_string();
+    data_dir.join(format!("index-{key}.json"))
 }
 
 impl Store {
@@ -130,17 +144,26 @@ impl Store {
     pub fn open(root: &Path, data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join("objects");
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let index = fs::read(data_dir.join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Ok(Self { root: root.to_path_buf(), dir, index: Mutex::new(index) })
+        let index_path = index_path(data_dir, root);
+        let index = fs::read(&index_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Ok(Self { root: root.to_path_buf(), dir, index_path, index: Mutex::new(index) })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// Drops this physical root's scan cache. Immutable objects are shared and stay behind.
+    pub fn discard_index(&self) {
+        let _ = fs::remove_file(&self.index_path);
+    }
+
     /// The same object store, applied to another directory (a private copy of the workspace).
     pub fn fork(&self, root: &Path) -> Self {
-        Self { root: root.to_path_buf(), dir: self.dir.clone(), index: Mutex::default() }
+        let data = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
+        let index_path = index_path(&data, root);
+        let index = fs::read(&index_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { root: root.to_path_buf(), dir: self.dir.clone(), index_path, index: Mutex::new(index) }
     }
 
     /// Captures the current workspace. Returns the manifest's own digest and the manifest.
@@ -196,7 +219,7 @@ impl Store {
 
         let fresh: HashMap<String, Stat> = entries.into_iter().collect();
         if let Ok(bytes) = serde_json::to_vec(&fresh) {
-            let _ = atomic_write(&self.dir.with_file_name("index.json"), &bytes, None);
+            let _ = atomic_write(&self.index_path, &bytes, None);
         }
         *self.index.lock().unwrap() = fresh;
         Ok((id, manifest))
@@ -251,6 +274,10 @@ impl Store {
     fn object(&self, id: Digest) -> PathBuf {
         let hex = id.hex();
         self.dir.join(&hex[..2]).join(&hex[2..])
+    }
+
+    pub(crate) fn put_bytes(&self, bytes: &[u8]) -> Result<Digest> {
+        self.put(bytes)
     }
 
     /// Makes the workspace match `target` exactly. Ignored and oversized files are untouched.
@@ -375,11 +402,16 @@ pub fn changes(from: &Manifest, to: &Manifest) -> Vec<Change> {
     out
 }
 
-/// Generated dependency/build/cache directories are never part of Eviq snapshots. They are
-/// reproducible, often huge, and otherwise make proof restores conflict with their own output.
-fn generated_artifact(path: &Path) -> bool {
+/// Reserved proof file a parallel task worker leaves in its private workspace. It is runner
+/// protocol, never workspace content, a checkpoint diff, or something that can merge back.
+pub(crate) const COMPLETION_MARKER: &str = ".eviq-task-complete";
+
+/// Generated dependency/build/cache directories and runner protocol files are never part of
+/// Eviq snapshots. They are reproducible, often huge, or meaningless as workspace content.
+pub(crate) fn generated_artifact(path: &Path) -> bool {
     const DIRS: &[&str] = &["node_modules", "target", "__pycache__", ".pytest_cache", ".venv", "venv"];
-    path.components().any(|c| matches!(c, Component::Normal(n) if DIRS.iter().any(|d| n == *d)))
+    path.file_name().is_some_and(|n| n == COMPLETION_MARKER)
+        || path.components().any(|c| matches!(c, Component::Normal(n) if DIRS.iter().any(|d| n == *d)))
         || path.extension().is_some_and(|e| e == "pyc")
 }
 
@@ -674,5 +706,24 @@ mod tests {
         let (_, manifest) = store.snapshot().unwrap();
         assert_eq!(manifest.len(), 128);
         assert!(manifest.values().all(|e| e.hash == Digest::of(b"duplicate")));
+    }
+    #[test]
+    fn scan_indexes_are_per_physical_root() {
+        let data = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fs::write(a.path().join("same.txt"), "aaaaa").unwrap();
+        fs::write(b.path().join("same.txt"), "bbbbb").unwrap();
+        let times = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000));
+        for root in [a.path(), b.path()] {
+            std::fs::File::open(root.join("same.txt")).unwrap().set_times(times).unwrap();
+        }
+
+        let store_a = Store::open(a.path(), data.path()).unwrap();
+        let (_, manifest_a) = store_a.snapshot().unwrap();
+        let store_b = Store::open(b.path(), data.path()).unwrap();
+        let (_, manifest_b) = store_b.snapshot().unwrap();
+        assert_eq!(manifest_a.get("same.txt").unwrap().hash, Digest::of(b"aaaaa"));
+        assert_eq!(manifest_b.get("same.txt").unwrap().hash, Digest::of(b"bbbbb"));
     }
 }

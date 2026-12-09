@@ -53,6 +53,30 @@ pub struct Task {
     pub updated: u64,
 }
 
+/// Where the persistent queue lives. Parallel worker sessions receive EVIQ_TASKS_DIR so their
+/// built-in task tool cannot close central work before the runner has merged their private copy.
+pub(crate) fn queue_dir(project: &std::path::Path) -> std::path::PathBuf {
+    std::env::var_os("EVIQ_TASKS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| project.to_path_buf())
+}
+
+/// Records completion proof for the one parallel task owning this process. Returns false when
+/// the caller named another task, so a wrong model action cannot become proof.
+pub(crate) fn record_parallel_completion_for(root: &std::path::Path, id: Option<usize>, expected: usize) -> Result<bool> {
+    if id != Some(expected) {
+        return Ok(false);
+    }
+    crate::snapshot::durable_write(&root.join(crate::snapshot::COMPLETION_MARKER), b"done\n", None)?;
+    Ok(true)
+}
+
+pub(crate) fn record_parallel_completion(root: &std::path::Path, id: Option<usize>) -> Result<bool> {
+    let expected = std::env::var("EVIQ_PARALLEL_TASK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .context("parallel task identity is unavailable")?;
+    record_parallel_completion_for(root, id, expected)
+}
+
 pub struct Tasks {
     path: PathBuf,
     pub list: Vec<Task>,
@@ -198,12 +222,13 @@ impl Tasks {
     }
 
     /// The first queued task whose dependencies are all done, excluding ids this run already tried.
-    pub fn next_ready_excluding(&self, skip: &[usize]) -> Option<usize> {
+    pub fn next_ready_excluding(&self, skip: &[usize], busy_sessions: &[String]) -> Option<usize> {
         self.list
             .iter()
             .find(|t| {
                 t.status == Status::Queued
                     && !skip.contains(&t.id)
+                    && !t.session.as_ref().is_some_and(|session| busy_sessions.contains(session))
                     && t.blocked_by.iter().all(|dep| self.list.iter().any(|d| d.id == *dep && d.status == Status::Done))
             })
             .map(|t| t.id)
@@ -225,7 +250,7 @@ impl Tasks {
     /// Finish a task the runner still owns. Returns false when the task was cancelled, detached
     /// or the worker already recorded its own outcome, so user state is never overwritten.
     pub fn finish_active(&mut self, id: usize, status: Status, note: &str) -> Result<bool> {
-        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
+        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { return Ok(false) };
         if task.status != Status::Active || !task.runner {
             return Ok(false);
         }
@@ -371,8 +396,18 @@ impl crate::tools::Tool for TaskTool {
         Box::pin(async move {
             let Some(project) = &cx.project else { bail!("persistent tasks are unavailable here") };
             let a: TaskArgs = crate::tools::args(input)?;
-            let mut tasks = Tasks::open(project)?;
             let action = a.action.as_deref().unwrap_or("list");
+            if std::env::var_os("EVIQ_TASKS_DIR").is_some() && action == "status" && a.status.as_deref() == Some("done") {
+                // Parallel workers must not close the central task before their private diff is
+                // merged. Their normal `tasks done` action therefore becomes durable completion
+                // proof in the private copy, which the runner converts into central completion.
+                if !record_parallel_completion(&cx.root, a.id)? {
+                    let expected = std::env::var("EVIQ_PARALLEL_TASK").unwrap_or_else(|_| "assigned".into());
+                    return Ok(crate::tools::Outcome::fail(format!("use the exact parallel task id {expected}")));
+                }
+                return Ok(crate::tools::Outcome::ok("task completion recorded for the parallel runner", "task completion recorded"));
+            }
+            let mut tasks = Tasks::open(&queue_dir(project))?;
             let text = match action {
                 "list" => tasks.render(),
                 "add" => {
@@ -432,12 +467,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut tasks = Tasks::open(dir.path()).unwrap();
         let a = tasks.add("first", vec![]).unwrap();
-        assert_eq!(tasks.next_ready_excluding(&[]), Some(a));
+        assert_eq!(tasks.next_ready_excluding(&[], &[]), Some(a));
         tasks.claim(a, "session-a").unwrap();
-        assert_eq!(tasks.next_ready_excluding(&[]), None);
+        assert_eq!(tasks.next_ready_excluding(&[], &[]), None);
         assert!(tasks.claim(a, "again").is_err());
         assert!(tasks.finish_active(a, Status::Done, "").unwrap());
         assert!(!tasks.finish_active(a, Status::Done, "").unwrap(), "an already-finished task is not overwritten");
+        assert!(!tasks.finish_active(999, Status::Done, "").unwrap(), "a removed task is already superseded");
         assert_eq!(tasks.list[0].session.as_deref(), Some("session-a"));
     }
 

@@ -90,6 +90,37 @@ fn writable(root: &Path) -> Vec<PathBuf> {
     v.iter().filter_map(|p| p.canonicalize().ok()).collect()
 }
 
+/// Synchronous `bash -c cmd`, wrapped in the same sandbox as [`command`]. Orchestration is a
+/// blocking runner, so it cannot use tokio child processes.
+pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> std::process::Command {
+    let s = get();
+    let net = grant.network || s.network;
+    if active() {
+        #[cfg(target_os = "linux")]
+        if let Ok(exe) = std::env::current_exe() {
+            let protect = if !s.protect {
+                "none"
+            } else if grant.git_write {
+                "config"
+            } else {
+                "all"
+            };
+            let mut c = std::process::Command::new(exe);
+            c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg(cmd);
+            return c;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect)).args(["bash", "-c", cmd]);
+            return c;
+        }
+    }
+    let mut c = std::process::Command::new("bash");
+    c.arg("-c").arg(cmd);
+    c
+}
+
 /// `bash -c cmd`, wrapped in the sandbox when it is enabled and supported.
 pub fn command(root: &Path, cmd: &str, grant: Grant) -> tokio::process::Command {
     let s = get();

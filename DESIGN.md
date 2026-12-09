@@ -102,12 +102,26 @@ destinations through RDAP, their public homepages and the configured search back
 for confirmation. Persistent tasks live in one local JSON file per workspace and can reference the
 session/checkpoint where work is happening; `plan` remains the ephemeral checklist inside one task.
 `eviq task run` is the first multi-session orchestration layer: it claims ready tasks atomically,
-holds a workspace-wide runner lock, and runs them sequentially in separate resumable sessions,
-without a daemon or parallel writes to the same workspace. Worker prompts are sent on stdin rather
-than the process command line. A worker must explicitly mark its task done through the `tasks`
-tool; exiting after an unfinished or read-only answer does not count as completion. Interrupted or
-unmarked workers keep their session attached and are requeued. If a worker records completion and
-then exits nonzero, that agent-recorded completion is rolled back; a direct user completion is not.
+holds a workspace-wide runner lock, and gives each task a separate resumable session without a
+daemon. Worker prompts are sent on stdin rather than the process command line. The default runner
+is sequential, so workers write directly to the workspace and must explicitly mark their task done
+through the `tasks` tool. `--parallel N` instead materializes each worker in a private copy of the
+workspace. Copies share the logical project's immutable snapshot objects but receive their own
+scan cache; workers cannot mutate the central queue, and their output goes to per-session logs. A
+parallel worker uses the same `tasks` completion action, but in isolated mode that action writes a
+reserved proof file instead of closing central work. The proof is excluded from checkpoints and
+diffs. The runner compares the copy against its starting manifest and serially merges only exact
+disjoint file changes into the live workspace. The central task becomes done only after that merge
+succeeds and, when a project check is configured, that check passes against the merged live
+workspace. A post-merge check failure reverses the rejected file delta when it is still exactly
+as the merge left it, then requeues the task for the same serialized retry path because the
+conflict may have been with another parallel change. Overlapping or externally changed files
+requeue the task conservatively rather than invoking a lossy three-way merge; after the parallel
+wave, the runner retries conflicted work one task at a time so the fresh copy can reconcile the
+winning edits. Sequential completion semantics
+are unchanged: exiting after an unfinished or read-only answer does not count as completion,
+interrupted or unmarked workers keep their session attached and are requeued, a worker failure
+rolls back agent-recorded completion, and a direct user completion remains authoritative.
 
 **Subagent memory** (`subagent.rs`, `recall.rs`). Subagents keep fresh contexts, but their exact
 transcripts no longer vanish with the temporary worker. They are stored as bounded recall artifacts

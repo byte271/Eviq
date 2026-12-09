@@ -212,11 +212,14 @@ enum TaskAction {
         #[arg(long)]
         checkpoint: Option<usize>,
     },
-    /// Run ready tasks in durable sessions, one at a time.
+    /// Run ready tasks in durable sessions; `--parallel N` uses isolated workspaces.
     Run {
         /// Stop after N tasks.
         #[arg(long)]
         limit: Option<usize>,
+        /// Run up to N independent tasks at once in private workspace copies.
+        #[arg(long)]
+        parallel: Option<usize>,
         /// Permission mode for the worker sessions.
         #[arg(long, value_enum)]
         mode: Option<Mode>,
@@ -345,7 +348,10 @@ fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
 
 async fn run(cli: Cli) -> Result<()> {
     let root = workspace(cli.dir.as_deref())?;
-    let data = project_dir(&root)?;
+    // Worker orchestration uses EVIQ_PROJECT_DIR to attach an isolated copy to the logical
+    // project's central sessions and immutable snapshot store. It is process-local state, never
+    // workspace configuration.
+    let data = std::env::var_os("EVIQ_PROJECT_DIR").map(PathBuf::from).map_or_else(|| project_dir(&root), Ok)?;
     let sessions = data.join("sessions");
     race::clean_staging(&sessions);
     if let Some(Command::Skill { action }) = &cli.command {
@@ -394,7 +400,7 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if let Some(Command::Task { action }) = &cli.command {
-        let mut tasks = tasks::Tasks::open(&data)?;
+        let mut tasks = tasks::Tasks::open(&tasks::queue_dir(&data))?;
         match action {
             None => println!("{}", tasks.render()),
             Some(TaskAction::Add { title, blocked_by }) => {
@@ -410,25 +416,46 @@ async fn run(cli: Cli) -> Result<()> {
                     "cancelled" => tasks::Status::Cancelled,
                     other => bail!("status must be queued, active, blocked, done or cancelled, not `{other}`"),
                 };
-                tasks.set_status(*id, status)?;
-                println!("task {id} {}", status.name());
+                if status == tasks::Status::Done && std::env::var_os("EVIQ_TASKS_DIR").is_some() {
+                    if !tasks::record_parallel_completion(&root, Some(*id))? {
+                        bail!("task {id} is not this worker's assigned parallel task");
+                    }
+                    println!("task {id} completion recorded");
+                } else {
+                    tasks.set_status(*id, status)?;
+                    println!("task {id} {}", status.name());
+                }
             }
             Some(TaskAction::Attach { id, session, checkpoint }) => {
                 tasks.attach(*id, session.clone(), *checkpoint)?;
                 println!("task {id} attached");
             }
-            Some(TaskAction::Run { limit, mode, check }) => {
+            Some(TaskAction::Run { limit, parallel, mode, check }) => {
+                if matches!(parallel, Some(0) | Some(33..)) {
+                    bail!("--parallel must be between 1 and 32");
+                }
                 // Worker processes must be able to claim the queue.
                 drop(tasks);
+                let cfg = Config::load()?;
+                let mode = mode.or(cli.mode).or(cfg.mode).unwrap_or(Mode::Guarded);
+                sandbox::full_access(mode == Mode::Full);
+                let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
+                let protect = enabled && sandbox::can_protect();
+                sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
+                reaper::start();
                 let worker = orchestrate::Worker {
                     program: std::env::current_exe()?,
-                    mode: mode.or(cli.mode),
+                    mode: Some(mode),
                     model: cli.model.clone(),
-                    check: check.clone().or_else(|| cli.check.clone()),
+                    check: check.clone().or_else(|| cli.check.clone()).or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
                     script: cli.script.clone(),
                     no_sandbox: cli.no_sandbox,
+                    sandbox: cfg.sandbox.unwrap_or(true),
                 };
-                let (ran, failed) = orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?;
+                let (ran, failed) = match parallel {
+                    Some(n) if *n > 1 => orchestrate::run_ready_parallel(&root, &data, &sessions, &worker, *limit, *n)?,
+                    _ => orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?,
+                };
                 if ran == 0 {
                     println!("no runnable tasks");
                 }

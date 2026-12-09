@@ -184,6 +184,8 @@ pub struct Agent {
     /// Where subagent transcript artifacts are staged. Race attempts override this to protected
     /// central storage because commands may write their temporary workspace directories.
     pub(crate) artifact_base: Option<std::path::PathBuf>,
+    /// The parallel queue task this worker must prove complete, captured once from its process env.
+    pub(crate) parallel_task: Option<usize>,
 }
 
 type Errors = Vec<(String, String)>;
@@ -260,6 +262,7 @@ impl Agent {
             oracle_fast_failures: 0,
             completion_proof: true,
             artifact_base: None,
+            parallel_task: std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse().ok()),
         }
     }
 
@@ -685,6 +688,7 @@ impl Agent {
         let mut overflows = 0;
         let mut claims_checked = false;
         let mut reviewed = false;
+        let mut task_completion_nudges = 0;
         let mut sent_back = 0;
         let mut retry_temperature = None;
         let mut repair_output_budget = None;
@@ -1278,6 +1282,47 @@ impl Agent {
                     && let Some(note) = self.done_hooks(true, sent_back < 3, &text, host).await
                 {
                     sent_back += 1;
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
+                }
+                let completion_claimed = claims_task_completion(&text);
+                if self.depth == 0
+                    && let Some(task_id) = self.parallel_task
+                    && textual_parallel_completion(&text, &task_id.to_string())
+                {
+                    let input = json!({"action": "status", "id": task_id, "status": "done"});
+                    if self.policy.check("tasks", Effect::Write, &input) == Verdict::Allow {
+                        crate::tasks::record_parallel_completion_for(self.root(), Some(task_id), task_id)?;
+                        host.event(Event::Notice { text: "Recorded the worker's exact textual completion command.".into() });
+                    } else {
+                        host.event(Event::Notice {
+                            text: "The worker's exact textual completion command was not permitted in this mode.".into(),
+                        });
+                    }
+                    self.emit_state(host);
+                    return Ok(());
+                }
+                if self.depth == 0
+                    && task_completion_nudges < 2
+                    && let Some(id) = self.parallel_task
+                    && !self.root().join(crate::snapshot::COMPLETION_MARKER).exists()
+                {
+                    task_completion_nudges += 1;
+                    let note = match (self.settings.interface == crate::adaptive::Interface::PlainAction, completion_claimed) {
+                        (true, true) => format!(
+                            "[Eviq] The implementation work appears finished, but completion proof is missing. Reply with exactly these four lines and nothing else:\nACTION: tasks\nOP: status\nID: {id}\nSTATUS: done"
+                        ),
+                        (true, false) => format!(
+                            "[Eviq] The parallel task is ending without completion proof. If and only if the task is fully complete, reply with exactly these four lines and nothing else:\nACTION: tasks\nOP: status\nID: {id}\nSTATUS: done\nIf it is incomplete, do not run that action; explain the blocker instead."
+                        ),
+                        (false, true) => format!(
+                            "[Eviq] The implementation work appears finished, but completion proof is missing. Your next reply must be exactly one `tasks` tool call with `action`=`status`, `id`={id}, and `status`=`done`; no prose."
+                        ),
+                        (false, false) => format!(
+                            "[Eviq] The parallel task is ending without completion proof. If and only if the task is fully complete, your next reply must be exactly one `tasks` tool call with `action`=`status`, `id`={id}, and `status`=`done`; no prose. If it is incomplete, do not make that call; explain the blocker instead."
+                        ),
+                    };
+                    host.event(Event::Notice { text: "Asking the worker to record parallel task completion.".into() });
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
@@ -1890,6 +1935,9 @@ impl Agent {
         let c = self.session.checkpoints.iter().find(|c| c.n == n).cloned().ok_or_else(|| anyhow!("no checkpoint #{n}"))?;
         let mut undone = Undone { snap: None, messages: Vec::new() };
         if code {
+            if c.isolated_workspace && std::env::var_os("EVIQ_PARALLEL_TASK").is_none() {
+                bail!("checkpoints from an isolated parallel worker cannot restore the live workspace");
+            }
             let store = self.store.as_ref().ok_or_else(|| anyhow!("no workspace store"))?;
             let (now, _) = store.snapshot()?;
             if now != c.snap {
@@ -5591,6 +5639,51 @@ pub(crate) fn requested_check(text: &str) -> Option<String> {
     })
 }
 
+/// Recognizes only an exact textual `tasks` completion command for this worker. Some hybrid
+/// models can use tools during implementation but render the final tool call as plain text; the
+/// exact-command fallback preserves explicit completion without turning prose claims into proof.
+fn textual_parallel_completion(text: &str, id: &str) -> bool {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    if lower == format!("tasks status {id} done") || lower == format!("/tasks status {id} done") {
+        return true;
+    }
+    let parts: Vec<&str> = lower.split_whitespace().collect();
+    if parts.len() == 4
+        && parts[0].trim_start_matches('/') == "tasks"
+        && parts[1] == "action=status"
+        && parts[2] == format!("id={id}")
+        && parts[3] == "status=done"
+    {
+        return true;
+    }
+    lower == format!("action: tasks\nop: status\nid: {id}\nstatus: done")
+}
+
+/// Whether a final answer explicitly claims completion. Incomplete or ambiguous answers get a
+/// conditional completion reminder instead of a forceful completion instruction.
+fn claims_task_completion(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let negative = [
+        "not complete",
+        "incomplete",
+        "not finished",
+        "blocked",
+        "cannot complete",
+        "can't complete",
+        "unable to complete",
+        "could not complete",
+        "failed to complete",
+        "未完成",
+        "没有完成",
+        "无法完成",
+        "不能完成",
+        "阻塞",
+    ];
+    let positive = ["task is complete", "is complete", "completed", "finished", "done", "no further action", "完成", "已完成", "任务完成"];
+    positive.iter().any(|p| lower.contains(p)) && !negative.iter().any(|n| lower.contains(n))
+}
+
 fn explains_missing_verification(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let admits_missing = lower.contains("unverified")
@@ -5802,6 +5895,49 @@ pub(crate) mod tests {
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[tokio::test]
+    async fn textual_parallel_completion_requires_write_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = || vec![vec![Block::Text { text: "tasks status 2 done".into() }]];
+        let mut denied = agent(dir.path(), text());
+        denied.parallel_task = Some(2);
+        denied.policy = Policy::new(Mode::Plan, []);
+        let mut host = Recorder::default();
+        denied.prompt("finish", &mut host).await.unwrap();
+        assert!(!denied.root().join(crate::snapshot::COMPLETION_MARKER).exists());
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut allowed = agent(dir2.path(), text());
+        allowed.parallel_task = Some(2);
+        allowed.policy = Policy::new(Mode::Guarded, []);
+        let mut host = Recorder::default();
+        allowed.prompt("finish", &mut host).await.unwrap();
+        assert!(allowed.root().join(crate::snapshot::COMPLETION_MARKER).exists());
+    }
+
+    #[test]
+    fn isolated_parallel_checkpoints_do_not_restore_the_live_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let (snap, _) = a.store.as_ref().unwrap().snapshot().unwrap();
+        let checkpoint = a.session.checkpoint(snap, "isolated copy".into(), false).unwrap();
+        let last = a.session.checkpoints.len() - 1;
+        a.session.checkpoints[last].isolated_workspace = true;
+        std::fs::write(
+            dir.path().join("ws/a.txt"),
+            "changed
+",
+        )
+        .unwrap();
+        let err = a.rewind(checkpoint, true, false).unwrap_err().to_string();
+        assert!(err.contains("isolated parallel worker"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ws/a.txt")).unwrap(),
+            "changed
+"
+        );
     }
 
     #[test]
@@ -6050,6 +6186,28 @@ pub(crate) mod tests {
         assert!(explains_missing_verification("Tests were not run: pytest is not installed."));
         assert!(!explains_missing_verification("If you run this command, you can see whether it passes."));
         assert!(!explains_missing_verification("Done."));
+    }
+
+    #[test]
+    fn completion_claims_are_distinct_from_incomplete_explanations() {
+        assert!(claims_task_completion("Task #1 is complete. No other changes were made."));
+        assert!(claims_task_completion("Done; the requested file was created."));
+        assert!(claims_task_completion("任务已完成。"));
+        assert!(!claims_task_completion("Blocked: the test cannot run here."));
+        assert!(!claims_task_completion("The task is not complete because the build still fails."));
+        assert!(!claims_task_completion("任务未完成，因为测试失败。"));
+        assert!(!claims_task_completion("I looked at the file."));
+    }
+
+    #[test]
+    fn exact_textual_completion_commands_do_not_include_prose_or_wrong_tasks() {
+        assert!(textual_parallel_completion("tasks status 2 done", "2"));
+        assert!(textual_parallel_completion("/tasks status 2 done", "2"));
+        assert!(textual_parallel_completion("tasks action=status id=2 status=done", "2"));
+        assert!(textual_parallel_completion("ACTION: tasks\nOP: status\nID: 2\nSTATUS: done", "2"));
+        assert!(!textual_parallel_completion("I ran tasks status 2 done", "2"));
+        assert!(!textual_parallel_completion("tasks status 1 done", "2"));
+        assert!(!textual_parallel_completion("tasks status 2 done\nplease continue", "2"));
     }
 
     #[tokio::test]

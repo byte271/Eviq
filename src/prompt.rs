@@ -137,6 +137,11 @@ pub fn system(
         Some(c) => format!("{core}\n\n# Custom instructions (config `system_prompt`)\n{}", c.trim()),
         None => core.to_string(),
     };
+    if std::env::var_os("EVIQ_TASKS_DIR").is_some() {
+        out.push_str(
+            "\n\n# Parallel task worker\nThis session is one isolated parallel workspace worker. The runner owns the persistent central queue, but `tasks` completion actions are safe in this copy: when the task is fully complete, use `tasks` to mark its numbered task done. Eviq turns that action into private completion proof, then merges and validates the workspace diff before closing the central task.",
+        );
+    }
     let _ = write!(
         out,
         "\n\n# Environment\n- Workspace: {}\n- Platform: {} {}\n- Shell: bash\n- Date: {}",
