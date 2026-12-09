@@ -534,7 +534,7 @@ fn capture_pre_merge_state(root: &Path, backup: &Path, rel: &str) -> Result<PreM
     use std::os::unix::fs::PermissionsExt;
     let name = blake3::hash(rel.as_bytes()).to_hex().to_string();
     let backup = backup.join(name);
-    fs::copy(&path, &backup).with_context(|| format!("backing up {rel} before merge"))?;
+    crate::race::copy_file(&path, &backup).with_context(|| format!("backing up {rel} before merge"))?;
     Ok(PreMergeState::File { backup, mode: meta.permissions().mode() & 0o777 })
 }
 
