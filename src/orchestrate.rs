@@ -367,11 +367,12 @@ fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after
 /// must be rejected explicitly instead of being silently dropped or blocking a file read.
 fn worker_special_files(root: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !crate::snapshot::generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !crate::snapshot::generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let entry = entry?;
@@ -721,11 +722,12 @@ fn directory_replacements(store: &Store, before: &Manifest, after: &Manifest) ->
 /// workspace structure.
 fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<String>> {
     let mut out = std::collections::BTreeSet::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !crate::snapshot::generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !crate::snapshot::generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let entry = entry?;
@@ -746,11 +748,12 @@ fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<Strin
 fn workspace_leaf_directories(root: &Path) -> Result<std::collections::BTreeSet<String>> {
     let mut dirs = std::collections::BTreeSet::new();
     let mut non_leaf = std::collections::BTreeSet::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !crate::snapshot::generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !crate::snapshot::generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let entry = entry?;

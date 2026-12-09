@@ -419,14 +419,21 @@ pub(crate) fn generated_artifact(path: &Path) -> bool {
         || path.extension().is_some_and(|e| e == "pyc")
 }
 
+/// Like [`generated_artifact`], but judged relative to the scanned workspace root. A worker whose
+/// root is itself below `.eviq-workspaces` or a build directory must still snapshot its own files.
+pub(crate) fn generated_artifact_in(root: &Path, path: &Path) -> bool {
+    generated_artifact(path.strip_prefix(root).unwrap_or(path))
+}
+
 /// All non-ignored files below `dir`, as sorted paths relative to `root`.
 pub fn walk(root: &Path, dir: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
+    let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
         .add_custom_ignore_filename(".eviqignore")
-        .filter_entry(|e| e.file_name() != ".git" && !generated_artifact(e.path()))
+        .filter_entry(move |e| e.file_name() != ".git" && !generated_artifact_in(&filter_root, e.path()))
         .build()
     {
         let e = entry?;

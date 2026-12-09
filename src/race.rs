@@ -515,7 +515,7 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join("worker-only.txt"), "copy").unwrap();
         fs::write(root.path().join("real.txt"), "project").unwrap();
-        assert!(crate::snapshot::generated_artifact(&nested));
+        assert!(crate::snapshot::generated_artifact_in(root.path(), &nested));
         let copied = tempfile::tempdir().unwrap();
         copy_tree(root.path(), copied.path()).await.unwrap();
         assert!(copied.path().join("real.txt").exists());
