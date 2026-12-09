@@ -200,6 +200,26 @@ pub fn interrupted(dir: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|x| x.1).collect()
 }
 
+/// Session ids with a live marker owned by a currently running process. Stale markers left by
+/// crashes do not count; they describe interrupted sessions rather than active users.
+pub fn live_ids(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "live") {
+            continue;
+        }
+        let Ok(m) = fs::read(&p).map(|b| serde_json::from_slice::<Marker>(&b)) else { continue };
+        let Ok(m) = m else { continue };
+        if alive(&m)
+            && let Some(id) = p.file_stem().map(|s| s.to_string_lossy().into_owned())
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Stops reporting a log as interrupted.
 pub fn settle(log: &Path) {
     let _ = fs::remove_file(log.with_extension("live"));
