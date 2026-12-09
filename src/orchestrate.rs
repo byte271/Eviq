@@ -93,13 +93,13 @@ fn recover_interrupted(data: &Path, sessions: &Path) -> Result<usize> {
             if t.status != Status::Active || !t.runner {
                 return false;
             }
-            let Some(session) = &t.session else { return false };
+            let Some(session) = &t.session else { return true };
             interrupted.contains(session) || !sessions.join(format!("{session}.live")).exists()
         })
         .map(|t| t.id)
         .collect();
     for id in &ids {
-        tasks.finish_active(*id, Status::Queued, "worker interrupted; rerunning resumes the attached session")?;
+        tasks.finish_active(*id, Status::Queued, "worker interrupted; rerunning continues the task")?;
     }
     Ok(ids.len())
 }
@@ -159,13 +159,23 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
                     None => "worker ended without an exit status".into(),
                 }
             };
-            if !tasks.finish_active(work.id, Status::Queued, &note)? && !status.success() {
+            let mut requeued = tasks.finish_active(work.id, Status::Queued, &note)?;
+            if !requeued && !status.success() {
                 // A worker can report completion and then fail while finishing its answer. The
-                // nonzero exit means that completion cannot be trusted, so the failure wins.
-                tasks.requeue_worker_done(work.id, &work.session, &note)?;
+                // nonzero exit means that agent-recorded completion cannot be trusted, but a
+                // direct user completion still wins over the worker failure.
+                requeued = tasks.requeue_worker_done(work.id, &work.session, &note)?;
             }
-            failed += 1;
-            eprintln!("task {} requeued: {note}", work.id);
+            let manually_done = tasks.list.iter().any(|t| t.id == work.id && t.status == Status::Done && !t.completed_by_agent);
+            if requeued {
+                failed += 1;
+                eprintln!("task {} requeued: {note}", work.id);
+            } else if manually_done && !status.success() {
+                println!("task {} was marked done directly; worker failure is not retried", work.id);
+            } else {
+                failed += 1;
+                eprintln!("task {} worker ended without a queue update: {note}", work.id);
+            }
         }
         ran += 1;
     }
@@ -181,7 +191,8 @@ mod tests {
         let script = dir.join("fake-eviq");
         let mark = if mark_done {
             format!(
-                "python3 - \"$input\" '{}' <<'PY'\nimport json, re, sys\nprompt = open(sys.argv[1]).read()\nmatch = re.search(r'Task #(\\d+):', prompt)\nif match:\n    path = sys.argv[2] + '/tasks.json'\n    tasks = json.load(open(path))\n    for task in tasks:\n        if task['id'] == int(match.group(1)) and task['status'] == 'active':\n            task['status'] = 'done'\n    done = {{task['id'] for task in tasks if task['status'] == 'done'}}\n    for task in tasks:\n        if task['status'] == 'blocked' and all(dep in done for dep in task.get('blocked_by', [])):\n            task['status'] = 'queued'\n    open(path, 'w').write(json.dumps(tasks))\nPY\n",
+                "python3 - \"$input\" '{}' <<'PY'\nimport json, re, sys\nprompt = open(sys.argv[1]).read()\nmatch = re.search(r'Task #(\\d+):', prompt)\nif match:\n    path = sys.argv[2] + '/tasks.json'\n    tasks = json.load(open(path))\n    for task in tasks:\n        if task['id'] == int(match.group(1)) and task['status'] == 'active':\n            task['status'] = 'done'
+            task['completed_by_agent'] = True\n    done = {{task['id'] for task in tasks if task['status'] == 'done'}}\n    for task in tasks:\n        if task['status'] == 'blocked' and all(dep in done for dep in task.get('blocked_by', [])):\n            task['status'] = 'queued'\n    open(path, 'w').write(json.dumps(tasks))\nPY\n",
                 dir.display()
             )
         } else {
@@ -200,6 +211,13 @@ mod tests {
         mode.set_mode(0o755);
         std::fs::set_permissions(&script, mode).unwrap();
         Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false }
+    }
+
+    fn manual_done_worker(dir: &Path, log: &Path, code: i32) -> Worker {
+        let worker = fake_worker(dir, log, code, true);
+        let text = std::fs::read_to_string(&worker.program).unwrap();
+        std::fs::write(&worker.program, text.replace("            task['completed_by_agent'] = True\n", "")).unwrap();
+        worker
     }
 
     #[test]
@@ -314,6 +332,48 @@ mod tests {
         assert_eq!(first.status, Status::Queued);
         assert!(first.note.contains("status 7"), "{}", first.note);
         assert_eq!(dependent.status, Status::Blocked);
+    }
+
+    #[test]
+    fn detached_runner_owned_tasks_are_recovered_with_fresh_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let session = Session::create(&sessions, root.path()).unwrap();
+        let id = session.id.clone();
+        drop(session);
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.add("detached task", vec![]).unwrap();
+        tasks.claim(task, &id).unwrap();
+        tasks.attach(task, None, None).unwrap();
+        drop(tasks);
+
+        let worker = fake_worker(data.path(), &log, 0, true);
+        let ran = run_ready(root.path(), data.path(), &sessions, &worker, None).unwrap();
+        assert_eq!(ran, (1, 0));
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == task).unwrap();
+        assert_eq!(task.status, Status::Done);
+        assert_ne!(task.session.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn externally_completed_failure_is_not_requeued() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks.add("manual completion", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = manual_done_worker(data.path(), &log, 7);
+        let ran = run_ready(root.path(), data.path(), &sessions, &worker, None).unwrap();
+        assert_eq!(ran, (1, 0));
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Done);
     }
 
     #[test]
