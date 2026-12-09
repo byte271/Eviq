@@ -1,6 +1,7 @@
 //! Shell tool: runs `bash -c` in the workspace, in its own process group so it can be killed whole.
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,173 @@ use crate::message::ToolSpec;
 use crate::sandbox::Grant;
 
 const OUTPUT_CHARS: usize = 30_000;
+const WATCH_KEEP: usize = 1 << 20;
+pub(crate) const STREAM_CONTEXT_LEN: usize = 4;
+
+/// Bounded rolling output used only for early-stop matching. The final tool result remains capped
+/// separately, so matches after that cap still reach the watcher. Boundary-sensitive regex matches
+/// count while streaming only when following bytes make their boundary stable; otherwise they wait
+/// until more output arrives or the streams close.
+#[derive(Default)]
+pub(crate) struct StreamWatch {
+    data: Vec<u8>,
+    context_len: usize,
+    writes: usize,
+}
+
+/// Trims rolling output to `keep` logical bytes while retaining up to four exact bytes before the
+/// logical window. Four bytes cover a full UTF-8 scalar split by the window edge, so word/line
+/// boundaries at the first logical byte still see their real left context instead of a fabricated
+/// stream start or a partial replacement character. Returns how many logical bytes were dropped.
+pub(crate) fn trim_rolling(data: &mut Vec<u8>, context_len: &mut usize, keep: usize) -> usize {
+    let logical_len = data.len() - *context_len;
+    if logical_len <= 2 * keep {
+        return 0;
+    }
+    let cut = logical_len - keep;
+    let mut new_logical_pos = *context_len + cut;
+    // Do not make the logical window start inside a UTF-8 scalar. Moving the edge back to the
+    // scalar's lead byte keeps lossless context for the lossy text view used by Unicode regexes.
+    for _ in 0..STREAM_CONTEXT_LEN - 1 {
+        if data.get(new_logical_pos).is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000) && new_logical_pos > 0 {
+            new_logical_pos -= 1;
+        } else {
+            break;
+        }
+    }
+    let cut = new_logical_pos - *context_len;
+    let new_context_len = STREAM_CONTEXT_LEN.min(new_logical_pos);
+    let drain = new_logical_pos - new_context_len;
+    data.drain(..drain);
+    *context_len = new_context_len;
+    cut
+}
+
+impl StreamWatch {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        self.writes += 1;
+        trim_rolling(&mut self.data, &mut self.context_len, WATCH_KEEP);
+    }
+
+    pub(crate) fn writes(&self) -> usize {
+        self.writes
+    }
+
+    pub(crate) fn contains(&self, regex: &Regex, pattern: &str, closed: bool) -> bool {
+        stable_regex_match(regex, &self.data, self.context_len, closed, right_sensitive(pattern))
+    }
+}
+
+fn incomplete_utf8_suffix_start(data: &[u8]) -> Option<usize> {
+    let mut continuation = 0;
+    for (index, &byte) in data.iter().enumerate().rev().take(4) {
+        if byte & 0b1100_0000 == 0b1000_0000 {
+            continuation += 1;
+            continue;
+        }
+        let needed = match byte {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 1,
+        };
+        return (needed > continuation + 1).then_some(index);
+    }
+    None
+}
+
+/// Whether a match ending exactly at the current end survives every possible kind of following
+/// byte. Rust regex look-around is limited to line/end anchors and word boundaries, so ASCII word,
+/// non-word and newline bytes cover the distinctions that can invalidate such a match. Requiring
+/// the extended match to end no later than the original end also prevents the probe byte itself
+/// or the probe's artificial end-of-input from manufacturing evidence.
+fn stable_at_current_end(regex: &Regex, data: &[u8], start: usize, end: usize) -> bool {
+    let mut probed = data.to_vec();
+    for &sentinel in b"a \n" {
+        probed.push(sentinel);
+        let text = String::from_utf8_lossy(&probed);
+        let stable = regex.shortest_match_at(&text, start).is_some_and(|probed_end| probed_end <= end);
+        probed.pop();
+        if !stable {
+            return false;
+        }
+    }
+    true
+}
+
+fn lossy_len(data: &[u8]) -> usize {
+    String::from_utf8_lossy(data).len()
+}
+
+/// Matches streaming bytes as UTF-8 text without treating the current end of available output as
+/// stable. Invalid bytes decode as replacement characters so Unicode wildcards can cross permanent
+/// non-UTF-8 diagnostics; trailing incomplete scalars are not trusted for right-boundary evidence
+/// until their remaining bytes arrive. Right-boundary matches count once a following byte makes
+/// them stable, or when the same evidence survives every possible following byte category.
+/// `shortest_match_at` exposes non-greedy earlier matches that `find` can hide in an unfinished tail.
+pub(crate) fn stable_regex_match(regex: &Regex, data: &[u8], start: usize, closed: bool, right_sensitive: bool) -> bool {
+    let text = String::from_utf8_lossy(data);
+    let start = lossy_len(&data[..start]);
+    if !right_sensitive {
+        return regex.is_match_at(&text, start);
+    }
+    let Some(end) = regex.shortest_match_at(&text, start) else { return false };
+    if closed {
+        return true;
+    }
+    if let Some(incomplete) = incomplete_utf8_suffix_start(data)
+        && end >= lossy_len(&data[..incomplete])
+    {
+        return false;
+    }
+    if end < text.len() {
+        return true;
+    }
+    stable_at_current_end(regex, data, start, end)
+}
+
+pub(crate) fn right_sensitive(pattern: &str) -> bool {
+    pattern.contains('$') || pattern.contains("\\b") || pattern.contains("\\B") || pattern.contains("\\z") || pattern.contains("\\Z")
+}
 
 pub struct Shell;
+
+fn compile_stop(pattern: Option<&str>) -> Result<Option<(Regex, String)>> {
+    let Some(pattern) = pattern.filter(|pattern| !pattern.trim().is_empty()) else { return Ok(None) };
+    anyhow::ensure!(pattern.len() <= 4096, "stop_on regex is too long");
+    Ok(Some((Regex::new(pattern)?, pattern.to_string())))
+}
+
+fn spawn_buffer_watch(
+    watch: Arc<Mutex<StreamWatch>>,
+    pgid: Option<i32>,
+    rule: (Regex, String),
+    stopped: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut scanned_write = 0;
+        loop {
+            let matched = {
+                let output = watch.lock().unwrap();
+                if output.writes() == scanned_write {
+                    false
+                } else {
+                    scanned_write = output.writes();
+                    output.contains(&rule.0, &rule.1, false)
+                }
+            };
+            if matched {
+                stopped.store(true, Ordering::SeqCst);
+                if let Some(pgid) = pgid {
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+}
 
 #[derive(Deserialize)]
 struct ShellArgs {
@@ -30,6 +196,8 @@ struct ShellArgs {
     network: bool,
     #[serde(default)]
     git_write: bool,
+    #[serde(default)]
+    stop_on: Option<String>,
 }
 
 impl Tool for Shell {
@@ -42,7 +210,14 @@ impl Tool for Shell {
              or an editor. Use it to build, test, run git and inspect the system. Prefer `read`, \
              `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
              Set `background: true` for servers, watchers and anything long-running: it returns after \
-             `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Commands are \
+             `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Output is \
+             streamed while the process runs. Set `stop_on` to a precise regular expression for output \
+             that proves the run cannot succeed (for example a compiler's exact error marker): the whole \
+             process group is killed as soon as it appears, instead of waiting for the timeout. Anchors \
+             and word boundaries wait for enough following output to make the boundary stable, so a \
+             partial flush cannot trigger them. Do not use broad words like `error` when a passing run \
+             may print them. For servers, use \
+             `background: true` and `jobs` with an output `pattern` rather than fixed sleeps. Commands are \
              sandboxed: they can write only the workspace, temp and package-cache directories, `.git` is \
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
              unless you set `network: true` (installs, downloads). Both flags ask the user.",
@@ -53,7 +228,8 @@ impl Tool for Shell {
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
                     "background": {"type": "boolean"},
                     "network": {"type": "boolean"},
-                    "git_write": {"type": "boolean"}
+                    "git_write": {"type": "boolean"},
+                    "stop_on": {"type": "string", "description": "Regex that kills the process group as soon as streamed output matches"}
                 },
                 "required": ["command"]
             }),
@@ -73,10 +249,11 @@ impl Tool for Shell {
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let a: ShellArgs = args(input)?;
+            let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
             if a.background {
-                let id = cx.jobs.start(cx, &a.command, Grant { network: a.network, git_write: a.git_write })?;
+                let id = cx.jobs.start(cx, &a.command, Grant { network: a.network, git_write: a.git_write }, stop)?;
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(
@@ -89,9 +266,13 @@ impl Tool for Shell {
             let _tracked = crate::reaper::Tracked::new(child.id());
             let pgid = child.id().map(|p| p as i32);
             let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stop_pattern = stop.as_ref().map(|(_, pattern)| pattern.clone());
+            let monitor = stop.map(|rule| spawn_buffer_watch(watch.clone().expect("stop watcher"), pgid, rule, stopped.clone()));
             let readers = [
-                tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone())),
-                tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone())),
+                tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone())),
+                tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone())),
             ];
 
             let status = tokio::select! {
@@ -108,7 +289,15 @@ impl Tool for Shell {
                 // Grandchildren may hold the pipes open; do not wait for them forever.
                 let _ = tokio::time::timeout(Duration::from_millis(300), r).await;
             }
+            if let Some(monitor) = monitor {
+                monitor.abort();
+            }
 
+            let status = if stopped.load(Ordering::SeqCst) {
+                Err(format!("stopped early: output matched `{}`", stop_pattern.as_deref().unwrap_or("stop_on")))
+            } else {
+                status
+            };
             let raw = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
             let text = clip(&clean(&raw), OUTPUT_CHARS);
             let secs = started.elapsed().as_secs_f64();
@@ -177,11 +366,14 @@ fn short(cmd: &str) -> String {
     cmd.lines().next().unwrap_or("").chars().take(80).collect()
 }
 
-async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
+async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>, watch: Option<Arc<Mutex<StreamWatch>>>) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = r.read(&mut chunk).await {
         if n == 0 {
             break;
+        }
+        if let Some(watch) = &watch {
+            watch.lock().unwrap().push(&chunk[..n]);
         }
         let mut b = buf.lock().unwrap();
         if b.len() < 8 << 20 {
@@ -206,6 +398,138 @@ mod tests {
     #[test]
     fn cleans_escapes_and_progress() {
         assert_eq!(clean("\x1b[31mred\x1b[0m\n10%\r50%\r100%\n"), "red\n100%\n");
+    }
+
+    #[test]
+    fn stream_end_anchor_does_not_use_the_latest_newline_as_eof() {
+        let regex = Regex::new("fatal\\n\\z").unwrap();
+        assert!(!stable_regex_match(&regex, b"fatal\ncontinuing", 0, false, true));
+        assert!(!stable_regex_match(&regex, b"fatal\ncontinuing", 0, true, true));
+        assert!(!stable_regex_match(&regex, b"fatal\n", 0, false, true));
+        assert!(stable_regex_match(&regex, b"fatal\n", 0, true, true));
+
+        let line = Regex::new("(?m)^fatal$").unwrap();
+        assert!(stable_regex_match(&line, b"fatal\ncontinuing", 0, false, true));
+    }
+
+    #[test]
+    fn greedy_stream_match_still_sees_a_completed_line() {
+        let regex = Regex::new("(?m)^READY\\s*$").unwrap();
+        assert_eq!(regex.find("READY\n  ").map(|m| m.end()), Some(8));
+        assert!(stable_regex_match(&regex, b"READY\n  ", 0, false, true));
+    }
+
+    #[test]
+    fn truncated_stream_watch_uses_context_without_hiding_later_matches() {
+        let watch = StreamWatch { data: b"abcxREADY rest".to_vec(), context_len: 4, writes: 1 };
+        let broad = Regex::new("(?s).*READY\\b").unwrap();
+        assert!(watch.contains(&broad, "(?s).*READY\\b", false));
+
+        let bounded = Regex::new("\\bREADY\\b").unwrap();
+        assert!(!watch.contains(&bounded, "\\bREADY\\b", false));
+    }
+
+    #[test]
+    fn start_only_patterns_do_not_wait_for_extra_output() {
+        let regex = Regex::new("(?m)^READY\\n").unwrap();
+        assert!(stable_regex_match(&regex, b"READY\n", 0, false, false));
+    }
+
+    #[test]
+    fn unicode_wildcards_can_cross_permanent_non_utf8_diagnostics() {
+        let regex = Regex::new("x.y").unwrap();
+        assert!(stable_regex_match(&regex, b"x\xffy", 0, false, false));
+    }
+
+    #[test]
+    fn rolling_truncation_does_not_split_utf8_scalars() {
+        let mut data = b"abcd\xC3\xA9zzz".to_vec();
+        let mut context_len = 0;
+        let dropped = trim_rolling(&mut data, &mut context_len, 4);
+        assert_eq!(dropped, 4);
+        assert_eq!(context_len, 4);
+        assert_eq!(&data[context_len..], b"\xC3\xA9zzz");
+    }
+
+    #[test]
+    fn boundary_away_from_the_match_end_does_not_wait_for_more_output() {
+        let start_only = Regex::new("\\bREADY").unwrap();
+        assert!(stable_regex_match(&start_only, b"READY", 0, false, true));
+        let end_boundary = Regex::new("\\bREADY\\b").unwrap();
+        assert!(!stable_regex_match(&end_boundary, b"READY", 0, false, true));
+    }
+
+    #[test]
+    fn word_boundaries_wait_for_split_utf8_to_finish() {
+        let regex = Regex::new("\\bREADY\\b").unwrap();
+        let mut output = b"READY".to_vec();
+        output.push(0xC3);
+        assert!(!stable_regex_match(&regex, &output, 0, false, true));
+        output.push(0xA9);
+        assert!(!stable_regex_match(&regex, &output, 0, false, true));
+        assert!(stable_regex_match(&regex, b"READY ", 0, false, true));
+    }
+
+    #[test]
+    fn truncation_context_preserves_multibyte_letters() {
+        let mut data = b"ab".to_vec();
+        data.extend_from_slice("é".as_bytes());
+        data.extend_from_slice(b"READY rest");
+        let watch = StreamWatch { data, context_len: 4, writes: 1 };
+        let bounded = Regex::new("\\bREADY\\b").unwrap();
+        assert!(!watch.contains(&bounded, "\\bREADY\\b", false));
+    }
+
+    #[tokio::test]
+    async fn stream_end_anchor_does_not_stop_before_real_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let o = Shell
+            .run(json!({"command": "echo fatal; printf continuing; sleep 0.2; echo done", "timeout": 2, "stop_on": "fatal\\n\\z"}), &cx)
+            .await
+            .unwrap();
+        assert!(!o.error, "{}", o.content);
+        assert!(o.content.contains("done"), "{}", o.content);
+        assert!(!o.content.contains("stopped early"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn stop_on_kills_as_soon_as_output_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let started = Instant::now();
+        let o = Shell.run(json!({"command": "echo fatal-marker; sleep 30", "timeout": 10, "stop_on": "fatal-marker"}), &cx).await.unwrap();
+        assert!(o.error, "{}", o.content);
+        assert!(o.content.contains("stopped early"), "{}", o.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn stop_on_sees_output_after_the_result_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let started = Instant::now();
+        let command = "python3 -c 'import sys,time; sys.stdout.write(\"x\"*9000000+\"\\n\"); print(\"fatal-late-marker\"); sys.stdout.flush(); time.sleep(30)'";
+        let o = Shell.run(json!({"command": command, "timeout": 10, "stop_on": "fatal-late-marker"}), &cx).await.unwrap();
+        assert!(o.error && o.content.contains("stopped early"), "{}", o.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn anchored_stop_on_waits_for_the_line_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let o = Shell
+            .run(json!({"command": "printf fatal; sleep 0.2; echo x; sleep 30", "timeout": 1, "stop_on": "(?m)^fatal$"}), &cx)
+            .await
+            .unwrap();
+        assert!(o.content.contains("timed out"), "{}", o.content);
+        assert!(!o.content.contains("stopped early"), "{}", o.content);
+
+        let started = Instant::now();
+        let o = Shell.run(json!({"command": "echo fatal; sleep 30", "timeout": 10, "stop_on": "(?m)^fatal$"}), &cx).await.unwrap();
+        assert!(o.content.contains("stopped early"), "{}", o.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
     }
 
     #[tokio::test]

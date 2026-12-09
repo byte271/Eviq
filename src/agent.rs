@@ -4345,7 +4345,30 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             return Some((name.into(), json!({"path": field("PATH:")?})));
         }
         if name == "shell" {
-            return Some((name.into(), json!({"command": field("COMMAND:")?})));
+            // Shell actions have no body. Bound their optional control fields at the next action so a
+            // concatenated later action cannot supply this invocation's stop condition.
+            let end = rest
+                .iter()
+                .position(|l| {
+                    let bare = control_line(l);
+                    bare.strip_prefix("ACTION:").is_some()
+                        || bare.strip_prefix("ACTION ").is_some()
+                        || bare.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("action:"))
+                        || bare.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("action "))
+                })
+                .unwrap_or(rest.len());
+            let action_rest = &rest[..end];
+            let shell_field = |key: &str| {
+                action_rest
+                    .iter()
+                    .find_map(|l| control_line(l).strip_prefix(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+            };
+            let mut input = serde_json::Map::new();
+            input.insert("command".into(), Value::String(shell_field("COMMAND:")?));
+            if let Some(stop) = shell_field("STOP_ON:") {
+                input.insert("stop_on".into(), Value::String(stop));
+            }
+            return Some((name.into(), Value::Object(input)));
         }
     }
     None
@@ -7955,6 +7978,15 @@ MMM"
         assert_eq!(name, "edit");
         assert_eq!(input["edits"][0]["old"], "old()");
         assert_eq!(input["edits"][0]["new"], "new()");
+    }
+
+    #[test]
+    fn plain_shell_action_recovers_stop_on_before_next_action() {
+        let text = "ACTION: shell\nCOMMAND: cargo test\nSTOP_ON: error\\[E[0-9]+\\]\nACTION: read\nPATH: src/main.rs";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "shell");
+        assert_eq!(input["command"], "cargo test");
+        assert_eq!(input["stop_on"], "error\\[E[0-9]+\\]");
     }
 
     #[test]
