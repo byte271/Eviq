@@ -80,6 +80,12 @@ pub fn active() -> bool {
     get().enabled && !FULL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn canonical_root(root: &Path) -> PathBuf {
+    // A sandboxed child may already be running inside `root`; a relative rule interpreted there
+    // would point below itself and silently remove the write grant.
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
 /// Directories and files a sandboxed command may write.
 fn writable(root: &Path, extra: Option<&Path>) -> Vec<PathBuf> {
     let mut v = vec![root.to_path_buf(), std::env::temp_dir(), "/tmp".into(), "/var/tmp".into(), "/dev".into()];
@@ -96,6 +102,8 @@ fn writable(root: &Path, extra: Option<&Path>) -> Vec<PathBuf> {
 /// Synchronous `bash -c cmd`, wrapped in the same sandbox as [`command_with_writable`]. Orchestration is a
 /// blocking runner, so it cannot use tokio child processes.
 pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> std::process::Command {
+    let root = canonical_root(root);
+    let root = root.as_path();
     let s = get();
     let net = grant.network || s.network;
     if active() {
@@ -127,6 +135,8 @@ pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> std::process::C
 /// `bash -c cmd`, wrapped in the sandbox when it is enabled and supported, with one additional
 /// private directory the call may write.
 pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant: Grant) -> tokio::process::Command {
+    let root = canonical_root(root);
+    let root = root.as_path();
     let s = get();
     let net = grant.network || s.network;
     if active() {
