@@ -57,15 +57,38 @@ pub(crate) fn spec_for() -> ToolSpec {
     )
 }
 
-/// Returns an excerpt centered on the first matching term, so a hit deep in a long record is
-/// visible instead of returning an unrelated prefix.
+/// Returns an excerpt centered on the strongest cluster of matching terms, so a hit deep in a
+/// long record is visible instead of returning an unrelated prefix.
 fn excerpt_around(text: &str, terms: &[&str], max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
         return text.to_string();
     }
     let lower = text.to_lowercase();
-    let hit = terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0);
+    // Center the excerpt where the most distinct query words cluster. In structured tool input a
+    // partial match can occur in escaped metadata long before the exact decoded source.
+    let all_positions: Vec<Vec<usize>> =
+        terms.iter().map(|term| lower.match_indices(term).take(64).map(|(position, _)| position).collect()).collect();
+    let radius = max_chars;
+    let mut best = (0, usize::MAX);
+    for positions in &all_positions {
+        for &position in positions {
+            let mut start = position.saturating_sub(radius);
+            while !lower.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = position.saturating_add(radius).min(lower.len());
+            while !lower.is_char_boundary(end) {
+                end -= 1;
+            }
+            let window = &lower[start..end];
+            let coverage = terms.iter().filter(|term| window.contains(**term)).count();
+            if coverage > best.0 || (coverage == best.0 && position < best.1) {
+                best = (coverage, position);
+            }
+        }
+    }
+    let hit = if best.1 == usize::MAX { terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0) } else { best.1 };
     let hit_char = lower[..hit].chars().count();
     let start = hit_char.saturating_sub(max_chars / 3);
     let end = (start + max_chars).min(total);
@@ -229,6 +252,13 @@ mod tests {
     use super::*;
     use crate::message::Message;
     use crate::session::Record;
+
+    #[test]
+    fn excerpts_center_on_the_best_term_cluster() {
+        let text = format!("alpha metadata {} exact alpha beta source", "x".repeat(2_000));
+        let excerpt = excerpt_around(&text, &["alpha", "beta"], 240);
+        assert!(excerpt.contains("exact alpha beta source"), "{excerpt}");
+    }
 
     #[tokio::test]
     async fn earlier_sessions_are_found_by_words() {
