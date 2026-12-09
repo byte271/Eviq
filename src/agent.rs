@@ -778,7 +778,7 @@ impl Agent {
             } else {
                 self.specs()
             };
-            let max_out = repair_output_budget.unwrap_or(self.settings.max_tokens);
+            let max_out = output_budget(repair_output_budget.unwrap_or(self.settings.max_tokens), self.settings.context);
             // Reserve system/tool-schema space and generation tokens before deciding how much
             // conversation can be sent. The 90% target leaves margin for tokenizer differences;
             // runtime calibration then adapts the remaining error per provider.
@@ -5848,6 +5848,13 @@ impl Agent {
 }
 
 /// Whether a provider error says the request was larger than the model's context window.
+/// Output generation shares the same finite window as input. Keep at most a quarter of a small
+/// allocation for output so a provider's large default cap cannot leave no room for conversation.
+fn output_budget(requested: u32, context: usize) -> u32 {
+    let cap = (context / 4).min(u32::MAX as usize) as u32;
+    requested.min(cap.max(256))
+}
+
 fn overflowed(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}").to_lowercase();
     [
@@ -5866,6 +5873,12 @@ fn overflowed(e: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod overflow_tests {
+    #[test]
+    fn large_provider_output_caps_leave_input_room() {
+        assert_eq!(super::output_budget(32_000, 32_000), 8_000);
+        assert_eq!(super::output_budget(512, 12_000), 512);
+    }
+
     #[test]
     fn ollama_context_length_error_is_recognized() {
         let err = anyhow::anyhow!("HTTP 400: the prompt is longer than the context length currently available to the model");
