@@ -122,6 +122,7 @@ pub struct Attempt {
     pub n: usize,
     session: String,
     root: PathBuf,
+    completed: bool,
     source: Store,
     before: Manifest,
     after: Manifest,
@@ -155,10 +156,21 @@ fn propagate_parallel_completion(attempt_root: &Path, dest: &Store, expected: us
     Ok(())
 }
 
+/// Chooses the best adoptable attempt. Persistent parallel workers require exact completion proof,
+/// even when the correct task outcome is proof-only; ordinary races still require a workspace change.
+pub(crate) fn best_for_adoption(attempts: &[Attempt], require_completion: bool) -> Option<&Attempt> {
+    attempts
+        .iter()
+        .filter(|a| a.error.is_none() && if require_completion { a.completed } else { !a.changes.is_empty() })
+        .min_by_key(|a| a.rank())
+}
+
 impl Attempt {
     /// Completed attempts first, then real changes, then the smallest diff.
-    fn rank(&self) -> (bool, bool, usize) {
-        (self.error.is_some(), self.changes.is_empty(), self.added + self.removed)
+    fn rank(&self) -> (bool, bool, bool, usize) {
+        // Exact task completion is more important than diff size. In ordinary races no completion
+        // proof exists, so this extra key does not change their ordering.
+        (self.error.is_some(), !self.completed, self.changes.is_empty(), self.added + self.removed)
     }
 
     pub fn versions(&self, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -465,10 +477,14 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         _ => source.snapshot()?.1,
     };
     let session_id = agent.session.id.clone();
+    let parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+    let completed =
+        parallel_task && fs::read_to_string(ws.join(crate::snapshot::COMPLETION_MARKER)).is_ok_and(|proof| proof.trim() == "done");
     let mut a = Attempt {
         n,
         session: session_id,
         root: ws.clone(),
+        completed,
         changes: snapshot::changes(&before, &after),
         source,
         before,
@@ -730,6 +746,7 @@ mod tests {
             n: 1,
             session: "attempt-session".into(),
             root: ws.clone(),
+            completed: false,
             changes: snapshot::changes(&before, &after),
             source: store,
             before,
@@ -1029,6 +1046,43 @@ VERDICT: approve",
     }
 
     #[test]
+    fn persistent_best_selection_accepts_proof_only_completion() {
+        let make = |completed: bool, changed: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let source = Store::open(&ws, &dir.path().join("data")).unwrap();
+            Attempt {
+                n: 1,
+                session: "attempt-session".into(),
+                root: ws,
+                completed,
+                changes: if changed {
+                    vec![snapshot::Change { path: "changed.txt".into(), kind: snapshot::ChangeKind::Added }]
+                } else {
+                    vec![]
+                },
+                source,
+                before: Default::default(),
+                after: Default::default(),
+                added: usize::from(changed),
+                removed: 0,
+                checked: false,
+                report: String::new(),
+                error: None,
+                staging: None,
+                _artifact_lock: None,
+                _dir: WorkspaceCopy::Temporary(dir),
+            }
+        };
+        let proof_only = make(true, false);
+        let unproven_edit = make(false, true);
+        let attempts = vec![proof_only, unproven_edit];
+        assert!(best_for_adoption(&attempts, true).is_some_and(|a| a.completed));
+        assert!(best_for_adoption(&attempts, false).is_some_and(|a| !a.changes.is_empty()));
+    }
+
+    #[test]
     fn adopted_attempt_preserves_unchanged_files_hidden_by_new_ignore_rules() {
         let attempt_root = tempfile::tempdir().unwrap();
         let attempt_data = tempfile::tempdir().unwrap();
@@ -1048,6 +1102,7 @@ VERDICT: approve",
             n: 1,
             session: "attempt-session".into(),
             root: attempt_root.path().to_path_buf(),
+            completed: false,
             changes: snapshot::changes(&before, &after),
             source,
             before,
