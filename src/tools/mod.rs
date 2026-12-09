@@ -134,6 +134,18 @@ impl Ctx {
         p.strip_prefix(&self.root).map_or_else(|_| p.display().to_string(), |r| r.display().to_string())
     }
 
+    /// Locks the live workspace against a concurrent persistent-task merge. Isolated worker
+    /// copies share the central project directory through `EVIQ_PROJECT_DIR`, but it is not keyed
+    /// by their root; they must not serialize their private copies with the live workspace.
+    pub fn lock_live_workspace_write(&self) -> Result<Option<crate::tasks::FileLock>> {
+        let Some(project) = &self.project else { return Ok(None) };
+        let key = blake3::hash(self.root.as_os_str().as_encoded_bytes()).to_hex();
+        if project.file_name().and_then(|n| n.to_str()) != Some(&key[..16]) {
+            return Ok(None);
+        }
+        crate::tasks::lock_workspace_write(project).map(Some)
+    }
+
     /// Files automatically attached to a request must stay inside the workspace.
     pub fn attachment(&self, rel: &str, limit: u64) -> Result<Vec<u8>> {
         use std::io::Read;
@@ -318,5 +330,27 @@ pub(crate) fn test_ctx(root: &Path) -> Ctx {
         small: false,
         home: None,
         project: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_workspace_lock_only_applies_to_the_keyed_root() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let key = blake3::hash(root.path().as_os_str().as_encoded_bytes()).to_hex().to_string();
+        let project = data.path().join(&key[..16]);
+        std::fs::create_dir_all(&project).unwrap();
+        let mut cx = test_ctx(root.path());
+        cx.project = Some(project);
+        assert!(cx.lock_live_workspace_write().unwrap().is_some());
+
+        let copy = tempfile::tempdir().unwrap();
+        let mut isolated = test_ctx(copy.path());
+        isolated.project = cx.project.clone();
+        assert!(isolated.lock_live_workspace_write().unwrap().is_none());
     }
 }

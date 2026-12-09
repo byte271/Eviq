@@ -83,6 +83,14 @@ pub struct Tasks {
     _lock: FileLock,
 }
 
+pub(crate) const WORKSPACE_WRITE_LOCK: &str = "workspace-write.lock";
+
+/// Serializes live-workspace mutation with isolated-task merges. The lock file is central runner
+/// state, never workspace content.
+pub(crate) fn lock_workspace_write(data: &Path) -> Result<FileLock> {
+    FileLock::acquire(&data.join(WORKSPACE_WRITE_LOCK), "changing the workspace")
+}
+
 #[derive(Debug)]
 pub(crate) struct FileLock {
     _file: std::fs::File,

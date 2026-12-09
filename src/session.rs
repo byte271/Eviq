@@ -423,6 +423,13 @@ pub fn list(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// The newest session no live process owns. `--continue` must not join a running worker or chat:
+/// two writers would interleave unrelated messages and checkpoints in one transcript.
+pub fn latest_closed(dir: &Path) -> Option<PathBuf> {
+    let live: std::collections::HashSet<String> = live_ids(dir).into_iter().collect();
+    list(dir).into_iter().find(|p| p.file_stem().and_then(|id| id.to_str()).is_some_and(|id| !live.contains(id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +498,19 @@ mod tests {
         s.mark_live();
         drop(s);
         assert!(!log.with_extension("live").exists(), "a clean close removes the marker");
+    }
+
+    #[test]
+    fn latest_closed_skips_live_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = Session::create(dir.path(), Path::new("/w")).unwrap();
+        let older_log = older.path().unwrap();
+        drop(older);
+        let mut live = Session::create(dir.path(), Path::new("/w")).unwrap();
+        live.mark_live();
+        assert_eq!(latest_closed(dir.path()), Some(older_log));
+        drop(live);
+        assert!(latest_closed(dir.path()).is_some(), "after a clean close the newest session can resume");
     }
 
     #[test]

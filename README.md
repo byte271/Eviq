@@ -87,7 +87,7 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 | `/init` | write `EVIQ.md`, the project instructions, from the repository |
 | `/watch [on\|off]` | act on `eviq!` and `eviq?` comments (on by default) |
 | `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; Max adds independent review |
-| `/tasks` | inspect the persistent queue; add, finish, cancel, remove or run tasks in worker sessions |
+| `/tasks` | inspect the persistent queue; add, finish, cancel, remove, run, background-start, stop or inspect worker logs |
 | `/think [LEVEL]`, `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
 | `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new`, `/computer` | manage the session |
 | `!CMD`, `@path` | run a command, mention a file |
@@ -194,7 +194,10 @@ contribute transcripts to recall.
 the same queue inside a session, and the model can inspect and update it through the `tasks` tool. Tasks can
 point at the session and checkpoint where their work lives. Detaching a task with `task attach` makes it manual, so the runner never
 risks starting a duplicate worker; set it back to `queued` explicitly to retry it. `eviq task run` works
-through ready tasks in dependency order, giving each its own resumable session. By default it runs
+through ready tasks in dependency order, giving each its own resumable session. `/tasks run` keeps that
+runner in the foreground of the chat, while `/tasks start` detaches the same one-shot runner so the
+conversation remains usable; `/tasks stop` requeues active workers without merging unproven changes,
+and `/tasks log` inspects runner output. By default the CLI runs
 one at a time directly in the workspace; `eviq task run --parallel N` runs up to 32 independent tasks
 in private workspace copies (including serial isolated execution with `--parallel 1`) and merges completed
 disjoint changes back one at a time. Overlapping edits are not guessed

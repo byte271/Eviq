@@ -389,7 +389,7 @@ fn full_help(custom: &[(String, String)], keys: &KeyMap) -> String {
 
 fn compact_help(keys: &KeyMap) -> String {
     format!(
-        "Core\n  /think [level]      thinking depth\n  /mode [mode]        permission mode\n  /model NAME         switch model\n  /check [CMD|off]    verify every change\n\nPower\n  /race [2-8] PROMPT  parallel attempts; adopt the best\n  /max [2-8] PROMPT   subagent teams; heavy token use\n  /tasks run [1-8]    persistent multi-session tasks\n  /review [BRANCH]    independent code review\n\nSession\n  /undo, /rewind      step back\n  /diff [N]           inspect changes\n  /context, /usage    context and tokens\n  /memory             durable memories\n\nInput\n  !CMD shell · @path file\n  Enter queues while busy · {} sends after this step\n\n/help COMMAND feature detail · /COMMAND-help also works\n/help all everything · /keys keys · /tutorial tour",
+        "Core\n  /think [level]      thinking depth\n  /mode [mode]        permission mode\n  /model NAME         switch model\n  /check [CMD|off]    verify every change\n\nPower\n  /race [2-8] PROMPT  parallel attempts; adopt the best\n  /max [2-8] PROMPT   subagent teams; heavy token use\n  /tasks run/start    persistent multi-session tasks\n  /review [BRANCH]    independent code review\n\nSession\n  /undo, /rewind      step back\n  /diff [N]           inspect changes\n  /context, /usage    context and tokens\n  /memory             durable memories\n\nInput\n  !CMD shell · @path file\n  Enter queues while busy · {} sends after this step\n\n/help COMMAND feature detail · /COMMAND-help also works\n/help all everything · /keys keys · /tutorial tour",
         keys.label(Action::SendNow)
     )
 }

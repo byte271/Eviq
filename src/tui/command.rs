@@ -2,9 +2,10 @@
 //! Output goes to the screen as notes and panels; nothing here prints.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::ops::ControlFlow;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use super::{Bridge, ShellOut, ToUi, Tone};
 use crate::agent::Agent;
@@ -34,7 +35,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("btw", "QUESTION  a side question that stays out of the conversation"),
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
     ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
-    ("tasks", "[add TITLE [after N,N]|run [1-8]|done/cancel/rm N]  persistent multi-session task queue"),
+    ("tasks", "[add TITLE [after N,N]|run/start [1-8]|stop|log|done/cancel/rm N]  persistent multi-session queue"),
     ("fork", "[N]  continue in a new session branched at checkpoint N"),
     ("name", "NAME  name this session for --resume"),
     ("copy", "copy the last reply"),
@@ -352,6 +353,9 @@ enum TasksAction<'a> {
     Done(usize),
     Cancel(usize),
     Run(usize),
+    Start(usize),
+    Stop,
+    Log,
 }
 
 fn dependency_list(text: &str) -> Result<Vec<usize>> {
@@ -381,19 +385,96 @@ fn parse_tasks(rest: &str) -> Result<TasksAction<'_>> {
         let id = id.parse().map_err(|_| anyhow!("usage: /tasks cancel N"))?;
         return Ok(TasksAction::Cancel(id));
     }
-    if let Some(n) = arg(rest, "run") {
-        let n = if n.is_empty() { 2 } else { n.parse().map_err(|_| anyhow!("usage: /tasks run [1-8]"))? };
-        if !(1..=8).contains(&n) {
-            bail!("usage: /tasks run [1-8]");
+    for (word, start) in [("run", false), ("start", true)] {
+        if let Some(n) = arg(rest, word) {
+            let usage = format!("usage: /tasks {word} [1-8]");
+            let n = if n.is_empty() { 2 } else { n.parse().map_err(|_| anyhow!(usage.clone()))? };
+            if !(1..=8).contains(&n) {
+                bail!(usage);
+            }
+            return Ok(if start { TasksAction::Start(n) } else { TasksAction::Run(n) });
         }
-        return Ok(TasksAction::Run(n));
     }
-    bail!("usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8], /tasks done N, /tasks cancel N, or /tasks rm N")
+    if rest == "stop" {
+        return Ok(TasksAction::Stop);
+    }
+    if rest == "log" {
+        return Ok(TasksAction::Log);
+    }
+    bail!(
+        "usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8], /tasks start [1-8], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N"
+    )
 }
 
 fn open_tasks(agent: &Agent) -> Result<crate::tasks::Tasks> {
     let project = agent.ctx.project.as_ref().ok_or_else(|| anyhow!("persistent tasks need a workspace data directory"))?;
     crate::tasks::Tasks::open(&crate::tasks::queue_dir(project))
+}
+
+fn task_runner_args(agent: &Agent, parallel: usize) -> Vec<OsString> {
+    let mut args = vec![OsString::from("-C"), agent.root().as_os_str().to_os_string()];
+    if let Some(model) = agent.provider.model_name() {
+        args.extend([OsString::from("--model"), OsString::from(model)]);
+    }
+    if let Some(script) = agent.provider.script_path() {
+        args.extend([OsString::from("--script"), script.as_os_str().to_os_string()]);
+    }
+    args.extend([OsString::from("task"), OsString::from("run"), OsString::from("--parallel"), OsString::from(parallel.to_string())]);
+    args.extend([OsString::from("--mode"), OsString::from(mode_name(agent.policy.mode))]);
+    args.push(OsString::from("--check"));
+    if let Some(check) = agent.settings.check.as_deref().filter(|c| !c.trim().is_empty()) {
+        args.push(OsString::from(check));
+    } else {
+        // An empty override is filtered out by the CLI, which explicitly disables any configured
+        // project check instead of falling back to it after `/check off`.
+        args.push(OsString::new());
+    }
+    args
+}
+
+/// Starts the durable runner detached from this chat, so the user can keep working in this
+/// session while independent worker sessions execute the queue. It is still a one-shot process
+/// governed by `runner.lock`, not a daemon.
+fn start_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Result<()> {
+    let Some(project) = agent.ctx.project.clone() else {
+        bail!("persistent tasks need a workspace data directory");
+    };
+    if !io.ui.confirm(
+        "Start persistent tasks?",
+        &format!(
+            "Eviq will start a background task runner. Ready tasks run in durable worker sessions, up to {parallel} at once in isolated workspace copies. Each worker uses model tokens; merged changes are checked before central tasks close."
+        ),
+    ) {
+        io.ui.note(Tone::Info, "Cancelled.");
+        return Ok(());
+    }
+    {
+        let _probe = crate::tasks::FileLock::try_acquire(&project.join("runner.lock"), "running queued tasks")?;
+    }
+    let log = project.join("runner.log");
+    let out = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log)?;
+    let err = out.try_clone()?;
+    let exe = std::env::current_exe()?;
+    let mut child = std::process::Command::new(exe);
+    child.args(task_runner_args(agent, parallel)).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the child becomes its own session leader before exec, so closing this terminal
+        // cannot signal it as part of the interactive session. Its process group id is its pid.
+        unsafe {
+            child.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+    }
+    let mut child = child.spawn()?;
+    let pid = child.id();
+    // Reap the one-shot runner when it exits; waiting on a side thread keeps the chat responsive
+    // while preventing a zombie process for the rest of a long interactive session.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    io.ui.note(Tone::Good, format!("task runner started in background (pid {pid}); `/tasks` shows progress and `/tasks log` shows output"));
+    Ok(())
 }
 
 /// Runs the durable task runner as its own trusted process, streaming its output through the
@@ -414,21 +495,7 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, io: &mut Io) -> Resu
     }
     let exe = std::env::current_exe()?;
     let mut child = tokio::process::Command::new("sh");
-    child.arg("-c").arg("exec 2>&1\nexec \"$@\"").arg("eviq-task-runner").arg(exe).arg("-C").arg(agent.root());
-    if let Some(model) = agent.provider.model_name() {
-        child.arg("--model").arg(model);
-    }
-    if let Some(script) = agent.provider.script_path() {
-        child.arg("--script").arg(script);
-    }
-    child.arg("task").arg("run").arg("--parallel").arg(parallel.to_string()).arg("--mode").arg(mode_name(agent.policy.mode));
-    if let Some(check) = agent.settings.check.as_deref().filter(|c| !c.trim().is_empty()) {
-        child.arg("--check").arg(check);
-    } else {
-        // An empty override is filtered out by the CLI, which explicitly disables any configured
-        // project check instead of falling back to it after `/check off`.
-        child.arg("--check").arg("");
-    }
+    child.arg("-c").arg("exec 2>&1\nexec \"$@\"").arg("eviq-task-runner").arg(exe).args(task_runner_args(agent, parallel));
     let mut child =
         child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;
     let cancel = arm(agent, io);
@@ -517,8 +584,40 @@ async fn tasks(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
             io.ui.note(Tone::Good, format!("task {id} cancelled"));
         }
         TasksAction::Run(n) => run_task_queue(agent, n, io).await?,
+        TasksAction::Start(n) => start_task_queue(agent, n, io)?,
+        TasksAction::Stop => {
+            let project = agent.ctx.project.as_ref().ok_or_else(|| anyhow!("persistent tasks need a workspace data directory"))?;
+            let stop = project.join(crate::orchestrate::RUNNER_STOP);
+            match crate::tasks::FileLock::try_acquire(&project.join("runner.lock"), "checking the task runner") {
+                Ok(_free) => {
+                    let _ = std::fs::remove_file(&stop);
+                    io.ui.note(Tone::Info, "No persistent task runner is active.");
+                }
+                Err(_) => {
+                    crate::orchestrate::request_runner_stop(project)?;
+                    io.ui.note(Tone::Good, "Stop requested; active workers are requeued without merging unproven changes.");
+                }
+            }
+        }
+        TasksAction::Log => {
+            let project = agent.ctx.project.as_ref().ok_or_else(|| anyhow!("persistent tasks need a workspace data directory"))?;
+            let log = project.join("runner.log");
+            let body = match std::fs::read(&log) {
+                Ok(bytes) => tail_chars(&String::from_utf8_lossy(&bytes), 12_000),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "no runner log yet".into(),
+                Err(e) => return Err(e).context("reading runner log"),
+            };
+            io.ui.send(ToUi::Panel { title: "Task runner log".into(), body, mono: true, open: true });
+        }
     }
     Ok(())
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().skip(text.chars().count() - max).collect()
 }
 
 fn outcome(a: &crate::race::Attempt) -> String {
@@ -996,9 +1095,14 @@ mod tests {
         );
         assert!(matches!(parse_tasks("rm 3"), Ok(TasksAction::Remove(3))));
         assert!(matches!(parse_tasks("run"), Ok(TasksAction::Run(2))));
+        assert!(matches!(parse_tasks("start"), Ok(TasksAction::Start(2))));
+        assert!(matches!(parse_tasks("start 4"), Ok(TasksAction::Start(4))));
+        assert!(matches!(parse_tasks("log"), Ok(TasksAction::Log)));
+        assert!(matches!(parse_tasks("stop"), Ok(TasksAction::Stop)));
         assert!(matches!(parse_tasks("done 3"), Ok(TasksAction::Done(3))));
         assert!(matches!(parse_tasks("cancel 3"), Ok(TasksAction::Cancel(3))));
         assert!(matches!(parse_tasks("run 4"), Ok(TasksAction::Run(4))));
         assert!(parse_tasks("run 9").is_err());
+        assert!(parse_tasks("start 9").is_err());
     }
 }
