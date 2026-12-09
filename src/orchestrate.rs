@@ -522,6 +522,11 @@ fn validation_copy(root: &Path, data: &Path) -> Result<(crate::race::ProtectedCo
     let copy = crate::race::ProtectedCopy::create(&data.join("sessions"), "task-validation")?;
     let path = copy.path().to_path_buf();
     crate::race::copy_tree_blocking(root, &path)?;
+    // File copying only materializes parents of tracked files. Validation commands can inspect
+    // directory structure too, so reproduce the logical empty-directory shape explicitly.
+    for dir in workspace_directories(root)? {
+        fs::create_dir_all(path.join(dir))?;
+    }
     Ok((copy, path))
 }
 
@@ -579,6 +584,15 @@ fn premerge_deterministic_failure(store: &Store, data: &Path, task: usize, check
     Ok(None)
 }
 
+/// Converts validation infrastructure failures into a conservative validation failure so the
+/// caller still rolls back an unverified merge instead of propagating after files were installed.
+fn postmerge_validation_failure(root: &Path, data: &Path, task: usize, checks: &crate::tasks::Checks) -> Option<String> {
+    match postmerge_deterministic_failure(root, data, task, checks) {
+        Ok(failure) => failure,
+        Err(e) => Some(format!("deterministic validation could not run: {e:#}")),
+    }
+}
+
 /// Runs deterministic task evidence and then the configured project check against the live root
 /// after an isolated diff has merged. Worker-private checks prove the candidate in isolation; this
 /// second run catches two otherwise disjoint changes that only fail when combined.
@@ -589,8 +603,9 @@ fn integration_check(
     task: usize,
     checks: Option<&crate::tasks::Checks>,
 ) -> Result<(bool, String)> {
+    let checks = checks.filter(|checks| !checks.is_empty());
     if let Some(checks) = checks
-        && let Some(failure) = postmerge_deterministic_failure(root, data, task, checks)?
+        && let Some(failure) = postmerge_validation_failure(root, data, task, checks)
     {
         return Ok((false, failure));
     }
@@ -598,6 +613,14 @@ fn integration_check(
         let (ok, output) = shell_check(root, data, task, "integration", command)?;
         if !ok {
             return Ok((false, output));
+        }
+        // Project checks are arbitrary commands and may format or regenerate files even while
+        // exiting successfully. Acceptance evidence must describe the final live bytes, not the
+        // pre-check state.
+        if let Some(checks) = checks
+            && let Some(failure) = postmerge_validation_failure(root, data, task, checks)
+        {
+            return Ok((false, failure));
         }
     }
     Ok((true, String::new()))
@@ -2141,6 +2164,62 @@ PY
         assert_eq!(task.status, Status::Queued);
         assert!(task.note.contains("exact file check `task-1.txt` failed"), "{}", task.note);
         assert!(task.note.contains("rolled back"), "{}", task.note);
+    }
+
+    #[test]
+    fn validation_copies_preserve_empty_directories() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("empty/nested")).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (_copy, path) = validation_copy(root.path(), data.path()).unwrap();
+        assert!(path.join("empty/nested").is_dir());
+    }
+
+    #[test]
+    fn validation_copy_errors_are_conservative_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("sessions"), "not a directory").unwrap();
+        let log = data.path().join("worker.log");
+        let worker = fake_worker(data.path(), &log, 0, false);
+        let checks = crate::tasks::Checks { files: vec![], shell: "true".into() };
+        let (checked, output) = integration_check(root.path(), data.path(), &worker, 1, Some(&checks)).unwrap();
+        assert!(!checked);
+        assert!(output.contains("deterministic validation could not run"), "{output}");
+    }
+
+    #[test]
+    fn project_check_rewrites_are_revalidated_before_completion() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        let id = tasks
+            .add_graph(&[planned_worker_task(
+                "exact output",
+                vec!["task-1.txt".into()],
+                crate::tasks::Checks {
+                    files: vec![crate::tasks::FileCheck { path: "task-1.txt".into(), exact: "task 1".into() }],
+                    shell: String::new(),
+                },
+            )])
+            .unwrap()[0];
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "timing");
+        let worker = Worker { check: Some("echo rewritten > task-1.txt".into()), ..worker };
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 1).unwrap();
+        assert_eq!(ran, (1, 1));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(),
+            "rewritten
+"
+        );
+        let tasks = Tasks::open(data.path()).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, Status::Queued);
+        assert!(task.note.contains("exact file check `task-1.txt` failed"), "{}", task.note);
     }
 
     #[test]
