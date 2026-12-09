@@ -1597,7 +1597,7 @@ impl Agent {
                             *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
                         }
                     } else if !o.error {
-                        if effect == Effect::Write && name != "task" {
+                        if effect == Effect::Write && !matches!(name.as_str(), "task" | "tasks") {
                             *evidence = Evidence::NeedsCheck;
                         } else if !(verification_required && check_hint.is_some())
                             && (name == "diagnostics" || (foreground && !crate::tools::is_read_only(cmd)))

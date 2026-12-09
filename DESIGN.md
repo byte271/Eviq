@@ -100,9 +100,12 @@ persistence changes, download execution, obfuscation and escaping symlinks, then
 destinations through RDAP, their public homepages and the configured search backend before asking
 for confirmation. Persistent tasks live in one local JSON file per workspace and can reference the
 session/checkpoint where work is happening; `plan` remains the ephemeral checklist inside one task.
-`eviq task run` is the first multi-session orchestration layer: it claims ready tasks atomically and
-runs them sequentially in separate resumable sessions, without a daemon or parallel writes to the
-same workspace.
+`eviq task run` is the first multi-session orchestration layer: it claims ready tasks atomically,
+holds a workspace-wide runner lock, and runs them sequentially in separate resumable sessions,
+without a daemon or parallel writes to the same workspace. Worker prompts are sent on stdin rather
+than the process command line. A worker must explicitly mark its task done through the `tasks`
+tool; exiting after an unfinished or read-only answer does not count as completion. Interrupted or
+unmarked workers keep their session attached and are requeued.
 
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted

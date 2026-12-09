@@ -188,7 +188,9 @@ back only reviewed file changes.
 `eviq task` manages the durable local task queue (`add`, `status`, `attach`, `run`, `rm`), while the model
 can inspect and update it through the `tasks` tool. Tasks can point at the session and checkpoint
 where their work lives. `eviq task run` works through ready tasks in dependency order, one at a time,
-giving each its own resumable session; use `--mode auto` for unattended shell verification.
+giving each its own resumable session. Workers must explicitly mark the task done through the
+`tasks` tool; otherwise the task is requeued instead of guessed complete. Use `--mode auto` for
+unattended shell verification.
 
 ## Skills
 

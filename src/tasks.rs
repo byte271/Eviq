@@ -50,16 +50,24 @@ pub struct Task {
 pub struct Tasks {
     path: PathBuf,
     pub list: Vec<Task>,
-    _lock: TaskLock,
+    _lock: FileLock,
 }
 
-struct TaskLock {
+#[derive(Debug)]
+pub(crate) struct FileLock {
     _file: std::fs::File,
 }
 
-impl TaskLock {
-    fn acquire(project: &Path) -> Result<Self> {
-        let path = project.join("tasks.lock");
+impl FileLock {
+    pub(crate) fn acquire(path: &Path, activity: &str) -> Result<Self> {
+        Self::acquire_with_timeout(path, activity, std::time::Duration::from_secs(5))
+    }
+
+    pub(crate) fn try_acquire(path: &Path, activity: &str) -> Result<Self> {
+        Self::acquire_with_timeout(path, activity, std::time::Duration::ZERO)
+    }
+
+    fn acquire_with_timeout(path: &Path, activity: &str, timeout: std::time::Duration) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -68,7 +76,7 @@ impl TaskLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
+            .open(path)
             .with_context(|| format!("locking {}", path.display()))?;
         #[cfg(unix)]
         {
@@ -80,8 +88,8 @@ impl TaskLock {
                 if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                     break;
                 }
-                if start.elapsed() > std::time::Duration::from_secs(5) {
-                    bail!("another Eviq process is updating {}", path.display());
+                if start.elapsed() > timeout {
+                    bail!("another Eviq process is {activity}");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -92,7 +100,7 @@ impl TaskLock {
 
 impl Tasks {
     pub fn open(project: &Path) -> Result<Self> {
-        let _lock = TaskLock::acquire(project)?;
+        let _lock = FileLock::acquire(&project.join("tasks.lock"), "updating the task queue")?;
         let path = project.join("tasks.json");
         let list = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
