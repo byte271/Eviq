@@ -879,12 +879,50 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &can
         );
     };
     let attempts = race::run(agent, n, prompt, max, cancel, &show).await?;
-    let in_parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
-    let proof_optional = std::env::var("EVIQ_PARALLEL_PROOF_OPTIONAL").is_ok_and(|value| value == "1");
-    let require_completion = in_parallel_task && !proof_optional;
-    let best = race::best_for_adoption(&attempts, require_completion);
-    let Some(a) = best else { bail!("no attempt succeeded; the workspace is unchanged") };
-    agent.adopt(prompt, a, host)?;
+    if cancel.is_fired() {
+        bail!("cancelled; the workspace is unchanged");
+    }
+    let acceptance = match std::env::var_os("EVIQ_PARALLEL_CHECKS") {
+        Some(path) => {
+            let task = std::env::var("EVIQ_PARALLEL_TASK")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .context("EVIQ_PARALLEL_CHECKS requires EVIQ_PARALLEL_TASK")?;
+            let data = std::env::var_os("EVIQ_PROJECT_DIR")
+                .map(std::path::PathBuf::from)
+                .context("EVIQ_PARALLEL_CHECKS requires EVIQ_PROJECT_DIR")?;
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("reading nested task acceptance checks from {}", std::path::PathBuf::from(&path).display()))?;
+            let checks: crate::tasks::Checks = serde_json::from_slice(&bytes).context("parsing nested task acceptance checks")?;
+            Some((task, data, checks))
+        }
+        None => None,
+    };
+    let mut deterministic = false;
+    let best = if let Some((task, data, checks)) = acceptance {
+        deterministic = true;
+        race::best_verified(&attempts, |attempt| {
+            let failure = orchestrate::premerge_deterministic_failure(attempt.store(), &data, task, &checks)?;
+            if let Some(failure) = &failure {
+                eprintln!("attempt {} failed deterministic acceptance: {}", attempt.n, failure.trim());
+            }
+            Ok(failure)
+        })?
+    } else {
+        let require_completion = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+        race::best_for_adoption(&attempts, require_completion)
+    };
+    let Some(a) = best else {
+        if deterministic {
+            bail!("no attempt passed deterministic acceptance; the workspace is unchanged");
+        }
+        bail!("no attempt succeeded; the workspace is unchanged");
+    };
+    if deterministic {
+        agent.adopt_verified(prompt, a, host)?
+    } else {
+        agent.adopt(prompt, a, host)?
+    }
     eprintln!("adopted attempt {}", a.n);
     println!("{}", a.report);
     Ok(())
