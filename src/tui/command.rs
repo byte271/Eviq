@@ -888,8 +888,17 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
             }
         }
         "redo" => {
-            agent.redo()?;
+            let requeued = agent.redo()?;
             ui.note(Tone::Good, "Put back what the last rewind removed.");
+            if !requeued.is_empty() {
+                ui.note(
+                    Tone::Warn,
+                    format!(
+                        "Requeued task(s) {} because redo removed their newer completed changes.",
+                        requeued.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
         }
         "fork" => {
             let upto = match args.first() {

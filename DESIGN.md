@@ -119,10 +119,17 @@ as the merge left it, then requeues the task for the same serialized retry path 
 conflict may have been with another parallel change. Overlapping or externally changed files
 requeue the task conservatively rather than invoking a lossy three-way merge; after the parallel
 wave, the runner retries conflicted work one task at a time so the fresh copy can reconcile the
-winning edits. Sequential completion semantics
-are unchanged: exiting after an unfinished or read-only answer does not count as completion,
+winning edits. Sequential completion semantics are unchanged: exiting after an unfinished or read-only answer does not count as completion,
 interrupted or unmarked workers keep their session attached and are requeued, a worker failure
-rolls back agent-recorded completion, and a direct user completion remains authoritative.
+rolls back agent-recorded completion.
+Undo and redo are workspace-wide time travel rather than file-selective merges. When a restore
+removes agent- or runner-completed work, the queue transition is part of the same critical section:
+the task is requeued instead of being left done while its changes are gone. Runner merges record
+their precise merge time before post-merge validation can finish, so a checkpoint after the merge
+does not falsely requeue completed work and an undo during validation invalidates that completion.
+Redo restores still-untouched completion state, but requeues newer completed work absent from the
+restored snapshot. A direct user completion remains authoritative and is never automatically
+reopened.
 
 **Subagent memory** (`subagent.rs`, `recall.rs`). Subagents keep fresh contexts, but their exact
 transcripts no longer vanish with the temporary worker. They are stored as bounded recall artifacts

@@ -1066,6 +1066,9 @@ fn finish_parallel(
                 }
                 return Ok(ParallelOutcome::MergeConflict);
             }
+            if !changes.is_empty() || !empty_dirs.is_empty() {
+                tasks.mark_runner_merged(run.work.id)?;
+            }
             drop(_write);
             // Do not hold the queue lock for a potentially slow test suite. The task remains active,
             // so nobody else can claim it; reopening the queue still honors a user's manual decision.

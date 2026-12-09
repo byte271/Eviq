@@ -52,6 +52,10 @@ pub struct Task {
     /// A persistent runner merged this task's workspace changes and then marked it done.
     #[serde(default)]
     pub runner_done: bool,
+    /// When the runner's workspace merge became part of the live workspace. It stays set while
+    /// post-merge validation runs and after successful completion, giving undo exact provenance.
+    #[serde(default)]
+    pub runner_merged_ns: u64,
     pub created: u64,
     pub updated: u64,
     /// Nanosecond ordering used to compare completion with undo checkpoints.
@@ -201,6 +205,7 @@ impl Tasks {
             runner: false,
             completed_by_agent: false,
             runner_done: false,
+            runner_merged_ns: 0,
             created: now,
             updated: now,
             updated_ns: crate::session::now_ns(),
@@ -235,6 +240,7 @@ impl Tasks {
         }
         task.completed_by_agent = status == Status::Done && agent;
         task.runner_done = false;
+        task.runner_merged_ns = 0;
         touch(task);
         self.sync_dependency_statuses();
         Ok(())
@@ -288,10 +294,47 @@ impl Tasks {
         task.runner = false;
         task.completed_by_agent = false;
         task.runner_done = status == Status::Done;
+        if status != Status::Done {
+            task.runner_merged_ns = 0;
+        }
         touch(task);
         self.sync_dependency_statuses();
         self.save()?;
         Ok(true)
+    }
+
+    /// Record that a runner's isolated diff is now present in the live workspace. The queue is
+    /// saved before validation drops the merge locks, so undo can distinguish a merge already
+    /// captured by a checkpoint from one that the restore removes.
+    pub(crate) fn mark_runner_merged(&mut self, id: usize) -> Result<()> {
+        let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
+        if task.status == Status::Active && task.runner {
+            task.runner_merged_ns = crate::session::now_ns();
+            touch(task);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Requeue runner validations whose merged state a workspace restore removes. They are still
+    /// active in the queue, but their post-merge completion must not be accepted afterward.
+    pub(crate) fn requeue_unfinished_merges_after(&mut self, time_ns: u64, note: &str) -> Result<Vec<usize>> {
+        let mut ids = Vec::new();
+        for task in &mut self.list {
+            if task.status == Status::Active && task.runner && task.runner_merged_ns >= time_ns && task.runner_merged_ns != 0 {
+                task.status = Status::Queued;
+                task.note = note.into();
+                task.runner = false;
+                task.runner_merged_ns = 0;
+                touch(task);
+                ids.push(task.id);
+            }
+        }
+        if !ids.is_empty() {
+            self.sync_dependency_statuses();
+            self.save()?;
+        }
+        Ok(ids)
     }
 
     /// Requeue agent- or runner-completed tasks whose completion happened after a checkpoint.
@@ -300,13 +343,15 @@ impl Tasks {
     pub(crate) fn requeue_completed_after(&mut self, time_ns: u64, note: &str) -> Result<Vec<RequeuedCompletion>> {
         let mut requeued = Vec::new();
         for task in &mut self.list {
-            let completed_ns = if task.updated_ns == 0 { task.updated.saturating_mul(1_000_000_000) } else { task.updated_ns };
+            let updated_ns = if task.updated_ns == 0 { task.updated.saturating_mul(1_000_000_000) } else { task.updated_ns };
+            let completed_ns = if task.runner_done && task.runner_merged_ns != 0 { task.runner_merged_ns } else { updated_ns };
             if task.status == Status::Done && (task.completed_by_agent || task.runner_done) && completed_ns >= time_ns {
                 let before = task.clone();
                 task.status = Status::Queued;
                 task.note = note.into();
                 task.completed_by_agent = false;
                 task.runner_done = false;
+                task.runner_merged_ns = 0;
                 touch(task);
                 requeued.push(RequeuedCompletion { before, after: task.clone() });
             }
@@ -328,6 +373,7 @@ impl Tasks {
                 && task.note == entry.after.note
                 && task.completed_by_agent == entry.after.completed_by_agent
                 && task.runner_done == entry.after.runner_done
+                && task.runner_merged_ns == entry.after.runner_merged_ns
                 && task.runner == entry.after.runner
                 && task.updated_ns == entry.after.updated_ns;
             if untouched {
@@ -335,6 +381,7 @@ impl Tasks {
                 task.note = entry.before.note.clone();
                 task.completed_by_agent = entry.before.completed_by_agent;
                 task.runner_done = entry.before.runner_done;
+                task.runner_merged_ns = entry.before.runner_merged_ns;
                 task.updated = entry.before.updated;
                 task.updated_ns = entry.before.updated_ns;
                 restored.push(task.id);
@@ -358,6 +405,7 @@ impl Tasks {
         task.note = note.into();
         task.completed_by_agent = false;
         task.runner_done = false;
+        task.runner_merged_ns = 0;
         touch(task);
         self.sync_dependency_statuses();
         self.save()?;
@@ -605,6 +653,24 @@ mod tests {
         tasks.list[0].note = "user changed the requeued row".into();
         assert!(tasks.restore_requeued(&entries).unwrap().is_empty());
         assert_eq!(tasks.list[0].status, Status::Queued);
+    }
+
+    #[test]
+    fn runner_undo_ordering_uses_merge_time_not_late_validation_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(dir.path()).unwrap();
+        let merged_before = tasks.add("merged before checkpoint", vec![]).unwrap();
+        let merged_after = tasks.add("merged after checkpoint", vec![]).unwrap();
+        for id in [merged_before, merged_after] {
+            tasks.claim(id, "session-a").unwrap();
+            tasks.finish_active(id, Status::Done, "merged").unwrap();
+        }
+        tasks.list.iter_mut().find(|t| t.id == merged_before).unwrap().runner_merged_ns = 10;
+        tasks.list.iter_mut().find(|t| t.id == merged_after).unwrap().runner_merged_ns = 30;
+        let entries = tasks.requeue_completed_after(20, "requeued by undo").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].before.id, merged_after);
+        assert_eq!(tasks.list.iter().find(|t| t.id == merged_before).unwrap().status, Status::Done);
     }
 
     #[test]

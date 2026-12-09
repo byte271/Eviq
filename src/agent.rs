@@ -2013,9 +2013,14 @@ impl Agent {
                 undone.snap = Some(now);
                 undone.snap_time_ns = now_ns;
                 if let Some(tasks) = tasks.as_mut() {
+                    requeued_tasks.extend(tasks.requeue_unfinished_merges_after(
+                        c.time_ns(),
+                        "requeued because undo restored the workspace before its merge finished validation",
+                    )?);
                     undone.tasks =
                         tasks.requeue_completed_after(c.time_ns(), "requeued because undo restored the workspace before its completion")?;
-                    requeued_tasks = undone.tasks.iter().map(|task| task.before.id).collect();
+                    requeued_tasks.extend(undone.tasks.iter().map(|task| task.before.id));
+                    requeued_tasks.sort_unstable();
                 }
             }
             self.session.record(Record::Baseline { snap: c.snap })?;
@@ -2067,8 +2072,9 @@ impl Agent {
     }
 
     /// Puts back what the last `/undo` or `/rewind` took away, as a new rewindable step.
-    pub fn redo(&mut self) -> Result<()> {
+    pub fn redo(&mut self) -> Result<Vec<usize>> {
         let u = self.undone.pop().ok_or_else(|| anyhow!("nothing to redo"))?;
+        let mut requeued_tasks = Vec::new();
         if let Some(snap) = u.snap {
             // Match the queue-before-workspace lock order used by task merges and rewind.
             let mut tasks = self.ctx.project.as_ref().map(|project| crate::tasks::Tasks::open(project)).transpose()?;
@@ -2081,7 +2087,14 @@ impl Agent {
                 // Redo is also a whole-workspace restore. Work completed after the undo snapshot is
                 // not present in the state being put back, so it must be requeued before any older
                 // completion state is restored.
-                tasks.requeue_completed_after(u.snap_time_ns, "requeued because redo restored the workspace before its completion")?;
+                requeued_tasks.extend(tasks.requeue_unfinished_merges_after(
+                    u.snap_time_ns,
+                    "requeued because redo restored the workspace before its merge finished validation",
+                )?);
+                let requeued =
+                    tasks.requeue_completed_after(u.snap_time_ns, "requeued because redo restored the workspace before its completion")?;
+                requeued_tasks.extend(requeued.iter().map(|task| task.before.id));
+                requeued_tasks.sort_unstable();
                 tasks.restore_requeued(&u.tasks)?;
             }
             self.session.record(Record::Baseline { snap })?;
@@ -2089,7 +2102,7 @@ impl Agent {
         for m in u.messages {
             self.session.record(Record::Msg { m })?;
         }
-        Ok(())
+        Ok(requeued_tasks)
     }
 
     /// The conversation as Markdown: prompts, replies and the tools each reply called.
@@ -6164,6 +6177,42 @@ pub(crate) mod tests {
         let task = tasks.list.iter().find(|t| t.id == id).unwrap();
         assert_eq!(task.status, crate::tasks::Status::Queued, "the erased second completion is queued again");
         assert!(task.note.contains("redo restored"), "{}", task.note);
+    }
+
+    #[test]
+    fn undo_requeues_a_merge_still_waiting_for_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let data = dir.path().join("data");
+        a.ctx.project = Some(data.clone());
+        let mut host = Recorder::default();
+        a.begin_direct_change("change a").unwrap();
+        std::fs::write(a.root().join("foreground.txt"), "foreground\n").unwrap();
+        a.finish_direct_change("changed".into(), &mut host).unwrap();
+
+        let id = {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            let id = tasks.add("validating merge", vec![]).unwrap();
+            tasks.claim(id, "runner-session").unwrap();
+            id
+        };
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(a.root().join("merged.txt"), "merged\n").unwrap();
+        {
+            let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+            tasks.mark_runner_merged(id).unwrap();
+        }
+
+        let rewind = a.undo().unwrap();
+        assert_eq!(rewind.requeued_tasks, vec![id]);
+        assert!(!a.root().join("merged.txt").exists());
+        let mut tasks = crate::tasks::Tasks::open(&data).unwrap();
+        let task = tasks.list.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task.status, crate::tasks::Status::Queued);
+        assert!(
+            !tasks.finish_active(id, crate::tasks::Status::Done, "late validation").unwrap(),
+            "a merge invalidated by undo cannot complete afterward"
+        );
     }
 
     #[test]
