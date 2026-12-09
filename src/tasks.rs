@@ -34,6 +34,9 @@ impl Status {
 pub struct Task {
     pub id: usize,
     pub title: String,
+    /// Complete worker instruction when a planner produced one; empty means `title` is the whole brief.
+    #[serde(default)]
+    pub brief: String,
     pub status: Status,
     #[serde(default)]
     pub session: Option<String>,
@@ -203,6 +206,10 @@ impl Tasks {
     }
 
     pub fn add(&mut self, title: &str, blocked_by: Vec<usize>) -> Result<usize> {
+        self.add_with_brief(title, "", blocked_by)
+    }
+
+    pub fn add_with_brief(&mut self, title: &str, brief: &str, blocked_by: Vec<usize>) -> Result<usize> {
         let title = title.trim();
         if title.is_empty() {
             bail!("task title is empty");
@@ -222,6 +229,7 @@ impl Tasks {
         self.list.push(Task {
             id,
             title: title.into(),
+            brief: brief.trim().into(),
             status,
             session: None,
             checkpoint: None,
@@ -237,6 +245,50 @@ impl Tasks {
         });
         self.save()?;
         Ok(id)
+    }
+
+    /// Atomically appends a validated planner graph. Dependencies are positions inside the new
+    /// graph, so either every row is published with correct ids or none is.
+    pub(crate) fn add_graph(&mut self, planned: &[crate::task_plan::PlannedTask]) -> Result<Vec<usize>> {
+        if planned.is_empty() {
+            bail!("planned task graph is empty");
+        }
+        let first_id = self.list.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let mut rows = Vec::new();
+        let mut ids = Vec::new();
+        let now = crate::session::now();
+        for (index, task) in planned.iter().enumerate() {
+            let position = index + 1;
+            if task.title.trim().is_empty() {
+                bail!("planned task {position} title is empty");
+            }
+            if task.depends_on.iter().any(|dep| *dep == 0 || *dep >= position) {
+                bail!("planned task {position} has an invalid dependency");
+            }
+            let id = first_id + index;
+            let blocked_by = task.depends_on.iter().map(|dep| first_id + dep - 1).collect::<Vec<_>>();
+            ids.push(id);
+            rows.push(Task {
+                id,
+                title: task.title.clone(),
+                brief: task.brief.clone(),
+                status: if blocked_by.is_empty() { Status::Queued } else { Status::Blocked },
+                session: None,
+                checkpoint: None,
+                blocked_by,
+                note: String::new(),
+                runner: false,
+                completed_by_agent: false,
+                runner_done: false,
+                runner_merged_ns: 0,
+                created: now,
+                updated: now,
+                updated_ns: crate::session::now_ns(),
+            });
+        }
+        self.list.extend(rows);
+        self.save()?;
+        Ok(ids)
     }
 
     fn sync_dependency_statuses(&mut self) {
@@ -497,6 +549,30 @@ impl Tasks {
         }
         out.trim_end().into()
     }
+
+    /// Exact details of one row. The compact queue remains one line per task; planner briefs are
+    /// inspectable here rather than making every queue listing long.
+    pub fn detail(&self, id: usize) -> Result<String> {
+        use std::fmt::Write;
+        let t = self.list.iter().find(|t| t.id == id).with_context(|| format!("no task {id}"))?;
+        let mut out = format!("id: {}\nstatus: {}\ntitle: {}", t.id, t.status.name(), t.title);
+        if !t.brief.trim().is_empty() {
+            let _ = write!(out, "\nbrief:\n{}", t.brief.trim());
+        }
+        if !t.blocked_by.is_empty() {
+            let _ = write!(out, "\nblocked-by: {}", t.blocked_by.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
+        }
+        if let Some(session) = &t.session {
+            let _ = write!(out, "\nsession: {session}");
+        }
+        if let Some(checkpoint) = t.checkpoint {
+            let _ = write!(out, "\ncheckpoint: {checkpoint}");
+        }
+        if !t.note.trim().is_empty() {
+            let _ = write!(out, "\nnote: {}", t.note.trim());
+        }
+        Ok(out)
+    }
 }
 
 pub struct TaskTool;
@@ -509,6 +585,8 @@ struct TaskArgs {
     id: Option<usize>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    brief: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -531,7 +609,7 @@ impl crate::tools::Tool for TaskTool {
         crate::tools::spec(
             "tasks",
             "Manage this workspace's persistent task queue, which survives across sessions. Use `list` to inspect; \
-             `add` with a title and optional blocked_by ids; `status` with id and queued/active/blocked/done/cancelled. \
+             `add` with a title, optional self-contained brief and optional blocked_by ids; `status` with id and queued/active/blocked/done/cancelled. \
              This is for durable user-visible tasks. Use `plan` for the short checklist inside the current task.",
             serde_json::json!({
                 "type": "object",
@@ -539,6 +617,7 @@ impl crate::tools::Tool for TaskTool {
                     "action": {"type": "string", "enum": ["list", "add", "status"]},
                     "id": {"type": "integer"},
                     "title": {"type": "string"},
+                    "brief": {"type": "string"},
                     "status": {"type": "string", "enum": ["queued", "active", "blocked", "done", "cancelled"]},
                     "blocked_by": {"type": "array", "items": {"type": "integer"}}
                 }
@@ -581,7 +660,7 @@ impl crate::tools::Tool for TaskTool {
                 "list" => tasks.render(),
                 "add" => {
                     let title = a.title.as_deref().unwrap_or("");
-                    let id = tasks.add(title, a.blocked_by)?;
+                    let id = tasks.add_with_brief(title, a.brief.as_deref().unwrap_or(""), a.blocked_by)?;
                     format!("task {id} added\n{}", tasks.render())
                 }
                 "status" => {

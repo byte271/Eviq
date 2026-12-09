@@ -74,8 +74,13 @@ impl Worker {
 
 struct Claim {
     id: usize,
-    title: String,
+    instructions: String,
     session: String,
+}
+
+fn instructions(task: &crate::tasks::Task) -> String {
+    let brief = task.brief.trim();
+    if brief.is_empty() || brief == task.title.trim() { task.title.clone() } else { format!("{}\n\n{brief}", task.title) }
 }
 
 /// Claims one ready task and gives it a durable session while the queue lock is still held.
@@ -85,13 +90,13 @@ fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize], busy_session
     busy.extend(busy_sessions.iter().cloned());
     let Some(id) = tasks.next_ready_excluding(skip, &busy) else { return Ok(None) };
     let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
-    let title = task.title.clone();
+    let instructions = instructions(task);
     let session = match &task.session {
         Some(s) => s.clone(),
         None => Session::create(sessions, root)?.id,
     };
     tasks.claim(id, &session)?;
-    Ok(Some(Claim { id, title, session }))
+    Ok(Some(Claim { id, instructions, session }))
 }
 
 /// Claims one specific queued task for a serialized conflict retry. Unlike ordinary scheduling,
@@ -109,13 +114,13 @@ fn claim_specific(data: &Path, sessions: &Path, root: &Path, id: usize) -> Resul
         return Ok(None);
     }
     let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
-    let title = task.title.clone();
+    let instructions = instructions(task);
     let session = match &task.session {
         Some(s) => s.clone(),
         None => Session::create(sessions, root)?.id,
     };
     tasks.claim(id, &session)?;
-    Ok(Some(Claim { id, title, session }))
+    Ok(Some(Claim { id, instructions, session }))
 }
 
 /// Requeue runner-owned active tasks whose worker session stopped without closing cleanly, and
@@ -192,7 +197,7 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
         println!("task {} started in session {}", work.id, work.session);
         let prompt = format!(
             "Task #{}: {}\n\nThis is persistent workspace task #{}. When the task is fully complete, use the `tasks` tool to mark task {} done before your final answer. If it is not complete, leave it active and explain why.",
-            work.id, work.title, work.id, work.id
+            work.id, work.instructions, work.id, work.id
         );
         // The prompt travels on stdin rather than argv: task titles can be private, while process
         // command lines are visible to other local users on many systems.
@@ -288,7 +293,7 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     let dirs_before = workspace_directories(&copy)?;
     let prompt = format!(
         "Task #{}: {}\n\nThis is persistent workspace task #{} running in an isolated parallel copy. The runner owns the central queue, but the `tasks` tool is safe here: marking task {} done records completion proof in this private copy instead of changing the central queue. This copy is fresh when the run starts; if you worked on this task before, earlier isolated changes may have been discarded, so inspect the current files and reconcile them instead of assuming your previous edits are present. When the task is fully complete, use the `tasks` tool to mark task {} done before your final answer. If it is not complete, do not mark it done; leave it active and explain why.",
-        work.id, work.title, work.id, work.id, work.id
+        work.id, work.instructions, work.id, work.id, work.id
     );
     let logs = data.join("worker-logs");
     fs::create_dir_all(&logs)?;
@@ -1177,6 +1182,32 @@ pub(crate) fn run_ready_parallel(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn planner_briefs_are_worker_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut tasks = Tasks::open(&data).unwrap();
+        let planned = vec![
+            crate::task_plan::PlannedTask {
+                title: "short".into(),
+                brief: "Complete self-contained brief.
+Verification: the focused test passes."
+                    .into(),
+                depends_on: vec![],
+            },
+            crate::task_plan::PlannedTask { title: "plain".into(), brief: String::new(), depends_on: vec![] },
+        ];
+        tasks.add_graph(&planned).unwrap();
+        assert_eq!(
+            instructions(&tasks.list[0]),
+            "short
+
+Complete self-contained brief.
+Verification: the focused test passes."
+        );
+        assert_eq!(instructions(&tasks.list[1]), "plain");
+    }
 
     fn fake_worker(dir: &Path, log: &Path, code: i32, mark_done: bool) -> Worker {
         let script = dir.join("fake-eviq");

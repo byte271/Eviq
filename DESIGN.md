@@ -106,6 +106,11 @@ persistence changes, download execution, obfuscation and escaping symlinks, then
 destinations through RDAP, their public homepages and the configured search backend before asking
 for confirmation. Persistent tasks live in one local JSON file per workspace and can reference the
 session/checkpoint where work is happening; `plan` remains the ephemeral checklist inside one task.
+`/tasks plan` is the deliberate entry into multi-session orchestration: the model proposes a bounded graph of
+self-contained worker briefs, deterministic validation rejects malformed or cyclic structure, and the exact plan
+is queued only after user approval. The model's proposal is therefore untrusted input, while queue mutation stays
+atomic and inspectable.
+
 `eviq task run` is the first multi-session orchestration layer: it claims ready tasks atomically,
 holds a workspace-wide runner lock, and gives each task a separate resumable session without a
 daemon. Worker prompts are sent on stdin rather than the process command line. The default runner

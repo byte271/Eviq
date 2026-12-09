@@ -36,7 +36,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
     ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
     ("team", "[ROLE] PROMPT  run a writing subagent team; default fix"),
-    ("tasks", "[add TITLE [after N,N]|run/start [1-8] [max[=2-8]]|stop|log|done/cancel/rm N]  persistent multi-session queue"),
+    ("tasks", "[plan|add|show|run/start|stop|log|done/cancel/rm]  persistent multi-session queue"),
     ("fork", "[N]  continue in a new session branched at checkpoint N"),
     ("name", "NAME  name this session for --resume"),
     ("copy", "copy the last reply"),
@@ -351,7 +351,9 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
 
 enum TasksAction<'a> {
     List,
+    Plan(&'a str),
     Add(&'a str, Vec<usize>),
+    Show(usize),
     Remove(usize),
     Done(usize),
     Cancel(usize),
@@ -369,12 +371,19 @@ fn parse_tasks(rest: &str) -> Result<TasksAction<'_>> {
     if rest.is_empty() {
         return Ok(TasksAction::List);
     }
+    if let Some(objective) = arg(rest, "plan") {
+        return (!objective.is_empty()).then_some(TasksAction::Plan(objective)).ok_or_else(|| anyhow!("usage: /tasks plan PROMPT"));
+    }
     if let Some(title) = arg(rest, "add") {
         let (title, deps) = match title.rsplit_once(" after ") {
             Some((title, deps)) => (title.trim(), dependency_list(deps)?),
             None => (title, Vec::new()),
         };
         return (!title.is_empty()).then_some(TasksAction::Add(title, deps)).ok_or_else(|| anyhow!("usage: /tasks add TITLE [after N,N]"));
+    }
+    if let Some(id) = arg(rest, "show") {
+        let id = id.parse().map_err(|_| anyhow!("usage: /tasks show N"))?;
+        return Ok(TasksAction::Show(id));
     }
     if let Some(id) = arg(rest, "rm") {
         let id = id.parse().map_err(|_| anyhow!("usage: /tasks rm N"))?;
@@ -432,7 +441,7 @@ fn parse_tasks(rest: &str) -> Result<TasksAction<'_>> {
         return Ok(TasksAction::Log);
     }
     bail!(
-        "usage: /tasks, /tasks add TITLE [after N,N], /tasks run [1-8] [max[=2-8]], /tasks start [1-8] [max[=2-8]], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N"
+        "usage: /tasks, /tasks plan PROMPT, /tasks add TITLE [after N,N], /tasks show N, /tasks run [1-8] [max[=2-8]], /tasks start [1-8] [max[=2-8]], /tasks stop, /tasks log, /tasks done N, /tasks cancel N, or /tasks rm N"
     )
 }
 
@@ -597,15 +606,50 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
     Ok(())
 }
 
+/// Plans a durable dependency graph with the current model, then queues exactly the approved graph.
+/// Planning output is only a proposal: deterministic validation and the user's confirmation are the
+/// trust boundary before any persistent queue mutation.
+async fn plan_task_queue(agent: &mut Agent, objective: &str, io: &mut Io) -> Result<()> {
+    let existing = open_tasks(agent)?.list.clone();
+    io.ui.note(Tone::Info, "Planning persistent tasks…");
+    let planned = crate::task_plan::propose(agent, objective, &existing).await?;
+    io.ui.send(ToUi::Panel { title: "Planned persistent tasks".into(), body: crate::task_plan::render(&planned), mono: true, open: true });
+    if !io.ui.confirm(
+        "Add planned tasks?",
+        &format!(
+            "Eviq will add {} durable task{} exactly as shown. Dependencies are inside the new graph, and no worker starts until `/tasks run` or `/tasks start`.",
+            planned.len(),
+            if planned.len() == 1 { "" } else { "s" }
+        ),
+    ) {
+        io.ui.note(Tone::Info, "Cancelled.");
+        return Ok(());
+    }
+    let ids = open_tasks(agent)?.add_graph(&planned)?;
+    io.ui.note(
+        Tone::Good,
+        format!(
+            "planned tasks {} added; inspect with `/tasks` or run them with `/tasks start`",
+            ids.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    );
+    Ok(())
+}
+
 async fn tasks(agent: &mut Agent, rest: &str, io: &mut Io) -> Result<()> {
     match parse_tasks(rest)? {
         TasksAction::List => {
             let body = open_tasks(agent)?.render();
             io.ui.send(ToUi::Panel { title: "Persistent tasks".into(), body, mono: true, open: true });
         }
+        TasksAction::Plan(objective) => plan_task_queue(agent, objective, io).await?,
         TasksAction::Add(title, deps) => {
             let id = open_tasks(agent)?.add(title, deps)?;
             io.ui.note(Tone::Good, format!("task {id} added"));
+        }
+        TasksAction::Show(id) => {
+            let body = open_tasks(agent)?.detail(id)?;
+            io.ui.send(ToUi::Panel { title: format!("Persistent task {id}"), body, mono: true, open: true });
         }
         TasksAction::Remove(id) => {
             open_tasks(agent)?.remove(id)?;
@@ -1289,6 +1333,86 @@ mod tests {
         assert!(agent.session.messages.is_empty());
     }
 
+    #[tokio::test]
+    async fn tasks_plan_queues_the_approved_graph_with_briefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = r#"{"tasks":[
+          {"title":"inspect api","brief":"Inspect the API boundaries and report exact ownership.","verification":"the report names the API boundary files","depends_on":[]},
+          {"title":"implement client","brief":"Implement the client using the API report.","verification":"the relevant client tests pass","depends_on":[1]}
+        ]}"#;
+        let mut agent = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: output.into() }]]);
+        agent.ctx.project = Some(dir.path().join("data"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let panels = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = panels.clone();
+        let consumer = std::thread::spawn(move || {
+            while let Ok(message) = rx.recv() {
+                match message {
+                    super::ToUi::Ask(crate::tui::Ask::Confirm { reply, .. }) => {
+                        let _ = reply.send(true);
+                    }
+                    super::ToUi::Panel { body, .. } => seen.lock().unwrap().push(body),
+                    _ => {}
+                }
+            }
+        });
+        let mut io = Io {
+            ui: Bridge { tx, steer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) },
+            ran: Vec::new(),
+            routed: None,
+            templates: Vec::new(),
+            watch: Err("off".into()),
+        };
+        plan_task_queue(&mut agent, "rebuild the client", &mut io).await.unwrap();
+        let seen = crate::agent::tests::script(&agent).seen.lock().unwrap();
+        let planner_prompt = seen[0].messages[0].text();
+        assert!(planner_prompt.contains("Output shape exactly"), "{planner_prompt}");
+        assert!(planner_prompt.contains("self-contained"), "{planner_prompt}");
+        drop(seen);
+        drop(io);
+        consumer.join().unwrap();
+        let body = panels.lock().unwrap().join(
+            "
+",
+        );
+        assert!(body.contains("1. inspect api"), "{body}");
+        assert!(body.contains("2. implement client after 1"), "{body}");
+        let tasks = crate::tasks::Tasks::open(&dir.path().join("data")).unwrap();
+        assert_eq!(tasks.list.len(), 2);
+        assert_eq!(tasks.list[0].status, crate::tasks::Status::Queued);
+        assert_eq!(tasks.list[1].status, crate::tasks::Status::Blocked);
+        assert_eq!(tasks.list[1].blocked_by, vec![tasks.list[0].id]);
+        assert!(tasks.list[1].brief.contains("Verification: the relevant client tests pass"));
+        assert!(tasks.detail(tasks.list[1].id).unwrap().contains("Implement the client"));
+    }
+
+    #[tokio::test]
+    async fn tasks_plan_does_not_mutate_the_queue_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = r#"{"tasks":[{"title":"inspect api","brief":"Inspect the API.","verification":"the inspected files are named","depends_on":[]}]}"#;
+        let mut agent = crate::agent::tests::agent(dir.path(), vec![vec![crate::message::Block::Text { text: output.into() }]]);
+        agent.ctx.project = Some(dir.path().join("data"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let consumer = std::thread::spawn(move || {
+            while let Ok(message) = rx.recv() {
+                if let super::ToUi::Ask(crate::tui::Ask::Confirm { reply, .. }) = message {
+                    let _ = reply.send(false);
+                }
+            }
+        });
+        let mut io = Io {
+            ui: Bridge { tx, steer: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) },
+            ran: Vec::new(),
+            routed: None,
+            templates: Vec::new(),
+            watch: Err("off".into()),
+        };
+        plan_task_queue(&mut agent, "rebuild the client", &mut io).await.unwrap();
+        drop(io);
+        consumer.join().unwrap();
+        assert!(crate::tasks::Tasks::open(&dir.path().join("data")).unwrap().list.is_empty());
+    }
+
     #[test]
     fn commands_are_unique_and_parse_their_arguments() {
         let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
@@ -1299,6 +1423,8 @@ mod tests {
         assert_eq!(arg("/btw", "/btw"), Some(""));
         assert_eq!(arg("/btwx", "/btw"), None);
         assert!(matches!(parse_tasks(""), Ok(TasksAction::List)));
+        assert!(matches!(parse_tasks("plan rebuild the API",), Ok(TasksAction::Plan("rebuild the API"))));
+        assert!(matches!(parse_tasks("show 2"), Ok(TasksAction::Show(2))));
         assert!(matches!(parse_tasks("add fix the cache"), Ok(TasksAction::Add("fix the cache", ref deps)) if deps.is_empty()));
         assert!(
             matches!(parse_tasks("add fix the cache after 1,2"), Ok(TasksAction::Add("fix the cache", ref deps)) if deps == &vec![1, 2])

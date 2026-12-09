@@ -88,7 +88,7 @@ eviq -p --race 4 --check "cargo test -q" "fix the flaky test"
 | `/watch [on\|off]` | act on `eviq!` and `eviq?` comments (on by default) |
 | `/race [N] PROMPT`, `/max [N] PROMPT` | parallel attempts in private copies; Max adds independent review |
 | `/team [ROLE] PROMPT` | one writing subagent team in a private copy (default `fix`) |
-| `/tasks` | inspect the persistent queue; add, finish, cancel, remove, run, background-start, stop or inspect worker logs |
+| `/tasks` | inspect the persistent queue; plan or add tasks, show briefs, finish, cancel, remove, run, background-start, stop or inspect worker logs |
 | `/think [LEVEL]`, `/mode`, `/model`, `/plan`, `/focus`, `/context`, `/usage` | inspect and steer |
 | `/fork`, `/name`, `/btw`, `/copy`, `/export`, `/new`, `/computer` | manage the session |
 | `!CMD`, `@path` | run a command, mention a file |
@@ -198,8 +198,10 @@ Subagent transcripts remain as exact recall artifacts attached to the parent ses
 are temporary; deleting the parent session deletes its artifacts. Rejected race attempts do not
 contribute transcripts to recall.
 
-`eviq task` manages the durable local task queue (`add`, `status`, `attach`, `run`, `rm`), `/tasks` exposes
-the same queue inside a session, and the model can inspect and update it through the `tasks` tool. Tasks can
+`eviq task` manages the durable local task queue (`add`, `show`, `status`, `attach`, `run`, `rm`), `/tasks` exposes
+the same queue inside a session, and the model can inspect and update it through the `tasks` tool. `/tasks plan`
+uses the current model to decompose a large objective into self-contained worker briefs and dependency edges;
+the proposed graph is validated, shown exactly, and queued only after approval. Tasks can
 point at the session and checkpoint where their work lives. Detaching a task with `task attach` makes it manual, so the runner never
 risks starting a duplicate worker; set it back to `queued` explicitly to retry it. `eviq task run` works
 through ready tasks in dependency order, giving each its own resumable session. `/tasks run` keeps that

@@ -529,7 +529,7 @@ fn malformed_name_end(slice: &str, pos: usize) -> Option<usize> {
     (i < bytes.len()).then_some(i + 1)
 }
 
-fn object_end(text: &str, start: usize) -> Option<usize> {
+pub(crate) fn object_end(text: &str, start: usize) -> Option<usize> {
     let slice = text.get(start..)?;
     let bytes = slice.as_bytes();
     let mut depth = 0i32;
