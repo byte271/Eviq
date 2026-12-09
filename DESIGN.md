@@ -115,8 +115,8 @@ attached to the parent session, not as resumable top-level sessions, because wri
 temporary workspace copies. Ordinary sessions keep their existing recall budget and artifacts get a
 separate equal budget, so a busy team cannot push user conversations out of exact recall. Race and
 Max workers stage transcripts in protected central storage outside the searchable tree; only an
-adopted attempt moves them beside its parent, while rejected attempts discard them. Removing the
-parent session removes its artifacts.
+adopted attempt moves them beside its parent, while rejected or interrupted attempts discard them.
+Removing the parent session removes its artifacts.
 
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted

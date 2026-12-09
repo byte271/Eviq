@@ -347,6 +347,7 @@ async fn run(cli: Cli) -> Result<()> {
     let root = workspace(cli.dir.as_deref())?;
     let data = project_dir(&root)?;
     let sessions = data.join("sessions");
+    race::clean_staging(&sessions);
     if let Some(Command::Skill { action }) = &cli.command {
         let dest = config::config_dir().context("no config directory")?.join("skills");
         match action {
