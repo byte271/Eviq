@@ -138,7 +138,7 @@ impl Tool for Shell {
 }
 
 pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Command {
-    let mut c = crate::sandbox::command(&cx.root, cmd, grant);
+    let mut c = crate::sandbox::command_with_writable(&cx.root, cx.home.as_deref(), cmd, grant);
     c.current_dir(&cx.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
