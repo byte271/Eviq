@@ -44,7 +44,15 @@ impl ProtectedCopy {
                 // crash debris from an earlier process.
                 let _ = fs::remove_dir_all(&path);
             }
-            match fs::create_dir(&path) {
+            let mut dir = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir.mode(0o700);
+            }
+            match dir.create(&path) {
+                // The copied project may be readable inside an owner-only source directory. The
+                // copy root itself must not widen that exposure to other local users.
                 Ok(()) => return Ok(Self { path, lock_path, _lock: lock }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
@@ -503,6 +511,11 @@ mod tests {
         let copy = ProtectedCopy::create(sessions.path(), "race").unwrap();
         let path = copy.path().to_path_buf();
         assert!(path.starts_with(sessions.path().join(".eviq-workspaces")), "{}", path.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        }
         clean_staging(sessions.path());
         assert!(path.exists(), "a live locked copy must survive interrupted-work cleanup");
         let key = path.file_name().unwrap().to_string_lossy().into_owned();
