@@ -521,6 +521,31 @@ mod tests {
         assert!(!crashed_lock.exists());
     }
 
+    #[test]
+    fn concurrent_cleaning_never_deletes_live_protected_copies() {
+        let sessions = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let cleaner_sessions = sessions.path().to_path_buf();
+            scope.spawn(move || {
+                for _ in 0..300 {
+                    clean_staging(&cleaner_sessions);
+                }
+            });
+            for worker in 0..4 {
+                let worker_sessions = sessions.path().to_path_buf();
+                scope.spawn(move || {
+                    for round in 0..12 {
+                        let copy = ProtectedCopy::create(&worker_sessions, &format!("race-{worker}-{round}")).unwrap();
+                        assert!(copy.path().exists());
+                        std::fs::write(copy.path().join("live"), "work").unwrap();
+                        assert!(copy.path().join("live").exists());
+                        drop(copy);
+                    }
+                });
+            }
+        });
+    }
+
     #[tokio::test]
     async fn internal_workspace_copies_are_not_workspace_content() {
         let root = tempfile::tempdir().unwrap();
