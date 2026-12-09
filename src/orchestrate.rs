@@ -30,6 +30,8 @@ pub(crate) struct Worker {
     pub no_sandbox: bool,
     /// Whether the user's configuration permits command sandboxing.
     pub sandbox: bool,
+    /// Run each worker prompt through Eviq Max rather than one ordinary agent turn.
+    pub max: Option<u8>,
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -46,6 +48,9 @@ impl Worker {
     fn command(&self, root: &Path, session: &str) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.arg("--print").arg("--resume").arg(session).arg("--dir").arg(root);
+        if let Some(attempts) = self.max {
+            cmd.arg("--max").arg("--race").arg(attempts.to_string());
+        }
         if let Some(mode) = self.mode {
             cmd.arg("--mode").arg(mode_name(mode));
         }
@@ -295,6 +300,9 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     cmd.env("EVIQ_PROJECT_DIR", data);
     cmd.env("EVIQ_TASKS_DIR", dir.path().join("queue"));
     cmd.env("EVIQ_PARALLEL_TASK", work.id.to_string());
+    if let Ok(copy) = copy.canonicalize() {
+        cmd.env("EVIQ_PARALLEL_ROOT", copy);
+    }
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::from(output.try_clone()?));
     cmd.stderr(Stdio::from(output));
@@ -310,66 +318,6 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
         return Err(e).context("sending the task to the worker");
     }
     Ok(ParallelRunning { work, child, store, before, dirs_before, marker, log, _dir: dir })
-}
-
-/// Ignore-rule changes must not look like deletions. A file that still exists with unchanged
-/// content keeps a merge entry, including exact permission changes the worker made before hiding
-/// it. Directories are not snapshot entries, so a file replaced by a directory is an ordinary
-/// deletion plus new child files rather than a hidden unchanged file.
-fn manifest_preserving_untouched_ignored(store: &Store, before: &Manifest, after: &Manifest) -> Result<Manifest> {
-    let mut adjusted = after.clone();
-    for (rel, base) in before {
-        if after.contains_key(rel) {
-            continue;
-        }
-        let path = store.root().join(rel);
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if meta.file_type().is_dir() {
-            continue;
-        }
-        if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
-            bail!("{rel} is a special file, which isolated workspace snapshots cannot merge safely");
-        }
-        // A base child can still be reachable through a replacement symlinked directory. It is
-        // not an unchanged file in the worker's tree, so retaining it would conflict with the
-        // ancestor link during restore.
-        let replaced_ancestor = Path::new(rel).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()).any(|ancestor| {
-            after.contains_key(ancestor.to_str().expect("workspace paths are UTF-8"))
-                || fs::symlink_metadata(store.root().join(ancestor)).is_ok_and(|meta| !meta.file_type().is_dir())
-        });
-        if replaced_ancestor {
-            continue;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let kind = if meta.file_type().is_symlink() {
-            crate::snapshot::Kind::Link
-        } else if meta.permissions().mode() & 0o111 != 0 {
-            crate::snapshot::Kind::Exec
-        } else {
-            crate::snapshot::Kind::File
-        };
-        if (kind == crate::snapshot::Kind::Link) != (base.kind == crate::snapshot::Kind::Link) {
-            bail!("{rel} changed type but is no longer tracked by the isolated snapshot");
-        }
-        let bytes = match kind {
-            crate::snapshot::Kind::Link => fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes()),
-            _ => fs::read(&path),
-        };
-        let same_content = meta.len() == base.size && bytes.is_ok_and(|bytes| crate::snapshot::Digest::of(&bytes) == base.hash);
-        if !same_content {
-            bail!("{rel} changed but is no longer tracked by the isolated snapshot");
-        }
-        let mut entry = *base;
-        if kind != crate::snapshot::Kind::Link {
-            let mode = meta.permissions().mode() & 0o777;
-            entry.kind = kind;
-            if mode != base.permissions() || kind != base.kind {
-                entry = entry.with_permissions(mode);
-            }
-        }
-        adjusted.insert(rel.clone(), entry);
-    }
-    Ok(adjusted)
 }
 
 /// Special files cannot be content-addressed or restored by the snapshot engine. Workers cannot
@@ -971,7 +919,7 @@ fn finish_parallel(
     }
     let (_, after) = run.store.snapshot()?;
     let after = normalize_absolute_worker_links(&run.store, &after)?;
-    let after = match manifest_preserving_untouched_ignored(&run.store, &run.before, &after) {
+    let after = match crate::snapshot::manifest_preserving_untouched_ignored(run.store.root(), &run.before, &after) {
         Ok(after) => after,
         Err(e) => {
             let note = format!("isolated workspace could not be merged safely: {e:#}");
@@ -1253,7 +1201,17 @@ mod tests {
         let mut mode = std::fs::metadata(&script).unwrap().permissions();
         mode.set_mode(0o755);
         std::fs::set_permissions(&script, mode).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
+        Worker {
+            program: script,
+            mode: None,
+            model: None,
+            check: None,
+            check_off: false,
+            script: None,
+            no_sandbox: false,
+            sandbox: true,
+            max: None,
+        }
     }
 
     fn manual_done_worker(dir: &Path, log: &Path, code: i32) -> Worker {
@@ -1450,12 +1408,20 @@ mod tests {
             script: None,
             no_sandbox: false,
             sandbox: true,
+            max: None,
         };
         let cmd = worker.command(dir.path(), "session-id");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|a| a.contains("private task")), "{args:?}");
         let check = args.iter().position(|a| a == "--check").and_then(|i| args.get(i + 1));
         assert_eq!(check.map(String::as_str), Some(""), "an explicit off override reaches worker sessions");
+        assert!(!args.iter().any(|a| a == "--max"), "{args:?}");
+
+        let worker = Worker { max: Some(3), ..worker };
+        let args: Vec<String> = worker.command(dir.path(), "session-id").get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--max"), "{args:?}");
+        let race = args.iter().position(|a| a == "--race").and_then(|i| args.get(i + 1));
+        assert_eq!(race.map(String::as_str), Some("3"), "{args:?}");
     }
 
     #[test]
@@ -1502,7 +1468,17 @@ mod tests {
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, check_off: false, script: None, no_sandbox: false, sandbox: true }
+        Worker {
+            program: script,
+            mode: None,
+            model: None,
+            check: None,
+            check_off: false,
+            script: None,
+            no_sandbox: false,
+            sandbox: true,
+            max: None,
+        }
     }
 
     #[test]
@@ -1581,6 +1557,7 @@ PY
             script: None,
             no_sandbox: false,
             sandbox: true,
+            max: None,
         };
         let root_path = root.path().to_path_buf();
         let data_path = data.path().to_path_buf();

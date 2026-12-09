@@ -121,6 +121,8 @@ impl WorkspaceCopy {
 pub struct Attempt {
     pub n: usize,
     session: String,
+    root: PathBuf,
+    completed: bool,
     source: Store,
     before: Manifest,
     after: Manifest,
@@ -146,10 +148,29 @@ impl Drop for Attempt {
     }
 }
 
+fn propagate_parallel_completion(attempt_root: &Path, dest: &Store, expected: usize) -> Result<()> {
+    let proof = attempt_root.join(crate::snapshot::COMPLETION_MARKER);
+    if fs::read_to_string(proof).is_ok_and(|proof| proof.trim() == "done") {
+        crate::tasks::record_parallel_completion_for(dest.root(), Some(expected), expected)?;
+    }
+    Ok(())
+}
+
+/// Chooses the best adoptable attempt. Persistent parallel workers require exact completion proof,
+/// even when the correct task outcome is proof-only; ordinary races still require a workspace change.
+pub(crate) fn best_for_adoption(attempts: &[Attempt], require_completion: bool) -> Option<&Attempt> {
+    attempts
+        .iter()
+        .filter(|a| a.error.is_none() && if require_completion { a.completed } else { !a.changes.is_empty() })
+        .min_by_key(|a| a.rank())
+}
+
 impl Attempt {
     /// Completed attempts first, then real changes, then the smallest diff.
-    fn rank(&self) -> (bool, bool, usize) {
-        (self.error.is_some(), self.changes.is_empty(), self.added + self.removed)
+    fn rank(&self) -> (bool, bool, bool, usize) {
+        // Exact task completion is more important than diff size. In ordinary races no completion
+        // proof exists, so this extra key does not change their ordering.
+        (self.error.is_some(), !self.completed, self.changes.is_empty(), self.added + self.removed)
     }
 
     pub fn versions(&self, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -161,7 +182,18 @@ impl Attempt {
         if let Some(e) = &self.error {
             bail!("Cannot adopt an incomplete attempt: {e}");
         }
-        dest.merge(&self.source, &self.before, &self.after)?;
+        // Ignore-rule changes are not deletions. A newly ignored file that still exists unchanged
+        // in the winning attempt must remain in the destination workspace instead of disappearing
+        // merely because the attempt's post-change snapshot no longer tracks it.
+        let after = crate::snapshot::manifest_preserving_untouched_ignored(self.source.root(), &self.before, &self.after)?;
+        dest.merge(&self.source, &self.before, &after)?;
+        // A nested Eviq Max attempt inside a parallel persistent worker writes completion proof
+        // in its own private copy. Snapshot manifests deliberately hide that reserved file, so
+        // adoption propagates the exact proof explicitly; without it the outer worker would look
+        // unfinished even though the winning attempt completed the task contract.
+        if let Some(expected) = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()) {
+            propagate_parallel_completion(&self.root, dest, expected)?;
+        }
         Ok(())
     }
 
@@ -306,21 +338,43 @@ fn brief(k: usize, n: usize, prompt: &str) -> String {
     )
 }
 
+type DiffSummary = (String, usize, usize);
+
+fn reviewed_state(store: &Store, start: snapshot::Digest, limit: usize) -> Result<(Option<DiffSummary>, Manifest)> {
+    let before = store.manifest(start)?;
+    let (_, raw_now) = store.snapshot()?;
+    // Review the same logical delta adoption will merge. In particular, a permission change made
+    // before a new ignore rule must be visible rather than looking like a plain deletion.
+    let now = crate::snapshot::manifest_preserving_untouched_ignored(store.root(), &before, &raw_now)?;
+    let diff = crate::diff::since_manifests(store, &before, &now, limit);
+    Ok((diff, now))
+}
+
 /// Eviq Max does not trust the implementer's own final message: a fresh review subagent checks the
 /// actual diff, and requested changes go back to the implementer. This is deliberately token-heavy;
 /// correctness matters more than cost in this mode.
 async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot::Digest) -> Result<Option<Manifest>> {
     for round in 1..=3 {
-        let Some((diff, files, lines)) = agent.task_diff_since(start, 24_000) else { return Ok(None) };
-        if files == 0 {
+        let Some(store) = agent.store.as_ref() else { return Ok(None) };
+        let (reviewed, _) = reviewed_state(store, start, 24_000)?;
+        let completion_claimed =
+            fs::read_to_string(store.root().join(crate::snapshot::COMPLETION_MARKER)).is_ok_and(|proof| proof.trim() == "done");
+        if reviewed.is_none() && !completion_claimed {
             return Ok(None);
         }
+        let (diff, files, lines) = reviewed.unwrap_or_else(|| (String::new(), 0, 0));
         let report = crate::redact::redact(&agent.session.messages.last().map(|m| m.text()).unwrap_or_default());
         let request = crate::redact::redact(prompt);
         let diff = crate::redact::redact(&diff);
+        let evidence = if files == 0 {
+            "The workspace diff is empty. The implementer claims the requested state already existed or that only verification was required.              Inspect the current workspace and decide whether completion without changes is justified."
+                .to_string()
+        } else {
+            format!("The diff ({files} files, {lines} changed lines):\n```diff\n{diff}```")
+        };
         let review_prompt = format!(
             "Review this Eviq Max change before it can win a race. The request was:\n{request}\n\n\
-             The implementer's latest report was:\n{report}\n\nThe diff ({files} files, {lines} changed lines):\n```diff\n{diff}```\n\
+             The implementer's latest report was:\n{report}\n\n{evidence}\n\
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
              Read the surrounding code to verify each finding."
         );
@@ -419,6 +473,10 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         Agent::new(main.provider.clone(), store, session, Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []), settings);
     agent.completion_proof = false;
     agent.artifact_base = artifact_base;
+    // Speculative attempts must not mutate the user's central task queue. Give the task tool an
+    // isolated project of its own; in a nested parallel worker the exact completion action is
+    // intercepted before that queue and writes proof in this private attempt copy.
+    agent.ctx.project = Some(dir.path().join("project"));
     agent.tools = main.tools.for_worker(true);
     agent.roles = main.roles.clone();
     let mine = agent.arm();
@@ -440,10 +498,19 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         Ok(Some(approved)) => approved.clone(),
         _ => source.snapshot()?.1,
     };
+    // Reject attempts whose logical adoption delta is unsafe before ranking. Otherwise a winner
+    // can fail only during final adoption and hide a different valid attempt.
+    let adoption_error =
+        if result.is_ok() { crate::snapshot::manifest_preserving_untouched_ignored(source.root(), &before, &after).err() } else { None };
     let session_id = agent.session.id.clone();
+    let parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+    let completed =
+        parallel_task && fs::read_to_string(ws.join(crate::snapshot::COMPLETION_MARKER)).is_ok_and(|proof| proof.trim() == "done");
     let mut a = Attempt {
         n,
         session: session_id,
+        root: ws.clone(),
+        completed,
         changes: snapshot::changes(&before, &after),
         source,
         before,
@@ -452,7 +519,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         removed: 0,
         checked: result.is_ok() && main.settings.check.is_some(),
         report,
-        error: result.err().map(|e| format!("{e:#}")),
+        error: result.err().or(adoption_error).map(|e| format!("{e:#}")),
         staging,
         _artifact_lock: artifact_lock,
         _dir: dir,
@@ -541,14 +608,33 @@ pub fn copy_tree_blocking_for_worker(from: &Path, to: &Path, confined: bool) -> 
     fs::create_dir_all(to)?;
     for d in SHARED_DEPENDENCIES {
         let src = from.join(d);
-        if src.is_dir() && !src.is_symlink() {
+        let dst = to.join(d);
+        if src.is_symlink() {
+            // An outer confined copy already represents dependencies as a symlink. Preserve that
+            // link for another confined copy, or dereference it when this copy must be physically
+            // independent. Dependency directories are excluded from snapshot walks, so treating
+            // them like ordinary project symlinks here would silently drop the installed tree.
+            let target = fs::read_link(&src)?;
+            if confined || !src.is_dir() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &dst)?;
+                #[cfg(not(unix))]
+                if src.is_dir() {
+                    std::os::windows::fs::symlink_dir(&target, &dst)?;
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &dst)?;
+                }
+            } else {
+                copy_plain(&src, &dst)?;
+            }
+        } else if src.is_dir() {
             if confined {
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&src, to.join(d))?;
+                std::os::unix::fs::symlink(&src, &dst)?;
                 #[cfg(not(unix))]
-                std::os::windows::fs::symlink_dir(&src, to.join(d))?;
+                std::os::windows::fs::symlink_dir(&src, &dst)?;
             } else {
-                copy_plain(&src, &to.join(d))?;
+                copy_plain(&src, &dst)?;
             }
         }
     }
@@ -704,6 +790,8 @@ mod tests {
         let mut a = Attempt {
             n: 1,
             session: "attempt-session".into(),
+            root: ws.clone(),
+            completed: false,
             changes: snapshot::changes(&before, &after),
             source: store,
             before,
@@ -977,6 +1065,187 @@ VERDICT: approve",
         let review = seen[1].messages[0].text();
         assert!(review.contains("prompt-hook-ran"), "{review}");
     }
+    #[tokio::test]
+    async fn max_reviews_completion_claims_with_an_empty_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("ws")).unwrap();
+        fs::write(dir.path().join("ws/ready.txt"), "ready\n").unwrap();
+        let text = |s: &str| vec![crate::message::Block::Text { text: s.into() }];
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                text("ready.txt already satisfies the request"),
+                text(
+                    "The existing file satisfies the request.
+VERDICT: approve",
+                ),
+            ],
+        );
+        main.settings.hooks = vec![crate::hook::Hook {
+            on: crate::hook::When::Prompt,
+            run: "[ -e .eviq-task-complete ] || echo done > .eviq-task-complete".into(),
+            tools: vec![],
+        }];
+        let got = run(&main, 1, "verify the existing state", true, &Cancel::default(), &|_| {}).await.unwrap();
+        assert!(got[0].error.is_none(), "{:?}", got[0].error);
+        assert!(got[0].root.join(crate::snapshot::COMPLETION_MARKER).exists(), "completion proof was not written");
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "implementer report, empty-diff review");
+        let review = seen[1].messages[0].text();
+        assert!(review.contains("workspace diff is empty"), "{review}");
+    }
+
+    #[test]
+    fn max_review_state_shows_permissions_hidden_by_ignore_rules() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let file = root.path().join("script.sh");
+        fs::write(&file, "echo ok\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = Store::open(root.path(), data.path()).unwrap();
+        let (start, _) = store.snapshot().unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.path().join(".gitignore"), "script.sh\n").unwrap();
+        let (diff, _) = reviewed_state(&store, start, 20_000).unwrap();
+        let (diff, files, _) = diff.expect("permission change remains reviewable");
+        assert_eq!(files, 2, "ignore rule plus hidden permission change");
+        assert!(diff.contains("# mode changed: script.sh 600 -> 700"), "{diff}");
+        assert!(!diff.contains("script.sh deleted"), "{diff}");
+    }
+
+    #[test]
+    fn hidden_content_changes_make_an_attempt_ineligible_before_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("ignored.txt"), "before\n").unwrap();
+        let store = Store::open(root.path(), data.path()).unwrap();
+        let (start, _) = store.snapshot().unwrap();
+        fs::write(root.path().join("ignored.txt"), "after\n").unwrap();
+        fs::write(root.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        let err = reviewed_state(&store, start, 20_000).unwrap_err();
+        assert!(err.to_string().contains("no longer tracked"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn race_attempt_task_queue_is_speculative() {
+        let dir = tempfile::tempdir().unwrap();
+        let central = tempfile::tempdir().unwrap();
+        let mut central_tasks = crate::tasks::Tasks::open(central.path()).unwrap();
+        let id = central_tasks.add("real central work", vec![]).unwrap();
+        drop(central_tasks);
+        let mut main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool("t", "tasks", serde_json::json!({"action": "status", "id": id, "status": "done"}))],
+                vec![crate::message::Block::Text { text: "attempt finished".into() }],
+            ],
+        );
+        main.ctx.project = Some(central.path().to_path_buf());
+        let got = run(&main, 1, "finish the task", false, &Cancel::default(), &|_| {}).await.unwrap();
+        assert!(got[0].error.is_none(), "{:?}", got[0].error);
+        let central_tasks = crate::tasks::Tasks::open(central.path()).unwrap();
+        assert_eq!(
+            central_tasks.list[0].status,
+            crate::tasks::Status::Queued,
+            "a rejected/speculative attempt must not close central work"
+        );
+    }
+
+    #[test]
+    fn persistent_best_selection_accepts_proof_only_completion() {
+        let make = |completed: bool, changed: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let source = Store::open(&ws, &dir.path().join("data")).unwrap();
+            Attempt {
+                n: 1,
+                session: "attempt-session".into(),
+                root: ws,
+                completed,
+                changes: if changed {
+                    vec![snapshot::Change { path: "changed.txt".into(), kind: snapshot::ChangeKind::Added }]
+                } else {
+                    vec![]
+                },
+                source,
+                before: Default::default(),
+                after: Default::default(),
+                added: usize::from(changed),
+                removed: 0,
+                checked: false,
+                report: String::new(),
+                error: None,
+                staging: None,
+                _artifact_lock: None,
+                _dir: WorkspaceCopy::Temporary(dir),
+            }
+        };
+        let proof_only = make(true, false);
+        let unproven_edit = make(false, true);
+        let attempts = vec![proof_only, unproven_edit];
+        assert!(best_for_adoption(&attempts, true).is_some_and(|a| a.completed));
+        assert!(best_for_adoption(&attempts, false).is_some_and(|a| !a.changes.is_empty()));
+    }
+
+    #[test]
+    fn adopted_attempt_preserves_unchanged_files_hidden_by_new_ignore_rules() {
+        let attempt_root = tempfile::tempdir().unwrap();
+        let attempt_data = tempfile::tempdir().unwrap();
+        fs::write(attempt_root.path().join("ignored.txt"), "keep me\n").unwrap();
+        let source = Store::open(attempt_root.path(), attempt_data.path()).unwrap();
+        let (_, before) = source.snapshot().unwrap();
+        fs::write(attempt_root.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        let (_, after) = source.snapshot().unwrap();
+        assert!(!after.contains_key("ignored.txt"));
+
+        let dest_root = tempfile::tempdir().unwrap();
+        fs::write(dest_root.path().join("ignored.txt"), "keep me\n").unwrap();
+        let dest_data = tempfile::tempdir().unwrap();
+        let dest = Store::open(dest_root.path(), dest_data.path()).unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let attempt = Attempt {
+            n: 1,
+            session: "attempt-session".into(),
+            root: attempt_root.path().to_path_buf(),
+            completed: false,
+            changes: snapshot::changes(&before, &after),
+            source,
+            before,
+            after,
+            added: 0,
+            removed: 0,
+            checked: false,
+            report: String::new(),
+            error: None,
+            staging: None,
+            _artifact_lock: None,
+            _dir: WorkspaceCopy::Temporary(copy),
+        };
+        attempt.apply(&dest).unwrap();
+        assert_eq!(fs::read_to_string(dest_root.path().join("ignored.txt")).unwrap(), "keep me\n");
+        assert_eq!(fs::read_to_string(dest_root.path().join(".gitignore")).unwrap(), "ignored.txt\n");
+    }
+
+    #[test]
+    fn adopted_max_attempt_propagates_parallel_completion_proof() {
+        let attempt = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(dest.path(), data.path()).unwrap();
+        propagate_parallel_completion(attempt.path(), &store, 7).unwrap();
+        assert!(!dest.path().join(crate::snapshot::COMPLETION_MARKER).exists());
+
+        fs::write(attempt.path().join(crate::snapshot::COMPLETION_MARKER), "not proof\n").unwrap();
+        propagate_parallel_completion(attempt.path(), &store, 7).unwrap();
+        assert!(!dest.path().join(crate::snapshot::COMPLETION_MARKER).exists());
+
+        fs::write(attempt.path().join(crate::snapshot::COMPLETION_MARKER), "done\n").unwrap();
+        propagate_parallel_completion(attempt.path(), &store, 7).unwrap();
+        assert_eq!(fs::read_to_string(dest.path().join(crate::snapshot::COMPLETION_MARKER)).unwrap(), "done\n");
+    }
+
     #[test]
     fn worker_copies_link_dependencies_only_when_confined() {
         let root = tempfile::tempdir().unwrap();
@@ -993,5 +1262,15 @@ VERDICT: approve",
         copy_tree_blocking_for_worker(root.path(), &unconfined, false).unwrap();
         assert!(!unconfined.join("node_modules").is_symlink());
         assert_eq!(fs::read_to_string(unconfined.join("node_modules/pkg.js")).unwrap(), "pkg");
+
+        let nested_confined = out.path().join("nested-confined");
+        copy_tree_blocking_for_worker(&confined, &nested_confined, true).unwrap();
+        assert!(nested_confined.join("node_modules").is_symlink());
+        assert_eq!(fs::read_to_string(nested_confined.join("node_modules/pkg.js")).unwrap(), "pkg");
+
+        let nested_unconfined = out.path().join("nested-unconfined");
+        copy_tree_blocking_for_worker(&confined, &nested_unconfined, false).unwrap();
+        assert!(!nested_unconfined.join("node_modules").is_symlink());
+        assert_eq!(fs::read_to_string(nested_unconfined.join("node_modules/pkg.js")).unwrap(), "pkg");
     }
 }

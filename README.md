@@ -201,7 +201,9 @@ conversation remains usable; `/tasks stop` requeues active workers without mergi
 and `/tasks log` inspects runner output. By default the CLI runs
 one at a time directly in the workspace; `eviq task run --parallel N` runs up to 32 independent tasks
 in private workspace copies (including serial isolated execution with `--parallel 1`) and merges completed
-disjoint changes back one at a time. Overlapping edits are not guessed
+disjoint changes back one at a time. Add `--max` (optionally `--max N` for 2-8 attempts) with isolated execution to make every worker solve its task through Eviq Max:
+parallel reviewed attempts inside the worker's isolated copy, with exact completion proof propagated
+only from the adopted attempt. This deliberately multiplies token use by workers and attempts. Overlapping edits are not guessed
 or force-merged: the later task is retried after the parallel wave, when its copy includes the
 winning work. Workers must explicitly mark the task done through the `tasks` tool. In a parallel
 copy that action records private completion proof instead of closing the central task; the runner

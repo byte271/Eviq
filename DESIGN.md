@@ -111,7 +111,10 @@ workspace. Copies share the logical project's immutable snapshot objects but rec
 scan cache; workers cannot mutate the central queue, and their output goes to per-session logs. A
 parallel worker uses the same `tasks` completion action, but in isolated mode that action writes a
 reserved proof file instead of closing central work. The proof is excluded from checkpoints and
-diffs. The runner compares the copy against its starting manifest and serially merges only exact
+diffs. With `--max`, each worker first solves the task as a nested Eviq Max race inside that copy;
+adopting an attempt propagates its exact completion proof explicitly, since the reserved proof file
+is not part of the ordinary diff. Nested race attempts get speculative queues of their own;
+only the adopted attempt's exact proof crosses back. The runner compares the copy against its starting manifest and serially merges only exact
 disjoint file changes into the live workspace. The central task becomes done only after that merge
 succeeds and, when a project check is configured, that check passes against the merged live
 workspace. A post-merge check failure reverses the rejected file delta when it is still exactly

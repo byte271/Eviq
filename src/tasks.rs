@@ -69,6 +69,31 @@ pub(crate) fn queue_dir(project: &std::path::Path) -> std::path::PathBuf {
     std::env::var_os("EVIQ_TASKS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| project.to_path_buf())
 }
 
+fn queue_dir_choice(
+    project: &std::path::Path,
+    root: &std::path::Path,
+    redirected: Option<std::path::PathBuf>,
+    parallel_root: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    match (redirected, parallel_root) {
+        // The redirect belongs to the outer isolated worker root. Nested race/team copies inherit
+        // the environment but are separate speculative workspaces, so they get their own queue
+        // rather than sharing mutable state with sibling attempts.
+        (Some(redirected), Some(parallel_root)) if parallel_root == root => redirected,
+        (Some(redirected), None) => redirected,
+        _ => project.to_path_buf(),
+    }
+}
+
+pub(crate) fn queue_dir_in_root(project: &std::path::Path, root: &std::path::Path) -> std::path::PathBuf {
+    queue_dir_choice(
+        project,
+        root,
+        std::env::var_os("EVIQ_TASKS_DIR").map(std::path::PathBuf::from),
+        std::env::var_os("EVIQ_PARALLEL_ROOT").map(std::path::PathBuf::from),
+    )
+}
+
 /// Records completion proof for the one parallel task owning this process. Returns false when
 /// the caller named another task, so a wrong model action cannot become proof.
 pub(crate) fn record_parallel_completion_for(root: &std::path::Path, id: Option<usize>, expected: usize) -> Result<bool> {
@@ -551,7 +576,7 @@ impl crate::tools::Tool for TaskTool {
                 }
                 return Ok(crate::tools::Outcome::ok("task completion recorded for the parallel runner", "task completion recorded"));
             }
-            let mut tasks = Tasks::open(&queue_dir(project))?;
+            let mut tasks = Tasks::open(&queue_dir_in_root(project, &cx.root))?;
             let text = match action {
                 "list" => tasks.render(),
                 "add" => {
@@ -575,6 +600,17 @@ impl crate::tools::Tool for TaskTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_parallel_roots_do_not_share_the_outer_queue() {
+        let project = std::path::Path::new("/project");
+        let outer = std::path::Path::new("/outer");
+        let nested = std::path::Path::new("/nested");
+        let redirected = std::path::Path::new("/redirected");
+        assert_eq!(queue_dir_choice(project, outer, Some(redirected.to_path_buf()), Some(outer.to_path_buf())), redirected);
+        assert_eq!(queue_dir_choice(project, nested, Some(redirected.to_path_buf()), Some(outer.to_path_buf())), project);
+        assert_eq!(queue_dir_choice(project, nested, Some(redirected.to_path_buf()), None), redirected);
+    }
 
     #[test]
     fn dependencies_unblock_when_done() {
