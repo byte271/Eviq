@@ -233,7 +233,7 @@ enum TaskAction {
         #[arg(long, value_name = "CMD")]
         check: Option<String>,
         /// Run every isolated worker prompt through Eviq Max, optionally with 2-8 parallel reviewed attempts.
-        /// This multiplies token use by the number of attempts and workers; requires --parallel.
+        /// This multiplies token use by the number of attempts and workers; scoped tasks isolate automatically, otherwise requires --parallel.
         #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "4", value_parser = clap::value_parser!(u8).range(2..=8))]
         max: Option<u8>,
     },
