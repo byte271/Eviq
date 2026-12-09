@@ -73,6 +73,22 @@ impl Drop for ProtectedCopy {
     }
 }
 
+fn central_storage_supports_symlinks(sessions: &Path) -> bool {
+    let base = sessions.join(crate::snapshot::INTERNAL_WORKSPACES);
+    if fs::create_dir_all(&base).is_err() {
+        return false;
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let probe = base.join(format!(".symlink-probe-{}-{nanos}", std::process::id()));
+    let target = base.join("probe-target");
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&target, &probe).is_ok();
+    #[cfg(not(unix))]
+    let created = std::os::windows::fs::symlink_file(&target, &probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    created
+}
+
 /// A workspace copy whose preferred location is protected central storage, with temporary storage
 /// only for ephemeral agents that have no central session directory.
 pub(crate) enum WorkspaceCopy {
@@ -82,8 +98,12 @@ pub(crate) enum WorkspaceCopy {
 
 impl WorkspaceCopy {
     pub(crate) fn create(sessions: Option<&Path>, kind: &str, temp_prefix: &str) -> Result<Self> {
-        Ok(match sessions {
+        let protected = sessions.filter(|sessions| central_storage_supports_symlinks(sessions));
+        Ok(match protected {
             Some(sessions) => Self::Protected(ProtectedCopy::create(sessions, kind)?),
+            // A filesystem without symlinks (notably exFAT) cannot represent every workspace
+            // exactly. Fall back to the pre-isolation temporary copy rather than breaking proof,
+            // repair verification, race, or team execution there.
             None => Self::Temporary(tempfile::Builder::new().prefix(temp_prefix).tempdir()?),
         })
     }
