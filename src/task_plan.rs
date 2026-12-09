@@ -217,7 +217,13 @@ fn workspace_inventory(root: &Path) -> Vec<String> {
     out
 }
 
-fn prompt(objective: &str, existing: &[crate::tasks::Task], files: Vec<String>, project_instructions: Option<&str>) -> String {
+fn prompt(
+    objective: &str,
+    existing: &[crate::tasks::Task],
+    files: Vec<String>,
+    project_instructions: Option<&str>,
+    configured_instructions: Option<&str>,
+) -> String {
     let existing: Vec<Value> = existing
         .iter()
         .map(|task| {
@@ -234,9 +240,10 @@ fn prompt(objective: &str, existing: &[crate::tasks::Task], files: Vec<String>, 
         "existing_persistent_tasks": existing,
         "workspace_files": files,
         "project_instructions": project_instructions.unwrap_or(""),
+        "configured_system_instructions": configured_instructions.unwrap_or(""),
     });
     format!(
-        "Decompose the objective into a durable execution graph for isolated worker sessions.\n\
+        "Decompose the objective into a durable execution graph for isolated worker sessions. Project and configured instructions constrain the plan.\n\
          Each worker sees only its own task brief, not this planning conversation, so `brief` must be self-contained for an agent with file and shell tools: goal, relevant files or areas, constraints, and execution steps, not human GUI or editor actions; normally one to three sentences and under 600 characters. Put concrete acceptance evidence in the separate `verification` field, preserving exact requirements instead of weakening words like `exactly` into `contains`; if no executable check exists, state the exact inspection evidence there. A dependent worker does not see earlier worker replies, only the merged workspace, so any needed dependency output must be a named workspace artifact or restated in the dependent brief.\n\
          Split work only when ownership is genuinely separable; use one task for a small or tightly coupled objective. Prefer independent tasks that can run in parallel. Never create overlapping write ownership. Dependencies use 1-based positions of earlier tasks in the same returned list; the first task always has `depends_on: []`. Return at most {MAX_PLANNED_TASKS} tasks.\n\
          Input JSON:\n```json\n{}\n```\n\
@@ -252,7 +259,10 @@ pub(crate) async fn propose(agent: &mut Agent, objective: &str, existing: &[crat
     let files = workspace_inventory(agent.root());
     let project = crate::prompt::project_instruction(agent.root()).map(|(_, text)| crate::tools::clip(&text, 4_000));
     let project = project.as_deref();
-    let mut messages = vec![Message::user_text(prompt(objective, existing, files, project))];
+    let configured =
+        agent.settings.system_custom.as_deref().filter(|text| !text.trim().is_empty()).map(|text| crate::tools::clip(text, 4_000));
+    let configured = configured.as_deref();
+    let mut messages = vec![Message::user_text(prompt(objective, existing, files, project, configured))];
     let schema = schema();
     let structured = agent.provider.supports_structured_outputs();
     let output_cap = if agent.provider.is_local() { 1_024 } else { 2_048 };
