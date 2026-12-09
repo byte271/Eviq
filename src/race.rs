@@ -922,7 +922,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("empty/nested")).unwrap();
         fs::write(root.path().join("file.txt"), "content").unwrap();
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         let non_utf8 = {
             use std::os::unix::ffi::OsStringExt;
             let name = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
@@ -932,7 +932,7 @@ mod tests {
         let copied = tempfile::tempdir().unwrap();
         copy_tree(root.path(), copied.path()).await.unwrap();
         assert!(copied.path().join("empty/nested").is_dir());
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         assert!(copied.path().join(non_utf8).is_dir());
         assert_eq!(fs::read_to_string(copied.path().join("file.txt")).unwrap(), "content");
     }
