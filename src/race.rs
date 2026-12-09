@@ -494,6 +494,14 @@ mod tests {
         drop(copy);
         assert!(!path.exists());
         assert!(!lock.exists());
+
+        let crashed = sessions.path().join("pending-workspaces/race-crashed");
+        fs::create_dir_all(&crashed).unwrap();
+        let crashed_lock = sessions.path().join("pending-locks/workspace-race-crashed.lock");
+        drop(crate::tasks::FileLock::try_acquire(&crashed_lock, "test").unwrap());
+        clean_staging(sessions.path());
+        assert!(!crashed.exists(), "an unlocked copy is crash debris");
+        assert!(!crashed_lock.exists());
     }
 
     #[tokio::test]
