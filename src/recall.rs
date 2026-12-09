@@ -1,7 +1,8 @@
 //! `recall`: search this workspace's exact session logs, including the current session after its
 //! context has been compressed. Local and deterministic: the logs on disk are searched by words, no
-//! summaries are generated and nothing leaves the machine.
+//! summaries are generated, and only matching excerpts are returned to the agent.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use futures_util::future::BoxFuture;
@@ -42,7 +43,7 @@ pub(crate) fn spec_for() -> ToolSpec {
     spec(
         "recall",
         "Search exact session records in this workspace (including compressed-out parts of the current session, \
-         earlier sessions, the user's prompts, replies, tool summaries and notes) for words, best matches first. \
+         earlier sessions, the user's prompts, replies, exact tool inputs and results, action summaries and notes) for words, best matches first. \
          Use it when compressed history references details you need exactly, when the user refers to earlier work, \
          or before redoing an investigation that may already have been done.",
         json!({
@@ -72,10 +73,6 @@ fn excerpt_around(text: &str, terms: &[&str], max_chars: usize) -> String {
     let end_byte = if end == total { text.len() } else { text.char_indices().nth(end).map(|(i, _)| i).unwrap_or(text.len()) };
     let mut out = String::new();
     if start > 0 {
-        if let Some(reference) = text.find("[m").and_then(|at| text[at..].find(']').map(|end| &text[at..at + end + 1])) {
-            out.push_str(reference);
-            out.push(' ');
-        }
         out.push_str("… ");
     }
     out.push_str(&text[start_byte..end_byte]);
@@ -85,29 +82,42 @@ fn excerpt_around(text: &str, terms: &[&str], max_chars: usize) -> String {
     out
 }
 
-/// The searchable lines of a session: what was asked, answered, done and noted.
-fn lines(s: &Session) -> Vec<String> {
+struct Line<'a> {
+    prefix: String,
+    text: Cow<'a, str>,
+}
+
+/// The searchable records of a session: what was asked, answered, done, observed and noted. Tool
+/// inputs and results are included because compression can remove them from the model context;
+/// borrowing results avoids duplicating large exact records while they are searched.
+fn lines(s: &Session) -> Vec<Line<'_>> {
     let mut out = Vec::new();
     for (i, m) in s.messages.iter().enumerate() {
         match m.role {
             Role::User => {
                 let words = m.words();
                 if !words.trim().is_empty() {
-                    out.push(format!("User [m{i}]: {}", words.trim()));
+                    out.push(Line { prefix: format!("User [m{i}]:"), text: Cow::Owned(words.trim().to_string()) });
+                }
+                for b in &m.blocks {
+                    if let crate::message::Block::ToolResult { id, content, .. } = b {
+                        out.push(Line { prefix: format!("Tool result [m{i}/{id}]:"), text: Cow::Borrowed(content) });
+                    }
                 }
             }
             Role::Assistant => {
                 let text = m.text();
                 if !text.trim().is_empty() {
-                    out.push(format!("Assistant [m{i}]: {}", text.trim()));
+                    out.push(Line { prefix: format!("Assistant [m{i}]:"), text: Cow::Owned(text.trim().to_string()) });
                 }
-                for (id, name, _) in m.tool_uses() {
-                    out.push(format!("· [m{i}] {}", s.summaries.get(id).map_or(name, String::as_str)));
+                for (id, name, input) in m.tool_uses() {
+                    out.push(Line { prefix: format!("· [m{i}]"), text: Cow::Borrowed(s.summaries.get(id).map_or(name, String::as_str)) });
+                    out.push(Line { prefix: format!("Tool input [m{i}/{id}]:"), text: Cow::Owned(input.to_string()) });
                 }
             }
         }
     }
-    out.extend(s.notes.iter().map(|n| format!("Note [{}]: {}", n.kind, n.text)));
+    out.extend(s.notes.iter().map(|n| Line { prefix: format!("Note [{}]:", n.kind), text: Cow::Borrowed(&n.text) }));
     out
 }
 
@@ -128,9 +138,9 @@ impl Agent {
             let mut matched: Vec<(usize, String)> = lines(&s)
                 .into_iter()
                 .filter_map(|l| {
-                    let lower = l.to_lowercase();
+                    let lower = l.text.to_lowercase();
                     let n = terms.iter().filter(|t| lower.contains(**t)).count();
-                    (n > 0).then(|| (n, excerpt_around(&l, &terms, LINE_CHARS)))
+                    (n > 0).then(|| (n, format!("{} {}", l.prefix, excerpt_around(&l.text, &terms, LINE_CHARS))))
                 })
                 .collect();
             if matched.is_empty() {
@@ -191,6 +201,78 @@ mod tests {
         a.session.record(Record::Msg { m: Message::user_text("Remember the exact constraint: never overwrite user memory.") }).unwrap();
         let o = a.recall_tool(&json!({"query": "exact constraint overwrite"}));
         assert!(!o.error && o.content.contains("User [m0]: Remember the exact constraint: never overwrite user memory."), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn compressed_tool_results_remain_exactly_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        a.session
+            .record(Record::Msg {
+                m: Message {
+                    role: Role::Assistant,
+                    blocks: vec![crate::message::Block::ToolUse {
+                        id: "r1".into(),
+                        name: "read".into(),
+                        input: serde_json::json!({"path": "huge"}),
+                    }],
+                },
+            })
+            .unwrap();
+        let content = format!("{} needle-in-tool-output {}", "x".repeat(5_000), "y".repeat(5_000));
+        a.session
+            .record(Record::Msg {
+                m: Message {
+                    role: Role::User,
+                    blocks: vec![crate::message::Block::ToolResult { id: "r1".into(), content, is_error: false }],
+                },
+            })
+            .unwrap();
+        let o = a.recall_tool(&json!({"query": "needle-in-tool-output"}));
+        assert!(o.content.contains("Tool result [m1/r1]:"), "{}", o.content);
+        assert!(o.content.contains("needle-in-tool-output"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn compressed_tool_inputs_remain_exactly_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        a.session
+            .record(Record::Msg {
+                m: Message {
+                    role: Role::Assistant,
+                    blocks: vec![crate::message::Block::ToolUse {
+                        id: "w1".into(),
+                        name: "write".into(),
+                        input: serde_json::json!({"path": "memory.txt", "content": format!("{} exact-input-needle", "x".repeat(2_000))}),
+                    }],
+                },
+            })
+            .unwrap();
+        let o = a.recall_tool(&json!({"query": "exact-input-needle"}));
+        assert!(o.content.contains("Tool input [m0/w1]:"), "{}", o.content);
+        assert!(o.content.contains("exact-input-needle"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn ten_megabyte_tool_result_is_searchable_without_echoing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        a.session
+            .record(Record::Msg {
+                m: Message {
+                    role: Role::User,
+                    blocks: vec![crate::message::Block::ToolResult {
+                        id: "large".into(),
+                        content: format!("{} deep-large-needle {}", "x".repeat(9_000_000), "y".repeat(1_000_000)),
+                        is_error: false,
+                    }],
+                },
+            })
+            .unwrap();
+        let o = a.recall_tool(&json!({"query": "deep-large-needle"}));
+        assert!(o.content.contains("deep-large-needle"), "{}", o.content);
+        assert!(o.content.len() < 2_000, "{} bytes returned", o.content.len());
     }
 
     #[tokio::test]

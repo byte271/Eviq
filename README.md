@@ -169,7 +169,8 @@ The model gets:
   `BRAVE_API_KEY`, `TAVILY_API_KEY` or `SEARXNG_URL`). Search results are canonicalized, deduplicated,
   classified by source type, and the strongest pages are fetched in parallel into short cited evidence
   passages rather than dumping whole pages into context;
-- more: `recall` (exact current and earlier session records), `remember`, `ask`, `task` (subagents),
+- more: `recall` (exact current and earlier session records, including compressed-out tool inputs/results),
+  `remember`, `ask`, `task` (subagents),
   `tasks` (the workspace's persistent cross-session queue), `skill`, and `computer` (desktop control,
   after `/computer on`);
 - tools from MCP servers, named `mcp__<server>__<tool>`.

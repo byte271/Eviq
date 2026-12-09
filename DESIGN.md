@@ -36,7 +36,8 @@ appends `<eviq-file>` views of focused files that changed, and an `<eviq-brief>`
 changes. The brief is also appended again when the last one has drifted far back. Old tool output
 folds to one-line summaries in halving epochs, so the prefix stays byte-identical in between. The
 compression never asks a model to invent a summary: large ledgers degrade to bounded deterministic
-excerpts with message references, while `recall` can search exact current-session records on demand.
+excerpts with message references, while `recall` can search exact current and earlier session
+records—including compressed-out tool inputs and results—on demand.
 Before sending, Eviq repairs the projection: every tool call gets exactly
 one result, and roles alternate. Reasoning blocks are kept only where their history is unchanged.
 
