@@ -15,6 +15,66 @@ use crate::snapshot::{self, Change, Manifest, Store};
 use crate::subagent::Confined;
 use crate::tasks::FileLock;
 
+/// A private workspace copy kept under central Eviq storage rather than shared temporary storage.
+/// Sandboxed commands may write `/tmp`, so copies placed there can be mutated by sibling workers.
+/// The copy's own root remains writable to its worker; its siblings under central storage are not.
+pub(crate) struct ProtectedCopy {
+    path: PathBuf,
+    lock_path: PathBuf,
+    _lock: FileLock,
+}
+
+impl ProtectedCopy {
+    pub(crate) fn create(sessions: &Path, kind: &str) -> Result<Self> {
+        let base = sessions.join("pending-workspaces");
+        fs::create_dir_all(&base)?;
+        let pid = std::process::id();
+        for sequence in 0..100 {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let key = format!("{kind}-{pid}-{nanos}-{sequence}");
+            let lock_path = sessions.join("pending-locks").join(format!("workspace-{key}.lock"));
+            let Ok(lock) = FileLock::try_acquire(&lock_path, "preparing a protected workspace copy") else { continue };
+            let path = base.join(&key);
+            if path.exists() {
+                // Holding the lock proves no live worker owns this key; anything left here is
+                // crash debris from an earlier process.
+                let _ = fs::remove_dir_all(&path);
+            }
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path, lock_path, _lock: lock }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            }
+        }
+        bail!("could not create a unique protected workspace copy")
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ProtectedCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+enum AttemptDir {
+    Protected(ProtectedCopy),
+    Temporary(tempfile::TempDir),
+}
+
+impl AttemptDir {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Protected(copy) => copy.path(),
+            Self::Temporary(dir) => dir.path(),
+        }
+    }
+}
+
 pub struct Attempt {
     pub n: usize,
     session: String,
@@ -29,7 +89,7 @@ pub struct Attempt {
     pub error: Option<String>,
     staging: Option<PathBuf>,
     _artifact_lock: Option<FileLock>,
-    _dir: tempfile::TempDir,
+    _dir: AttemptDir,
 }
 
 impl Drop for Attempt {
@@ -141,6 +201,27 @@ pub(crate) fn clean_staging(sessions: &Path) {
             let _ = fs::remove_file(&lock);
         }
     }
+    clean_workspaces(sessions);
+}
+
+/// Removes crashed protected workspace copies. Live copies hold their workspace lock, so a
+/// concurrent Eviq process is left alone even though every copy sits under one parent.
+fn clean_workspaces(sessions: &Path) {
+    if !cfg!(unix) {
+        return;
+    }
+    for entry in fs::read_dir(sessions.join("pending-workspaces")).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let key = entry.file_name().to_string_lossy().into_owned();
+        let lock = sessions.join("pending-locks").join(format!("workspace-{key}.lock"));
+        if let Ok(_guard) = FileLock::try_acquire(&lock, "cleaning interrupted workspace copies") {
+            let _ = fs::remove_dir_all(&path);
+            let _ = fs::remove_file(&lock);
+        }
+    }
 }
 
 /// What each Eviq Max attempt is told on top of the user's request.
@@ -241,7 +322,10 @@ pub async fn run(
 }
 
 async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel, request: &str) -> Result<Attempt> {
-    let dir = tempfile::Builder::new().prefix("eviq-race-").tempdir()?;
+    let dir = match main.session.dir.as_ref() {
+        Some(sessions) => AttemptDir::Protected(ProtectedCopy::create(sessions, "race")?),
+        None => AttemptDir::Temporary(tempfile::Builder::new().prefix("eviq-race-").tempdir()?),
+    };
     let ws = dir.path().join("ws");
     fs::create_dir(&ws)?;
     copy_tree(main.root(), &ws).await?;
@@ -396,6 +480,22 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn protected_copies_live_under_central_storage_and_clean_up() {
+        let sessions = tempfile::tempdir().unwrap();
+        let copy = ProtectedCopy::create(sessions.path(), "race").unwrap();
+        let path = copy.path().to_path_buf();
+        assert!(path.starts_with(sessions.path().join("pending-workspaces")), "{}", path.display());
+        clean_staging(sessions.path());
+        assert!(path.exists(), "a live locked copy must survive interrupted-work cleanup");
+        let key = path.file_name().unwrap().to_string_lossy().into_owned();
+        let lock = sessions.path().join("pending-locks").join(format!("workspace-{key}.lock"));
+        assert!(lock.exists());
+        drop(copy);
+        assert!(!path.exists());
+        assert!(!lock.exists());
+    }
+
     #[tokio::test]
     async fn attempts_are_isolated_and_applied_exactly() {
         let root = tempfile::tempdir().unwrap();
@@ -428,7 +528,7 @@ mod tests {
             error: None,
             staging: None,
             _artifact_lock: None,
-            _dir: dir,
+            _dir: AttemptDir::Temporary(dir),
         };
         let data = tempfile::tempdir().unwrap();
         let dest = Store::open(root.path(), data.path()).unwrap();
@@ -494,6 +594,7 @@ mod tests {
         main.settings.check = Some("echo checked >> check.log".into());
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
         assert_eq!(got[0].report, "done");
+        assert!(got[0]._dir.path().starts_with(dir.path().join("data/sessions/pending-workspaces")), "{}", got[0]._dir.path().display());
         assert!(got[0].checked);
         assert_eq!(got[0].versions("check.log").unwrap().1, b"checked\n");
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();

@@ -127,7 +127,7 @@ rolls back agent-recorded completion, and a direct user completion remains autho
 **Subagent memory** (`subagent.rs`, `recall.rs`). Subagents keep fresh contexts, but their exact
 transcripts no longer vanish with the temporary worker. They are stored as bounded recall artifacts
 attached to the parent session, not as resumable top-level sessions, because writing roles run in
-temporary workspace copies. Ordinary sessions keep their existing recall budget and artifacts get a
+protected temporary workspace copies. Ordinary sessions keep their existing recall budget and artifacts get a
 separate equal budget, so a busy team cannot push user conversations out of exact recall. Race and
 Max workers stage transcripts in protected central storage outside the searchable tree; only an
 adopted attempt moves them beside its parent, while rejected or interrupted attempts discard them.
