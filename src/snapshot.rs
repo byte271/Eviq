@@ -276,6 +276,10 @@ impl Store {
         self.dir.join(&hex[..2]).join(&hex[2..])
     }
 
+    pub(crate) fn put_bytes(&self, bytes: &[u8]) -> Result<Digest> {
+        self.put(bytes)
+    }
+
     /// Makes the workspace match `target` exactly. Ignored and oversized files are untouched.
     pub fn restore(&self, target: &Manifest) -> Result<Restored> {
         let (_, current) = self.snapshot()?;
