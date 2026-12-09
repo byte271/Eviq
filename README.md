@@ -192,11 +192,18 @@ contribute transcripts to recall.
 `eviq task` manages the durable local task queue (`add`, `status`, `attach`, `run`, `rm`), while the model
 can inspect and update it through the `tasks` tool. Tasks can point at the session and checkpoint
 where their work lives. Detaching a task with `task attach` makes it manual, so the runner never
-risks starting a duplicate worker; set it back to `queued` explicitly to retry it. `eviq task run` works through ready tasks in dependency order, one at a time,
-giving each its own resumable session. Workers must explicitly mark the task done through the
-`tasks` tool; otherwise the task is requeued instead of guessed complete. If the worker then fails,
-its completion is rolled back, while a direct `eviq task status ... done` decision remains authoritative.
-Use `--mode auto` for unattended shell verification.
+risks starting a duplicate worker; set it back to `queued` explicitly to retry it. `eviq task run` works
+through ready tasks in dependency order, giving each its own resumable session. By default it runs
+one at a time; `eviq task run --parallel N` runs up to 32 independent tasks in private workspace
+copies and merges completed disjoint changes back one at a time. Overlapping edits are not guessed
+or force-merged: the later task is retried after the parallel wave, when its copy includes the
+winning work. Workers must explicitly mark the task done through the `tasks` tool. In a parallel
+copy that action records private completion proof instead of closing the central task; the runner
+marks the central task done only after the copy's diff merges. Otherwise the task is requeued
+instead of guessed complete. If a sequential worker then fails, its completion is rolled back,
+while a direct `eviq task status ... done` decision remains authoritative. Parallel worker output
+is kept under the project's local data directory rather than interleaving on the terminal. Use
+`--mode auto` for unattended shell verification.
 
 ## Skills
 

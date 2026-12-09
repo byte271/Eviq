@@ -1,9 +1,10 @@
 //! Runs durable workspace tasks in separate resumable sessions.
 //!
-//! The runner is deliberately ordinary: one local JSON queue, one child `eviq --print` process at
-//! a time, no daemon. Running one task at a time keeps independent sessions from writing over each
-//! other in the same workspace; isolated parallel workspaces can build on this later.
+//! The runner is deliberately ordinary: one local JSON queue, child `eviq --print` processes and
+//! no daemon. The default is sequential; `--parallel` runs independent tasks in isolated workspace
+//! copies, then conservatively merges each completed copy back one at a time.
 
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::policy::Mode;
 use crate::session::Session;
+use crate::snapshot::{Manifest, Store};
 use crate::tasks::{FileLock, Status, Tasks};
 
 /// How a worker session is invoked. The child is another copy of this binary, so provider,
@@ -23,6 +25,8 @@ pub(crate) struct Worker {
     pub check: Option<String>,
     pub script: Option<PathBuf>,
     pub no_sandbox: bool,
+    /// Whether the user's configuration permits command sandboxing.
+    pub sandbox: bool,
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -68,6 +72,28 @@ struct Claim {
 fn claim(data: &Path, sessions: &Path, root: &Path, skip: &[usize]) -> Result<Option<Claim>> {
     let mut tasks = Tasks::open(data)?;
     let Some(id) = tasks.next_ready_excluding(skip) else { return Ok(None) };
+    let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
+    let title = task.title.clone();
+    let session = match &task.session {
+        Some(s) => s.clone(),
+        None => Session::create(sessions, root)?.id,
+    };
+    tasks.claim(id, &session)?;
+    Ok(Some(Claim { id, title, session }))
+}
+
+/// Claims one specific queued task for a serialized conflict retry. Unlike ordinary scheduling,
+/// this must not accidentally pick a newer ready task ahead of the retry.
+fn claim_specific(data: &Path, sessions: &Path, root: &Path, id: usize) -> Result<Option<Claim>> {
+    let mut tasks = Tasks::open(data)?;
+    let ready = tasks.list.iter().any(|t| {
+        t.id == id
+            && t.status == Status::Queued
+            && t.blocked_by.iter().all(|dep| tasks.list.iter().any(|d| d.id == *dep && d.status == Status::Done))
+    });
+    if !ready {
+        return Ok(None);
+    }
     let task = tasks.list.iter().find(|t| t.id == id).expect("ready task exists");
     let title = task.title.clone();
     let session = match &task.session {
@@ -185,6 +211,229 @@ pub(crate) fn run_ready(root: &Path, data: &Path, sessions: &Path, worker: &Work
     Ok((ran, failed))
 }
 
+struct ParallelRunning {
+    work: Claim,
+    child: std::process::Child,
+    store: Store,
+    before: Manifest,
+    marker: PathBuf,
+    log: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for ParallelRunning {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.store.discard_index();
+    }
+}
+
+/// Starts one isolated worker. Its sessions and snapshot objects live in the logical project's
+/// central store, but its persistent-task tool is redirected to an empty queue: in parallel mode
+/// only the runner may change central task state, after the copy has merged.
+fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Result<ParallelRunning> {
+    let dir = tempfile::Builder::new().prefix("eviq-task-workspace-").tempdir()?;
+    let copy = dir.path().join("ws");
+    fs::create_dir(&copy)?;
+    let confined = !worker.no_sandbox && worker.sandbox && worker.mode != Some(Mode::Full);
+    crate::race::copy_tree_blocking_for_worker(root, &copy, confined)?;
+    let marker = copy.join(crate::snapshot::COMPLETION_MARKER);
+    if marker.exists() {
+        fs::remove_file(&marker)?;
+    }
+    let store = Store::open(&copy, data)?;
+    let (_, before) = store.snapshot()?;
+    let prompt = format!(
+        "Task #{}: {}\n\nThis is persistent workspace task #{} running in an isolated parallel copy. The runner owns the central queue, but the `tasks` tool is safe here: marking task {} done records completion proof in this private copy instead of changing the central queue. This copy is fresh when the run starts; if you worked on this task before, earlier isolated changes may have been discarded, so inspect the current files and reconcile them instead of assuming your previous edits are present. When the task is fully complete, use the `tasks` tool to mark task {} done before your final answer. If it is not complete, do not mark it done; leave it active and explain why.",
+        work.id, work.title, work.id, work.id, work.id
+    );
+    let logs = data.join("worker-logs");
+    fs::create_dir_all(&logs)?;
+    let session_log: String =
+        work.session.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect();
+    let log = logs.join(format!("{}-{}.log", work.id, if session_log.is_empty() { "worker" } else { &session_log }));
+    let output = fs::OpenOptions::new().create(true).append(true).open(&log)?;
+    let mut cmd = worker.command(&copy, &work.session);
+    cmd.env("EVIQ_PROJECT_DIR", data);
+    cmd.env("EVIQ_TASKS_DIR", dir.path().join("queue"));
+    cmd.env("EVIQ_PARALLEL_TASK", work.id.to_string());
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::from(output.try_clone()?));
+    cmd.stderr(Stdio::from(output));
+    let mut child = cmd.spawn().with_context(|| format!("starting worker {}", worker.program.display()))?;
+    let write_result = child.stdin.take().map(|mut input| {
+        let result = input.write_all(prompt.as_bytes());
+        drop(input);
+        result
+    });
+    if let Some(Err(e)) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e).context("sending the task to the worker");
+    }
+    Ok(ParallelRunning { work, child, store, before, marker, log, _dir: dir })
+}
+
+fn note_for_status(status: std::process::ExitStatus) -> String {
+    if status.success() {
+        "worker exited without proving completion".into()
+    } else {
+        match status.code() {
+            Some(code) => format!("worker exited with status {code}"),
+            None => "worker ended without an exit status".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParallelOutcome {
+    Done,
+    WorkerFailed,
+    MergeConflict,
+    Detached,
+}
+
+/// Finishes one isolated worker. The queue lock is held across the merge decision so a user
+/// cancellation or manual completion cannot race the application of the worker's diff.
+fn finish_parallel(run: &ParallelRunning, status: std::process::ExitStatus, data: &Path, root_store: &Store) -> Result<ParallelOutcome> {
+    let proof = fs::read_to_string(&run.marker).ok();
+    if run.marker.exists() {
+        let _ = fs::remove_file(&run.marker);
+    }
+    let completed = status.success() && proof.as_deref().map(str::trim) == Some("done");
+    let mut tasks = Tasks::open(data)?;
+    let still_owned = tasks
+        .list
+        .iter()
+        .any(|t| t.id == run.work.id && t.status == Status::Active && t.runner && t.session.as_deref() == Some(run.work.session.as_str()));
+    if !still_owned {
+        println!("task {} finished detached; its isolated workspace was not merged", run.work.id);
+        return Ok(ParallelOutcome::Detached);
+    }
+    if !completed {
+        let note = note_for_status(status);
+        let requeued = tasks.finish_active(run.work.id, Status::Queued, &note)?;
+        if requeued {
+            eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+        }
+        return Ok(ParallelOutcome::WorkerFailed);
+    }
+
+    let (_, after) = run.store.snapshot()?;
+    match root_store.merge(&run.store, &run.before, &after) {
+        Ok(changes) => {
+            let note = format!("completed in an isolated workspace; merged {} changed file(s)", changes.len());
+            if tasks.finish_active(run.work.id, Status::Done, &note)? {
+                println!("task {} done and merged", run.work.id);
+            }
+            Ok(ParallelOutcome::Done)
+        }
+        Err(e) => {
+            let note = format!("isolated workspace conflicted with the live workspace: {e:#}");
+            if tasks.finish_active(run.work.id, Status::Queued, &note)? {
+                eprintln!("task {} requeued: {note} (log: {})", run.work.id, run.log.display());
+            }
+            Ok(ParallelOutcome::MergeConflict)
+        }
+    }
+}
+
+/// Runs independent ready tasks concurrently in private workspace copies. Completion is explicit
+/// and the central queue changes only after a copy's exact diff merges; overlapping edits fall
+/// back to a later sequential retry instead of being force-merged.
+pub(crate) fn run_ready_parallel(
+    root: &Path,
+    data: &Path,
+    sessions: &Path,
+    worker: &Worker,
+    limit: Option<usize>,
+    parallel: usize,
+) -> Result<(usize, usize)> {
+    if parallel <= 1 {
+        return run_ready(root, data, sessions, worker, limit);
+    }
+    let _runner = runner_lock(data)?;
+    let recovered = recover_interrupted(data, sessions)?;
+    if recovered > 0 {
+        eprintln!("recovered {recovered} interrupted task(s)");
+    }
+    let root_store = Store::open(root, data)?;
+    let mut running: Vec<ParallelRunning> = Vec::new();
+    let mut attempted = Vec::new();
+    let mut retryable = Vec::new();
+    let mut retried = std::collections::HashSet::new();
+    let mut counted = std::collections::HashSet::new();
+    let mut ran = 0;
+    let mut failed = 0;
+    'outer: loop {
+        // Merge conflicts are races created by parallelism, not necessarily task failures. Retry
+        // one at a time after the concurrent wave so each fresh copy includes the winning merge.
+        let serialized_retry = running.is_empty() && !retryable.is_empty();
+        let slots = if serialized_retry { 1 } else { parallel };
+        while running.len() < slots && (serialized_retry || limit.is_none_or(|n| ran < n)) {
+            let work = if serialized_retry {
+                let id = retryable[0];
+                let Some(work) = claim_specific(data, sessions, root, id)? else {
+                    // A user or dependency change superseded the retry while it was isolated.
+                    retryable.remove(0);
+                    continue 'outer;
+                };
+                retryable.remove(0);
+                work
+            } else {
+                let Some(work) = claim(data, sessions, root, &attempted)? else { break };
+                attempted.push(work.id);
+                work
+            };
+            let id = work.id;
+            if counted.insert(id) {
+                ran += 1;
+            }
+            match start_parallel(root, data, worker, work) {
+                Ok(started) => {
+                    println!("task {} started in isolated session {}", started.work.id, started.work.session);
+                    running.push(started);
+                }
+                Err(e) => {
+                    let note = format!("isolated worker could not start: {e:#}");
+                    let mut tasks = Tasks::open(data)?;
+                    let _ = tasks.finish_active(id, Status::Queued, &note)?;
+                    eprintln!("task {id} requeued: {note}");
+                    failed += 1;
+                }
+            }
+        }
+        if running.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut i = 0;
+        while i < running.len() {
+            let Some(status) = running[i].child.try_wait()? else {
+                i += 1;
+                continue;
+            };
+            let run = running.remove(i);
+            match finish_parallel(&run, status, data, &root_store)? {
+                ParallelOutcome::Done | ParallelOutcome::Detached => {}
+                ParallelOutcome::WorkerFailed => failed += 1,
+                ParallelOutcome::MergeConflict => {
+                    if retried.contains(&run.work.id) {
+                        failed += 1;
+                    } else {
+                        retried.insert(run.work.id);
+                        retryable.push(run.work.id);
+                    }
+                }
+            }
+        }
+    }
+    Ok((ran, failed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,7 +462,7 @@ mod tests {
         let mut mode = std::fs::metadata(&script).unwrap().permissions();
         mode.set_mode(0o755);
         std::fs::set_permissions(&script, mode).unwrap();
-        Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false }
+        Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false, sandbox: true }
     }
 
     fn manual_done_worker(dir: &Path, log: &Path, code: i32) -> Worker {
@@ -401,7 +650,15 @@ mod tests {
     #[test]
     fn worker_arguments_do_not_expose_task_text() {
         let dir = tempfile::tempdir().unwrap();
-        let worker = Worker { program: dir.path().join("eviq"), mode: None, model: None, check: None, script: None, no_sandbox: false };
+        let worker = Worker {
+            program: dir.path().join("eviq"),
+            mode: None,
+            model: None,
+            check: None,
+            script: None,
+            no_sandbox: false,
+            sandbox: true,
+        };
         let cmd = worker.command(dir.path(), "session-id");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!args.iter().any(|a| a.contains("private task")), "{args:?}");
@@ -433,5 +690,80 @@ mod tests {
         assert_eq!(task.status, Status::Queued);
         assert!(task.session.is_some());
         assert!(task.note.contains("status 7"), "{}", task.note);
+    }
+    fn isolated_worker(dir: &Path, log: &Path, mode: &str) -> Worker {
+        let script = dir.join("parallel-eviq");
+        let barrier = dir.join("barrier");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ninput='{}'/worker-input-$$\ncat > \"$input\"\ncat \"$input\" >> '{}'\npython3 - \"$input\" \"$@\" <<'PY'\nimport os, re, sys, time\nprompt = open(sys.argv[1]).read()\nargs = sys.argv[2:]\nroot = args[args.index('--dir') + 1]\ntask_id = int(re.search(r'Task #(\\d+):', prompt).group(1))\nmarker = '.eviq-task-complete'\nmode = {mode:?}\nbarrier = {barrier:?}\nif mode == 'barrier':\n    os.makedirs(barrier, exist_ok=True)\n    open(os.path.join(barrier, f'{{task_id}}.start'), 'w').write('started')\n    peer = os.path.join(barrier, f'{{3 - task_id}}.start')\n    deadline = time.time() + 2.0\n    while time.time() < deadline and not os.path.exists(peer):\n        time.sleep(0.01)\n    if not os.path.exists(peer):\n        sys.exit(9)\n    name = f'task-{{task_id}}.txt'\nelse:\n    name = 'shared.txt'\nopen(os.path.join(root, name), 'w').write(f'task {{task_id}}')\nopen(os.path.join(root, marker), 'w').write('done\\n')\nPY\n",
+                dir.display(),
+                log.display(),
+                mode = mode,
+                barrier = barrier.display().to_string()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        Worker { program: script, mode: None, model: None, check: None, script: None, no_sandbox: false, sandbox: true }
+    }
+
+    #[test]
+    fn independent_parallel_tasks_merge_disjoint_changes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("seed.txt"), "seed").unwrap();
+        std::fs::write(root.path().join(crate::snapshot::COMPLETION_MARKER), "preexisting user data").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("first isolated task", vec![]).unwrap();
+        tasks.add("second isolated task", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "barrier");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, None, 2).unwrap();
+        assert_eq!(ran, (2, 0));
+        assert_eq!(std::fs::read_to_string(root.path().join("task-1.txt")).unwrap(), "task 1");
+        assert_eq!(std::fs::read_to_string(root.path().join("task-2.txt")).unwrap(), "task 2");
+        assert_eq!(std::fs::read_to_string(root.path().join(crate::snapshot::COMPLETION_MARKER)).unwrap(), "preexisting user data");
+        assert!(
+            !std::fs::read_dir(root.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".eviq-task-complete-"))
+        );
+        let index_count = std::fs::read_dir(data.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("index-"))
+            .count();
+        assert_eq!(index_count, 1, "only the real workspace scan cache remains");
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert!(tasks.list.iter().all(|t| t.status == Status::Done));
+        assert!(tasks.list.iter().all(|t| !t.runner));
+        let prompts = std::fs::read_to_string(log).unwrap();
+        assert!(prompts.contains("isolated parallel copy"), "{prompts}");
+        assert!(prompts.contains("use the `tasks` tool to mark task"), "{prompts}");
+    }
+
+    #[test]
+    fn overlapping_parallel_changes_requeue_the_later_task() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sessions = data.path().join("sessions");
+        let log = data.path().join("worker.log");
+        let mut tasks = Tasks::open(data.path()).unwrap();
+        tasks.add("first overlapping task", vec![]).unwrap();
+        tasks.add("second overlapping task", vec![]).unwrap();
+        drop(tasks);
+
+        let worker = isolated_worker(data.path(), &log, "conflict");
+        let ran = run_ready_parallel(root.path(), data.path(), &sessions, &worker, Some(2), 2).unwrap();
+        assert_eq!(ran, (2, 0));
+        let merged = std::fs::read_to_string(root.path().join("shared.txt")).unwrap();
+        assert!(merged == "task 1" || merged == "task 2", "{merged}");
+        let tasks = Tasks::open(data.path()).unwrap();
+        assert!(tasks.list.iter().all(|t| t.status == Status::Done));
+        assert!(tasks.list.iter().any(|t| t.note.contains("merged 1 changed file")));
     }
 }

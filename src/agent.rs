@@ -685,6 +685,7 @@ impl Agent {
         let mut overflows = 0;
         let mut claims_checked = false;
         let mut reviewed = false;
+        let mut task_completion_nudges = 0;
         let mut sent_back = 0;
         let mut retry_temperature = None;
         let mut repair_output_budget = None;
@@ -1278,6 +1279,42 @@ impl Agent {
                     && let Some(note) = self.done_hooks(true, sent_back < 3, &text, host).await
                 {
                     sent_back += 1;
+                    self.session.record(Record::Msg { m: Message::user_text(note) })?;
+                    continue;
+                }
+                let completion_claimed = claims_task_completion(&text);
+                if self.depth == 0
+                    && let Ok(id) = std::env::var("EVIQ_PARALLEL_TASK")
+                    && textual_parallel_completion(&text, &id)
+                {
+                    if let Ok(task_id) = id.parse::<usize>() {
+                        crate::tasks::record_parallel_completion(&self.root(), Some(task_id))?;
+                        host.event(Event::Notice { text: "Recorded the worker's exact textual completion command.".into() });
+                        self.emit_state(host);
+                        return Ok(());
+                    }
+                }
+                if self.depth == 0
+                    && task_completion_nudges < 2
+                    && let Ok(id) = std::env::var("EVIQ_PARALLEL_TASK")
+                    && !self.root().join(crate::snapshot::COMPLETION_MARKER).exists()
+                {
+                    task_completion_nudges += 1;
+                    let note = match (self.settings.interface == crate::adaptive::Interface::PlainAction, completion_claimed) {
+                        (true, true) => format!(
+                            "[Eviq] The implementation work appears finished, but completion proof is missing. Reply with exactly these four lines and nothing else:\nACTION: tasks\nOP: status\nID: {id}\nSTATUS: done"
+                        ),
+                        (true, false) => format!(
+                            "[Eviq] The parallel task is ending without completion proof. If and only if the task is fully complete, reply with exactly these four lines and nothing else:\nACTION: tasks\nOP: status\nID: {id}\nSTATUS: done\nIf it is incomplete, do not run that action; explain the blocker instead."
+                        ),
+                        (false, true) => format!(
+                            "[Eviq] The implementation work appears finished, but completion proof is missing. Your next reply must be exactly one `tasks` tool call with `action`=`status`, `id`={id}, and `status`=`done`; no prose."
+                        ),
+                        (false, false) => format!(
+                            "[Eviq] The parallel task is ending without completion proof. If and only if the task is fully complete, your next reply must be exactly one `tasks` tool call with `action`=`status`, `id`={id}, and `status`=`done`; no prose. If it is incomplete, do not make that call; explain the blocker instead."
+                        ),
+                    };
+                    host.event(Event::Notice { text: "Asking the worker to record parallel task completion.".into() });
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
                 }
@@ -5589,6 +5626,51 @@ pub(crate) fn requested_check(text: &str) -> Option<String> {
     })
 }
 
+/// Recognizes only an exact textual `tasks` completion command for this worker. Some hybrid
+/// models can use tools during implementation but render the final tool call as plain text; the
+/// exact-command fallback preserves explicit completion without turning prose claims into proof.
+fn textual_parallel_completion(text: &str, id: &str) -> bool {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    if lower == format!("tasks status {id} done") || lower == format!("/tasks status {id} done") {
+        return true;
+    }
+    let parts: Vec<&str> = lower.split_whitespace().collect();
+    if parts.len() == 4
+        && parts[0].trim_start_matches('/') == "tasks"
+        && parts[1] == "action=status"
+        && parts[2] == format!("id={id}")
+        && parts[3] == "status=done"
+    {
+        return true;
+    }
+    lower == format!("action: tasks\nop: status\nid: {id}\nstatus: done")
+}
+
+/// Whether a final answer explicitly claims completion. Incomplete or ambiguous answers get a
+/// conditional completion reminder instead of a forceful completion instruction.
+fn claims_task_completion(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let negative = [
+        "not complete",
+        "incomplete",
+        "not finished",
+        "blocked",
+        "cannot complete",
+        "can't complete",
+        "unable to complete",
+        "could not complete",
+        "failed to complete",
+        "未完成",
+        "没有完成",
+        "无法完成",
+        "不能完成",
+        "阻塞",
+    ];
+    let positive = ["task is complete", "is complete", "completed", "finished", "done", "no further action", "完成", "已完成", "任务完成"];
+    positive.iter().any(|p| lower.contains(p)) && !negative.iter().any(|n| lower.contains(n))
+}
+
 fn explains_missing_verification(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let admits_missing = lower.contains("unverified")
@@ -6048,6 +6130,28 @@ pub(crate) mod tests {
         assert!(explains_missing_verification("Tests were not run: pytest is not installed."));
         assert!(!explains_missing_verification("If you run this command, you can see whether it passes."));
         assert!(!explains_missing_verification("Done."));
+    }
+
+    #[test]
+    fn completion_claims_are_distinct_from_incomplete_explanations() {
+        assert!(claims_task_completion("Task #1 is complete. No other changes were made."));
+        assert!(claims_task_completion("Done; the requested file was created."));
+        assert!(claims_task_completion("任务已完成。"));
+        assert!(!claims_task_completion("Blocked: the test cannot run here."));
+        assert!(!claims_task_completion("The task is not complete because the build still fails."));
+        assert!(!claims_task_completion("任务未完成，因为测试失败。"));
+        assert!(!claims_task_completion("I looked at the file."));
+    }
+
+    #[test]
+    fn exact_textual_completion_commands_do_not_include_prose_or_wrong_tasks() {
+        assert!(textual_parallel_completion("tasks status 2 done", "2"));
+        assert!(textual_parallel_completion("/tasks status 2 done", "2"));
+        assert!(textual_parallel_completion("tasks action=status id=2 status=done", "2"));
+        assert!(textual_parallel_completion("ACTION: tasks\nOP: status\nID: 2\nSTATUS: done", "2"));
+        assert!(!textual_parallel_completion("I ran tasks status 2 done", "2"));
+        assert!(!textual_parallel_completion("tasks status 1 done", "2"));
+        assert!(!textual_parallel_completion("tasks status 2 done\nplease continue", "2"));
     }
 
     #[tokio::test]

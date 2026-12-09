@@ -53,6 +53,25 @@ pub struct Task {
     pub updated: u64,
 }
 
+/// Where the persistent queue lives. Parallel worker sessions receive EVIQ_TASKS_DIR so their
+/// built-in task tool cannot close central work before the runner has merged their private copy.
+pub(crate) fn queue_dir(project: &std::path::Path) -> std::path::PathBuf {
+    std::env::var_os("EVIQ_TASKS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| project.to_path_buf())
+}
+
+/// Records completion proof for the one parallel task owning this process. Returns false when
+/// the caller named another task, so a wrong model action cannot become proof.
+pub(crate) fn record_parallel_completion(root: &std::path::Path, id: Option<usize>) -> Result<bool> {
+    if let Ok(expected) = std::env::var("EVIQ_PARALLEL_TASK")
+        && let Ok(expected) = expected.parse::<usize>()
+        && id != Some(expected)
+    {
+        return Ok(false);
+    }
+    crate::snapshot::durable_write(&root.join(crate::snapshot::COMPLETION_MARKER), b"done\n", None)?;
+    Ok(true)
+}
+
 pub struct Tasks {
     path: PathBuf,
     pub list: Vec<Task>,
@@ -371,8 +390,18 @@ impl crate::tools::Tool for TaskTool {
         Box::pin(async move {
             let Some(project) = &cx.project else { bail!("persistent tasks are unavailable here") };
             let a: TaskArgs = crate::tools::args(input)?;
-            let mut tasks = Tasks::open(project)?;
             let action = a.action.as_deref().unwrap_or("list");
+            if std::env::var_os("EVIQ_TASKS_DIR").is_some() && action == "status" && a.status.as_deref() == Some("done") {
+                // Parallel workers must not close the central task before their private diff is
+                // merged. Their normal `tasks done` action therefore becomes durable completion
+                // proof in the private copy, which the runner converts into central completion.
+                if !record_parallel_completion(&cx.root, a.id)? {
+                    let expected = std::env::var("EVIQ_PARALLEL_TASK").unwrap_or_else(|_| "assigned".into());
+                    return Ok(crate::tools::Outcome::fail(format!("use the exact parallel task id {expected}")));
+                }
+                return Ok(crate::tools::Outcome::ok("task completion recorded for the parallel runner", "task completion recorded"));
+            }
+            let mut tasks = Tasks::open(&queue_dir(project))?;
             let text = match action {
                 "list" => tasks.render(),
                 "add" => {

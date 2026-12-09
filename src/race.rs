@@ -321,19 +321,46 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
 
 /// Copies files selected by the same ignore-aware walker as the file index: build artifacts,
 /// dependency trees and `.git` never become part of a checkpoint, race or proof copy.
-/// Dependency directories a copy links to instead of copying, so its checks find installed
-/// packages. Only while the sandbox is on: a command in the copy can then read them but not write
-/// through the link into the real workspace.
+/// Dependency directories are linked for a confined worker, so checks can read installed packages
+/// without letting commands write through into the real workspace. Unconfined workers get physical
+/// copies instead.
 const SHARED_DEPENDENCIES: [&str; 3] = ["node_modules", ".venv", "venv"];
 
-pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    tokio::fs::create_dir_all(to).await?;
-    if crate::sandbox::active() {
-        for d in SHARED_DEPENDENCIES {
-            let src = from.join(d);
-            if src.is_dir() && !src.is_symlink() {
+fn copy_plain(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if src.is_symlink() {
+            let target = fs::read_link(&src)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &dst)?;
+            #[cfg(not(unix))]
+            std::os::windows::fs::symlink_file(target, &dst)?;
+        } else if src.is_dir() {
+            copy_plain(&src, &dst)?;
+        } else {
+            fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy a workspace, either linking dependency directories (safe for a confined worker) or
+/// duplicating them (necessary for an unconfined one).
+pub fn copy_tree_blocking_for_worker(from: &Path, to: &Path, confined: bool) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for d in SHARED_DEPENDENCIES {
+        let src = from.join(d);
+        if src.is_dir() && !src.is_symlink() {
+            if confined {
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&src, to.join(d))?;
+                #[cfg(not(unix))]
+                std::os::windows::fs::symlink_dir(&src, to.join(d))?;
+            } else {
+                copy_plain(&src, &to.join(d))?;
             }
         }
     }
@@ -341,7 +368,7 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         let src = from.join(&rel);
         let dst = to.join(&rel);
         if let Some(parent) = dst.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            fs::create_dir_all(parent)?;
         }
         if src.is_symlink() {
             let target = std::fs::read_link(&src)?;
@@ -350,10 +377,19 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
             #[cfg(not(unix))]
             std::os::windows::fs::symlink_file(target, &dst)?;
         } else {
-            tokio::fs::copy(&src, &dst).await?;
+            fs::copy(&src, &dst)?;
         }
     }
     Ok(())
+}
+
+pub fn copy_tree_blocking(from: &Path, to: &Path) -> Result<()> {
+    copy_tree_blocking_for_worker(from, to, crate::sandbox::active())
+}
+
+pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || copy_tree_blocking(&from, &to)).await?
 }
 
 #[cfg(test)]
@@ -652,5 +688,22 @@ VERDICT: approve",
         assert_eq!(seen.len(), 2, "implementation, then review");
         let review = seen[1].messages[0].text();
         assert!(review.contains("prompt-hook-ran"), "{review}");
+    }
+    #[test]
+    fn worker_copies_link_dependencies_only_when_confined() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("node_modules")).unwrap();
+        fs::write(root.path().join("node_modules/pkg.js"), "pkg").unwrap();
+        let out = tempfile::tempdir().unwrap();
+
+        let confined = out.path().join("confined");
+        copy_tree_blocking_for_worker(root.path(), &confined, true).unwrap();
+        assert!(confined.join("node_modules").is_symlink());
+        assert_eq!(fs::read_to_string(confined.join("node_modules/pkg.js")).unwrap(), "pkg");
+
+        let unconfined = out.path().join("unconfined");
+        copy_tree_blocking_for_worker(root.path(), &unconfined, false).unwrap();
+        assert!(!unconfined.join("node_modules").is_symlink());
+        assert_eq!(fs::read_to_string(unconfined.join("node_modules/pkg.js")).unwrap(), "pkg");
     }
 }

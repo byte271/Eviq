@@ -47,7 +47,7 @@ Community
 - [x] Web search as an evidence pipeline: canonicalization, deduplication, source classification, parallel extraction and cited passages
 - [x] Static skill-install audit for network, credential, persistence, execution and symlink risks
 - [x] Persistent per-workspace task queue, exposed both as `eviq task` and the `tasks` tool
-- [x] Sequential multi-session task runner with durable per-task sessions
+- [x] Multi-session task runner with durable per-task sessions and isolated parallel workspaces
 - [x] Private HOME and workspace copies for writing subagents
 - [x] Exact recall artifacts for subagent transcripts, tied to parent-session cleanup
 - [x] Verified repair execution: isolated candidate validation, compatibility checks, and adaptive model fallback
