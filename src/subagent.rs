@@ -218,6 +218,11 @@ impl Agent {
                 }
                 let _ = write!(log, "## {} (round {})\n{}\n\n", role.name, round + 1, clip(last.trim(), 6_000));
             }
+            let final_review = steps.last().is_some_and(|r| r.name == "review");
+            if !final_review {
+                review_changed = false;
+                review_manifest = None;
+            }
             if review_changed {
                 let _ = write!(
                     log,
@@ -491,6 +496,26 @@ mod tests {
             content.contains("Merged into the workspace (1 files)") && content.contains("## review (round 2)\nVERDICT: approve"),
             "{content}"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_team_final_writer_approval_merges_current_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = |s: &str| vec![Block::Text { text: s.into() }];
+        let check = "python3 -c 'assert True'";
+        let a = agent(
+            dir.path(),
+            vec![
+                text("VERDICT: approve"),
+                vec![tool("w", "write", json!({"path": "b.txt", "content": "two\n"}))],
+                vec![tool("v", "shell", json!({"command": check}))],
+                text("done\nVERDICT: approve"),
+            ],
+        );
+        let steps = ["review", "implement"].map(|name| a.roles.iter().find(|r| r.name == name).unwrap());
+        let out = a.team(&steps, 0, "create b".into(), "custom team").await.unwrap();
+        assert!(out.content.contains("b.txt"), "{}", out.content);
+        assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two\n");
     }
 
     #[tokio::test]
