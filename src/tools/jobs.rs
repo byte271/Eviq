@@ -28,33 +28,42 @@ const READ_CHARS: usize = 20_000;
 struct Tail {
     data: Vec<u8>,
     dropped: usize,
+    context: bool,
 }
 
 impl Tail {
     fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
-        if self.data.len() > 2 * KEEP {
-            let cut = self.data.len() - KEEP;
-            self.data.drain(..cut);
+        if self.logical_len() > 2 * KEEP {
+            let cut = self.logical_len() - KEEP;
+            let context_index = self.context_len() + cut - 1;
+            self.data.drain(..context_index);
             self.dropped += cut;
+            self.context = true;
         }
     }
 
+    fn context_len(&self) -> usize {
+        usize::from(self.context)
+    }
+
+    fn logical_len(&self) -> usize {
+        self.data.len() - self.context_len()
+    }
+
     fn end(&self) -> usize {
-        self.dropped + self.data.len()
+        self.dropped + self.logical_len()
     }
 
     fn since(&self, offset: usize) -> (String, bool) {
         let lost = offset < self.dropped;
-        let start = offset.max(self.dropped) - self.dropped;
+        let start = self.context_len() + offset.max(self.dropped) - self.dropped;
         (String::from_utf8_lossy(&self.data[start.min(self.data.len())..]).into_owned(), lost)
     }
 
     fn contains(&self, regex: &Regex, raw_pattern: &str) -> bool {
         let text = String::from_utf8_lossy(&self.data);
-        let stable_end = self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1);
-        let stable_len = String::from_utf8_lossy(&self.data[..stable_end]).len();
-        super::shell::stable_regex_match(regex, &text, stable_len, false, super::shell::boundary_sensitive(raw_pattern), self.dropped != 0)
+        super::shell::stable_regex_match(regex, &text, self.context_len(), false, super::shell::boundary_sensitive(raw_pattern))
     }
 }
 
@@ -406,8 +415,20 @@ mod tests {
     fn tail_discards_old_output() {
         let mut t = Tail::default();
         t.push(&vec![b'a'; 3 * KEEP]);
-        assert_eq!(t.data.len(), KEEP);
+        assert_eq!(t.logical_len(), KEEP);
         let (text, lost) = t.since(0);
         assert!(lost && text.len() == KEEP);
+    }
+
+    #[test]
+    fn truncated_tail_keeps_context_without_hiding_later_matches() {
+        let mut t = Tail { data: b"xREADY rest".to_vec(), dropped: 1, context: true };
+        let broad = Regex::new("(?s).*READY\\b").unwrap();
+        assert!(t.contains(&broad, "(?s).*READY\\b"));
+
+        let bounded = Regex::new("\\bREADY\\b").unwrap();
+        assert!(!t.contains(&bounded, "\\bREADY\\b"));
+        t.data[0] = b'\n';
+        assert!(t.contains(&bounded, "\\bREADY\\b"));
     }
 }

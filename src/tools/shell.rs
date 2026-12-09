@@ -20,13 +20,13 @@ const OUTPUT_CHARS: usize = 30_000;
 const WATCH_KEEP: usize = 1 << 20;
 
 /// Bounded rolling output used only for early-stop matching. The final tool result remains capped
-/// separately, so matches after that cap still reach the watcher. Output boundaries are not stable
-/// until a newline arrives; regexes with anchors or word boundaries therefore scan only complete
-/// lines unless the stream has closed.
+/// separately, so matches after that cap still reach the watcher. Boundary-sensitive regex matches
+/// count while streaming only when following bytes make their boundary stable; otherwise they wait
+/// until more output arrives or the streams close.
 #[derive(Default)]
 pub(crate) struct StreamWatch {
     data: Vec<u8>,
-    dropped: usize,
+    context: bool,
     writes: usize,
 }
 
@@ -34,10 +34,14 @@ impl StreamWatch {
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         self.writes += 1;
-        if self.data.len() > 2 * WATCH_KEEP {
-            let cut = self.data.len() - WATCH_KEEP;
-            self.data.drain(..cut);
-            self.dropped += cut;
+        let logical_len = self.data.len() - usize::from(self.context);
+        if logical_len > 2 * WATCH_KEEP {
+            let cut = logical_len - WATCH_KEEP;
+            // Keep the byte immediately before the retained logical window as context. It is not
+            // part of the match start positions, but word/line boundaries can inspect it.
+            let context_index = usize::from(self.context) + cut - 1;
+            self.data.drain(..context_index);
+            self.context = true;
         }
     }
 
@@ -47,30 +51,22 @@ impl StreamWatch {
 
     pub(crate) fn contains(&self, regex: &Regex, pattern: &str, closed: bool) -> bool {
         let text = String::from_utf8_lossy(&self.data);
-        let stable_end = self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1);
-        // Lossy decoding can change byte lengths for invalid UTF-8, so measure the stable prefix
-        // after decoding rather than using the raw byte count as a regex offset.
-        let stable_len = String::from_utf8_lossy(&self.data[..stable_end]).len();
-        stable_regex_match(regex, &text, stable_len, closed, boundary_sensitive(pattern), self.dropped != 0)
+        stable_regex_match(regex, &text, usize::from(self.context), closed, boundary_sensitive(pattern))
     }
 }
 
-/// Matches streaming text without inventing an end-of-stream at the latest newline. A match that
-/// ends in the incomplete tail may depend on bytes that have not arrived yet; it counts only when
-/// the streams close. Matches at the start of a truncated rolling window are rejected because an
-/// absolute start anchor cannot be evaluated there.
-pub(crate) fn stable_regex_match(
-    regex: &Regex,
-    text: &str,
-    stable_len: usize,
-    closed: bool,
-    boundary_sensitive: bool,
-    truncated: bool,
-) -> bool {
+/// Matches streaming text without treating the current end of available output as stable. While
+/// the stream is open, a boundary-sensitive match counts only when at least one following byte has
+/// already arrived; end-of-input anchors and trailing word boundaries therefore cannot be revoked
+/// by future output. `shortest_match_at` also exposes non-greedy earlier matches that `find` can
+/// hide when a greedy prefix extends into the unfinished tail. `start` skips a retained context
+/// byte after truncation while still letting boundaries inspect it.
+pub(crate) fn stable_regex_match(regex: &Regex, text: &str, start: usize, closed: bool, boundary_sensitive: bool) -> bool {
     if !boundary_sensitive {
         return regex.is_match(text);
     }
-    regex.find_iter(text).any(|m| (closed || m.end() <= stable_len) && !(truncated && m.start() == 0))
+    let Some(end) = regex.shortest_match_at(text, start) else { return false };
+    closed || end < text.len()
 }
 
 pub(crate) fn boundary_sensitive(pattern: &str) -> bool {
@@ -150,8 +146,9 @@ impl Tool for Shell {
              streamed while the process runs. Set `stop_on` to a precise regular expression for output \
              that proves the run cannot succeed (for example a compiler's exact error marker): the whole \
              process group is killed as soon as it appears, instead of waiting for the timeout. Anchors \
-             and word boundaries are matched only on completed lines, so a partial flush cannot trigger \
-             them. Do not use broad words like `error` when a passing run may print them. For servers, use \
+             and word boundaries wait for enough following output to make the boundary stable, so a \
+             partial flush cannot trigger them. Do not use broad words like `error` when a passing run \
+             may print them. For servers, use \
              `background: true` and `jobs` with an output `pattern` rather than fixed sleeps. Commands are \
              sandboxed: they can write only the workspace, temp and package-cache directories, `.git` is \
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
@@ -338,12 +335,30 @@ mod tests {
     #[test]
     fn stream_end_anchor_does_not_use_the_latest_newline_as_eof() {
         let regex = Regex::new("fatal\\n\\z").unwrap();
-        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 6, false, true, false));
-        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 6, true, true, false));
-        assert!(stable_regex_match(&regex, "fatal\n", 6, true, true, false));
+        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 0, false, true));
+        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 0, true, true));
+        assert!(!stable_regex_match(&regex, "fatal\n", 0, false, true));
+        assert!(stable_regex_match(&regex, "fatal\n", 0, true, true));
 
         let line = Regex::new("(?m)^fatal$").unwrap();
-        assert!(stable_regex_match(&line, "fatal\ncontinuing", 6, false, true, false));
+        assert!(stable_regex_match(&line, "fatal\ncontinuing", 0, false, true));
+    }
+
+    #[test]
+    fn greedy_stream_match_still_sees_a_completed_line() {
+        let regex = Regex::new("(?m)^READY\\s*$").unwrap();
+        assert_eq!(regex.find("READY\n  ").map(|m| m.end()), Some(8));
+        assert!(stable_regex_match(&regex, "READY\n  ", 0, false, true));
+    }
+
+    #[test]
+    fn truncated_stream_watch_uses_context_without_hiding_later_matches() {
+        let watch = StreamWatch { data: b"xREADY rest".to_vec(), context: true, writes: 1 };
+        let broad = Regex::new("(?s).*READY\\b").unwrap();
+        assert!(watch.contains(&broad, "(?s).*READY\\b", false));
+
+        let bounded = Regex::new("\\bREADY\\b").unwrap();
+        assert!(!watch.contains(&bounded, "\\bREADY\\b", false));
     }
 
     #[tokio::test]
