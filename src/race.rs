@@ -639,10 +639,36 @@ fn copy_plain(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Logical workspace directories, including empty ones. File-only snapshots cannot represent
+/// them, but an isolated worker still has to see the same directory shape as the real workspace.
+fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    let filter_root = root.to_path_buf();
+    for entry in ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .add_custom_ignore_filename(".eviqignore")
+        .filter_entry(move |e| e.file_name() != ".git" && !crate::snapshot::generated_artifact_in(&filter_root, e.path()))
+        .build()
+    {
+        let entry = entry?;
+        if entry.path() == root {
+            continue;
+        }
+        if entry.file_type().is_some_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+            out.insert(entry.path().strip_prefix(root)?.to_str().context("workspace path is not UTF-8")?.to_owned());
+        }
+    }
+    Ok(out)
+}
+
 /// Copy a workspace, either linking dependency directories (safe for a confined worker) or
 /// duplicating them (necessary for an unconfined one).
 pub fn copy_tree_blocking_for_worker(from: &Path, to: &Path, confined: bool) -> Result<()> {
     fs::create_dir_all(to)?;
+    for rel in workspace_directories(from)? {
+        fs::create_dir_all(to.join(rel))?;
+    }
     for d in SHARED_DEPENDENCIES {
         let src = from.join(d);
         let dst = to.join(d);
@@ -889,6 +915,17 @@ mod tests {
         assert!(copied.path().join("pending-locks/tracked.txt").exists());
         assert!(!copied.path().join("central/sessions/.eviq-workspaces/race-live/ws/worker-only.txt").exists());
         assert!(!copied.path().join("central/sessions/pending-locks/.workspace-race-live.lock.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn copies_preserve_empty_workspace_directories() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("empty/nested")).unwrap();
+        fs::write(root.path().join("file.txt"), "content").unwrap();
+        let copied = tempfile::tempdir().unwrap();
+        copy_tree(root.path(), copied.path()).await.unwrap();
+        assert!(copied.path().join("empty/nested").is_dir());
+        assert_eq!(fs::read_to_string(copied.path().join("file.txt")).unwrap(), "content");
     }
 
     #[test]
