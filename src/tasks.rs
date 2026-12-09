@@ -259,6 +259,9 @@ impl Tasks {
         let Some(task) = self.list.iter_mut().find(|t| t.id == id) else { bail!("no task {id}") };
         task.session = session;
         task.checkpoint = checkpoint;
+        // Manual attachment/detachment takes ownership away from the runner. This prevents
+        // automatic recovery from starting a second worker when the detached one may still run.
+        task.runner = false;
         task.updated = crate::session::now();
         self.save()
     }

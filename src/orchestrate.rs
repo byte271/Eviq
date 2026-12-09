@@ -93,7 +93,10 @@ fn recover_interrupted(data: &Path, sessions: &Path) -> Result<usize> {
             if t.status != Status::Active || !t.runner {
                 return false;
             }
-            let Some(session) = &t.session else { return true };
+            // A detached runner-owned task may still have a live worker whose identity is no
+            // longer recorded. Never start a duplicate automatically; detaching transfers
+            // responsibility back to the user, who can explicitly queue the task again.
+            let Some(session) = &t.session else { return false };
             interrupted.contains(session) || !sessions.join(format!("{session}.live")).exists()
         })
         .map(|t| t.id)
@@ -335,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn detached_runner_owned_tasks_are_recovered_with_fresh_sessions() {
+    fn detached_runner_owned_tasks_are_not_duplicated() {
         let root = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let sessions = data.path().join("sessions");
@@ -351,11 +354,11 @@ mod tests {
 
         let worker = fake_worker(data.path(), &log, 0, true);
         let ran = run_ready(root.path(), data.path(), &sessions, &worker, None).unwrap();
-        assert_eq!(ran, (1, 0));
+        assert_eq!(ran, (0, 0));
         let tasks = Tasks::open(data.path()).unwrap();
         let task = tasks.list.iter().find(|t| t.id == task).unwrap();
-        assert_eq!(task.status, Status::Done);
-        assert_ne!(task.session.as_deref(), Some(id.as_str()));
+        assert_eq!(task.status, Status::Active);
+        assert_eq!(task.session, None);
     }
 
     #[test]
