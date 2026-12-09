@@ -26,6 +26,7 @@ const WATCH_KEEP: usize = 1 << 20;
 #[derive(Default)]
 pub(crate) struct StreamWatch {
     data: Vec<u8>,
+    dropped: usize,
     writes: usize,
 }
 
@@ -36,6 +37,7 @@ impl StreamWatch {
         if self.data.len() > 2 * WATCH_KEEP {
             let cut = self.data.len() - WATCH_KEEP;
             self.data.drain(..cut);
+            self.dropped += cut;
         }
     }
 
@@ -44,13 +46,31 @@ impl StreamWatch {
     }
 
     pub(crate) fn contains(&self, regex: &Regex, pattern: &str, closed: bool) -> bool {
-        let end = if closed || !boundary_sensitive(pattern) {
-            self.data.len()
-        } else {
-            self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1)
-        };
-        regex.is_match(&String::from_utf8_lossy(&self.data[..end]))
+        let text = String::from_utf8_lossy(&self.data);
+        let stable_end = self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1);
+        // Lossy decoding can change byte lengths for invalid UTF-8, so measure the stable prefix
+        // after decoding rather than using the raw byte count as a regex offset.
+        let stable_len = String::from_utf8_lossy(&self.data[..stable_end]).len();
+        stable_regex_match(regex, &text, stable_len, closed, boundary_sensitive(pattern), self.dropped != 0)
     }
+}
+
+/// Matches streaming text without inventing an end-of-stream at the latest newline. A match that
+/// ends in the incomplete tail may depend on bytes that have not arrived yet; it counts only when
+/// the streams close. Matches at the start of a truncated rolling window are rejected because an
+/// absolute start anchor cannot be evaluated there.
+pub(crate) fn stable_regex_match(
+    regex: &Regex,
+    text: &str,
+    stable_len: usize,
+    closed: bool,
+    boundary_sensitive: bool,
+    truncated: bool,
+) -> bool {
+    if !boundary_sensitive {
+        return regex.is_match(text);
+    }
+    regex.find_iter(text).any(|m| (closed || m.end() <= stable_len) && !(truncated && m.start() == 0))
 }
 
 pub(crate) fn boundary_sensitive(pattern: &str) -> bool {
@@ -313,6 +333,30 @@ mod tests {
     #[test]
     fn cleans_escapes_and_progress() {
         assert_eq!(clean("\x1b[31mred\x1b[0m\n10%\r50%\r100%\n"), "red\n100%\n");
+    }
+
+    #[test]
+    fn stream_end_anchor_does_not_use_the_latest_newline_as_eof() {
+        let regex = Regex::new("fatal\\n\\z").unwrap();
+        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 6, false, true, false));
+        assert!(!stable_regex_match(&regex, "fatal\ncontinuing", 6, true, true, false));
+        assert!(stable_regex_match(&regex, "fatal\n", 6, true, true, false));
+
+        let line = Regex::new("(?m)^fatal$").unwrap();
+        assert!(stable_regex_match(&line, "fatal\ncontinuing", 6, false, true, false));
+    }
+
+    #[tokio::test]
+    async fn stream_end_anchor_does_not_stop_before_real_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let o = Shell
+            .run(json!({"command": "echo fatal; printf continuing; sleep 0.2; echo done", "timeout": 2, "stop_on": "fatal\\n\\z"}), &cx)
+            .await
+            .unwrap();
+        assert!(!o.error, "{}", o.content);
+        assert!(o.content.contains("done"), "{}", o.content);
+        assert!(!o.content.contains("stopped early"), "{}", o.content);
     }
 
     #[tokio::test]

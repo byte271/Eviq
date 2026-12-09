@@ -51,12 +51,10 @@ impl Tail {
     }
 
     fn contains(&self, regex: &Regex, raw_pattern: &str) -> bool {
-        let end = if super::shell::boundary_sensitive(raw_pattern) {
-            self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1)
-        } else {
-            self.data.len()
-        };
-        regex.is_match(&String::from_utf8_lossy(&self.data[..end]))
+        let text = String::from_utf8_lossy(&self.data);
+        let stable_end = self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1);
+        let stable_len = String::from_utf8_lossy(&self.data[..stable_end]).len();
+        super::shell::stable_regex_match(regex, &text, stable_len, false, super::shell::boundary_sensitive(raw_pattern), self.dropped != 0)
     }
 }
 
