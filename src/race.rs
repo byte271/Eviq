@@ -641,7 +641,7 @@ fn copy_plain(from: &Path, to: &Path) -> Result<()> {
 
 /// Logical workspace directories, including empty ones. File-only snapshots cannot represent
 /// them, but an isolated worker still has to see the same directory shape as the real workspace.
-fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<String>> {
+fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<PathBuf>> {
     let mut out = std::collections::BTreeSet::new();
     let filter_root = root.to_path_buf();
     for entry in ignore::WalkBuilder::new(root)
@@ -656,7 +656,7 @@ fn workspace_directories(root: &Path) -> Result<std::collections::BTreeSet<Strin
             continue;
         }
         if entry.file_type().is_some_and(|kind| kind.is_dir() && !kind.is_symlink()) {
-            out.insert(entry.path().strip_prefix(root)?.to_str().context("workspace path is not UTF-8")?.to_owned());
+            out.insert(entry.path().strip_prefix(root)?.to_owned());
         }
     }
     Ok(out)
@@ -922,9 +922,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("empty/nested")).unwrap();
         fs::write(root.path().join("file.txt"), "content").unwrap();
+        #[cfg(unix)]
+        let non_utf8 = {
+            use std::os::unix::ffi::OsStringExt;
+            let name = std::ffi::OsString::from_vec(vec![b'n', 0xff]);
+            fs::create_dir_all(root.path().join(&name)).unwrap();
+            name
+        };
         let copied = tempfile::tempdir().unwrap();
         copy_tree(root.path(), copied.path()).await.unwrap();
         assert!(copied.path().join("empty/nested").is_dir());
+        #[cfg(unix)]
+        assert!(copied.path().join(non_utf8).is_dir());
         assert_eq!(fs::read_to_string(copied.path().join("file.txt")).unwrap(), "content");
     }
 
