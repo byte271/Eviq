@@ -19,6 +19,7 @@ mod index;
 mod mcp;
 mod memory;
 mod message;
+mod orchestrate;
 mod policy;
 mod pressure;
 mod prompt;
@@ -211,6 +212,18 @@ enum TaskAction {
         #[arg(long)]
         checkpoint: Option<usize>,
     },
+    /// Run ready tasks in durable sessions, one at a time.
+    Run {
+        /// Stop after N tasks.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Permission mode for the worker sessions.
+        #[arg(long, value_enum)]
+        mode: Option<Mode>,
+        /// Verification command for the worker sessions.
+        #[arg(long, value_name = "CMD")]
+        check: Option<String>,
+    },
     /// Remove a task.
     #[command(alias = "remove")]
     Rm { id: usize },
@@ -402,6 +415,25 @@ async fn run(cli: Cli) -> Result<()> {
             Some(TaskAction::Attach { id, session, checkpoint }) => {
                 tasks.attach(*id, session.clone(), *checkpoint)?;
                 println!("task {id} attached");
+            }
+            Some(TaskAction::Run { limit, mode, check }) => {
+                // Worker processes must be able to claim the queue.
+                drop(tasks);
+                let worker = orchestrate::Worker {
+                    program: std::env::current_exe()?,
+                    mode: mode.or(cli.mode),
+                    model: cli.model.clone(),
+                    check: check.clone().or_else(|| cli.check.clone()),
+                    script: cli.script.clone(),
+                    no_sandbox: cli.no_sandbox,
+                };
+                let (ran, failed) = orchestrate::run_ready(&root, &data, &sessions, &worker, *limit)?;
+                if ran == 0 {
+                    println!("no runnable tasks");
+                }
+                if failed > 0 {
+                    bail!("{failed} task worker(s) failed; their sessions remain attached");
+                }
             }
             Some(TaskAction::Rm { id }) => {
                 tasks.remove(*id)?;
