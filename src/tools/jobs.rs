@@ -50,8 +50,13 @@ impl Tail {
         (String::from_utf8_lossy(&self.data[start.min(self.data.len())..]).into_owned(), lost)
     }
 
-    fn contains(&self, pattern: &Regex) -> bool {
-        pattern.is_match(&String::from_utf8_lossy(&self.data))
+    fn contains(&self, regex: &Regex, raw_pattern: &str) -> bool {
+        let end = if super::shell::boundary_sensitive(raw_pattern) {
+            self.data.iter().rposition(|byte| *byte == b'\n').map_or(0, |pos| pos + 1)
+        } else {
+            self.data.len()
+        };
+        regex.is_match(&String::from_utf8_lossy(&self.data[..end]))
     }
 }
 
@@ -191,7 +196,7 @@ impl Jobs {
         self.list.lock().unwrap().iter_mut().find(|j| j.id == id).is_none_or(|j| j.poll().is_some())
     }
 
-    fn output_matches_new(&self, id: usize, pattern: &Regex, scanned_end: &mut usize) -> bool {
+    fn output_matches_new(&self, id: usize, pattern: (&Regex, &str), scanned_end: &mut usize) -> bool {
         let list = self.list.lock().unwrap();
         list.iter().find(|j| j.id == id).is_some_and(|job| {
             let output = job.out.lock().unwrap();
@@ -200,13 +205,13 @@ impl Jobs {
                 false
             } else {
                 *scanned_end = end;
-                output.contains(pattern)
+                output.contains(pattern.0, pattern.1)
             }
         })
     }
 
     /// Waits until job `id` exits, output matches `pattern`, `limit` passes, or the call is cancelled.
-    pub async fn wait_for(&self, id: usize, limit: Duration, cx: &Ctx, pattern: Option<&Regex>) {
+    pub async fn wait_for(&self, id: usize, limit: Duration, cx: &Ctx, pattern: Option<(&Regex, &str)>) {
         let until = Instant::now() + limit;
         let mut scanned_end = 0;
         while !self.done(id) && Instant::now() < until && !cx.cancel.is_fired() {
@@ -303,7 +308,7 @@ impl Tool for JobsTool {
                 })
                 .transpose()?;
             if let Some(secs) = a.wait.filter(|_| !a.kill) {
-                cx.jobs.wait_for(id, Duration::from_secs(secs.min(1800)), cx, pattern.as_ref()).await;
+                cx.jobs.wait_for(id, Duration::from_secs(secs.min(1800)), cx, pattern.as_ref().zip(a.pattern.as_deref())).await;
             }
             let (text, state) = cx.jobs.read(id, a.kill)?;
             let lines = text.lines().count();
@@ -380,11 +385,23 @@ mod tests {
         let id = cx.jobs.start(&cx, "echo READY-NOW; sleep 30", Default::default(), None).unwrap();
         let pattern = Regex::new("READY-NOW").unwrap();
         let started = Instant::now();
-        cx.jobs.wait_for(id, Duration::from_secs(10), &cx, Some(&pattern)).await;
+        cx.jobs.wait_for(id, Duration::from_secs(10), &cx, Some((&pattern, "READY-NOW"))).await;
         assert!(started.elapsed() < Duration::from_secs(2));
         let (text, state) = cx.jobs.read(id, true).unwrap();
         assert!(text.contains("READY-NOW"), "{text}");
         assert!(state.contains("running") || state.contains("killed"), "{state}");
+    }
+
+    #[test]
+    fn anchored_tail_match_waits_for_a_complete_line() {
+        let mut tail = Tail::default();
+        let pattern = Regex::new("(?m)^READY$").unwrap();
+        tail.push(b"READY");
+        assert!(!tail.contains(&pattern, "(?m)^READY$"));
+        tail.push(b"x\n");
+        assert!(!tail.contains(&pattern, "(?m)^READY$"));
+        tail.push(b"READY\n");
+        assert!(tail.contains(&pattern, "(?m)^READY$"));
     }
 
     #[test]

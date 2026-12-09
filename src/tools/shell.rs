@@ -53,7 +53,7 @@ impl StreamWatch {
     }
 }
 
-fn boundary_sensitive(pattern: &str) -> bool {
+pub(crate) fn boundary_sensitive(pattern: &str) -> bool {
     pattern.contains('^')
         || pattern.contains('$')
         || pattern.contains("\\b")
