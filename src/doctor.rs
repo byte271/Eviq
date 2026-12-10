@@ -66,9 +66,25 @@ pub async fn run(root: &Path, data: &Path) -> Result<()> {
         (None, Some(t)) => good("check", &format!("`check` runs `{t}`; set `check` in config.toml to run it after every change")),
         (None, None) => warn("check", "no test command found; set `check` in config.toml so Eviq can verify changes"),
     }
-    let skills = crate::skill::available(root, config::config_dir().as_deref(), trusted);
     let roles = crate::role::available(root, config::config_dir().as_deref(), trusted);
-    good("skills", &format!("{} skills, {} subagent roles", skills.len(), roles.len()));
+    match crate::skill::catalog(root, config::config_dir().as_deref(), trusted) {
+        Ok(listed) => {
+            let skills = listed.iter().filter(|e| e.visibility == crate::skill::Visibility::Loaded).count();
+            let pending = listed.iter().filter(|e| e.visibility == crate::skill::Visibility::Pending).count();
+            let summary = format!("{skills} skills, {} subagent roles", roles.len());
+            if pending == 0 {
+                good("skills", &summary);
+            } else {
+                warn(
+                    "skills",
+                    &format!(
+                        "{summary}; {pending} external skill(s) changed or are not allowed yet; `eviq skill enable SOURCE` reviews them"
+                    ),
+                );
+            }
+        }
+        Err(e) => bad("skills", &format!("{e:#}")),
+    }
     if !cfg.mcp.is_empty() {
         good("mcp", &format!("{} configured: {}", cfg.mcp.len(), cfg.mcp.keys().cloned().collect::<Vec<_>>().join(", ")));
     }

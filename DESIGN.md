@@ -104,7 +104,11 @@ authority; the model can fetch surrounding context when evidence is insufficient
 operation. The installer scans executable content, network destinations, credential access,
 persistence changes, download execution, obfuscation and escaping symlinks, then researches network
 destinations through RDAP, their public homepages and the configured search backend before asking
-for confirmation. Persistent tasks live in one local JSON file per workspace and can reference the
+for confirmation. User-level skills from Claude Code (`~/.claude/skills`), Codex (`$CODEX_HOME/skills`
+or `~/.codex/skills`) and `~/.agents/skills` stay in place. `eviq skill enable` records consent for
+one source and an allow or deny for each skill's current content hash after that same static audit.
+A changed skill is not loaded again until `enable` runs. These skills never replace a built-in or a
+skill installed in the user's config directory. Persistent tasks live in one local JSON file per workspace and can reference the
 session/checkpoint where work is happening; `plan` remains the ephemeral checklist inside one task.
 `/tasks plan` is the deliberate entry into multi-session orchestration: the model proposes a bounded graph of
 self-contained worker briefs, narrow write scopes and deterministic read-only acceptance checks. Validation rejects

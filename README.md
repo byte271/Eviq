@@ -273,6 +273,15 @@ confirmation; nothing is copied before that point. `--yes` is the non-interactiv
 `eviq skill audit --research` to inspect without installing. The research is evidence, not proof of
 safety. `eviq skill list` shows installed skills.
 
+`eviq skill enable claude|codex|agents` reads skills already on disk in `~/.claude/skills`,
+`$CODEX_HOME/skills` (or `~/.codex/skills`) or `~/.agents/skills`, without copying them and without
+starting the other agent. Enabling a source is consent to read it. The same audit runs first:
+low-risk skills are allowed, anything else asks, and `--yes` is the non-interactive override. A
+skill whose files change is left out until that source is enabled again. Built-in skills and skills
+installed with `eviq skill add` keep the name when an external skill collides with them. `eviq skill
+sources` shows which directories are enabled; `eviq skill disable` stops reading one. The list marks
+a skill shadowed, pending or denied when it is not part of the prompt.
+
 ## Privacy
 
 Data leaves your machine only in three ways: requests to the model endpoint you configured, calls

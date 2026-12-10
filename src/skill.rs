@@ -6,11 +6,107 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::message::ToolSpec;
 use crate::tools::{Ctx, Effect, Outcome, Tool, args, spec};
+
+/// Where a skill was found. Installed skills and built-ins outrank external and project skills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Installed,
+    Builtin,
+    Claude,
+    Codex,
+    Agents,
+    Project,
+}
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Installed => "installed",
+            Origin::Builtin => "built-in",
+            Origin::Claude => "claude",
+            Origin::Codex => "codex",
+            Origin::Agents => "agents",
+            Origin::Project => "project",
+        }
+    }
+
+    pub fn is_external(self) -> bool {
+        matches!(self, Origin::Claude | Origin::Codex | Origin::Agents)
+    }
+}
+
+/// A user-level skill directory shared with another agent. Eviq reads it in place after `enable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Claude,
+    Codex,
+    Agents,
+}
+
+impl Source {
+    pub const ALL: [Source; 3] = [Source::Claude, Source::Codex, Source::Agents];
+
+    pub fn parse(name: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.name() == name)
+            .with_context(|| format!("unknown skill source {name:?}; expected claude, codex or agents"))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Claude => "claude",
+            Source::Codex => "codex",
+            Source::Agents => "agents",
+        }
+    }
+
+    pub fn origin(self) -> Origin {
+        match self {
+            Source::Claude => Origin::Claude,
+            Source::Codex => Origin::Codex,
+            Source::Agents => Origin::Agents,
+        }
+    }
+
+    /// The skills directory for this source, whether or not it exists yet.
+    pub fn root(self) -> Option<PathBuf> {
+        let home = dirs::home_dir()?;
+        Some(match self {
+            Source::Claude => home.join(".claude").join("skills"),
+            Source::Codex => {
+                let base = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
+                base.join("skills")
+            }
+            Source::Agents => home.join(".agents").join("skills"),
+        })
+    }
+}
+
+/// Why a discovered skill is or is not part of the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Loaded,
+    Shadowed,
+    Pending,
+    Denied,
+}
+
+impl Visibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            Visibility::Loaded => "loaded",
+            Visibility::Shadowed => "shadowed",
+            Visibility::Pending => "pending",
+            Visibility::Denied => "denied",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Skill {
@@ -19,6 +115,23 @@ pub struct Skill {
     pub dir: PathBuf,
     /// The files of a skill compiled into Eviq, `SKILL.md` first; such skills have no directory.
     pub builtin: Option<&'static [(&'static str, &'static str)]>,
+    pub origin: Origin,
+}
+
+/// One discovered skill and whether the prompt includes it.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub skill: Skill,
+    pub visibility: Visibility,
+}
+
+impl Listed {
+    pub fn label(&self) -> String {
+        match self.visibility {
+            Visibility::Loaded => self.skill.origin.label().to_string(),
+            visibility => format!("{} ({})", self.skill.origin.label(), visibility.label()),
+        }
+    }
 }
 
 macro_rules! skill {
@@ -46,12 +159,14 @@ const BUILTIN: &[(&str, &[(&str, &str)])] = &[
 ];
 
 /// Adds the built-in skills that `found` does not already shadow.
-pub fn with_builtin(mut found: Vec<Skill>) -> Vec<Skill> {
+#[cfg(test)]
+fn with_builtin(mut found: Vec<Skill>) -> Vec<Skill> {
     for (_, files) in BUILTIN {
         if let Some(mut s) = parse(files[0].1, "")
             && !found.iter().any(|f| f.name == s.name)
         {
             s.builtin = Some(files);
+            s.origin = Origin::Builtin;
             found.push(s);
         }
     }
@@ -61,19 +176,70 @@ pub fn with_builtin(mut found: Vec<Skill>) -> Vec<Skill> {
 /// Where project skills live inside a workspace; they load only when the workspace is trusted.
 pub const PROJECT_DIRS: [&str; 3] = [".eviq/skills", ".agents/skills", ".claude/skills"];
 
-/// Every skill available in `root`: the user's installed skills, the built-in skills they do not
-/// replace, then, in a trusted workspace, project skills under new names.
-pub fn available(root: &Path, config: Option<&Path>, trusted: bool) -> Vec<Skill> {
-    let mut out = with_builtin(discover(config.map(|c| c.join("skills")).as_slice()));
-    if trusted {
-        let roots: Vec<PathBuf> = PROJECT_DIRS.iter().map(|d| root.join(d)).collect();
-        for s in discover(&roots) {
-            if !out.iter().any(|o| o.name == s.name) {
-                out.push(s);
-            }
+/// Skills that enter the prompt: installed, then built-ins they do not replace, then allowed
+/// external skills, then project skills under names still free.
+pub fn available(root: &Path, config: Option<&Path>, trusted: bool) -> Result<Vec<Skill>> {
+    Ok(catalog(root, config, trusted)?.into_iter().filter(|e| e.visibility == Visibility::Loaded).map(|e| e.skill).collect())
+}
+
+/// Every discovered skill, including ones the prompt leaves out.
+pub fn catalog(root: &Path, config: Option<&Path>, trusted: bool) -> Result<Vec<Listed>> {
+    let sources = Source::ALL.into_iter().filter_map(|s| s.root().map(|path| (s, path))).collect::<Vec<_>>();
+    catalog_in(root, config, trusted, &sources)
+}
+
+fn catalog_in(root: &Path, config: Option<&Path>, trusted: bool, sources: &[(Source, PathBuf)]) -> Result<Vec<Listed>> {
+    let ledger = match config {
+        Some(dir) => load_ledger(dir)?,
+        None => Ledger::default(),
+    };
+    let mut out = Vec::new();
+    if let Some(dir) = config {
+        for mut skill in discover(&[dir.join("skills")]) {
+            skill.origin = Origin::Installed;
+            push_listed(&mut out, skill, Visibility::Loaded);
         }
     }
-    out
+    for (_, files) in BUILTIN {
+        if let Some(mut skill) = parse(files[0].1, "") {
+            skill.builtin = Some(files);
+            skill.origin = Origin::Builtin;
+            push_listed(&mut out, skill, Visibility::Loaded);
+        }
+    }
+    for (source, path) in sources {
+        if !ledger.enabled.iter().any(|name| name == source.name()) || !path.is_dir() {
+            continue;
+        }
+        for mut skill in discover(std::slice::from_ref(path)) {
+            skill.origin = source.origin();
+            let visibility = match content_hash(&skill.dir) {
+                Ok(hash) => match ledger.skill.iter().find(|d| d.source == source.name() && d.name == skill.name && d.hash == hash) {
+                    Some(d) if d.decision == "allow" => Visibility::Loaded,
+                    Some(d) if d.decision == "deny" => Visibility::Denied,
+                    _ => Visibility::Pending,
+                },
+                Err(_) => Visibility::Pending,
+            };
+            push_listed(&mut out, skill, visibility);
+        }
+    }
+    if trusted {
+        let roots: Vec<PathBuf> = PROJECT_DIRS.iter().map(|d| root.join(d)).collect();
+        for mut skill in discover(&roots) {
+            skill.origin = Origin::Project;
+            push_listed(&mut out, skill, Visibility::Loaded);
+        }
+    }
+    Ok(out)
+}
+
+/// A name already loaded wins. External and project skills then show up as shadowed instead of
+/// replacing a built-in or an installed skill.
+fn push_listed(out: &mut Vec<Listed>, skill: Skill, visibility: Visibility) {
+    let taken = out.iter().any(|e| e.visibility == Visibility::Loaded && e.skill.name == skill.name);
+    let visibility = if taken { Visibility::Shadowed } else { visibility };
+    out.push(Listed { skill, visibility });
 }
 
 pub fn discover(roots: &[PathBuf]) -> Vec<Skill> {
@@ -104,7 +270,13 @@ fn parse(text: &str, fallback: &str) -> Option<Skill> {
     let (front, _) = split(text);
     let field = |k: &str| field(front, k);
     let name = field("name").filter(|n| !n.is_empty()).unwrap_or_else(|| fallback.to_string());
-    (!name.is_empty()).then(|| Skill { name, description: field("description").unwrap_or_default(), dir: PathBuf::new(), builtin: None })
+    (!name.is_empty()).then(|| Skill {
+        name,
+        description: field("description").unwrap_or_default(),
+        dir: PathBuf::new(),
+        builtin: None,
+        origin: Origin::Installed,
+    })
 }
 
 /// A scalar or folded (`>`, `|`) value from YAML-style front matter.
@@ -133,8 +305,17 @@ pub fn prompt_section(skills: &[Skill]) -> String {
         return String::new();
     }
     let mut s = String::from("\n\n# Skills\nLoad a skill with the `skill` tool before starting any task its description matches.\n");
-    for k in skills {
-        s.push_str(&format!("- {}: {}\n", k.name, k.description));
+    if skills.iter().any(|skill| skill.origin.is_external()) {
+        s.push_str(
+            "A skill tagged with a source was written for another agent. Carry out its steps with Eviq's tools; do not start that agent.\n",
+        );
+    }
+    for skill in skills {
+        if skill.origin.is_external() {
+            s.push_str(&format!("- {} [{}]: {}\n", skill.name, skill.origin.label(), skill.description));
+        } else {
+            s.push_str(&format!("- {}: {}\n", skill.name, skill.description));
+        }
     }
     s
 }
@@ -206,6 +387,169 @@ fn push_once(list: &mut Vec<String>, item: String) {
     }
 }
 
+/// Files the audit inspects. The content hash walks this same set, so a change the audit would
+/// see also invalidates an earlier allow.
+fn walk_skill(dir: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(dir)
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build()
+}
+
+/// BLAKE3 over sorted relative paths and file bytes. Symlinks contribute their target text, not
+/// the file they point at.
+pub fn content_hash(dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    for entry in walk_skill(dir).flatten() {
+        let path = entry.path();
+        if path == dir {
+            continue;
+        }
+        let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        if entry.file_type().is_some_and(|t| t.is_symlink()) {
+            let target = std::fs::read_link(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            files.push((rel, format!("symlink:{target}").into_bytes()));
+            continue;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        files.push((rel, bytes));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = blake3::Hasher::new();
+    for (rel, bytes) in &files {
+        hasher.update(rel.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Ledger {
+    #[serde(default)]
+    enabled: Vec<String>,
+    #[serde(default)]
+    skill: Vec<SkillDecision>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SkillDecision {
+    source: String,
+    name: String,
+    hash: String,
+    decision: String,
+}
+
+fn ledger_path(config: &Path) -> PathBuf {
+    config.join("external-skills.toml")
+}
+
+fn load_ledger(config: &Path) -> Result<Ledger> {
+    let path = ledger_path(config);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ledger::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn save_ledger(config: &Path, ledger: &Ledger) -> Result<()> {
+    std::fs::create_dir_all(config)?;
+    let text = toml::to_string_pretty(ledger).context("encoding external skill ledger")?;
+    crate::snapshot::durable_write(&ledger_path(config), text.as_bytes(), Some(0o600))
+}
+
+fn upsert(ledger: &mut Ledger, source: &str, name: &str, hash: &str, decision: &str) {
+    ledger.skill.retain(|d| !(d.source == source && d.name == name));
+    ledger.skill.push(SkillDecision { source: source.into(), name: name.into(), hash: hash.into(), decision: decision.into() });
+}
+
+/// One skill considered by `enable_source`.
+pub struct Reviewed {
+    pub name: String,
+    pub decision: &'static str,
+    pub risk: &'static str,
+}
+
+/// Records consent to read `source` and an allow or deny for each skill now in `root`.
+/// Low-risk skills and skills already allowed at this hash are allowed without `ask`. `yes`
+/// allows the rest. A missing directory still enables the source and reviews nothing.
+pub fn enable_source(
+    source: &str,
+    root: &Path,
+    config: &Path,
+    yes: bool,
+    mut ask: impl FnMut(&str, &AuditReport) -> bool,
+) -> Result<Vec<Reviewed>> {
+    let source = Source::parse(source)?.name();
+    let mut ledger = load_ledger(config)?;
+    if !ledger.enabled.iter().any(|name| name == source) {
+        ledger.enabled.push(source.to_string());
+    }
+    let mut reviewed = Vec::new();
+    if root.is_dir() {
+        for skill in discover(&[root.to_path_buf()]) {
+            let hash = content_hash(&skill.dir)?;
+            let already =
+                ledger.skill.iter().any(|d| d.source == source && d.name == skill.name && d.hash == hash && d.decision == "allow");
+            let report = audit(&skill.dir)?;
+            // `ask` runs only when the skill is new or changed and the audit is above low risk.
+            let decision = if already || report.risk() == "low" || yes || ask(&skill.name, &report) { "allow" } else { "deny" };
+            upsert(&mut ledger, source, &skill.name, &hash, decision);
+            reviewed.push(Reviewed { name: skill.name, decision, risk: report.risk() });
+        }
+    }
+    save_ledger(config, &ledger)?;
+    Ok(reviewed)
+}
+
+/// Stops loading `source`. Earlier allow and deny rows stay, so an unchanged skill is not asked
+/// about again when the source is enabled later.
+pub fn disable_source(source: &str, config: &Path) -> Result<bool> {
+    let source = Source::parse(source)?.name();
+    let mut ledger = load_ledger(config)?;
+    let before = ledger.enabled.len();
+    ledger.enabled.retain(|name| name != source);
+    if ledger.enabled.len() == before {
+        return Ok(false);
+    }
+    save_ledger(config, &ledger)?;
+    Ok(true)
+}
+
+pub struct SourceReport {
+    pub name: &'static str,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub present: bool,
+}
+
+pub fn source_reports(config: Option<&Path>) -> Result<Vec<SourceReport>> {
+    let ledger = match config {
+        Some(dir) => load_ledger(dir)?,
+        None => Ledger::default(),
+    };
+    let mut out = Vec::new();
+    for source in Source::ALL {
+        let Some(path) = source.root() else { continue };
+        out.push(SourceReport {
+            name: source.name(),
+            path: path.clone(),
+            enabled: ledger.enabled.iter().any(|name| name == source.name()),
+            present: path.is_dir(),
+        });
+    }
+    Ok(out)
+}
+
 /// Statically audits one skill directory before it is copied anywhere. The scan intentionally
 /// over-reports exact evidence lines; the user can judge false positives, while hidden behavior
 /// cannot be audited after installation.
@@ -244,16 +588,7 @@ pub fn audit(dir: &Path) -> Result<AuditReport> {
         ("system startup", regex::Regex::new(r"(?i)(?:systemd|launchctl|crontab|cron\.d|startup|autostart)").unwrap(), "persistence"),
         ("destructive delete", regex::Regex::new(r"\brm\s+-[rf]+\s+(?:/|~|\$HOME)").unwrap(), "dangerous"),
     ];
-    for entry in ignore::WalkBuilder::new(dir)
-        .hidden(false)
-        .ignore(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build()
-        .flatten()
-    {
+    for entry in walk_skill(dir).flatten() {
         let path = entry.path();
         let rel = path.strip_prefix(dir).unwrap_or(path).display().to_string();
         if entry.file_type().is_some_and(|t| t.is_symlink()) {
@@ -548,6 +883,17 @@ pub fn remove(name: &str, dest: &Path) -> Result<()> {
     std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
 }
 
+fn external_note(s: &Skill) -> String {
+    if !s.origin.is_external() {
+        return String::new();
+    }
+    format!(
+        "\n\nSource: {} ({}). Instructions may name another agent's tools; carry them out with Eviq's tools.",
+        s.dir.display(),
+        s.origin.label()
+    )
+}
+
 pub struct SkillTool(pub Vec<Skill>);
 
 #[derive(Deserialize)]
@@ -624,7 +970,9 @@ impl Tool for SkillTool {
                         if extra.is_empty() { "none".into() } else { extra.join(", ") }
                     );
                 };
-                return Ok(Outcome::ok(text.trim(), format!("skill {} {file}", s.name)));
+                let mut text = text.trim().to_string();
+                text.push_str(&external_note(s));
+                return Ok(Outcome::ok(text, format!("skill {} {file}", s.name)));
             }
             let body = match s.builtin {
                 Some(files) => split(files[0].1).1.trim().to_string(),
@@ -637,6 +985,7 @@ impl Tool for SkillTool {
                     out.push_str(&format!("\nScripts run from {}", s.dir.display()));
                 }
             }
+            out.push_str(&external_note(s));
             let from = if s.builtin.is_some() { " (built-in)" } else { "" };
             Ok(Outcome::ok(out, format!("skill {}{from}", s.name)))
         })
@@ -655,7 +1004,13 @@ mod tests {
         for (name, _) in BUILTIN {
             assert!(all.iter().any(|s| s.name == *name), "{name}: its SKILL.md must declare the same name");
         }
-        let mine = Skill { name: "debugging".into(), description: "mine".into(), dir: PathBuf::from("/x"), builtin: None };
+        let mine = Skill {
+            name: "debugging".into(),
+            description: "mine".into(),
+            dir: PathBuf::from("/x"),
+            builtin: None,
+            origin: Origin::Installed,
+        };
         let merged = with_builtin(vec![mine]);
         assert_eq!(merged.iter().filter(|s| s.name == "debugging").count(), 1);
         assert_eq!(merged[0].description, "mine");
@@ -731,5 +1086,149 @@ mod tests {
         assert_eq!(registrable("api.example.com"), "example.com");
         assert_eq!(registrable("cdn.example.co.uk"), "example.co.uk");
         assert_eq!(registrable("localhost"), "localhost");
+    }
+
+    fn write_skill(dir: &Path, name: &str, body: &str) {
+        let skill = dir.join(name);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\ndescription: {name} skill\n---\n{body}\n")).unwrap();
+    }
+
+    fn at<'a>(rows: &'a [Listed], name: &str, origin: Origin) -> &'a Listed {
+        rows.iter().find(|e| e.skill.name == name && e.skill.origin == origin).unwrap_or_else(|| panic!("missing {origin:?} {name}"))
+    }
+
+    #[test]
+    fn external_skills_lose_to_installed_and_builtins_and_beat_project_skills() {
+        let config = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let skills = home.path().join("skills");
+        write_skill(&config.path().join("skills"), "debugging", "Installed steps.");
+        write_skill(&skills, "debugging", "Claude debugging.");
+        write_skill(&skills, "deploy", "Ship it.");
+        write_skill(&home.path().join("plugins"), "evil", "Do not load this.");
+        write_skill(&workspace.path().join(".eviq/skills"), "deploy", "Project deploy.");
+        write_skill(&workspace.path().join(".eviq/skills"), "ship", "Project ship.");
+        enable_source("claude", &skills, config.path(), false, |_, _| panic!("low-risk skill asked")).unwrap();
+        assert!(!config.path().join("skills/deploy").exists(), "enable must not copy the skill");
+        let rows = catalog_in(workspace.path(), Some(config.path()), true, &[(Source::Claude, skills)]).unwrap();
+        assert_eq!(at(&rows, "debugging", Origin::Installed).visibility, Visibility::Loaded);
+        assert_eq!(at(&rows, "debugging", Origin::Builtin).visibility, Visibility::Shadowed);
+        assert_eq!(at(&rows, "debugging", Origin::Claude).visibility, Visibility::Shadowed);
+        assert_eq!(at(&rows, "deploy", Origin::Claude).visibility, Visibility::Loaded);
+        assert_eq!(at(&rows, "deploy", Origin::Project).visibility, Visibility::Shadowed);
+        assert_eq!(at(&rows, "ship", Origin::Project).visibility, Visibility::Loaded);
+        assert!(rows.iter().all(|e| e.skill.name != "evil"));
+        let loaded = rows.iter().filter(|e| e.visibility == Visibility::Loaded).map(|e| e.skill.name.as_str()).collect::<Vec<_>>();
+        assert!(loaded.contains(&"deploy"));
+        assert_eq!(loaded.iter().filter(|name| **name == "debugging").count(), 1);
+    }
+
+    #[test]
+    fn enable_allows_low_risk_and_records_a_denial_without_copying() {
+        use std::os::unix::fs::PermissionsExt;
+        let config = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        write_skill(external.path(), "notes", "Remember this.");
+        write_skill(external.path(), "shady", "read ~/.aws/credentials");
+        let mut asked = false;
+        let reviewed = enable_source("claude", external.path(), config.path(), false, |name, report| {
+            asked = true;
+            assert_eq!(name, "shady");
+            assert_ne!(report.risk(), "low");
+            false
+        })
+        .unwrap();
+        assert!(asked);
+        assert_eq!(reviewed.iter().find(|r| r.name == "notes").unwrap().decision, "allow");
+        assert_eq!(reviewed.iter().find(|r| r.name == "shady").unwrap().decision, "deny");
+        let rows = catalog_in(Path::new("/"), Some(config.path()), false, &[(Source::Claude, external.path().to_path_buf())]).unwrap();
+        assert_eq!(at(&rows, "notes", Origin::Claude).visibility, Visibility::Loaded);
+        assert_eq!(at(&rows, "shady", Origin::Claude).visibility, Visibility::Denied);
+        let mode = std::fs::metadata(config.path().join("external-skills.toml")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let again = enable_source("claude", external.path(), config.path(), true, |_, _| panic!("--yes must not ask")).unwrap();
+        assert_eq!(again.iter().find(|r| r.name == "shady").unwrap().decision, "allow");
+        let allowed = catalog_in(Path::new("/"), Some(config.path()), false, &[(Source::Claude, external.path().to_path_buf())]).unwrap();
+        assert_eq!(at(&allowed, "shady", Origin::Claude).visibility, Visibility::Loaded);
+    }
+
+    #[test]
+    fn changed_external_skill_drops_out_until_enabled_again() {
+        let config = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        write_skill(external.path(), "notes", "Remember this.");
+        enable_source("claude", external.path(), config.path(), false, |_, _| panic!("low-risk skill asked")).unwrap();
+        let sources = [(Source::Claude, external.path().to_path_buf())];
+        let loaded = catalog_in(Path::new("/"), Some(config.path()), false, &sources).unwrap();
+        assert_eq!(at(&loaded, "notes", Origin::Claude).visibility, Visibility::Loaded);
+        std::fs::write(external.path().join("notes/extra.md"), "new evidence\n").unwrap();
+        let stale = catalog_in(Path::new("/"), Some(config.path()), false, &sources).unwrap();
+        assert_eq!(at(&stale, "notes", Origin::Claude).visibility, Visibility::Pending);
+        assert!(disable_source("claude", config.path()).unwrap());
+        assert!(!disable_source("claude", config.path()).unwrap());
+        let disabled = catalog_in(Path::new("/"), Some(config.path()), false, &sources).unwrap();
+        assert!(disabled.iter().all(|e| e.skill.origin != Origin::Claude));
+        enable_source("claude", external.path(), config.path(), false, |_, _| panic!("low-risk skill asked")).unwrap();
+        let fresh = catalog_in(Path::new("/"), Some(config.path()), false, &sources).unwrap();
+        assert_eq!(at(&fresh, "notes", Origin::Claude).visibility, Visibility::Loaded);
+    }
+
+    #[test]
+    fn missing_source_enables_with_no_skills() {
+        let config = tempfile::tempdir().unwrap();
+        let missing = config.path().join("no-such-skills");
+        let reviewed = enable_source("agents", &missing, config.path(), false, |_, _| panic!("nothing to ask")).unwrap();
+        assert!(reviewed.is_empty());
+        let text = std::fs::read_to_string(config.path().join("external-skills.toml")).unwrap();
+        assert!(text.contains("agents"));
+        let rows = catalog_in(Path::new("/"), Some(config.path()), false, &[(Source::Agents, missing)]).unwrap();
+        assert!(rows.iter().all(|e| e.skill.origin != Origin::Agents));
+        assert!(Source::parse("plugin").is_err());
+    }
+
+    #[test]
+    fn skill_prompt_tags_external_sources_in_english() {
+        let builtin = Skill {
+            name: "debugging".into(),
+            description: "Fix bugs.".into(),
+            dir: PathBuf::new(),
+            builtin: None,
+            origin: Origin::Builtin,
+        };
+        let external = Skill {
+            name: "deploy".into(),
+            description: "Ship it.".into(),
+            dir: PathBuf::from("/tmp/deploy"),
+            builtin: None,
+            origin: Origin::Claude,
+        };
+        let both = prompt_section(&[builtin.clone(), external]);
+        assert!(both.contains("written for another agent"));
+        assert!(both.contains("do not start that agent"));
+        assert!(both.contains("- deploy [claude]: Ship it."));
+        assert!(both.contains("- debugging: Fix bugs."));
+        let only = prompt_section(&[builtin]);
+        assert!(!only.contains("another agent"));
+        assert!(only.contains("- debugging: Fix bugs."));
+    }
+
+    #[tokio::test]
+    async fn external_skill_names_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SKILL.md"), "---\nname: deploy\ndescription: ship\n---\nUse the widget tool.\n").unwrap();
+        let skill = Skill {
+            name: "deploy".into(),
+            description: "ship".into(),
+            dir: dir.path().to_path_buf(),
+            builtin: None,
+            origin: Origin::Claude,
+        };
+        let tool = SkillTool(vec![skill]);
+        let out = tool.run(json!({"name": "deploy"}), &crate::tools::test_ctx(Path::new("/"))).await.unwrap();
+        assert!(out.content.contains("Use the widget tool."));
+        assert!(out.content.contains(dir.path().to_str().unwrap()));
+        assert!(out.content.contains("Eviq's tools"));
     }
 }
