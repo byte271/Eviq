@@ -224,6 +224,30 @@ async fn openai_stream_with_fragmented_tool_calls() {
 }
 
 #[tokio::test]
+async fn kimi_reasoning_is_kept_and_replayed() {
+    let chunks = [
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "inspect "}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "first", "content": "ok"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ];
+    let mut stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    stream.push_str("data: [DONE]\n\n");
+    let (base, server) = serve(vec![(200, stream)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "moonshotai/kimi-k3.1-pro".into(), effort: None });
+    let (done, text) = run(p).await;
+    server.await.unwrap();
+    assert_eq!(text, "ok");
+    assert_eq!(done.message.blocks[0], Block::Thinking { text: "inspect first".into(), signature: String::new() });
+
+    let mut req = request();
+    req.messages = vec![Message::user_text("hi"), done.message, Message::user_text("continue")];
+    let kimi = super::openai::body("moonshotai/kimi-k3.1-pro", &req, None, false, false);
+    assert_eq!(kimi["messages"][2]["reasoning_content"], "inspect first");
+    let other = super::openai::body("other-model", &req, None, false, false);
+    assert!(other["messages"][2].get("reasoning_content").is_none());
+}
+
+#[tokio::test]
 async fn deepseek_flash_requests_default_to_low_effort() {
     let chunks = [
         json!({"choices": [{"index": 0, "delta": {"content": "ok"}}]}),
