@@ -73,15 +73,22 @@ impl Toolbox {
                     op.insert("text".into(), args.remove("text").unwrap());
                     args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
                     notes.push("flat anchored edit → edit operation".into());
-                } else if args.contains_key("old") && args.contains_key("new") {
-                    let mut op = Map::new();
-                    op.insert("old".into(), args.remove("old").unwrap());
-                    op.insert("new".into(), args.remove("new").unwrap());
-                    if let Some(all) = args.remove("all") {
-                        op.insert("all".into(), all);
+                } else {
+                    if args.contains_key("old") && !args.contains_key("new") && args.contains_key("text") {
+                        let text = args.remove("text").unwrap();
+                        args.insert("new".into(), text);
+                        notes.push("flat replacement text → `new`".into());
                     }
-                    args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
-                    notes.push("flat exact edit → edit operation".into());
+                    if args.contains_key("old") && args.contains_key("new") {
+                        let mut op = Map::new();
+                        op.insert("old".into(), args.remove("old").unwrap());
+                        op.insert("new".into(), args.remove("new").unwrap());
+                        if let Some(all) = args.remove("all") {
+                            op.insert("all".into(), all);
+                        }
+                        args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
+                        notes.push("flat exact edit → edit operation".into());
+                    }
                 }
             }
             normalize_edit_ops(args, &mut notes);
@@ -173,6 +180,16 @@ fn normalize_edit_ops(args: &mut Map<String, Value>, notes: &mut Vec<String>) {
         changed |= move_unique_alias(op, "new", &["new_str", "new_string", "new_text", "replacement", "replace", "to"]);
         changed |= move_unique_alias(op, "text", &["content", "textReplacement", "replacement_text", "insert_text"]);
         changed |= move_unique_alias(op, "after", &["insert_after", "after_anchor"]);
+        if op.contains_key("old")
+            && !op.contains_key("new")
+            && !op.contains_key("range")
+            && !op.contains_key("after")
+            && op.contains_key("text")
+        {
+            let text = op.remove("text").unwrap();
+            op.insert("new".into(), text);
+            changed = true;
+        }
         if !op.contains_key("range") && op.contains_key("start_anchor") && op.contains_key("end_anchor") {
             let start = op.remove("start_anchor").unwrap();
             let end = op.remove("end_anchor").unwrap();
@@ -249,6 +266,13 @@ mod tests {
         let (_, nested, _) = tb.repair("edit", json!({"path": "a.py", "edits": [{"old_string": "bad", "new_string": "good"}]}));
         assert_eq!(nested["edits"][0]["old"], "bad");
         assert_eq!(nested["edits"][0]["new"], "good");
+        let (_, replacement_text, _) = tb.repair("edit", json!({"path": "a.py", "edits": [{"old": "bad", "text": "good"}]}));
+        assert_eq!(replacement_text["edits"][0]["old"], "bad");
+        assert_eq!(replacement_text["edits"][0]["new"], "good");
+        assert!(replacement_text["edits"][0].get("text").is_none());
+        let (_, flat_replacement_text, _) = tb.repair("edit", json!({"path": "a.py", "old_str": "bad", "text": "good"}));
+        assert_eq!(flat_replacement_text["edits"][0]["old"], "bad");
+        assert_eq!(flat_replacement_text["edits"][0]["new"], "good");
         let (_, single, _) = tb.repair("edit", json!({"path": "a.py", "edits": {"old_str": "bad", "new_str": "good"}}));
         assert_eq!(single["edits"][0]["old"], "bad");
         assert_eq!(single["edits"][0]["new"], "good");
