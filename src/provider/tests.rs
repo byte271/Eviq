@@ -106,6 +106,10 @@ fn rate_limit_waiting_uses_server_and_congestion_hints() {
     assert_eq!(transient_wait(&plain_429, 1), std::time::Duration::from_secs(20));
     let queued = Transient::new("HTTP 503: router policy queue max_wait_ms limit reached");
     assert_eq!(transient_wait(&queued, 1), std::time::Duration::from_secs(15));
+    assert!(endpoint_congested(&queued));
+    let overloaded = Transient::new("HTTP 503: Service temporarily overloaded");
+    assert_eq!(transient_wait(&overloaded, 4), std::time::Duration::from_secs(15));
+    assert!(endpoint_congested(&overloaded));
 }
 
 #[test]

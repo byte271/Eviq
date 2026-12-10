@@ -228,18 +228,32 @@ impl std::fmt::Display for Transient {
 impl std::error::Error for Transient {}
 
 const ATTEMPTS: u32 = 10;
+const CONGESTION_ATTEMPTS: u32 = 20;
 const STREAM_IDLE: Duration = Duration::from_secs(90);
 
 fn retry_wait(attempt: u32) -> Duration {
     Duration::from_millis(500u64.saturating_mul(2u64.saturating_pow(attempt)).min(8_000))
 }
 
+fn endpoint_congested(transient: &Transient) -> bool {
+    let message = transient.message.to_ascii_lowercase();
+    transient.message.starts_with("HTTP 429")
+        || transient.message.starts_with("HTTP 529")
+        || message.contains("too many requests")
+        || message.contains("overloaded")
+        || message.contains("max_wait_ms limit reached")
+}
+
 fn transient_wait(transient: &Transient, attempt: u32) -> Duration {
     let base = retry_wait(attempt);
     let explicit = transient.retry_after.unwrap_or(Duration::ZERO).min(Duration::from_secs(120));
-    let congested = if transient.message.starts_with("HTTP 429") {
+    let message = transient.message.to_ascii_lowercase();
+    let congested = if transient.message.starts_with("HTTP 429")
+        || transient.message.starts_with("HTTP 529")
+        || message.contains("too many requests")
+    {
         Duration::from_secs(20)
-    } else if transient.message.contains("max_wait_ms limit reached") {
+    } else if message.contains("max_wait_ms limit reached") || message.contains("overloaded") {
         Duration::from_secs(15)
     } else {
         Duration::ZERO
@@ -479,6 +493,7 @@ impl Provider {
     /// only the attempt that completes is kept.
     async fn complete_here(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         let mut attempt = 0;
+        let mut congestion_attempt = 0;
         let mut restarts = 0;
         loop {
             let mut streamed = false;
@@ -495,7 +510,13 @@ impl Provider {
             match result {
                 Err(e) if e.downcast_ref::<Transient>().is_some() && !cancel.is_fired() => {
                     let max_stream_restarts = if self.is_local() && req.response_schema.is_some() { 0 } else { 2 };
-                    let wait = if !streamed && attempt + 1 < ATTEMPTS {
+                    let congested = e.downcast_ref::<Transient>().is_some_and(endpoint_congested);
+                    let wait = if !streamed && congested && congestion_attempt + 1 < CONGESTION_ATTEMPTS {
+                        congestion_attempt += 1;
+                        let wait = transient_wait(e.downcast_ref::<Transient>().expect("checked transient"), congestion_attempt);
+                        on(Delta::Notice(format!("The model endpoint is busy ({e}); waiting {}s.", wait.as_secs())));
+                        wait
+                    } else if !streamed && attempt + 1 < ATTEMPTS {
                         attempt += 1;
                         let wait = e.downcast_ref::<Transient>().map_or_else(|| retry_wait(attempt), |t| transient_wait(t, attempt));
                         on(Delta::Notice(format!("The model endpoint failed ({e}); retrying in {}s.", wait.as_secs())));
