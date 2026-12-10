@@ -24,6 +24,24 @@ use crate::session::{Record, Session};
 use crate::snapshot::{self, Change, ChangeKind, Digest, Store};
 use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, spec};
 
+/// Hidden reasoning is useful only when it ends in an action. Past roughly fifteen hundred
+/// dense English tokens, one agentic step is usually re-planning rather than thinking; Eviq
+/// interrupts it and forces the model to act on the evidence already present.
+const ACTION_THINKING_CHARS: usize = 6_144;
+const ACTION_INTERRUPTED_OUTPUT_CAP: u32 = 8_192;
+const ACTION_THINKING_CHECKPOINT_BYTES: usize = 1_600;
+
+fn byte_tail(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 struct AbortTask(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortTask {
@@ -764,6 +782,7 @@ impl Agent {
         let mut sent_back = 0;
         let mut retry_temperature = None;
         let mut repair_output_budget = None;
+        let mut thinking_interruptions = 0;
         let mut oracle_rounds = 0;
         let mut oracle_feedback: Option<String> = None;
         let mut completion_only = false;
@@ -895,6 +914,8 @@ impl Agent {
             if completion_only && self.settings.small_model {
                 host.event(Event::Text { text: "Fixed the implementation; the project check passes.".into() });
             }
+            let mut thinking_interrupted = false;
+            let mut thinking_checkpoint = String::new();
             let done = if completion_only && self.settings.small_model {
                 // A verified deterministic repair does not need another sampled inference merely
                 // to phrase its receipt. Keeping completion synthetic avoids loading the local
@@ -970,16 +991,64 @@ impl Agent {
                     }
                 }
             } else {
+                let request_cancel = Cancel::default();
+                let parent_cancel = cancel.clone();
+                let watched_cancel = request_cancel.clone();
+                let _watcher = AbortTask(tokio::spawn(async move {
+                    parent_cancel.fired().await;
+                    watched_cancel.fire();
+                }));
+                let mut thinking_chars = 0usize;
+                let mut action_started = false;
                 let mut on = |d: Delta| match d {
-                    Delta::Text(text) => host.event(Event::Text { text }),
-                    Delta::Thinking(text) => host.event(Event::Thinking { text }),
+                    Delta::Text(text) => {
+                        action_started |= !text.trim().is_empty();
+                        host.event(Event::Text { text })
+                    }
+                    Delta::Thinking(text) => {
+                        thinking_chars += text.len();
+                        thinking_checkpoint.push_str(&text);
+                        if thinking_checkpoint.len() > ACTION_THINKING_CHECKPOINT_BYTES * 2 {
+                            thinking_checkpoint = byte_tail(&thinking_checkpoint, ACTION_THINKING_CHECKPOINT_BYTES).to_string();
+                        }
+                        if thinking_chars > ACTION_THINKING_CHARS && thinking_interruptions < 2 && !action_started {
+                            thinking_interrupted = true;
+                            request_cancel.fire();
+                        }
+                        host.event(Event::Thinking { text })
+                    }
                     Delta::Notice(text) => host.event(Event::Notice { text }),
-                    Delta::ToolStart { .. } => {}
+                    Delta::ToolStart { .. } => {
+                        action_started = true;
+                    }
                 };
-                self.provider.complete(&req, &mut on, &cancel).await
+                self.provider.complete(&req, &mut on, &request_cancel).await
             };
             let done = match done {
                 Ok(done) => done,
+                Err(_) if thinking_interrupted && !cancel.is_fired() => {
+                    thinking_interruptions += 1;
+                    if self.settings.configured_max_tokens.is_none() {
+                        repair_output_budget = Some(max_out.min(ACTION_INTERRUPTED_OUTPUT_CAP));
+                    }
+                    host.event(Event::Notice {
+                        text: "The model spent too long reasoning without acting; forcing a concrete next step.".into(),
+                    });
+                    let checkpoint = if thinking_checkpoint.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n\nExact tail checkpoint from the interrupted reasoning; continue from this point instead of repeating it:\n{}",
+                            thinking_checkpoint.trim()
+                        )
+                    };
+                    self.session.record(Record::Msg {
+                        m: Message::user_text(format!(
+                            "[Eviq] The previous hidden reasoning pass was stopped because it continued too long without producing an action. Do not restart or summarize that analysis. Use the evidence already in this conversation and take the next concrete action now; if the implementation is clear, write it now.{checkpoint}"
+                        )),
+                    })?;
+                    continue;
+                }
                 Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                     overflows += 1;
                     let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
@@ -6438,6 +6507,25 @@ pub(crate) mod tests {
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[tokio::test]
+    async fn overlong_thinking_is_interrupted_into_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = (0..1_000).map(|n| format!("step{n} ")).collect::<String>();
+        let mut a = agent(
+            dir.path(),
+            vec![vec![Block::Thinking { text: long, signature: String::new() }], vec![Block::Text { text: "Done.".into() }]],
+        );
+        let mut host = Recorder::default();
+        a.prompt("do it", &mut host).await.unwrap();
+
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].messages.iter().any(|m| m.text().contains("hidden reasoning pass was stopped")));
+        assert!(seen[1].messages.iter().any(|m| m.text().contains("Exact tail checkpoint") && m.text().contains("step780")));
+        drop(seen);
+        assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("too long reasoning"))));
     }
 
     #[tokio::test]

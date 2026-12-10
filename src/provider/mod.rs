@@ -505,7 +505,7 @@ impl Provider {
                 Provider::Anthropic(p) => p.complete(req, &mut sink, cancel).await,
                 Provider::OpenAi(p) => p.complete(req, &mut sink, cancel).await,
                 Provider::Responses(p) => p.complete(req, &mut sink, cancel).await,
-                Provider::Script(p) => p.complete(req, &mut sink).await,
+                Provider::Script(p) => p.complete(req, &mut sink, cancel).await,
             };
             match result {
                 Err(e) if e.downcast_ref::<Transient>().is_some() && !cancel.is_fired() => {
