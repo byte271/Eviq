@@ -1192,7 +1192,7 @@ impl Agent {
             if malformed_action && !hit_limit {
                 if malformed_actions < 2 {
                     malformed_actions += 1;
-                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command` (repeat `COMMAND:` only for independent commands); for recall use `ACTION: recall` then `QUERY: words`; for task completion use `ACTION: tasks`, `OP: status`, `ID: n`, then `STATUS: done`. No other text.";
+                    let note = "[Eviq] Your ACTION block is malformed and was not run. Reply with exactly one complete block, using these markers precisely: `ACTION: edit`, `PATH: file`, `OLD <<<`, the old text, `>>>`, `NEW <<<`, the new text, `>>>`. For read use `ACTION: read` then `PATH: file`; for shell use `ACTION: shell` then `COMMAND: command` (repeat `COMMAND:` only for independent commands); for job control use `ACTION: jobs` then `ID: n`; for recall use `ACTION: recall` then `QUERY: words`; for task completion use `ACTION: tasks`, `OP: status`, `ID: n`, then `STATUS: done`. No other text.";
                     host.event(Event::Notice { text: "The model wrote a malformed ACTION block; asking for the exact protocol.".into() });
                     self.session.record(Record::Msg { m: Message::user_text(note) })?;
                     continue;
@@ -4311,7 +4311,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
         } else {
             continue;
         };
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs") {
             continue;
         }
         let rest = &lines[i + 1..];
@@ -4404,7 +4404,7 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 t == "<<<"
                     || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
                     || t.strip_prefix("ACTION:").or_else(|| t.strip_prefix("ACTION ")).is_some_and(|name| {
-                        matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks")
+                        matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs")
                     })
                     || t.starts_with("Expectation:")
                     || t.starts_with("Requirements:")
@@ -4419,6 +4419,40 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
         }
         if name == "recall" {
             return Some((name.into(), json!({"query": field("QUERY:")?})));
+        }
+        if name == "jobs" {
+            // Job actions have no body. Bound their control fields at the next action so a
+            // concatenated later action cannot supply this invocation's id, pattern or kill flag.
+            let end = rest
+                .iter()
+                .position(|l| {
+                    let bare = control_line(l);
+                    bare.strip_prefix("ACTION:").is_some()
+                        || bare.strip_prefix("ACTION ").is_some()
+                        || bare.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("action:"))
+                        || bare.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("action "))
+                })
+                .unwrap_or(rest.len());
+            let action_rest = &rest[..end];
+            let job_field = |key: &str| {
+                action_rest
+                    .iter()
+                    .find_map(|l| control_line(l).strip_prefix(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+            };
+            let mut input = serde_json::Map::new();
+            if let Some(id) = job_field("ID:").and_then(|v| v.parse::<u64>().ok()) {
+                input.insert("id".into(), json!(id));
+            }
+            if let Some(wait) = job_field("WAIT:").and_then(|v| v.parse::<u64>().ok()) {
+                input.insert("wait".into(), json!(wait));
+            }
+            if job_field("KILL:").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1")) {
+                input.insert("kill".into(), json!(true));
+            }
+            if let Some(pattern) = job_field("PATTERN:") {
+                input.insert("pattern".into(), Value::String(pattern));
+            }
+            return Some((name.into(), Value::Object(input)));
         }
         if name == "tasks" {
             // Task actions have no body, so their fields end at the next action marker. Without
@@ -4499,6 +4533,9 @@ fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             if let Some(stop) = shell_field("STOP_ON:") {
                 input.insert("stop_on".into(), Value::String(stop));
             }
+            if shell_field("BACKGROUND:").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1")) {
+                input.insert("background".into(), json!(true));
+            }
             return Some((name.into(), Value::Object(input)));
         }
     }
@@ -4510,7 +4547,7 @@ fn has_plain_action_marker(text: &str) -> bool {
         let line = line.trim();
         line.strip_prefix("ACTION:")
             .or_else(|| line.strip_prefix("ACTION "))
-            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks"))
+            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs"))
     })
 }
 
@@ -4522,7 +4559,7 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     for (i, line) in trimmed.lines().enumerate() {
         let Some(raw_name) = line.strip_prefix("Tool:") else { continue };
         let name = raw_name.trim().trim_matches('`');
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs") {
             continue;
         }
         let rest = trimmed.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
@@ -4542,7 +4579,7 @@ fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let value: Value = serde_json::from_str(&completed).ok()?;
     let obj = value.as_object()?;
     if let Some(name) = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str) {
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks") {
+        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs") {
             return None;
         }
         let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
@@ -8148,6 +8185,35 @@ MMM"
         assert_eq!(name, "shell");
         assert_eq!(input["command"], "cargo test");
         assert_eq!(input["stop_on"], "error\\[E[0-9]+\\]");
+    }
+
+    #[test]
+    fn plain_shell_action_recovers_background_before_next_action() {
+        let text = "ACTION: shell\nCOMMAND: cargo test\nBACKGROUND: true\nACTION: read\nPATH: src/main.rs";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "shell");
+        assert_eq!(input["command"], "cargo test");
+        assert_eq!(input["background"], true);
+    }
+
+    #[test]
+    fn plain_jobs_action_recovers_controls_before_next_action() {
+        let text = "ACTION: jobs\nID: 3\nWAIT: 5\nPATTERN: test result: FAILED\nKILL: true\nACTION: read\nPATH: src/main.rs";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "jobs");
+        assert_eq!(input["id"], 3);
+        assert_eq!(input["wait"], 5);
+        assert_eq!(input["pattern"], "test result: FAILED");
+        assert_eq!(input["kill"], true);
+    }
+
+    #[test]
+    fn plain_jobs_action_does_not_borrow_fields_after_next_action() {
+        let text = "ACTION: jobs\nID: 3\nACTION: read\nPATH: src/main.rs\nKILL: true";
+        let (name, input) = displayed_tool_call(text).unwrap();
+        assert_eq!(name, "jobs");
+        assert_eq!(input["id"], 3);
+        assert!(input.get("kill").is_none());
     }
 
     #[test]
