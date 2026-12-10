@@ -97,6 +97,8 @@ a restorable project; snapshots help recovery but are not backups.
 
 ## 0.2.0
 
+Internal pre-alpha milestone; no public release artifacts were published.
+
 The command-line foundation: sessions that neither break nor forget, claims backed by evidence,
 and defenses that hold up.
 
@@ -123,4 +125,4 @@ and defenses that hold up.
 
 ## 0.1.0
 
-First version.
+Internal initial milestone; no public release artifacts were published.
