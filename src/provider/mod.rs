@@ -29,6 +29,7 @@ pub struct Capability {
     pub family: Option<String>,
     pub parameter_size: Option<String>,
     pub template: Option<String>,
+    pub thinking: Option<bool>,
 }
 
 pub(crate) fn local_endpoint(base: &str) -> bool {
@@ -106,6 +107,77 @@ impl Effort {
 }
 
 static EFFORT: std::sync::Mutex<Option<Effort>> = std::sync::Mutex::new(None);
+
+pub(crate) fn deepseek_v4(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("deepseek") && model.contains("v4")
+}
+
+pub(crate) fn kimi_k3(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("kimi-k3")
+}
+
+fn kimi_effort(level: Effort) -> serde_json::Value {
+    match level {
+        Effort::Low => serde_json::json!("low"),
+        Effort::Medium => serde_json::json!("medium"),
+        Effort::High | Effort::Xhigh => serde_json::json!("high"),
+        Effort::Max => serde_json::json!("max"),
+    }
+}
+
+fn deepseek_effort(level: Effort) -> serde_json::Value {
+    match level {
+        Effort::Low => serde_json::json!("low"),
+        // DeepSeek V4 rejects the OpenAI-style `medium`; use the nearest higher supported
+        // level rather than silently weakening an explicit user choice.
+        Effort::Medium => serde_json::json!("high"),
+        Effort::High => serde_json::json!("high"),
+        Effort::Xhigh => serde_json::json!("xhigh"),
+        Effort::Max => serde_json::json!("max"),
+    }
+}
+
+fn parse_deepseek_effort(raw: &str) -> Option<serde_json::Value> {
+    Effort::parse(raw).map(deepseek_effort)
+}
+
+/// Translates a reasoning level into the shape a model actually accepts. Unknown compatible
+/// servers keep the conservative legacy behavior: session effort is sent only when the endpoint
+/// is OpenAI itself or the user explicitly configured effort for that endpoint.
+pub(crate) fn openai_effort_value(
+    model: &str,
+    session: Option<Effort>,
+    configured: Option<&str>,
+    official: bool,
+) -> Option<serde_json::Value> {
+    if deepseek_v4(model) {
+        if let Some(level) = session {
+            return Some(deepseek_effort(level));
+        }
+        if let Some(raw) = configured {
+            return Some(parse_deepseek_effort(raw).unwrap_or_else(|| serde_json::json!(raw)));
+        }
+        let lower = model.to_ascii_lowercase();
+        return (lower.contains("flash") || lower.contains("-free")).then(|| deepseek_effort(Effort::Low));
+    }
+    if kimi_k3(model) {
+        if let Some(level) = session {
+            return Some(kimi_effort(level));
+        }
+        if let Some(raw) = configured {
+            return Some(Effort::parse(raw).map(kimi_effort).unwrap_or_else(|| serde_json::json!(raw)));
+        }
+        // The endpoint default is already low; omitting the field avoids pinning behavior that
+        // NVIDIA can tune server-side.
+        return None;
+    }
+    session
+        .filter(|_| official || configured.is_some())
+        .map(|e| serde_json::json!(e.openai()))
+        .or_else(|| configured.map(|e| serde_json::json!(e)))
+}
+
 static OLLAMA_ENDPOINTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
@@ -132,17 +204,62 @@ pub fn effort() -> Option<Effort> {
 
 /// A failure worth retrying (rate limit, overload, dropped connection) if nothing was streamed yet.
 #[derive(Debug)]
-pub struct Transient(pub String);
+pub struct Transient {
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl Transient {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into(), retry_after: None }
+    }
+
+    pub fn after(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self { message: message.into(), retry_after }
+    }
+}
 
 impl std::fmt::Display for Transient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for Transient {}
 
-const ATTEMPTS: u32 = 6;
+const ATTEMPTS: u32 = 10;
+const CONGESTION_ATTEMPTS: u32 = 20;
+const STREAM_IDLE: Duration = Duration::from_secs(90);
+
+fn retry_wait(attempt: u32) -> Duration {
+    Duration::from_millis(500u64.saturating_mul(2u64.saturating_pow(attempt)).min(8_000))
+}
+
+fn endpoint_congested(transient: &Transient) -> bool {
+    let message = transient.message.to_ascii_lowercase();
+    transient.message.starts_with("HTTP 429")
+        || transient.message.starts_with("HTTP 529")
+        || message.contains("too many requests")
+        || message.contains("overloaded")
+        || message.contains("max_wait_ms limit reached")
+}
+
+fn transient_wait(transient: &Transient, attempt: u32) -> Duration {
+    let base = retry_wait(attempt);
+    let explicit = transient.retry_after.unwrap_or(Duration::ZERO).min(Duration::from_secs(120));
+    let message = transient.message.to_ascii_lowercase();
+    let congested = if transient.message.starts_with("HTTP 429")
+        || transient.message.starts_with("HTTP 529")
+        || message.contains("too many requests")
+    {
+        Duration::from_secs(20)
+    } else if message.contains("max_wait_ms limit reached") || message.contains("overloaded") {
+        Duration::from_secs(15)
+    } else {
+        Duration::ZERO
+    };
+    base.max(explicit).max(congested)
+}
 
 /// Endpoints that turned out to speak the other wire protocol; later requests go straight to it.
 static FLIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -151,6 +268,20 @@ static FLIPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 fn wrong_protocol(e: &anyhow::Error) -> bool {
     let m = e.to_string();
     m.starts_with("HTTP 404") || m.starts_with("HTTP 405")
+}
+
+fn catalog_capability(v: &serde_json::Value, model: &str) -> Option<Capability> {
+    let item = v.get("data")?.as_array()?.iter().find(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(model))?;
+    let number = |keys: &[&str]| keys.iter().find_map(|key| item.get(*key).and_then(serde_json::Value::as_u64)).map(|n| n as usize);
+    Some(Capability {
+        context: number(&["context_window", "context_length", "max_context_tokens", "max_input_tokens"]),
+        native_tools: item.get("supports_tools").and_then(serde_json::Value::as_bool),
+        quantization: None,
+        family: item.get("owned_by").and_then(serde_json::Value::as_str).map(str::to_string),
+        parameter_size: None,
+        template: None,
+        thinking: item.get("supports_thinking").and_then(serde_json::Value::as_bool),
+    })
 }
 
 impl Provider {
@@ -290,12 +421,18 @@ impl Provider {
         }
     }
 
-    /// Queries local OpenAI-compatible servers for model metadata. Currently Ollama exposes the
-    /// most useful facts; unavailable servers or unknown formats simply yield no profile.
+    /// Queries OpenAI-compatible servers for model metadata. Ollama exposes the richest local
+    /// facts; hosted catalogs sometimes expose context/tool facts through `/models` instead.
     pub async fn probe(&self) -> Option<Capability> {
         let Provider::OpenAi(p) = self else { return None };
         if !self.is_local() {
-            return None;
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
+            let mut req = client.get(format!("{}/models", p.base.trim_end_matches('/')));
+            if let Some(key) = &p.key {
+                req = req.bearer_auth(key);
+            }
+            let v: serde_json::Value = req.send().await.ok()?.json().await.ok()?;
+            return catalog_capability(&v, &p.model);
         }
         let root = p.base.trim_end_matches('/').trim_end_matches("/v1");
         let url = format!("{root}/api/show");
@@ -330,7 +467,7 @@ impl Provider {
             .map(str::to_string);
         let parameter_size = v.pointer("/details/parameter_size").and_then(serde_json::Value::as_str).map(str::to_string);
         let template = v.get("template").and_then(serde_json::Value::as_str).map(str::to_string);
-        Some(Capability { context, native_tools, quantization, family, parameter_size, template })
+        Some(Capability { context, native_tools, quantization, family, parameter_size, template, thinking: None })
     }
 
     /// Streams one completion. If the endpoint rejects this protocol's route before anything was
@@ -356,6 +493,7 @@ impl Provider {
     /// only the attempt that completes is kept.
     async fn complete_here(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         let mut attempt = 0;
+        let mut congestion_attempt = 0;
         let mut restarts = 0;
         loop {
             let mut streamed = false;
@@ -372,9 +510,17 @@ impl Provider {
             match result {
                 Err(e) if e.downcast_ref::<Transient>().is_some() && !cancel.is_fired() => {
                     let max_stream_restarts = if self.is_local() && req.response_schema.is_some() { 0 } else { 2 };
-                    let wait = if !streamed && attempt + 1 < ATTEMPTS {
+                    let congested = e.downcast_ref::<Transient>().is_some_and(endpoint_congested);
+                    let wait = if !streamed && congested && congestion_attempt + 1 < CONGESTION_ATTEMPTS {
+                        congestion_attempt += 1;
+                        let wait = transient_wait(e.downcast_ref::<Transient>().expect("checked transient"), congestion_attempt);
+                        on(Delta::Notice(format!("The model endpoint is busy ({e}); waiting {}s.", wait.as_secs())));
+                        wait
+                    } else if !streamed && attempt + 1 < ATTEMPTS {
                         attempt += 1;
-                        Duration::from_millis(500 * 2u64.pow(attempt))
+                        let wait = e.downcast_ref::<Transient>().map_or_else(|| retry_wait(attempt), |t| transient_wait(t, attempt));
+                        on(Delta::Notice(format!("The model endpoint failed ({e}); retrying in {}s.", wait.as_secs())));
+                        wait
                     } else if streamed && restarts < max_stream_restarts {
                         restarts += 1;
                         on(Delta::Notice(format!("The response was cut off ({e}); asking again.")));
@@ -426,7 +572,7 @@ impl Provider {
             Provider::Anthropic(p) if anthropic::Generation::of(&p.model).adaptive => 32_000,
             Provider::Anthropic(_) => 8_192,
             Provider::Responses(_) => 32_000,
-            Provider::OpenAi(p) if p.base.contains("api.openai.com") => 16_384,
+            Provider::OpenAi(p) if p.base.contains("api.openai.com") || kimi_k3(&p.model) => 16_384,
             Provider::OpenAi(_) | Provider::Script(_) => 4_096,
         }
     }
@@ -434,19 +580,30 @@ impl Provider {
 
 /// Sends a request and turns HTTP failures into errors, marking the retryable ones.
 pub(crate) async fn send(builder: reqwest::RequestBuilder, cancel: &Cancel) -> Result<reqwest::Response> {
+    let local = builder.try_clone().and_then(|probe| probe.build().ok()).is_some_and(|req| local_endpoint(req.url().as_str()));
+    let start_timeout = if local { Duration::from_secs(300) } else { STREAM_IDLE };
     let resp = tokio::select! {
-        r = builder.send() => r.map_err(|e| if e.is_connect() {
-            // The endpoint does not exist at all; retrying will never reach it.
-            anyhow!("cannot connect to the model endpoint: {e}")
-        } else {
-            anyhow!(Transient(format!("network error: {e}")))
-        })?,
+        r = tokio::time::timeout(start_timeout, builder.send()) => match r {
+            Ok(r) => r.map_err(|e| if e.is_connect() {
+                // The endpoint does not exist at all; retrying will never reach it.
+                anyhow!("cannot connect to the model endpoint: {e}")
+            } else {
+                anyhow!(Transient::new(format!("network error: {e}")))
+            })?,
+            Err(_) => return Err(anyhow!(Transient::new(format!("the model endpoint did not start responding within {}s", start_timeout.as_secs())))),
+        },
         _ = cancel.fired() => return Err(anyhow!("cancelled")),
     };
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
     let body = resp.text().await.unwrap_or_default();
     let detail = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
@@ -454,29 +611,51 @@ pub(crate) async fn send(builder: reqwest::RequestBuilder, cancel: &Cancel) -> R
         .unwrap_or_else(|| body.chars().take(500).collect());
     let msg = format!("HTTP {}: {detail}", status.as_u16());
     if status.as_u16() == 429 || status.as_u16() == 529 || status.is_server_error() {
-        Err(anyhow!(Transient(msg)))
+        Err(anyhow!(Transient::after(msg, retry_after)))
     } else {
         Err(anyhow!(msg))
     }
 }
 
+/// Reads the next response chunk, treating a long silent stream as a transient stall instead of
+/// waiting minutes for a gateway that may never finish the response.
+async fn next_stream_chunk_within<S>(stream: &mut S, cancel: &Cancel, idle: Duration) -> Result<Option<bytes::Bytes>>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+{
+    tokio::select! {
+        c = tokio::time::timeout(idle, stream.next()) => match c {
+            Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+            Ok(Some(Err(e))) => Err(anyhow!(Transient::new(format!("stream interrupted: {e}")))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(anyhow!(Transient::new(format!("the response stream stalled for {}s", idle.as_secs())))),
+        },
+        _ = cancel.fired() => Err(anyhow!("cancelled")),
+    }
+}
+
 /// Feeds every SSE event of a streaming response to `f` until it returns `false` or the stream ends.
 pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(sse::Event) -> Result<bool>) -> Result<()> {
+    let idle = if local_endpoint(resp.url().as_str()) { Duration::from_secs(300) } else { STREAM_IDLE };
     let mut stream = resp.bytes_stream();
     let mut parser = sse::Parser::default();
-    loop {
-        let chunk = tokio::select! {
-            c = stream.next() => c,
-            _ = cancel.fired() => return Err(anyhow!("cancelled")),
-        };
-        let Some(chunk) = chunk else { return Ok(()) };
-        let chunk = chunk.map_err(|e| anyhow!(Transient(format!("stream interrupted: {e}"))))?;
-        for ev in parser.push(&chunk) {
+    let mut last_event = std::time::Instant::now();
+    while let Some(chunk) = next_stream_chunk_within(&mut stream, cancel, idle).await? {
+        let events = parser.push(&chunk);
+        if events.is_empty() {
+            if last_event.elapsed() > idle {
+                return Err(anyhow!(Transient::new(format!("the response stream produced no events for {}s", idle.as_secs()))));
+            }
+            continue;
+        }
+        last_event = std::time::Instant::now();
+        for ev in events {
             if !f(ev)? {
                 return Ok(());
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn http() -> reqwest::Client {

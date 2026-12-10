@@ -174,7 +174,11 @@ impl Anthropic {
                 "error" => {
                     let kind = v["error"]["type"].as_str().unwrap_or("error");
                     let msg = format!("{kind}: {}", v["error"]["message"].as_str().unwrap_or(""));
-                    return Err(if kind == "overloaded_error" || kind == "api_error" { anyhow!(Transient(msg)) } else { anyhow!(msg) });
+                    return Err(if kind == "overloaded_error" || kind == "api_error" {
+                        anyhow!(Transient::new(msg))
+                    } else {
+                        anyhow!(msg)
+                    });
                 }
                 _ => {}
             }
@@ -182,7 +186,7 @@ impl Anthropic {
         })
         .await?;
         if !finished {
-            return Err(anyhow!(Transient("the response stream ended before the message was complete".into())));
+            return Err(anyhow!(Transient::new("the response stream ended before the message was complete")));
         }
         if fence_stopped && usage.output == 0 {
             usage.output = crate::context::text_tokens(&output_text) as u64;

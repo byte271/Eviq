@@ -81,6 +81,91 @@ async fn run(p: Provider) -> (Completion, String) {
     (done, text)
 }
 
+#[test]
+fn transient_retry_backoff_is_capped_but_persistent() {
+    assert_eq!(retry_wait(1), std::time::Duration::from_secs(1));
+    assert_eq!(retry_wait(2), std::time::Duration::from_secs(2));
+    assert_eq!(retry_wait(4), std::time::Duration::from_secs(8));
+    assert_eq!(retry_wait(9), std::time::Duration::from_secs(8));
+    let total: std::time::Duration = (1..ATTEMPTS).map(retry_wait).sum();
+    assert_eq!(total, std::time::Duration::from_secs(55));
+}
+
+#[tokio::test]
+async fn silent_stream_is_a_transient_stall() {
+    let mut stream = futures_util::stream::pending::<Result<bytes::Bytes, reqwest::Error>>();
+    let err = next_stream_chunk_within(&mut stream, &Cancel::default(), std::time::Duration::from_millis(5)).await.unwrap_err();
+    assert!(err.downcast_ref::<Transient>().is_some());
+}
+
+#[test]
+fn rate_limit_waiting_uses_server_and_congestion_hints() {
+    let explicit = Transient::after("HTTP 429: slow down", Some(std::time::Duration::from_secs(42)));
+    assert_eq!(transient_wait(&explicit, 1), std::time::Duration::from_secs(42));
+    let plain_429 = Transient::new("HTTP 429: slow down");
+    assert_eq!(transient_wait(&plain_429, 1), std::time::Duration::from_secs(20));
+    let queued = Transient::new("HTTP 503: router policy queue max_wait_ms limit reached");
+    assert_eq!(transient_wait(&queued, 1), std::time::Duration::from_secs(15));
+    assert!(endpoint_congested(&queued));
+    let overloaded = Transient::new("HTTP 503: Service temporarily overloaded");
+    assert_eq!(transient_wait(&overloaded, 4), std::time::Duration::from_secs(15));
+    assert!(endpoint_congested(&overloaded));
+}
+
+#[test]
+fn deepseek_v4_effort_uses_its_native_scale() {
+    let model = "deepseek/deepseek-v4.1-flash-1017-free";
+    assert_eq!(openai_effort_value(model, None, None, false), Some(json!("low")));
+    assert_eq!(openai_effort_value(model, Some(Effort::Medium), None, false), Some(json!("high")));
+    assert_eq!(openai_effort_value(model, Some(Effort::Max), None, false), Some(json!("max")));
+    assert_eq!(openai_effort_value(model, None, Some("medium"), false), Some(json!("high")));
+    assert_eq!(openai_effort_value(model, None, Some("75"), false), Some(json!("75")));
+}
+
+#[test]
+fn kimi_k3_effort_uses_nvidias_supported_scale() {
+    let model = "moonshotai/kimi-k3.1-pro";
+    assert_eq!(openai_effort_value(model, None, None, false), None);
+    assert_eq!(openai_effort_value(model, Some(Effort::Medium), None, false), Some(json!("medium")));
+    assert_eq!(openai_effort_value(model, Some(Effort::Xhigh), None, false), Some(json!("high")));
+    assert_eq!(openai_effort_value(model, Some(Effort::Max), None, false), Some(json!("max")));
+}
+
+#[test]
+fn kimi_k3_gets_an_agentic_output_budget_by_default() {
+    let p = Provider::OpenAi(OpenAi {
+        http: http(),
+        base: "https://integrate.api.nvidia.com/v1".into(),
+        key: None,
+        model: "moonshotai/kimi-k3.1-pro".into(),
+        effort: None,
+    });
+    assert_eq!(p.default_max_tokens(), 16_384);
+}
+
+#[test]
+fn unknown_compatible_servers_do_not_get_unconfigured_session_effort() {
+    assert_eq!(openai_effort_value("unknown-model", Some(Effort::Low), None, false), None);
+    assert_eq!(openai_effort_value("unknown-model", Some(Effort::Low), None, true), Some(json!("low")));
+    assert_eq!(openai_effort_value("unknown-model", None, Some("medium"), false), Some(json!("medium")));
+}
+
+#[test]
+fn hosted_catalog_metadata_becomes_capability_facts() {
+    let catalog = json!({"data": [{
+        "id": "moonshotai/kimi-k3.1-pro",
+        "owned_by": "moonshotai",
+        "context_window": 1_048_576,
+        "supports_tools": true,
+        "supports_thinking": true
+    }]});
+    let capability = catalog_capability(&catalog, "moonshotai/kimi-k3.1-pro").unwrap();
+    assert_eq!(capability.context, Some(1_048_576));
+    assert_eq!(capability.native_tools, Some(true));
+    assert_eq!(capability.thinking, Some(true));
+    assert_eq!(capability.family.as_deref(), Some("moonshotai"));
+}
+
 #[tokio::test]
 async fn anthropic_stream_with_tool_call_and_retry() {
     let stream = sse(&[
@@ -136,6 +221,24 @@ async fn openai_stream_with_fragmented_tool_calls() {
     let body = &server.await.unwrap()[0];
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["tools"][0]["function"]["name"], "read");
+}
+
+#[tokio::test]
+async fn deepseek_flash_requests_default_to_low_effort() {
+    let chunks = [
+        json!({"choices": [{"index": 0, "delta": {"content": "ok"}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ];
+    let mut stream: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    stream.push_str("data: [DONE]\n\n");
+    let (base, server) = serve(vec![(200, stream)]).await;
+    let p =
+        Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "deepseek/deepseek-v4.1-flash-1017-free".into(), effort: None });
+    let (done, text) = run(p).await;
+    assert_eq!(text, "ok");
+    assert_eq!(done.stop, Stop::EndTurn);
+    let body = &server.await.unwrap()[0];
+    assert_eq!(body["reasoning_effort"], "low");
 }
 
 #[tokio::test]
@@ -379,7 +482,7 @@ async fn reasoning_items_are_kept_and_sent_back() {
 
 #[test]
 fn muse_responses_replay_encrypted_reasoning() {
-    let body = super::responses::body("muse-ember-1.1", &request(), Some("max"), true);
+    let body = super::responses::body("muse-ember-1.1", &request(), Some(json!("max")), true);
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(body["reasoning"]["effort"], "max");
 }

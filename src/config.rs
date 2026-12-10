@@ -33,7 +33,7 @@ pub struct Config {
     /// Extended-thinking budget in tokens (Anthropic); 0 disables it.
     pub thinking: Option<u32>,
     /// Reasoning effort: `low`, `medium`, `high` (default for current Claude models), `xhigh` or
-    /// `max` on Claude; `minimal` … `high` on OpenAI reasoning models.
+    /// `max`; Eviq translates the level into each provider's supported form.
     #[serde(alias = "reasoning_effort")]
     pub effort: Option<String>,
     /// OpenAI wire protocol: `responses` (default on api.openai.com) or `chat` (Chat Completions,

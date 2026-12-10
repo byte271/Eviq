@@ -147,6 +147,8 @@ fn default_model(provider: &str) -> &'static str {
         "muse-ember-1.1"
     } else if provider == "tokenrouter" {
         "deepseek/deepseek-v4.1-flash-1017-free"
+    } else if provider == "nvidia" {
+        "moonshotai/kimi-k3.1-pro"
     } else {
         "gpt-5"
     }
@@ -163,6 +165,8 @@ fn best(provider: &str, found: &[String]) -> String {
         &["muse-spark-1.3", "muse-ember-1.1"]
     } else if provider == "tokenrouter" {
         &["deepseek/deepseek-v4.1-flash-1017-free", "deepseek/"]
+    } else if provider == "nvidia" {
+        &["moonshotai/kimi-k3.1-pro", "kimi-k3", "nemotron-3-ultra"]
     } else {
         &["gpt-5"]
     };

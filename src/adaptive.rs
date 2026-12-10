@@ -13,6 +13,7 @@ pub enum Family {
     Gpt,
     Deepseek,
     Muse,
+    Moonshot,
     Hermes,
     Qwen,
     Llama,
@@ -28,6 +29,7 @@ impl Family {
             Family::Gpt => "gpt",
             Family::Deepseek => "deepseek",
             Family::Muse => "muse",
+            Family::Moonshot => "moonshot",
             Family::Hermes => "hermes",
             Family::Qwen => "qwen",
             Family::Llama => "llama",
@@ -108,6 +110,8 @@ impl Fingerprint {
             ("qwen", Family::Qwen),
             ("claude", Family::Claude),
             ("muse", Family::Muse),
+            ("kimi", Family::Moonshot),
+            ("moonshot", Family::Moonshot),
             ("gpt", Family::Gpt),
             ("llama", Family::Llama),
             ("mistral", Family::Mistral),
@@ -140,11 +144,14 @@ impl Fingerprint {
             evidence.push(format!("server context {c}"));
         }
 
-        let reasoning = haystack.contains("deepseek-r1")
+        let server_thinking = capability.and_then(|c| c.thinking) == Some(true);
+        let reasoning = server_thinking
+            || haystack.contains("deepseek-r1")
             || haystack.contains("deepseek-v4")
             || haystack.contains("-r1")
             || haystack.contains("reasoning")
             || haystack.contains("muse-")
+            || haystack.contains("kimi-k3")
             || haystack.contains("o1")
             || haystack.contains("o3")
             || haystack.contains("o4")
@@ -154,7 +161,7 @@ impl Fingerprint {
             || matches!(family, Family::Muse)
             || matches!(family, Family::Hermes | Family::Qwen) && local;
         if reasoning {
-            evidence.push("reasoning-model marker".into());
+            evidence.push(if server_thinking { "server-reported thinking support".into() } else { "reasoning-model marker".into() });
         }
         if coder {
             evidence.push("coding-model marker".into());
@@ -372,7 +379,7 @@ impl RuntimeProfile {
         };
 
         let compact = interface.compact();
-        let full_context_cap = if matches!(fp.family, Family::Muse | Family::Gemini) { 768_000 } else { 160_000 };
+        let full_context_cap = if matches!(fp.family, Family::Muse | Family::Gemini | Family::Moonshot) { 768_000 } else { 160_000 };
         let context = if compact {
             fp.context.map_or(16_000, |c| (c * 3 / 4).clamp(2_048, 16_000))
         } else if interface == Interface::NativeCompact {
@@ -473,7 +480,7 @@ fn infer_context(haystack: &str, local: bool) -> Option<usize> {
         Some(400_000)
     } else if haystack.contains("deepseek") {
         Some(128_000)
-    } else if haystack.contains("muse-") {
+    } else if haystack.contains("muse-") || haystack.contains("kimi-k3.1") {
         Some(1_048_576)
     } else if haystack.contains("gemini") {
         Some(1_000_000)
@@ -565,6 +572,26 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k31_pro_uses_native_tools_and_server_reported_long_context() {
+        let p = openai("moonshotai/kimi-k3.1-pro", "https://integrate.api.nvidia.com/v1");
+        let capability = crate::provider::Capability {
+            context: Some(1_048_576),
+            native_tools: Some(true),
+            quantization: None,
+            family: Some("moonshotai".into()),
+            parameter_size: None,
+            template: None,
+            thinking: Some(true),
+        };
+        let fp = Fingerprint::detect(&p, Some(&capability));
+        let runtime = RuntimeProfile::build(&fp, 32_000, None);
+        assert_eq!(fp.family, Family::Moonshot);
+        assert!(fp.reasoning);
+        assert_eq!(runtime.interface, Interface::NativeFull);
+        assert_eq!(runtime.context, 768_000);
+    }
+
+    #[test]
     fn tiny_quantized_local_model_uses_plain_action() {
         let p = openai("qwen3-coder-7b", "http://localhost:11434/v1");
         let capability = crate::provider::Capability {
@@ -574,6 +601,7 @@ mod tests {
             family: Some("qwen3".into()),
             parameter_size: Some("7B".into()),
             template: Some("tools".into()),
+            thinking: None,
         };
         let fp = Fingerprint::detect(&p, Some(&capability));
         let runtime = RuntimeProfile::build(&fp, 4_096, None);
@@ -592,6 +620,7 @@ mod tests {
             family: Some("llama".into()),
             parameter_size: Some("3B".into()),
             template: Some("tools".into()),
+            thinking: None,
         };
         let fp = Fingerprint::detect(&p, Some(&capability));
         let runtime = RuntimeProfile::build(&fp, 4_096, None);
@@ -609,6 +638,7 @@ mod tests {
             family: Some("llama".into()),
             parameter_size: Some("32B".into()),
             template: Some("tools".into()),
+            thinking: None,
         };
         let fp = Fingerprint::detect(&p, Some(&capability));
         let runtime = RuntimeProfile::build(&fp, 4_096, None);
