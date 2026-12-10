@@ -2,54 +2,102 @@
 
 ## Unreleased
 
-- **Watch mode.** Save a comment that ends in `eviq!` in any editor and Eviq makes the change and
-  deletes the comment; `eviq?` gets an answer, and a comment starting with `eviq` adds context.
-  Comments already in a file, committed ones and Eviq's own never count, and only one Eviq watches
-  a folder. `/watch` turns it off and on.
-- **Hooks.** Your commands at four moments: `before_tool` can block a call, `after_edit` formats
-  (and the model learns what it rewrote), `prompt` adds context, and `done` can send a task back.
-- **Your own slash commands**, from Markdown files with `$ARGUMENTS`.
-- **`/review`** has a fresh read-only reviewer go over your uncommitted changes or a branch, and
-  **`/init`** writes `EVIQ.md` from the repository.
-- **Notifications** when a long task finishes or Eviq needs an answer.
-- **Fixes.** The reviewer at xhigh and max now runs as the read-only `review` role (it ran as
-  `explore`), and `/export` never overwrites a file other than its own earlier export.
-- **New interface.** Full screen, with folding: tool calls, thinking and output collapse to one line
-  you can open. Approval cards preview the exact change. A live checklist and a task panel. Pip,
-  a pixel-art penguin, says hello.
-- **Talk while it works.** Enter queues a message for after the task; `ctrl+s` sends it now, and
-  Eviq reads it after its current step.
-- **Fewer errors, fewer made-up APIs.** Each edited file is parsed right away (Python names that
-  are never defined are caught too, with pyflakes). New type errors from the project's own checker
-  go back to the model after every change, without the noise of errors that were already there. A
-  map of the workspace comes with the first message, and the brief names the tests to run. At
-  xhigh and max, a fresh reviewer checks large changes before they are reported done.
-- **Thinking levels.** `/think` or `ctrl+t` picks low to max, each with its own animation.
-- **Keys** are configurable under `[keys]`.
-- **`search`.** Ranked local code search in one call, from an index built in the background.
-- **Scout.** Related code appears under the input as you type and goes along as hints. An optional
-  cheap `scout` model answers simple questions, hands anything harder to the main model, and
-  suggests habits you confirm; `eviq setup` offers one.
-- **`fetch`** returns clean Markdown: structure, code blocks and tables kept, page clutter dropped.
-- **`browser`.** Eviq's own headless Chrome with numbered element refs for clicking and typing.
-  `/chrome` saves logins that are filled without the model seeing them, clears site data, and
-  installs Chrome for Testing.
+Nothing yet.
+
+## 0.3.0-alpha.1 - 2026-12-10
+
+First public alpha. The command-line agent is usable end to end, but command names, configuration,
+provider behavior and document formats may still change before 0.3.0 stable. Use version control or
+a restorable project; snapshots help recovery but are not backups.
+
+### Interface and interaction
+
+- **New full-screen interface.** Tool calls, thinking and output collapse to lines you can open;
+  approval cards preview exact edits and commands. A live checklist and task panel show long work.
+- **Talk while it works.** Enter queues a message for after the task; `ctrl+s` sends it after the
+  current step. Notifications appear when a long task finishes or Eviq needs an answer.
+- **Thinking levels.** `/think` or `ctrl+t` picks low through max, each with its own animation.
+- **Keys** are configurable under `[keys]`; `/help COMMAND` explains individual features.
+
+### Sessions, evidence and repair
+
 - **Crash safety.** Durable logs and writes, a resume offer after a crash or power cut, no orphaned
-  commands, and the unsent message survives.
-- **Desktop control** turns on with `/computer` and now works on Wayland (grim, ydotool, wtype)
-  as well as X11 and macOS, with `zoom`, `open` and `wait`; `eviq doctor` says what is missing.
-- **Thirteen built-in skills**, including `toolkit` for almost any task beyond code, with guides
-  that load on demand; skills can now hold extra files loaded with `skill {name, file}`.
-- **One-step setup.** Paste an Anthropic or OpenAI key and Eviq picks the rest; with a key already
-  in the environment there is no setup at all.
-- **Tutorial.** [Eviq in ten minutes](docs/TUTORIAL.md), also built in: `/tutorial` shows it offline.
-- **Install script.** `install.sh` verifies the release checksum, tries the binary, then installs
-  it, changing nothing on failure; a release workflow publishes the archives it needs. Missing
-  helpers come with the exact install command for your package manager.
-- **Performance guard.** When the machine runs out of memory or is badly overloaded, Eviq asks
-  whether to pause; pausing freezes its commands until you resume.
+  commands, and recovery of the unsent message.
+- **Fewer errors and made-up APIs.** Edited files are parsed right away, new type-checker feedback
+  goes back to the model, the first message includes a workspace map, and the brief names checks.
+- **Verified execution.** Repair candidates can be validated in isolated copies before adoption;
+  completion claims are checked against observed evidence.
+- **`search` and `recall`.** Ranked local code search in one call, plus exact search of current and
+  earlier session records after compression.
+- **Review and initialization.** `/review` uses a fresh read-only reviewer for uncommitted or branch
+  changes; `/init` writes `EVIQ.md` from the repository.
+
+### Models, providers and credentials
+
+- **Adaptive model execution.** Eviq fingerprints provider, endpoint, server-reported context,
+  native-tool support, architecture, parameter size and quantization, then chooses native-full,
+  native-compact, hybrid-compact or plain-action execution unless config overrides it.
+- **Provider login.** `eviq login` chooses a provider, uses official OAuth where supported, or
+  verifies and privately stores API keys. `eviq logout` removes them.
+- **Local API broker.** `eviq api serve` exposes a loopback-only OpenAI/Anthropic-compatible broker
+  for credentials managed by Eviq, with a virtual local key and no provider secrets in broker logs.
+- **Unstable endpoint recovery.** Queued and rate-limited endpoints are waited out where safe,
+  reasoning state is replayed across compatible tool turns, and reasoning effort adapts by model.
+- **OpenAI Responses and ChatGPT sign-in** carry reasoning across turns; GPT models can use
+  `apply_patch`.
+
+### Parallel work and persistent tasks
+
+- **Race and Max.** `/race` runs parallel attempts in private copies; Max adds independent review
+  and exact completion proof before adopting a result.
+- **Writing subagent teams.** Independent writing jobs run in isolated workspace copies with private
+  HOME directories; disjoint changes merge serially and overlapping edits conflict conservatively.
+- **Persistent task queue.** `eviq task` and `/tasks` keep cross-session work, dependency evidence,
+  deterministic checks, planner-approved write scopes and isolated parallel workers.
+- **Exact subagent artifacts.** Adopted subagent transcripts stay available to recall as audit
+  evidence; rejected race attempts do not pollute recall.
+
+### Shell, editor, web and desktop
+
+- **Fast shell execution.** Output streams live, precise failure patterns can terminate the process
+  group early, readiness patterns gate background jobs, and independent read-only commands can run
+  concurrently.
+- **Watch mode.** Save a comment ending in `eviq!` in any editor and Eviq makes the change and
+  deletes the comment; `eviq?` asks about that code.
+- **Hooks and custom slash commands.** Project/user commands run at `before_tool`, `after_edit`,
+  `prompt` and `done`; Markdown files become slash commands with `$ARGUMENTS`.
+- **Browser and web evidence.** `fetch` returns clean Markdown, `web_search` builds cited evidence
+  passages, and `browser` uses Eviq's own Chrome profile with saved logins hidden from the model.
+- **Desktop control.** `/computer` supports X11, Wayland helpers and macOS, with `zoom`, `open` and
+  `wait`; `eviq doctor` reports missing pieces.
+
+### Skills, setup and safety
+
+- **Thirteen built-in skills**, including `toolkit` for documents, data, media, scraping, scripts,
+  servers and databases; skill guides load only when needed.
+- **Skill installation audits.** Static evidence for network, credential, persistence, execution,
+  obfuscation and symlink risks, plus optional destination research before confirmation.
+- **One-step setup.** Paste a supported key and Eviq chooses the rest; `eviq doctor` checks config,
+  endpoint, sandbox and workspace.
+- **Memory portability.** Export, import and consented Codex memory import copy user-preference
+  bullets verbatim rather than reinterpreted by a model.
+- **Session import.** `eviq import` can bring a Claude Code or Codex transcript into Eviq after
+  explicit consent. This is transcript import, not complete cross-agent task-state migration.
+- **Install script and release workflow.** Archives are downloaded over HTTPS, checked by SHA-256,
+  tried before install, and installed atomically.
+
+### Alpha limits
+
+- Windows has no filesystem sandbox yet; Linux uses Landlock and macOS uses Seatbelt.
+- Browser and desktop control act outside the filesystem sandbox and require careful approval review.
+- Snapshots skip `.git`, ignored files and files over 16 MiB; they are not backups.
+- Provider endpoints differ in the real world. Eviq adapts retries, context and tool protocols, but
+  congested or incomplete endpoints can still fail.
+- No desktop, IDE, web or mobile app, no account, no telemetry and no hosted service.
 
 ## 0.2.0
+
+Internal pre-alpha milestone; no public release artifacts were published.
 
 The command-line foundation: sessions that neither break nor forget, claims backed by evidence,
 and defenses that hold up.
@@ -77,4 +125,4 @@ and defenses that hold up.
 
 ## 0.1.0
 
-First version.
+Internal initial milestone; no public release artifacts were published.

@@ -3,6 +3,10 @@
 Eviq runs a language model's tool calls on your machine. This file says what Eviq defends against,
 how it does so, and where each defense stops. If a claim here is wrong, that is a security bug.
 
+`v0.3.0-alpha.1` is an alpha release: the threat model and defenses are documented and tested, but
+they have not yet had the independent review expected for a stable release. Treat the limits below as
+part of the security model, not as fine print.
+
 ## Reporting
 
 Report vulnerabilities privately through **Security → Report a vulnerability** on GitHub. Please do
@@ -42,7 +46,7 @@ These are trusted: you, your user account, your config directory and the model e
 | A repository steers the model | Project skills and roles load only after `eviq trust add`, and they can never replace built-in or user roles. Writing agent config files asks. | `trust.rs`, `role.rs`, `skill.rs` |
 | The model sees saved passwords | `/chrome` keeps logins in a file only you can read. `browser login` fills them into the page directly, asks every time, and passwords are masked in everything the model reads. | `browser.rs`, `policy.rs`, `redact.rs` |
 | Another program drives Eviq's browser | Chrome is controlled through a pipe; no debugging port is opened. Its profile is separate from yours. | `browser.rs` |
-| Fetch reaches local services | `fetch` refuses loopback, private, link-local and metadata addresses, and it follows no redirects without a new approval. | `tools/web.rs` |
+| Fetch reaches local services | `fetch` refuses loopback, private, link-local and metadata addresses, and it never follows redirects. A redirect target must be fetched as a new explicit request. | `tools/web.rs` |
 | Prompt injection in fetched or MCP content | That content is fenced as untrusted data. It cannot grant permissions; only you can. | `agent.rs` |
 | Subagents escalate | Read-only subagents keep your mode. Writing subagents work in private workspace copies with a private HOME and run commands without asking only while the sandbox is on. | `subagent.rs` |
 | Configuration hijacked by the workspace | The provider, keys, mode, allow-lists and hooks come only from your config directory and environment. A project's slash commands load only after `eviq trust add`. | `config.rs`, `hook.rs`, `template.rs` |

@@ -3,11 +3,13 @@
 ## 1. Start
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.3.0-alpha.1
 export ANTHROPIC_API_KEY=sk-...     # or OPENAI_API_KEY; without one, Eviq walks you through setup
 cd your-project
 eviq
 ```
+
+This tutorial matches the first public alpha, `v0.3.0-alpha.1`; details may change before stable.
 
 Pip the penguin says hello. Type what you want and press **Enter**. Run `eviq doctor` any time to see
 what works on your machine and what to fix. In a new project, `/init` writes `EVIQ.md`: how to build
