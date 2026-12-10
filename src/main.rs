@@ -811,7 +811,7 @@ async fn run(cli: Cli) -> Result<()> {
     let mut system_extra = voice.to_string() + &skill::prompt_section(&found);
     if !interactive {
         system_extra.push_str(
-            "\n\n# Noninteractive session\nNobody can answer questions in this session, and every model roundtrip is expensive. Never use `ask`: make a reasonable safe assumption, state it, and continue. If every safe choice would be destructive or irreversible, stop and report the blocker instead. For ordinary coding, package-building, testing or debugging, do not load `skill` guides: the instructions above already cover the method. Begin with concrete inspection or implementation, not meta-work.",
+            "\n\n# Noninteractive session\nNobody can answer questions in this session, and every model roundtrip is expensive. Never use `ask`: make a reasonable safe assumption, state it, and continue. If every safe choice would be destructive or irreversible, stop and report the blocker instead. For ordinary coding, package-building, testing or debugging, do not load `skill` guides: the instructions above already cover the method. Begin with concrete inspection or implementation, not meta-work. Because roundtrips are expensive, batch independent inspection and every edit you can already make safely; do not serialize them one response at a time.",
         );
     }
     let system = system_base + &system_extra;
