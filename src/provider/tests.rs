@@ -200,6 +200,12 @@ async fn anthropic_stream_with_tool_call_and_retry() {
 }
 
 #[test]
+fn embedded_tls_fallback_client_builds() {
+    let client = http_builder().use_preconfigured_tls(embedded_tls_config()).build();
+    assert!(client.is_ok());
+}
+
+#[test]
 fn private_network_and_nvidia_endpoints_are_patient_without_becoming_local() {
     assert!(patient_endpoint("http://172.17.0.1:8765/v1"));
     assert!(patient_endpoint("https://integrate.api.nvidia.com/v1"));

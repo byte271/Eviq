@@ -676,13 +676,31 @@ pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl
     Ok(())
 }
 
-pub(crate) fn http() -> reqwest::Client {
+fn http_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(300))
         .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("TLS backend available")
+}
+
+/// Minimal containers may not carry an operating-system certificate bundle. Prefer the platform
+/// verifier when it is available, but keep Mozilla's embedded roots as a fallback so copying the
+/// Eviq binary into such a container cannot make every HTTPS provider panic before the first turn.
+fn embedded_tls_config() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
+pub(crate) fn http() -> reqwest::Client {
+    http_builder().build().unwrap_or_else(|system_error| {
+        http_builder()
+            .use_preconfigured_tls(embedded_tls_config())
+            .build()
+            .unwrap_or_else(|embedded_error| panic!("TLS backend unavailable (platform: {system_error}; embedded roots: {embedded_error})"))
+    })
 }
 
 /// Parses streamed tool-call JSON. Invalid or truncated input is passed through under a marker
