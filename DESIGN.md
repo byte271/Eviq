@@ -62,7 +62,9 @@ candidates, never facts. A candidate is evaluated in a private workspace copy an
 the project check there before it can affect the real workspace. Evaluation uses generic
 correctness and compatibility constraints rather than task-specific hints, and syntax or load
 failures are never treated as test progress. Faster models may assist with proposals, but
-acceptance remains tied to observed project behavior rather than model confidence.
+acceptance remains tied to observed project behavior rather than model confidence. A quote
+or delimiter scanner is added to a repair instruction only when a failing assertion shows a
+non-word character outside the required value; other failures get the generic contract only.
 
 **Policy and sandbox** (`policy.rs`, `tools/readonly.rs`, `sandbox.rs`, `trust.rs`). Every tool call
 has an effect: read, write or exec. Commands run under Landlock or Seatbelt. `.git` and agent

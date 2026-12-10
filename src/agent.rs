@@ -830,11 +830,7 @@ impl Agent {
                 if self.settings.configured_max_tokens.is_none() {
                     repair_output_budget = Some(1_536);
                 }
-                let delimiters = delimiter_hint(&self.session);
-                let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
-                let delimiter_hint = delimiters
-                    .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
-                    .unwrap_or_default();
+                let contract = deep_repair_instructions(&self.session);
                 self.session.record(Record::Truncate { len: prompt_len })?;
                 self.invalidate_file_views();
                 repeats.clear();
@@ -847,7 +843,7 @@ impl Agent {
                     })?;
                 }
                 let reset = format!(
-                    "[Eviq] Cognitive reset: compact anchored fragment editing was unreliable in this context, so that conversation state was discarded. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                    "[Eviq] Cognitive reset: compact anchored fragment editing was unreliable in this context, so that conversation state was discarded. Use {contract}"
                 );
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
@@ -1238,11 +1234,7 @@ impl Agent {
                         let base = retry_temperature.or(self.settings.temperature).unwrap_or(0.1);
                         retry_temperature = Some((base + 0.2).min(0.8));
                     }
-                    let delimiters = delimiter_hint(&self.session);
-                    let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
-                    let delimiter_hint = delimiters
-                        .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
-                        .unwrap_or_default();
+                    let contract = deep_repair_instructions(&self.session);
                     self.session.record(Record::Truncate { len: prompt_len })?;
                     self.invalidate_file_views();
                     repeats.clear();
@@ -1252,7 +1244,7 @@ impl Agent {
                         })?;
                     }
                     let reset = format!(
-                        "[Eviq] Cognitive reset: the previous repair loop repeated the same unapplied fenced repair and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                        "[Eviq] Cognitive reset: the previous repair loop repeated the same unapplied fenced repair and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use {contract}"
                     );
                     self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                     continue;
@@ -1595,11 +1587,7 @@ impl Agent {
                 if self.settings.configured_max_tokens.is_none() {
                     repair_output_budget = Some(1_536);
                 }
-                let delimiters = delimiter_hint(&self.session);
-                let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
-                let delimiter_hint = delimiters
-                    .map(|d| format!("Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
-                    .unwrap_or_default();
+                let contract = deep_repair_instructions(&self.session);
                 self.session.record(Record::Truncate { len: prompt_len })?;
                 self.invalidate_file_views();
                 repeats.clear();
@@ -1609,7 +1597,7 @@ impl Agent {
                     })?;
                 }
                 let reset = format!(
-                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+                    "[Eviq] Cognitive reset: the previous repair loop became fixated on a rejected fragment edit and that conversation state was discarded. The workspace oracle already reverted edits that did not reduce failures. Use {contract}"
                 );
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
@@ -2129,11 +2117,6 @@ impl Agent {
                 }),
                 _ => None,
             };
-            let rollback_delimiters = delimiter_hint(&self.session);
-            let scan_before_unwrap = scan_before_unwrap(rollback_delimiters.as_deref());
-            let rollback_delimiter_hint = rollback_delimiters
-                .map(|d| format!(" Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
-                .unwrap_or_default();
             if self.settings.small_model
                 && repair_candidate
                 && *evidence == Evidence::CheckFailed
@@ -2155,8 +2138,9 @@ impl Agent {
                 self.invalidate_file_views();
                 note = self.check(&cmd, evidence, host).await;
                 self.clear_small_rewrite_protection();
+                let contract = deep_repair_instructions(&self.session);
                 note.push_str(
-                    &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation. {scan_before_unwrap}{rollback_delimiter_hint}"),
+                    &format!("\n\n[Eviq] That edit did not reduce the number of failing tests, so Eviq reverted it; the check above was rerun after the revert and describes the current workspace. Do not repeat that edit. Next reply contract: use {contract}"),
                 );
             }
             blocks.push(Block::Text { text: note });
@@ -6090,21 +6074,7 @@ fn escape_python(c: char) -> String {
     }
 }
 
-fn scan_before_unwrap(delims: Option<&str>) -> String {
-    fn escape_python(c: char) -> String {
-        match c {
-            '\\' => "\\\\".into(),
-            '"' => "\\\"".into(),
-            '\n' => "\\n".into(),
-            '\r' => "\\r".into(),
-            '\t' => "\\t".into(),
-            c if c.is_control() => format!("\\x{:02x}", c as u32),
-            c => c.to_string(),
-        }
-    }
-    let Some(delims) = delims else {
-        return "For quote/nesting-sensitive text, scan only the extracted value before unwrapping it, never the whole line or document. Delete or reorder any existing pre-scan unwrapping. Scan character by character while tracking quote state, stop at an outside delimiter, trim the scanned result, and only then remove at most one matching outer quote pair. Never split/replace blindly.".into();
-    };
+fn scan_before_unwrap(delims: &str) -> String {
     let escaped = delims.chars().map(escape_python).collect::<String>();
     format!(
         r#"For quote/nesting-sensitive text, scan only the extracted `value` before unwrapping it. Never scan the whole line or document. Delete or reorder any existing pre-scan unwrapping. Apply the scan after extracting and trimming `value` for every value, including unquoted values; do not nest it inside an outer-quote `if` or any other pre-scan unwrapping condition. In Python, use this executable shape exactly (translate only the syntax for another language):
@@ -6171,14 +6141,30 @@ fn delimiter_hint(session: &Session) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Repair instructions for one failing check. The quote scanner is included only when the
+/// assertions show a non-word character outside the required value; other failures stay generic.
+fn deep_repair_instructions(session: &Session) -> String {
+    let mut text = String::from(
+        "deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them.",
+    );
+    if let Some(delims) = delimiter_hint(session) {
+        text.push_str(" If the transformation depends on nesting, quotes or escapes, use this invariant: ");
+        text.push_str(&scan_before_unwrap(&delims));
+        text.push(' ');
+        text.push_str(&format!(
+            "Observed outside delimiter characters in the failing evidence: `{delims}`; include them while preserving every other delimiter behavior required by the tests."
+        ));
+    }
+    text.push_str(
+        " Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation.",
+    );
+    text
+}
+
 fn repeated_failure_note(name: &str, session: &Session) -> String {
-    let delimiters = delimiter_hint(session);
-    let scan_before_unwrap = scan_before_unwrap(delimiters.as_deref());
-    let delimiter_hint = delimiters
-        .map(|d| format!(" Observed outside delimiter characters in the failing evidence: `{d}`; include them while preserving every other delimiter behavior required by the tests."))
-        .unwrap_or_default();
     format!(
-        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use deep repair within tight bounds: infer each failing input-to-output transformation and what must be preserved, then replace the complete small function with one algorithm satisfying all of them. If the transformation depends on nesting, quotes or escapes, use this invariant: {scan_before_unwrap} {delimiter_hint} Return only one fenced code block containing the complete corrected function; Eviq will install and verify it. Do not output an ACTION block or explanation."
+        "The same first failure `{name}` survived an edit. Do not patch the same fragment again or repeat a rejected edit. Next reply, use {}",
+        deep_repair_instructions(session)
     )
 }
 
@@ -8553,6 +8539,26 @@ MMM"
         assert!(got.contains("    elif ch in \"#;\":"), "{got}");
         assert_eq!(got.matches("value = value[1:-1]").count(), 1, "{got}");
         assert!(got.ends_with('\n'));
+    }
+
+    #[test]
+    fn repair_instructions_stay_generic_without_delimiter_evidence() {
+        let note = repeated_failure_note("test_missing", &Session::default());
+        assert!(note.contains("complete corrected function"));
+        assert!(!note.contains("quote/nesting"));
+        assert!(!note.contains("for ch in value"));
+    }
+
+    #[test]
+    fn repair_instructions_include_the_scanner_when_delimiters_are_observed() {
+        let out = "FAIL: test_hash (x)\nAssertionError: '\"#fff\" # fallback' != '#fff'\n";
+        let mut session = Session::default();
+        session
+            .messages
+            .push(Message { role: Role::User, blocks: vec![Block::ToolResult { id: "x".into(), content: out.into(), is_error: true }] });
+        let note = repeated_failure_note("test_hash", &session);
+        assert!(note.contains("for ch in value"), "{note}");
+        assert!(note.contains("#"), "{note}");
     }
 
     #[test]
