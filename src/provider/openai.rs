@@ -44,6 +44,7 @@ impl OpenAi {
         let resp = send(builder, cancel).await?;
 
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut tools: Vec<(String, String, String)> = Vec::new();
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
@@ -69,6 +70,7 @@ impl OpenAi {
             let Some(choice) = v["choices"].get(0) else { return Ok(true) };
             let d = &choice["delta"];
             if let Some(s) = d["reasoning_content"].as_str().or_else(|| d["reasoning"].as_str()).filter(|s| !s.is_empty()) {
+                reasoning.push_str(s);
                 on(Delta::Thinking(s.to_string()));
             }
             if let Some(s) = d["content"].as_str().filter(|s| !s.is_empty()) {
@@ -129,7 +131,7 @@ impl OpenAi {
         if fence_stopped && usage.output == 0 {
             usage.output = crate::context::text_tokens(&text) as u64;
         }
-        Ok(finish_completion(text, tools, usage, stop, req))
+        Ok(finish_completion(text, reasoning, tools, usage, stop, req))
     }
 
     /// Ollama's OpenAI-compatible route ignores `options`; its native chat route is the only
@@ -146,6 +148,7 @@ impl OpenAi {
         let resp = send(builder, cancel).await?;
 
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut tools: Vec<(String, String, String)> = Vec::new();
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
@@ -157,6 +160,7 @@ impl OpenAi {
             }
             let message = &v["message"];
             if let Some(s) = message["thinking"].as_str().filter(|s| !s.is_empty()) {
+                reasoning.push_str(s);
                 on(Delta::Thinking(s.to_string()));
             }
             if let Some(s) = message["content"].as_str().filter(|s| !s.is_empty()) {
@@ -210,12 +214,13 @@ impl OpenAi {
         if !tail.is_empty() {
             on(Delta::Text(tail));
         }
-        Ok(finish_completion(text, tools, usage, stop, req))
+        Ok(finish_completion(text, reasoning, tools, usage, stop, req))
     }
 }
 
 fn finish_completion(
     mut text: String,
+    reasoning: String,
     mut tools: Vec<(String, String, String)>,
     usage: Usage,
     mut stop: Stop,
@@ -229,6 +234,9 @@ fn finish_completion(
         }
     }
     let mut blocks = Vec::new();
+    if !reasoning.is_empty() {
+        blocks.push(Block::Thinking { text: reasoning, signature: String::new() });
+    }
     if !text.is_empty() {
         blocks.push(Block::Text { text });
     }
@@ -373,6 +381,21 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<Value>, official: 
                     .map(|(id, name, input)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": input.to_string()}}))
                     .collect();
                 let mut msg = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+                if super::kimi_k3(model) {
+                    let reasoning: String = m
+                        .blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Thinking { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !reasoning.is_empty() {
+                        // Kimi K3 requires assistant reasoning_content to be replayed with tool
+                        // calls; dropping it makes later turns re-reason or lose call continuity.
+                        msg["reasoning_content"] = json!(reasoning);
+                    }
+                }
                 if !calls.is_empty() {
                     msg["tool_calls"] = json!(calls);
                 }
