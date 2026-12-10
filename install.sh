@@ -4,7 +4,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh
 #   sh install.sh --prefix /usr/local            # install into /usr/local/bin
-#   sh install.sh --version v0.3.0-alpha.1       # a specific alpha release
+#   sh install.sh --version v0.1.0       # a specific alpha release
 #   sh install.sh --archive FILE --sha256 HEX    # a downloaded archive
 #   sh install.sh --from-source                  # build with cargo instead
 set -eu

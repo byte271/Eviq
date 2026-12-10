@@ -1,11 +1,11 @@
-# Eviq v0.3.0-alpha.1
+# Eviq v0.1.0
 
 First public alpha release of Eviq, a command-line coding agent that keeps workspace, task and
 execution state so the model can focus on reasoning.
 
 ## Alpha status
 
-This is an alpha. Expect rough edges and breaking changes before 0.3.0 stable. Run it in a project
+This is an alpha. Expect rough edges and breaking changes before stable. Run it in a project
 you can restore, review approvals before accepting them, and report defects with the exact command
 and output. Eviq's snapshots and rewind help recovery, but they are not a backup.
 
@@ -30,13 +30,13 @@ and output. Eviq's snapshots and rewind help recovery, but they are not a backup
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.3.0-alpha.1
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.1.0
 ```
 
 Or build this tag from source:
 
 ```sh
-cargo install --git https://github.com/byte271/Eviq --tag v0.3.0-alpha.1 --locked
+cargo install --git https://github.com/byte271/Eviq --tag v0.1.0 --locked
 ```
 
 ## Known alpha limits
