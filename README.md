@@ -4,7 +4,7 @@ A coding agent for the command line. Eviq keeps track of the workspace, the task
 ran, so the model only has to reason. It works with any model, runs on your machine, and is licensed
 under Apache-2.0 with no telemetry.
 
-> **Alpha:** `v0.3.0-alpha.1` is the first public alpha. Expect breaking changes before stable;
+> **Alpha:** `v0.1.0` is the first public alpha. Expect breaking changes before stable;
 > use snapshots or version control, review approvals, and do not treat snapshots as backups.
 
 - **It does not forget.** Before each request Eviq appends a task brief built from the workspace and
@@ -39,15 +39,15 @@ Eviq.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.3.0-alpha.1
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.1.0
 ```
 
 The script downloads the release for your machine over HTTPS, checks its SHA-256, tries the binary
 before installing it into `~/.local/bin`, and changes nothing if any step fails. `--prefix DIR`
-installs elsewhere, `--version vX.Y.Z` picks a release (use `v0.3.0-alpha.1` for the alpha), and `--from-source` builds with Cargo:
+installs elsewhere, `--version vX.Y.Z` picks a release (use `v0.1.0` for the alpha), and `--from-source` builds with Cargo:
 
 ```sh
-cargo install --git https://github.com/byte271/Eviq --tag v0.3.0-alpha.1 --locked
+cargo install --git https://github.com/byte271/Eviq --tag v0.1.0 --locked
 ```
 
 Optional helpers are installed only when you need them, and Eviq says exactly how: `/chrome` can
@@ -281,7 +281,7 @@ Sessions and snapshots stay in `~/.local/share/eviq`, and `eviq session rm` dele
 
 ## More
 
-[Alpha release notes](docs/RELEASE-v0.3.0-alpha.1.md) · [Tutorial](docs/TUTORIAL.md) ·
+[Alpha release notes](docs/RELEASE-v0.1.0.md) · [Tutorial](docs/TUTORIAL.md) ·
 [DESIGN.md](DESIGN.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) ·
 [CONTRIBUTORS.md](CONTRIBUTORS.md) · [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md)
 

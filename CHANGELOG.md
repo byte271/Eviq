@@ -4,10 +4,10 @@
 
 Nothing yet.
 
-## 0.3.0-alpha.1 - 2026-12-10
+## 0.1.0 - 2026-12-10
 
 First public alpha. The command-line agent is usable end to end, but command names, configuration,
-provider behavior and document formats may still change before 0.3.0 stable. Use version control or
+provider behavior and document formats may still change before stable. Use version control or
 a restorable project; snapshots help recovery but are not backups.
 
 ### Interface and interaction
@@ -95,9 +95,9 @@ a restorable project; snapshots help recovery but are not backups.
   congested or incomplete endpoints can still fail.
 - No desktop, IDE, web or mobile app, no account, no telemetry and no hosted service.
 
-## 0.2.0
+## Internal pre-alpha milestone: CLI foundation
 
-Internal pre-alpha milestone; no public release artifacts were published.
+No public release artifacts were published from this milestone.
 
 The command-line foundation: sessions that neither break nor forget, claims backed by evidence,
 and defenses that hold up.
@@ -123,6 +123,6 @@ and defenses that hold up.
   `mcp__server__tool`, and `eviq doctor` checks the setup.
 - Contributor, security and naming guides.
 
-## 0.1.0
+## Internal initial milestone
 
-Internal initial milestone; no public release artifacts were published.
+No public release artifacts were published from this milestone.

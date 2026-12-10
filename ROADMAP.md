@@ -5,7 +5,7 @@ Eviq is a command-line coding agent. Until 1.0, all product work goes into the C
 The goal: the model reasons, and Eviq keeps the state. That state is the workspace, the task, and
 what was actually observed. It is never left to the model's memory.
 
-## 0.2.0: CLI foundation
+## Internal pre-alpha milestone: CLI foundation
 
 Trust
 
@@ -45,9 +45,9 @@ Community
 
 - [x] CONTRIBUTING, CONTRIBUTORS, SECURITY, and issue and PR templates
 
-## 0.3.0-alpha.1: adaptive agent platform, first public alpha
+## 0.1.0: adaptive agent platform, first public alpha
 
-Released as an alpha. Expect breaking changes before 0.3.0 stable.
+Released as an alpha. Expect breaking changes before stable.
 
 - [x] Model fingerprints from provider, endpoint, server metadata, parameter size, context and quantization
 - [x] Automatically generated execution profiles (`native-full`, `native-compact`, `hybrid-compact`, `plain-action`)
@@ -73,7 +73,7 @@ Released as an alpha. Expect breaking changes before 0.3.0 stable.
 - [x] Constrained decoding for local models where the server exposes schema or grammar constraints
 - [x] Hooks and Markdown-defined custom slash commands
 
-## Before 0.3.0 stable
+## Before 0.2.0
 
 - [ ] Independent security review of the alpha threat model and sandbox boundaries
 - [ ] Isolated browser profiles and virtual desktops per long-lived agent

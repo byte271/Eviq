@@ -30,9 +30,9 @@ Names follow these rules.
 
 | What | Rule | Examples |
 |---|---|---|
-| Branches | [Conventional Branch](https://conventional-branch.github.io/): `type/short-description` | `feature/task-brief`, `bugfix/torn-session-log`, `release/v0.3.0-alpha.1` |
+| Branches | [Conventional Branch](https://conventional-branch.github.io/): `type/short-description` | `feature/task-brief`, `bugfix/torn-session-log`, `release/v0.1.0` |
 | Commits | [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`; the scope is a module | `fix(sandbox): keep .git read-only` |
-| Versions | [SemVer](https://semver.org/); tags `vX.Y.Z` or `vX.Y.Z-alpha.N` | `v0.3.0-alpha.1` |
+| Versions | [SemVer](https://semver.org/); tags `vX.Y.Z` or `vX.Y.Z-alpha.N` | `v0.1.0` |
 | CLI | Collections are singular nouns with `list`/`add`/`rm`; one-shot actions are verbs | `eviq session rm`, `eviq doctor` |
 | Tools | One lowercase word, or `snake_case`; the verb or noun models already know | `read`, `apply_patch`, `web_search` |
 | MCP tools | `mcp__<server>__<tool>` | `mcp__github__create_issue` |

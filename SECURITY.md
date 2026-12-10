@@ -3,7 +3,7 @@
 Eviq runs a language model's tool calls on your machine. This file says what Eviq defends against,
 how it does so, and where each defense stops. If a claim here is wrong, that is a security bug.
 
-`v0.3.0-alpha.1` is an alpha release: the threat model and defenses are documented and tested, but
+`v0.1.0` is an alpha release: the threat model and defenses are documented and tested, but
 they have not yet had the independent review expected for a stable release. Treat the limits below as
 part of the security model, not as fine print.
 
