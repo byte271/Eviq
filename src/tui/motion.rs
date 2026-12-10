@@ -1,4 +1,4 @@
-//! Motion: how the busy line, the level meter and Pip move at each thinking level, so a deeper
+//! Motion: how the busy line and the level meter move at each thinking level, so a deeper
 //! level feels different at a glance. Everything is a pure function of the clock.
 
 use ratatui::style::{Color, Modifier, Style};
@@ -133,33 +133,6 @@ pub fn meter(e: Effort, progress: Option<f32>, p: &Palette) -> Vec<Span<'static>
         out.push(Span::styled(glyph, style));
     }
     out.push(Span::styled(format!(" {}", e.name()), Style::new().fg(f.color)));
-    out
-}
-
-/// The sparkles over Pip on the welcome screen: more of them, and livelier, at deeper levels.
-pub fn aura(e: Effort, ms: u64, p: &Palette) -> Vec<Span<'static>> {
-    let pattern: &[&str] = match e {
-        Effort::Low => &[],
-        Effort::Medium => &["·"],
-        Effort::High => &["✧", " ", "·"],
-        Effort::Xhigh => &["✦", " ", "✧", " ", "·"],
-        Effort::Max => &["✧", " ", "✦", " ", "✧", " ", "✦", " ", "✧"],
-    };
-    let f = feel(e);
-    let mut out = Vec::new();
-    for (i, g) in pattern.iter().enumerate() {
-        let twinkle = ((ms / 250) as usize + i).is_multiple_of(4);
-        let color = if plain(p) {
-            Color::Reset
-        } else if e == Effort::Max {
-            Color::Indexed(RAINBOW[(i + (ms / 150) as usize) % RAINBOW.len()])
-        } else if twinkle {
-            f.glow
-        } else {
-            f.color
-        };
-        out.push(Span::styled(*g, Style::new().fg(color)));
-    }
     out
 }
 

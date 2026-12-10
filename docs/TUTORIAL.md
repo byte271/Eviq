@@ -11,7 +11,7 @@ eviq
 
 This tutorial matches the first public alpha, `v0.1.0`; details may change before stable.
 
-Pip the penguin says hello. Type what you want and press **Enter**. Run `eviq doctor` any time to see
+The welcome screen says Eviq. Type what you want and press **Enter**. Run `eviq doctor` any time to see
 what works on your machine and what to fix. In a new project, `/init` writes `EVIQ.md`: how to build
 and test it, read by Eviq at every start.
 
