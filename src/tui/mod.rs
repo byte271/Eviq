@@ -9,7 +9,6 @@ mod command;
 mod input;
 pub mod keys;
 mod markdown;
-mod mascot;
 mod motion;
 mod text;
 mod theme;

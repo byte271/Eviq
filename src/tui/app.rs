@@ -24,7 +24,7 @@ use super::input::Input;
 use super::keys::{Action, KeyMap};
 use super::text::{truncate, width, wrap};
 use super::theme::{self, Palette};
-use super::{Ask, FromUi, ShellOut, Status, ToUi, mascot, motion};
+use super::{Ask, FromUi, ShellOut, Status, ToUi, motion};
 use crate::agent::{Approval, Event, Question};
 use crate::brief::TaskState;
 use crate::cancel::Cancel;
@@ -1874,7 +1874,7 @@ impl App {
                 Card::Pick { .. } => (" Choose ".to_string(), p.accent),
                 Card::Strain { .. } => (" Your device is running into performance problems ".to_string(), p.warn),
                 Card::Chrome { .. } => (" Eviq's browser ".to_string(), p.accent),
-                Card::Habit(_) => (" Pip noticed something ".to_string(), p.accent),
+                Card::Habit(_) => (" Eviq noticed something ".to_string(), p.accent),
                 Card::Logins { .. } => (" Remove a saved login ".to_string(), p.warn),
                 Card::Form { title, .. } => (format!(" {title} "), p.accent),
             };
@@ -2228,17 +2228,12 @@ impl App {
 
     fn draw_welcome(&mut self, f: &mut Frame, area: Rect) {
         let p = self.p;
-        let ms = self.ms();
-        let e = self.effort();
-        let pose = if self.think_change.is_some() { mascot::Pose::Wave } else { mascot::pose(ms / 100, false) };
-        let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(motion::aura(e, ms, p)).centered());
-        for l in mascot::lines(pose) {
-            lines.push(l.centered());
-        }
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled("What should we work on?", Style::new().add_modifier(Modifier::BOLD))).centered());
-        lines.push(Line::default());
+        let mut lines = vec![
+            Line::from(Span::styled("Eviq", p.bold(p.accent))).centered(),
+            Line::default(),
+            Line::from(Span::styled("What should we work on?", Style::new().add_modifier(Modifier::BOLD))).centered(),
+            Line::default(),
+        ];
         let k = |key: &str, what: &str| vec![Span::styled(key.to_string(), p.fg(p.accent)), Span::styled(format!(" {what}   "), p.faint())];
         let mut tips = Vec::new();
         tips.extend(k("/", "commands"));
