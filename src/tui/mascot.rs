@@ -5,16 +5,18 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 /// Pixels: `.` empty, `K` body, `W` white, `O` beak and feet, `E` eye, `B` blush.
+/// A black cap, two separated eyes and a short beak, then a round belly. The old
+/// sprite started the white face at the crown and left holes in the flippers.
 const BASE: [&str; 12] = [
     "....KKKK....",
     "...KKKKKK...",
-    "..KKWWWWKK..",
-    "..KWEWWEWK..",
+    "..KKKKKKKK..",
+    "..KWEWWWEK..",
     "..KBWOOWBK..",
     "..KKWWWWKK..",
     ".KKWWWWWWKK.",
     "KKKWWWWWWKKK",
-    "K.KWWWWWWK.K",
+    ".KKWWWWWWKK.",
     "..KKWWWWKK..",
     "...KKKKKK...",
     "...OO..OO...",
@@ -52,11 +54,10 @@ fn pixels(pose: Pose) -> [Vec<u8>; 12] {
             rows[3] = b"..KWWWWWWK..".to_vec();
         }
         Pose::Wave => {
-            rows[0] = b"....KKKK..K.".to_vec();
-            rows[1] = b"...KKKKKKKK.".to_vec();
-            rows[6] = b".KKWWWWWWK..".to_vec();
+            // Lift the right flipper beside the cheek and tuck its lower edge.
+            rows[4] = b"..KBWOOWBK.K".to_vec();
+            rows[5] = b"..KKWWWWKKKK".to_vec();
             rows[7] = b"KKKWWWWWWK..".to_vec();
-            rows[8] = b"K.KWWWWWWK..".to_vec();
         }
         Pose::StepLeft => rows[11] = b"..OO...OO...".to_vec(),
         Pose::StepRight => rows[11] = b"...OO...OO..".to_vec(),
@@ -66,11 +67,12 @@ fn pixels(pose: Pose) -> [Vec<u8>; 12] {
 
 fn color(p: u8) -> Option<Color> {
     Some(match p {
-        b'K' => Color::Indexed(60),
-        b'W' => Color::Indexed(255),
-        b'O' => Color::Indexed(215),
-        b'E' => Color::Indexed(234),
-        b'B' => Color::Indexed(211),
+        // Charcoal stays visible on a black terminal without turning the body purple.
+        b'K' => Color::Indexed(238),
+        b'W' => Color::Indexed(231),
+        b'O' => Color::Indexed(208),
+        b'E' => Color::Indexed(16),
+        b'B' => Color::Indexed(218),
         _ => return None,
     })
 }
