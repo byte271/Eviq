@@ -38,6 +38,24 @@ pub(crate) fn local_endpoint(base: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
 }
 
+/// Endpoints whose first byte can legitimately take minutes: local servers can still be loading a
+/// model, private-network servers often front a queued upstream, and NVIDIA Build explicitly queues
+/// requests under congestion. Cutting these off early duplicates load and makes congestion worse.
+pub(crate) fn patient_endpoint(base: &str) -> bool {
+    if local_endpoint(base) {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(base) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    if host.eq_ignore_ascii_case("integrate.api.nvidia.com") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    })
+}
+
 pub enum Provider {
     Anthropic(Anthropic),
     OpenAi(OpenAi),
@@ -580,8 +598,8 @@ impl Provider {
 
 /// Sends a request and turns HTTP failures into errors, marking the retryable ones.
 pub(crate) async fn send(builder: reqwest::RequestBuilder, cancel: &Cancel) -> Result<reqwest::Response> {
-    let local = builder.try_clone().and_then(|probe| probe.build().ok()).is_some_and(|req| local_endpoint(req.url().as_str()));
-    let start_timeout = if local { Duration::from_secs(300) } else { STREAM_IDLE };
+    let patient = builder.try_clone().and_then(|probe| probe.build().ok()).is_some_and(|req| patient_endpoint(req.url().as_str()));
+    let start_timeout = if patient { Duration::from_secs(300) } else { STREAM_IDLE };
     let resp = tokio::select! {
         r = tokio::time::timeout(start_timeout, builder.send()) => match r {
             Ok(r) => r.map_err(|e| if e.is_connect() {
@@ -636,7 +654,7 @@ where
 
 /// Feeds every SSE event of a streaming response to `f` until it returns `false` or the stream ends.
 pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(sse::Event) -> Result<bool>) -> Result<()> {
-    let idle = if local_endpoint(resp.url().as_str()) { Duration::from_secs(300) } else { STREAM_IDLE };
+    let idle = if patient_endpoint(resp.url().as_str()) { Duration::from_secs(300) } else { STREAM_IDLE };
     let mut stream = resp.bytes_stream();
     let mut parser = sse::Parser::default();
     let mut last_event = std::time::Instant::now();

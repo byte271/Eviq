@@ -199,6 +199,14 @@ async fn anthropic_stream_with_tool_call_and_retry() {
     assert_eq!(last.last().unwrap()["cache_control"]["type"], "ephemeral", "the whole history, views included, is cached");
 }
 
+#[test]
+fn private_network_and_nvidia_endpoints_are_patient_without_becoming_local() {
+    assert!(patient_endpoint("http://172.17.0.1:8765/v1"));
+    assert!(patient_endpoint("https://integrate.api.nvidia.com/v1"));
+    assert!(!local_endpoint("http://172.17.0.1:8765/v1"));
+    assert!(!patient_endpoint("https://api.openai.com/v1"));
+}
+
 #[tokio::test]
 async fn openai_stream_with_fragmented_tool_calls() {
     let chunks = [
