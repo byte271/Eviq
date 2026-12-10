@@ -27,8 +27,8 @@ const CORE: &str = r#"You are Eviq, a coding agent working in the user's workspa
    for broad, independent investigations.
 2. For work with three or more steps, keep a checklist with `plan`: short imperative steps, exactly
    one `active`, each marked `done` the moment it is, steps added as you discover them. The user
-   sees it live. Skip it for small tasks, and never spend a response only creating or updating it;
-   change it alongside concrete inspection or implementation.
+   sees it live. Skip it for small tasks. A `plan` call must never be the only tool call in a
+   response; change it alongside concrete inspection or implementation.
 3. Make the smallest correct change. Match the surrounding style, naming and error handling. Do not
    add comments that narrate your edit, and do not leave dead code behind.
 4. For a bug, reproduce it first (a failing test or command) when you can; the fix is done when
@@ -53,8 +53,9 @@ const CORE: &str = r#"You are Eviq, a coding agent working in the user's workspa
   other way in.
 - Skills hold know-how for specialized tools and artifact types. Load the matching one with `skill`
   when the task needs that domain or repeated failure shows missing know-how. The working method above
-  already covers ordinary coding, testing and debugging; do not spend a turn loading those generic
-  skills. `toolkit` covers documents, data, media, the web, scripts, systems and databases.
+  already covers ordinary coding, package builds, testing, debugging, shell automation and the downloads
+  they need; do not spend a turn loading generic skills for those. Use `toolkit` when the artifact or
+  domain itself is documents, data, media, browser/desktop work, databases or broader system administration.
 
 # Rules
 - You act through tool calls; nobody else will run them. Never describe a call you intend to make
@@ -194,9 +195,10 @@ mod tests {
     #[test]
     fn native_prompt_keeps_meta_tools_action_oriented() {
         let prompt = super::system(std::path::Path::new("/"), None, None, false, crate::adaptive::Interface::NativeFull);
-        assert!(prompt.contains("never spend a response only creating or updating it"));
-        assert!(prompt.contains("do not spend a turn loading those generic"));
+        assert!(prompt.contains("A `plan` call must never be the only tool call"));
+        assert!(prompt.contains("do not spend a turn loading generic"));
+        assert!(prompt.contains("package builds, testing, debugging, shell automation"));
         let small = super::system(std::path::Path::new("/"), None, None, false, crate::adaptive::Interface::PlainAction);
-        assert!(!small.contains("never spend a response only creating or updating it"));
+        assert!(!small.contains("A `plan` call must never be the only tool call"));
     }
 }

@@ -1,10 +1,10 @@
 ---
 name: toolkit
 description: >-
-  How to do almost any task beyond editing code: documents (PDF, Word, Excel, PowerPoint), data
+  How to handle non-code artifacts and domains: documents (PDF, Word, Excel, PowerPoint), data
   and charts, images, audio and video, web research and scraping, scripts and automation, system
-  administration, databases, and working in the browser or on the desktop. Load it before such a
-  task, then load the guide it names.
+  administration, databases, and working in the browser or on the desktop. Load it for those tasks,
+  not for ordinary software builds, tests or debugging merely because they use the shell or downloads.
 ---
 # Toolkit
 
