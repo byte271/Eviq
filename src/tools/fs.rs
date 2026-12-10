@@ -402,7 +402,12 @@ impl Tool for Edit {
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
-            let mut a: EditArgs = args(input)?;
+            let mut a: EditArgs = args(input).map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid edit arguments: {}. Each `edits` item must use `range` + `text`, `after` + `text`, or `old` + `new`.",
+                    e
+                )
+            })?;
             let write_lock = cx.lock_live_workspace_write()?;
             if cx.small && a.edits.len() > 1 {
                 a.edits.truncate(1);

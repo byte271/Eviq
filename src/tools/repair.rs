@@ -54,23 +54,37 @@ impl Toolbox {
         let Some(props) = schema.get("properties").and_then(Value::as_object) else { return (name, input, notes) };
         let Value::Object(args) = &mut input else { return (name, input, notes) };
 
-        if name == "edit" && !args.contains_key("edits") {
-            if args.contains_key("start_anchor") && args.contains_key("end_anchor") && args.contains_key("text") {
-                let mut op = Map::new();
-                op.insert("range".into(), Value::Array(vec![args.remove("start_anchor").unwrap(), args.remove("end_anchor").unwrap()]));
-                op.insert("text".into(), args.remove("text").unwrap());
-                args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
-                notes.push("flat anchored edit → edit operation".into());
-            } else if args.contains_key("old") && args.contains_key("new") {
-                let mut op = Map::new();
-                op.insert("old".into(), args.remove("old").unwrap());
-                op.insert("new".into(), args.remove("new").unwrap());
-                if let Some(all) = args.remove("all") {
-                    op.insert("all".into(), all);
+        if name == "edit" {
+            if !args.contains_key("edits") {
+                for container in ["edit", "operations", "changes"] {
+                    if let Some(v) = args.remove(container) {
+                        args.insert("edits".into(), v);
+                        notes.push(format!("`{container}` → `edits`"));
+                        break;
+                    }
                 }
-                args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
-                notes.push("flat exact edit → edit operation".into());
             }
+            if !args.contains_key("edits") {
+                move_unique_alias(args, "old", &["old_str", "old_string", "old_text", "search_text"]);
+                move_unique_alias(args, "new", &["new_str", "new_string", "new_text", "replacement", "replacement_text"]);
+                if args.contains_key("start_anchor") && args.contains_key("end_anchor") && args.contains_key("text") {
+                    let mut op = Map::new();
+                    op.insert("range".into(), Value::Array(vec![args.remove("start_anchor").unwrap(), args.remove("end_anchor").unwrap()]));
+                    op.insert("text".into(), args.remove("text").unwrap());
+                    args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
+                    notes.push("flat anchored edit → edit operation".into());
+                } else if args.contains_key("old") && args.contains_key("new") {
+                    let mut op = Map::new();
+                    op.insert("old".into(), args.remove("old").unwrap());
+                    op.insert("new".into(), args.remove("new").unwrap());
+                    if let Some(all) = args.remove("all") {
+                        op.insert("all".into(), all);
+                    }
+                    args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
+                    notes.push("flat exact edit → edit operation".into());
+                }
+            }
+            normalize_edit_ops(args, &mut notes);
         }
         for (canon, aliases) in KEYS {
             if !props.contains_key(*canon) || args.contains_key(*canon) {
@@ -89,6 +103,19 @@ impl Toolbox {
                 notes.push(format!("`{key}` as {ty}"));
                 *v = fixed;
             }
+        }
+        if name == "edit" && !args.contains_key("edits") && args.contains_key("old") && args.contains_key("new") {
+            let mut op = Map::new();
+            op.insert("old".into(), args.remove("old").unwrap());
+            op.insert("new".into(), args.remove("new").unwrap());
+            if let Some(all) = args.remove("all") {
+                op.insert("all".into(), all);
+            }
+            args.insert("edits".into(), Value::Array(vec![Value::Object(op)]));
+            notes.push("flat exact edit → edit operation".into());
+        }
+        if name == "edit" {
+            normalize_edit_ops(args, &mut notes);
         }
         (name, input, notes)
     }
@@ -113,6 +140,50 @@ impl Toolbox {
             _ => None,
         }
     }
+}
+
+fn move_unique_alias(op: &mut Map<String, Value>, canon: &str, aliases: &[&str]) -> bool {
+    if op.contains_key(canon) {
+        return false;
+    }
+    let hits: Vec<&str> = aliases.iter().copied().filter(|a| op.contains_key(*a)).collect();
+    let [alias] = hits[..] else { return false };
+    let v = op.remove(alias).unwrap();
+    op.insert(canon.into(), v);
+    true
+}
+
+/// Models often know the edit concept but use the argument names of another agent inside the
+/// operation object. Repair only unambiguous aliases; malformed or ambiguous operations are left
+/// for the tool's explicit error so the model can correct them on the next turn.
+fn normalize_edit_ops(args: &mut Map<String, Value>, notes: &mut Vec<String>) {
+    let Some(mut edits) = args.get("edits").cloned() else { return };
+    if edits.is_object() {
+        edits = Value::Array(vec![edits]);
+        notes.push("single edit object → edits array".into());
+    }
+    let Value::Array(items) = &mut edits else {
+        args.insert("edits".into(), edits);
+        return;
+    };
+    let mut changed = false;
+    for item in items {
+        let Value::Object(op) = item else { continue };
+        changed |= move_unique_alias(op, "old", &["old_str", "old_string", "old_text", "search", "find", "from"]);
+        changed |= move_unique_alias(op, "new", &["new_str", "new_string", "new_text", "replacement", "replace", "to"]);
+        changed |= move_unique_alias(op, "text", &["content", "textReplacement", "replacement_text", "insert_text"]);
+        changed |= move_unique_alias(op, "after", &["insert_after", "after_anchor"]);
+        if !op.contains_key("range") && op.contains_key("start_anchor") && op.contains_key("end_anchor") {
+            let start = op.remove("start_anchor").unwrap();
+            let end = op.remove("end_anchor").unwrap();
+            op.insert("range".into(), Value::Array(vec![start, end]));
+            changed = true;
+        }
+    }
+    if changed {
+        notes.push("edit operation aliases repaired".into());
+    }
+    args.insert("edits".into(), edits);
 }
 
 fn coerce(v: &Value, ty: &str) -> Option<Value> {
@@ -175,6 +246,16 @@ mod tests {
         assert_eq!(ranged["edits"][0]["range"][0], "2:abc");
         assert_eq!(ranged["edits"][0]["range"][1], "3:def");
         assert_eq!(ranged["edits"][0]["text"], "good");
+        let (_, nested, _) = tb.repair("edit", json!({"path": "a.py", "edits": [{"old_string": "bad", "new_string": "good"}]}));
+        assert_eq!(nested["edits"][0]["old"], "bad");
+        assert_eq!(nested["edits"][0]["new"], "good");
+        let (_, single, _) = tb.repair("edit", json!({"path": "a.py", "edits": {"old_str": "bad", "new_str": "good"}}));
+        assert_eq!(single["edits"][0]["old"], "bad");
+        assert_eq!(single["edits"][0]["new"], "good");
+        let (_, flat_alias, _) = tb.repair("edit", json!({"path": "a.py", "old_str": "bad", "new_str": "good"}));
+        assert_eq!(flat_alias["edits"][0]["old"], "bad");
+        assert_eq!(flat_alias["edits"][0]["new"], "good");
+        assert!(!flat_alias.as_object().unwrap().contains_key("old"));
         assert_eq!(tb.repair("grpe", json!({})).0, "grep");
         assert_eq!(tb.repair("shell", json!("{\"command\":\"ls\"}")).1, json!({"command": "ls"}));
         let (_, v, _) = tb.repair("grep", json!({"query": "x", "ignore_case": "true"}));
