@@ -252,7 +252,7 @@ fn finish_completion(
 }
 
 async fn ndjson_events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(Value) -> Result<bool>) -> Result<()> {
-    let idle = if super::local_endpoint(resp.url().as_str()) { std::time::Duration::from_secs(300) } else { super::STREAM_IDLE };
+    let idle = if super::patient_endpoint(resp.url().as_str()) { std::time::Duration::from_secs(300) } else { super::STREAM_IDLE };
     let mut stream = resp.bytes_stream();
     let mut pending: Vec<u8> = Vec::new();
     loop {
