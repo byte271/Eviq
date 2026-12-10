@@ -39,6 +39,9 @@ fn tokens(n: u64) -> String {
 pub fn usage_line(u: &Usage) -> String {
     let input = u.input + u.cache_read + u.cache_write;
     let mut s = format!("{} in · {} out", tokens(input), tokens(u.output));
+    if u.reasoning > 0 {
+        s.push_str(&format!(" · {} reasoning", tokens(u.reasoning)));
+    }
     if input > 0 && u.cache_read > 0 {
         s.push_str(&format!(" · {}% cached", u.cache_read * 100 / input));
     }

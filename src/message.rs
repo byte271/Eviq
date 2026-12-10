@@ -122,6 +122,9 @@ pub struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Hidden reasoning tokens inside `output`, when the provider reports them.
+    #[serde(default)]
+    pub reasoning: u64,
 }
 
 impl Usage {
@@ -130,6 +133,7 @@ impl Usage {
         self.output += o.output;
         self.cache_read += o.cache_read;
         self.cache_write += o.cache_write;
+        self.reasoning += o.reasoning;
     }
 }
 

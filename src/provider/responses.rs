@@ -111,6 +111,7 @@ impl Responses {
                     usage.input = u["input_tokens"].as_u64().unwrap_or(0).saturating_sub(cached);
                     usage.cache_read = cached;
                     usage.output = u["output_tokens"].as_u64().unwrap_or(0);
+                    usage.reasoning = u.pointer("/output_tokens_details/reasoning_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let calls = blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }));
                     stop = Some(match kind {
                         "response.completed" if calls => Stop::ToolUse,

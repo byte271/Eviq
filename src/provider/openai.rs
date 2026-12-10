@@ -67,6 +67,7 @@ impl OpenAi {
                 usage.input = u["prompt_tokens"].as_u64().unwrap_or(0).saturating_sub(cached);
                 usage.cache_read = cached;
                 usage.output = u["completion_tokens"].as_u64().unwrap_or(0);
+                usage.reasoning = u.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64).unwrap_or(0);
             }
             let Some(choice) = v["choices"].get(0) else { return Ok(true) };
             let d = &choice["delta"];
