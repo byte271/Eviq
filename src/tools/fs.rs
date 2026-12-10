@@ -491,7 +491,8 @@ impl Tool for Write {
             "write",
             "Create a file, or replace one entirely. Parent directories are created. Replacing an \
              existing file requires that you have read all of it and it has not changed since; \
-             prefer `edit` for changes to existing files.",
+             prefer `edit` for changes to existing files. Small writes return fresh anchors, so a \
+             follow-up correction can use them without guessing or re-reading.",
             json!({
                 "type": "object",
                 "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
@@ -556,10 +557,15 @@ impl Tool for Write {
             let broken = super::syntax::check(&path).await;
             cx.state.lock().unwrap().seen.insert(path, Digest::of(a.content.as_bytes()));
             let lines = a.content.lines().count();
+            let anchor_echo = if lines <= 200 && a.content.len() <= 12_000 {
+                format!("\n\nFresh anchors:\n{}", anchor::render(1, a.content.lines()))
+            } else {
+                String::new()
+            };
             let warn = broken.as_deref().map(|e| super::syntax::note(&rel, e)).unwrap_or_default();
             let flag = if broken.is_some() { " · does not parse" } else { "" };
             Ok(Outcome {
-                content: format!("{verb} {rel} ({lines} lines){warn}"),
+                content: format!("{verb} {rel} ({lines} lines){warn}{anchor_echo}"),
                 summary: format!("write {rel} ({lines} lines){flag}"),
                 error: false,
                 diff: Some(Diff { path: rel, before: before.unwrap_or_default(), after: a.content }),
@@ -689,6 +695,19 @@ mod tests {
         assert!(out.error && out.content.contains("outside"));
         let nested = run(&Write, &cx, json!({"path": "a/b/c.txt", "content": "x\n"})).await;
         assert!(!nested.error && dir.path().join("a/b/c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn small_write_returns_fresh_anchors_that_edit_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let w = run(&Write, &cx, json!({"path": "new.txt", "content": "one\ntwo\nthree\n"})).await;
+        assert!(!w.error, "{}", w.content);
+        assert!(w.content.contains("Fresh anchors:\n1:"), "{}", w.content);
+        let anchor = w.content.lines().find(|line| line.contains("|two")).unwrap().split('|').next().unwrap();
+        let e = run(&Edit, &cx, json!({"path": "new.txt", "edits": [{"range": [anchor, anchor], "text": "TWO"}]})).await;
+        assert!(!e.error, "{}", e.content);
+        assert_eq!(stdfs::read_to_string(dir.path().join("new.txt")).unwrap(), "one\nTWO\nthree\n");
     }
 
     #[tokio::test]
