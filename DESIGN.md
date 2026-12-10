@@ -162,6 +162,13 @@ Removing the parent session removes its artifacts. Independent writing subagents
 response run concurrently in separate private copies. Their exact disjoint deltas are merged serially;
 overlapping or externally changed files fail conservatively instead of being force-merged.
 
+**Fast shell execution** (`tools/shell.rs`, `agent.rs`). Foreground output streams while a process
+runs, precise `stop_on` evidence kills the whole process group early, and background jobs can wait
+for readiness or failure patterns. Up to 8 independent commands in one shell call run concurrently.
+Consecutive provably read-only shell calls in one model response also run as parallel waves without
+requiring the model to know the batching schema; write-capable commands stay serialized under the
+workspace write lock.
+
 **Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
 reasoning items carried across turns) and Chat Completions for everything else.

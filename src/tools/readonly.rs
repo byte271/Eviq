@@ -186,7 +186,7 @@ fn segment_reads(words: &[Word]) -> bool {
         "ls" | "pwd" | "wc" | "stat" | "du" | "df" | "which" | "basename" | "dirname" | "realpath" | "readlink" | "nl" | "tr"
         | "column" | "cut" | "true" | "false" | "uname" | "echo" | "printf" | "head" | "tail" | "cat" | "diff" | "cmp" | "comm"
         | "grep" | "egrep" | "fgrep" | "jq" | "id" | "whoami" | "test" | "[" | "ps" | "nproc" | "uptime" | "free" | "md5sum"
-        | "sha1sum" | "sha256sum" | "shasum" | "od" | "hexdump" | "strings" | "cd" => true,
+        | "sha1sum" | "sha256sum" | "shasum" | "od" | "hexdump" | "strings" | "cd" | "sleep" => true,
         "hostname" => args.is_empty(),
         "file" => !args.iter().any(|a| short_has(a, 'C') || long_is(a, "--compile")),
         "date" => !args.iter().any(|a| short_has(a, 's') || long_is(a, "--set")),
@@ -256,6 +256,7 @@ mod tests {
             "echo 'a;b' && echo \"x|y\"",
             "ls 2>&1 | head",
             "tail -n 5 < log.txt",
+            "sleep 1; echo done",
         ] {
             assert!(is_read_only(ok), "{ok}");
         }

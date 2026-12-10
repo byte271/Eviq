@@ -60,6 +60,7 @@ Community
 - [ ] Isolated browser profiles and virtual desktops per long-lived agent
 - [ ] Model-written scripts that call tools (code mode)
 - [x] Copy-on-write workspace forks that include dependency directories (reflink and APFS clones)
+- [x] Streaming shell execution with early termination, explicit concurrent command batches, and automatic parallel read-only shell waves
 - LSP diagnostics after edits, plus tree-sitter outlines and symbol edits
 - [x] Constrained decoding for local models (JSON schema; GBNF where the server exposes it)
 - Model-written scripts that call tools (code mode)

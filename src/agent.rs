@@ -1627,6 +1627,95 @@ impl Agent {
         bail!("Incomplete after {} steps; send a message to continue.", self.settings.max_steps);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_tool_outcome(
+        &mut self,
+        name: &str,
+        input: &Value,
+        effect: Effect,
+        o: Outcome,
+        evidence: &mut Evidence,
+        verification_required: bool,
+        check_hint: Option<&str>,
+        mutation_path: Option<String>,
+        mutated_before_check: &mut bool,
+        changed: &mut bool,
+        host: &mut dyn Host,
+    ) -> Outcome {
+        if !o.error && self.settings.small_model {
+            match name {
+                "edit" | "write" => {
+                    if let Some(path) = &mutation_path {
+                        self.small_unverified_paths.insert(path.clone());
+                    }
+                }
+                "apply_patch" => {
+                    for path in crate::tools::patch_paths(crate::tools::patch_text(input)) {
+                        self.small_unverified_paths.insert(self.ctx.rel(&self.ctx.path(&path)));
+                    }
+                }
+                "task" | "tasks" | "ask" | "remember" | "revert" => {}
+                _ => self.clear_small_rewrite_protection(),
+            }
+        }
+        if !o.error || !matches!(name, "edit" | "write") {
+            *changed = true;
+        }
+        if !o.error && matches!(name, "edit" | "write" | "apply_patch") {
+            if !*mutated_before_check {
+                // A check sees the mutation generation, not the later checkpoint number.
+                self.brief.lock().unwrap().changes += 1;
+            }
+            *mutated_before_check = true;
+        }
+        let shell_commands = crate::policy::shell_commands(input);
+        let cmd = shell_commands.first().copied().unwrap_or("");
+        let foreground = name == "shell" && input["background"] != true;
+        let verification_cmd = if foreground {
+            self.settings
+                .check
+                .as_deref()
+                .filter(|check| shell_commands.contains(check))
+                .or_else(|| shell_commands.iter().copied().find(|command| crate::brief::verifies(command)))
+        } else {
+            None
+        };
+        if let Some(verification_cmd) = verification_cmd {
+            let mut brief = self.brief.lock().unwrap();
+            if *mutated_before_check {
+                brief.record_check_after_mutation(verification_cmd, !o.error, &o.content);
+            } else {
+                brief.record_check(verification_cmd, !o.error, &o.content);
+            }
+        } else if name == "diagnostics" {
+            self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
+        }
+        if foreground && self.settings.check.is_none() && shell_commands.iter().any(|command| check_hint == Some(*command)) {
+            // The model independently chose the check named in the prompt. From this
+            // point Eviq can treat it as the project's verification contract: no extra
+            // check was run for the model, but later repair can build on the evidence
+            // it already produced.
+            let adopted = check_hint.unwrap_or(cmd).to_string();
+            self.settings.check = Some(adopted.clone());
+            self.adopted_check = true;
+            host.event(Event::Notice { text: format!("Adopted `{adopted}` as the project check for this repair.") });
+        }
+        if let Some(check) = self.settings.check.as_deref().or(check_hint) {
+            if foreground && shell_commands.contains(&check) {
+                *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
+            }
+        } else if !o.error {
+            if effect == Effect::Write && !matches!(name, "task" | "tasks") {
+                *evidence = Evidence::NeedsCheck;
+            } else if !(verification_required && check_hint.is_some())
+                && (name == "diagnostics" || (foreground && shell_commands.iter().any(|command| !crate::tools::is_read_only(command))))
+            {
+                *evidence = Evidence::Clear;
+            }
+        }
+        o
+    }
+
     /// Runs tool calls in order, parallelizing consecutive read-only calls. Returns whether any
     /// call could have changed the workspace.
     /// `repeat_note` is appended to break a loop of identical calls.
@@ -1733,6 +1822,77 @@ impl Agent {
                     continue;
                 }
             }
+            if name == "shell" && auto_parallel_shell(input) {
+                let max_end = (i + 8).min(calls.len());
+                let end = (i..max_end).find(|&j| !(calls[j].1 == "shell" && auto_parallel_shell(&calls[j].2))).unwrap_or(max_end);
+                if end - i > 1 {
+                    let batch = &calls[i..end];
+                    let mut permitted = Vec::with_capacity(batch.len());
+                    for (id, name, input) in batch {
+                        let title = self.title(name, input);
+                        host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
+                        let effect = self.effect(name, input);
+                        let verdict = match self.guard(name, input, host).await {
+                            Some(o) => Verdict::Deny(o.content),
+                            None => self.policy.check(name, effect, input),
+                        };
+                        let allowed = match verdict {
+                            Verdict::Allow => Ok(()),
+                            Verdict::Deny(why) => Err(Outcome::fail(why)),
+                            Verdict::Ask => match host.approve(name, &title, input) {
+                                Approval::Once => Ok(()),
+                                Approval::Always => {
+                                    if let Some(rule) = self.policy.remember(name, effect, input) {
+                                        host.event(Event::Notice { text: format!("Allowed for this session: {rule}") });
+                                    }
+                                    Ok(())
+                                }
+                                Approval::Deny(why) => {
+                                    self.brief.lock().unwrap().record_decline(&title, &why);
+                                    if why.trim().is_empty() {
+                                        Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                                    } else {
+                                        Err(Outcome::fail(format!("The user declined this call: {why}")))
+                                    }
+                                }
+                            },
+                        };
+                        permitted.push(allowed);
+                    }
+                    let this = &*self;
+                    let outs = join_all(batch.iter().zip(permitted).map(|((_, name, input), allowed)| async move {
+                        match allowed {
+                            Ok(()) => (true, this.call(name, input.clone()).await),
+                            Err(o) => (false, o),
+                        }
+                    }))
+                    .await;
+                    for ((id, name, input), (executed, outcome)) in batch.iter().zip(outs) {
+                        let outcome = if executed {
+                            self.record_tool_outcome(
+                                name,
+                                input,
+                                self.effect(name, input),
+                                outcome,
+                                evidence,
+                                verification_required,
+                                check_hint,
+                                None,
+                                &mut mutated_before_check,
+                                &mut changed,
+                                host,
+                            )
+                        } else {
+                            outcome
+                        };
+                        let title = self.title(name, input);
+                        host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
+                        results.push((id.clone(), title, outcome));
+                    }
+                    i = end;
+                    continue;
+                }
+            }
             if self.effect(name, input) == Effect::Read {
                 let end = (i..calls.len()).find(|&j| self.effect(&calls[j].1, &calls[j].2) != Effect::Read).unwrap_or(calls.len());
                 let batch = &calls[i..end];
@@ -1823,79 +1983,19 @@ impl Agent {
             let outcome = match allowed {
                 Ok(()) => {
                     let o = self.call(name, input.clone()).await;
-                    if !o.error && self.settings.small_model {
-                        match name.as_str() {
-                            "edit" | "write" => {
-                                if let Some(path) = &mutation_path {
-                                    self.small_unverified_paths.insert(path.clone());
-                                }
-                            }
-                            "apply_patch" => {
-                                for path in crate::tools::patch_paths(crate::tools::patch_text(input)) {
-                                    self.small_unverified_paths.insert(self.ctx.rel(&self.ctx.path(&path)));
-                                }
-                            }
-                            "task" | "tasks" | "ask" | "remember" | "revert" => {}
-                            _ => self.clear_small_rewrite_protection(),
-                        }
-                    }
-                    if !o.error || !matches!(name.as_str(), "edit" | "write") {
-                        changed = true;
-                    }
-                    if !o.error && matches!(name.as_str(), "edit" | "write" | "apply_patch") {
-                        if !mutated_before_check {
-                            // A check sees the mutation generation, not the later checkpoint number.
-                            self.brief.lock().unwrap().changes += 1;
-                        }
-                        mutated_before_check = true;
-                    }
-                    let shell_commands = crate::policy::shell_commands(input);
-                    let cmd = shell_commands.first().copied().unwrap_or("");
-                    let foreground = name == "shell" && input["background"] != true;
-                    let verification_cmd = if foreground {
-                        self.settings
-                            .check
-                            .as_deref()
-                            .filter(|check| shell_commands.contains(check))
-                            .or_else(|| shell_commands.iter().copied().find(|command| crate::brief::verifies(command)))
-                    } else {
-                        None
-                    };
-                    if let Some(verification_cmd) = verification_cmd {
-                        let mut brief = self.brief.lock().unwrap();
-                        if mutated_before_check {
-                            brief.record_check_after_mutation(verification_cmd, !o.error, &o.content);
-                        } else {
-                            brief.record_check(verification_cmd, !o.error, &o.content);
-                        }
-                    } else if name == "diagnostics" {
-                        self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
-                    }
-                    if foreground && self.settings.check.is_none() && shell_commands.iter().any(|command| check_hint == Some(*command)) {
-                        // The model independently chose the check named in the prompt. From this
-                        // point Eviq can treat it as the project's verification contract: no extra
-                        // check was run for the model, but later repair can build on the evidence
-                        // it already produced.
-                        let adopted = check_hint.unwrap_or(cmd).to_string();
-                        self.settings.check = Some(adopted.clone());
-                        self.adopted_check = true;
-                        host.event(Event::Notice { text: format!("Adopted `{adopted}` as the project check for this repair.") });
-                    }
-                    if let Some(check) = self.settings.check.as_deref().or(check_hint) {
-                        if foreground && shell_commands.contains(&check) {
-                            *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
-                        }
-                    } else if !o.error {
-                        if effect == Effect::Write && !matches!(name.as_str(), "task" | "tasks") {
-                            *evidence = Evidence::NeedsCheck;
-                        } else if !(verification_required && check_hint.is_some())
-                            && (name == "diagnostics"
-                                || (foreground && shell_commands.iter().any(|command| !crate::tools::is_read_only(command))))
-                        {
-                            *evidence = Evidence::Clear;
-                        }
-                    }
-                    o
+                    self.record_tool_outcome(
+                        name,
+                        input,
+                        effect,
+                        o,
+                        evidence,
+                        verification_required,
+                        check_hint,
+                        mutation_path,
+                        &mut mutated_before_check,
+                        &mut changed,
+                        host,
+                    )
                 }
                 Err(o) => o,
             };
@@ -4186,6 +4286,14 @@ fn completed_json_object(text: &str) -> Option<String> {
 fn control_line(line: &str) -> &str {
     let line = line.trim();
     line.strip_prefix('[').and_then(|x| x.strip_suffix(']')).map(str::trim).unwrap_or(line)
+}
+
+fn auto_parallel_shell(input: &Value) -> bool {
+    input["background"] != true
+        && input["network"] != true
+        && input["git_write"] != true
+        && input.get("commands").is_none()
+        && input.get("command").and_then(Value::as_str).is_some_and(crate::tools::is_read_only)
 }
 
 fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
@@ -6605,6 +6713,36 @@ pub(crate) mod tests {
         drop(seen);
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("context window"))));
         assert_eq!(a.session.messages.last().unwrap().text(), "Done.");
+    }
+
+    #[tokio::test]
+    async fn consecutive_read_only_shell_calls_run_as_one_parallel_wave() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![
+                    tool("1", "shell", json!({"command": "sleep 1; echo first"})),
+                    tool("2", "shell", json!({"command": "sleep 1; echo second"})),
+                    tool("3", "shell", json!({"command": "sleep 1; echo third"})),
+                ],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        let started = std::time::Instant::now();
+        a.prompt("inspect", &mut host).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(2500), "read-only shell wave was serial: {:?}", started.elapsed());
+        let call_pos = |wanted: &str| host.events.iter().position(|e| matches!(e, Event::Call { id, .. } if id == wanted)).unwrap();
+        let result_pos = |wanted: &str| host.events.iter().position(|e| matches!(e, Event::Result { id, .. } if id == wanted)).unwrap();
+        assert!(call_pos("3") < result_pos("1"), "shell results were interleaved serially: {:?}", host.events);
+        for (id, text) in [("1", "first"), ("2", "second"), ("3", "third")] {
+            let outcome = host.events.iter().find_map(|e| match e {
+                Event::Result { id: got, outcome, .. } if got == id => Some(outcome),
+                _ => None,
+            });
+            assert!(outcome.is_some_and(|outcome| outcome.content.contains(text)), "missing {text}: {:?}", host.events);
+        }
     }
 
     #[tokio::test]
