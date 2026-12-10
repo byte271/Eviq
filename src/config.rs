@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::policy::Mode;
 use crate::provider::{Anthropic, Auth, OpenAi, Provider, Responses, Script, http};
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// `anthropic`, `openai` (any OpenAI-compatible endpoint), `chatgpt` (ChatGPT plan, after
@@ -115,8 +115,9 @@ pub fn data_dir() -> Result<PathBuf> {
 
 /// OpenAI-compatible services selectable by name as `provider`: id, base URL, key variable.
 /// Each base URL was checked to answer `GET /models`.
-pub const PRESETS: [(&str, &str, &str); 16] = [
+pub const PRESETS: [(&str, &str, &str); 17] = [
     ("meta", "https://api.meta.ai/v1", "MODEL_API_KEY"),
+    ("tokenrouter", "https://api.tokenrouter.com/v1", "TOKENROUTER_API_KEY"),
     ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
     ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),

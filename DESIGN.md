@@ -173,6 +173,15 @@ workspace write lock.
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
 reasoning items carried across turns) and Chat Completions for everything else.
 
+**Local API broker** (`api.rs`). `eviq api serve` is a loopback-only reverse proxy for credentials
+the user explicitly stored through `eviq login` or `eviq setup`. A random local virtual key stored
+owner-only authenticates clients through either OpenAI-style bearer auth or Anthropic-style
+`x-api-key`; upstream keys remain in memory only long enough to build the provider request.
+`@provider/model` selects a provider without ambiguity, while unprefixed models
+stay byte-exact for gateways whose model ids contain slashes. The first implementation forwards
+native OpenAI Chat Completions, OpenAI Responses and Anthropic Messages streams rather than
+rewriting their semantics.
+
 ## Prior work
 
 Anchored edits follow the hashline idea from oh-my-pi. Restating the plan near the end of the context

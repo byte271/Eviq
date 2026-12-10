@@ -64,10 +64,33 @@ To use a local model:
 EVIQ_PROVIDER=openai EVIQ_BASE_URL=http://localhost:11434/v1 EVIQ_MODEL=qwen3-coder eviq
 ```
 
-Named services: `meta`, `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `xai`, `together`,
-`fireworks`, `cerebras`, `moonshot`, `qwen`, `zai`, `minimax`, `nvidia`, `huggingface`.
-`eviq setup` walks you through choosing one. A ChatGPT Plus or Pro plan works through `eviq login`.
-Claude subscription plans cannot be used by third-party tools.
+Named services: `meta`, `tokenrouter`, `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `xai`,
+`together`, `fireworks`, `cerebras`, `moonshot`, `qwen`, `zai`, `minimax`, `nvidia`, `huggingface`.
+`eviq setup` walks you through choosing one. `eviq login` chooses a provider, then uses official OAuth
+for ChatGPT or verifies and privately stores an API key for key-based providers. `eviq login --list`
+shows which providers have credentials without printing secrets, and `eviq logout PROVIDER` removes one.
+A ChatGPT Plus or Pro plan works through the official sign-in flow. Claude subscription plans cannot be
+used by third-party tools.
+
+## Local API broker
+
+`eviq api serve` runs a loopback-only broker at `127.0.0.1:8787`. Clients authenticate with the
+local virtual key printed by `eviq api key` (rotate it with `eviq api key --rotate`) as either a
+bearer token or `x-api-key`. The broker never listens on a non-loopback address and never writes
+provider keys to its logs.
+
+It exposes native provider endpoints so existing tools can share the credentials managed by
+`eviq login`:
+
+- `POST /v1/chat/completions` for OpenAI-compatible providers;
+- `POST /v1/responses` for Responses-capable providers, including ChatGPT plan sign-in and Meta;
+- `POST /v1/messages` for Anthropic and Anthropic-compatible providers;
+- `GET /v1/models` for the aggregated catalog.
+
+Route a request with `@provider/model`, for example `@meta/muse-ember-1.1` or
+`@tokenrouter/deepseek/deepseek-v4.1-flash-1017-free`. Without `@provider/`, the configured/default
+provider receives the exact model id, so gateway model ids containing slashes stay intact. OpenAI-compatible
+clients use base URL `http://127.0.0.1:8787/v1` and the virtual key from `eviq api key`.
 
 ## Use
 

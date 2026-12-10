@@ -141,6 +141,7 @@ impl Fingerprint {
         }
 
         let reasoning = haystack.contains("deepseek-r1")
+            || haystack.contains("deepseek-v4")
             || haystack.contains("-r1")
             || haystack.contains("reasoning")
             || haystack.contains("muse-")
@@ -540,6 +541,14 @@ mod tests {
         assert_eq!(fp.family, Family::Deepseek);
         assert_eq!(runtime.interface, Interface::NativeCompact);
         assert!(!runtime.small_model);
+    }
+
+    #[test]
+    fn deepseek_v41_flash_is_treated_as_a_reasoning_model() {
+        let p = openai("deepseek/deepseek-v4.1-flash-1017-free", "https://api.tokenrouter.com/v1");
+        let fp = Fingerprint::detect(&p, None);
+        assert_eq!(fp.family, Family::Deepseek);
+        assert!(fp.reasoning);
     }
 
     #[test]

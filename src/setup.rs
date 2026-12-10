@@ -47,7 +47,7 @@ pub async fn run() -> Result<()> {
     options.push("Other OpenAI- or Anthropic-compatible endpoint".into());
     let pick = choose("Model endpoint", &options, 1)?;
     if pick == 0 {
-        return login().await;
+        return login(Some("chatgpt")).await;
     }
     let pick = pick - 1;
     let first_preset = 2 + local.len();
@@ -78,16 +78,7 @@ pub async fn run() -> Result<()> {
         if found.is_empty() { String::new() } else { format!(", {} models", found.len()) }
     );
     let model = if found.is_empty() {
-        ask(
-            "Model",
-            if provider == "anthropic" {
-                crate::config::DEFAULT_CLAUDE
-            } else if provider == "meta" {
-                "muse-ember-1.1"
-            } else {
-                "gpt-5"
-            },
-        )?
+        ask("Model", default_model(provider))?
     } else {
         let shown: Vec<String> = found.iter().take(15).cloned().collect();
         let default = best(provider, &found);
@@ -149,6 +140,18 @@ async fn quick(http: &reqwest::Client) -> Result<bool> {
     Ok(true)
 }
 
+fn default_model(provider: &str) -> &'static str {
+    if provider == "anthropic" {
+        crate::config::DEFAULT_CLAUDE
+    } else if provider == "meta" {
+        "muse-ember-1.1"
+    } else if provider == "tokenrouter" {
+        "deepseek/deepseek-v4.1-flash-1017-free"
+    } else {
+        "gpt-5"
+    }
+}
+
 /// The strongest sensible default among the models an endpoint lists.
 fn best(provider: &str, found: &[String]) -> String {
     if let Some(m) = found.iter().find(|m| *m == crate::config::DEFAULT_CLAUDE) {
@@ -158,6 +161,8 @@ fn best(provider: &str, found: &[String]) -> String {
         &["opus", "sonnet"]
     } else if provider == "meta" {
         &["muse-spark-1.3", "muse-ember-1.1"]
+    } else if provider == "tokenrouter" {
+        &["deepseek/deepseek-v4.1-flash-1017-free", "deepseek/"]
     } else {
         &["gpt-5"]
     };
@@ -166,15 +171,7 @@ fn best(provider: &str, found: &[String]) -> String {
             return m.clone();
         }
     }
-    found.first().cloned().unwrap_or_else(|| {
-        if provider == "anthropic" {
-            crate::config::DEFAULT_CLAUDE.into()
-        } else if provider == "meta" {
-            "muse-ember-1.1".into()
-        } else {
-            "gpt-5".into()
-        }
-    })
+    found.first().cloned().unwrap_or_else(|| default_model(provider).into())
 }
 
 /// Offers a fast, cheap model to answer simple questions and suggest habits; skipping is fine.
@@ -198,18 +195,65 @@ fn scout(provider: &str, found: &[String]) -> Result<Option<String>> {
     Ok(cheap.get(pick).cloned())
 }
 
-/// Signs in with ChatGPT, picks one of the account's models and makes it the default.
-pub async fn login() -> Result<()> {
-    let http = crate::provider::http();
-    let email = crate::chatgpt::login(&http).await?;
-    println!("{} signed in as {email}; requests count against your ChatGPT plan", paint("1", "✓"));
-    let found = crate::chatgpt::models(&http).await?;
-    if found.is_empty() {
-        bail!("this account lists no models for ChatGPT plan usage");
+/// Signs in or stores a provider credential, then makes its selected model the default.
+pub async fn login(provider: Option<&str>) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!("login needs an interactive terminal for hidden credential entry");
     }
-    let shown: Vec<String> = found.into_iter().take(15).collect();
-    let model = shown[choose("Model", &shown, 0)?].clone();
-    save("chatgpt", &model, None, None, None)
+    let provider = match provider {
+        Some(p) => p.to_ascii_lowercase(),
+        None => {
+            let mut options = vec!["chatgpt".to_string(), "anthropic".into(), "openai".into()];
+            options.extend(crate::config::PRESETS.iter().map(|(id, _, _)| (*id).to_string()));
+            options.sort();
+            options.dedup();
+            let default = options.iter().position(|p| p == "chatgpt").unwrap_or(0);
+            options[choose("Provider", &options, default)?].clone()
+        }
+    };
+    if provider == "chatgpt" {
+        let http = crate::provider::http();
+        let email = crate::chatgpt::login(&http).await?;
+        println!("{} signed in as {email}; requests count against your ChatGPT plan", paint("1", "✓"));
+        let found = crate::chatgpt::models(&http).await?;
+        if found.is_empty() {
+            bail!("this account lists no models for ChatGPT plan usage");
+        }
+        let shown: Vec<String> = found.into_iter().take(15).collect();
+        let model = shown[choose("Model", &shown, 0)?].clone();
+        return save("chatgpt", &model, None, None, None);
+    }
+    let (wire, base) = match provider.as_str() {
+        "anthropic" => ("anthropic", "https://api.anthropic.com".to_string()),
+        "openai" => ("openai", "https://api.openai.com/v1".to_string()),
+        id => {
+            let Some((_, base, _)) = crate::config::PRESETS.iter().find(|p| p.0 == id) else {
+                bail!(
+                    "unknown provider `{id}`; use chatgpt, anthropic, openai or one of: {}",
+                    crate::config::PRESETS.iter().map(|p| p.0).collect::<Vec<_>>().join(", ")
+                );
+            };
+            ("openai", (*base).to_string())
+        }
+    };
+    let key = secret(&format!("{provider} API key"))?;
+    let key = key.trim();
+    if key.is_empty() {
+        bail!("empty API key");
+    }
+    let http = crate::provider::http();
+    let found = models(&http, wire, &base, Some(key)).await.context("the key was rejected")?;
+    save_key(&provider, key)?;
+    let model = if found.is_empty() {
+        ask("Model", default_model(&provider))?
+    } else {
+        let shown: Vec<String> = found.iter().take(15).cloned().collect();
+        let default = best(&provider, &found);
+        let best = shown.iter().position(|m| *m == default || m.contains("coder")).unwrap_or(0);
+        shown[choose("Model", &shown, best)?].clone()
+    };
+    println!("{} {provider} credential stored privately", paint("1", "✓"));
+    save(&provider, &model, None, None, None)
 }
 
 fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>, scout: Option<String>) -> Result<()> {
@@ -235,11 +279,29 @@ fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>,
     Ok(())
 }
 
-fn save_key(provider: &str, key: &str) -> Result<()> {
+pub(crate) fn save_key(provider: &str, key: &str) -> Result<()> {
     let path = keys_path().context("no config directory")?;
     let mut table: toml::Table = fs::read_to_string(&path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
     table.insert(provider.into(), key.into());
     write_private(&path, &toml::to_string(&table)?)
+}
+
+/// Removes a stored provider key. Returns whether one was present.
+pub(crate) fn remove_key(provider: &str) -> Result<bool> {
+    let path = keys_path().context("no config directory")?;
+    let mut table: toml::Table = fs::read_to_string(&path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
+    let removed = table.remove(provider).is_some();
+    if removed {
+        write_private(&path, &toml::to_string(&table)?)?;
+    }
+    Ok(removed)
+}
+
+/// Provider names with a stored key, never the keys themselves.
+pub(crate) fn stored_key_providers() -> Vec<String> {
+    let Some(path) = keys_path() else { return Vec::new() };
+    let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
+    text.parse::<toml::Table>().ok().map(|t| t.keys().cloned().collect()).unwrap_or_default()
 }
 
 /// Writes a file only the user can read, atomically and durably.

@@ -3,6 +3,7 @@
 mod adaptive;
 mod agent;
 mod anchor;
+mod api;
 mod brief;
 mod browser;
 mod cancel;
@@ -121,10 +122,24 @@ enum Command {
     Prompt,
     /// Choose a model endpoint, key, model and permission mode.
     Setup,
-    /// Sign in with ChatGPT so a Plus or Pro plan pays for requests (no API key).
-    Login,
-    /// Sign out of ChatGPT: revoke the session at OpenAI and delete it here.
-    Logout,
+    /// Sign in or add a provider credential; with no provider, choose one interactively.
+    Login {
+        /// Provider such as chatgpt, anthropic, openai or meta; omit to choose.
+        provider: Option<String>,
+        /// List configured credential providers without exposing secrets.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Sign out of ChatGPT or remove a provider's stored API key.
+    Logout {
+        /// Provider such as chatgpt, anthropic, openai or meta (default: chatgpt).
+        provider: Option<String>,
+    },
+    /// Manage Eviq's local API broker.
+    Api {
+        #[command(subcommand)]
+        action: ApiAction,
+    },
     /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
     Import {
         source: Option<String>,
@@ -151,6 +166,22 @@ enum Command {
     Trust {
         #[command(subcommand)]
         action: Option<TrustAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApiAction {
+    /// Run the loopback API broker (default 127.0.0.1:8787).
+    Serve {
+        /// Loopback IP:port to bind. Non-loopback addresses are refused.
+        #[arg(long)]
+        addr: Option<String>,
+    },
+    /// Print the local virtual API key, or rotate it with --rotate.
+    Key {
+        /// Replace the current virtual key and print the new one.
+        #[arg(long)]
+        rotate: bool,
     },
 }
 
@@ -671,12 +702,43 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Setup) => return setup::run().await,
         Some(Command::Doctor) => return doctor::run(&root, &data).await,
-        Some(Command::Login) => return setup::login().await,
-        Some(Command::Logout) => {
-            chatgpt::logout(&provider::http()).await?;
-            println!("signed out of ChatGPT");
+        Some(Command::Login { provider, list }) => {
+            if list {
+                let mut providers = setup::stored_key_providers();
+                if chatgpt::logged_in() {
+                    providers.push("chatgpt".into());
+                }
+                providers.sort();
+                providers.dedup();
+                if providers.is_empty() {
+                    println!("no provider credentials stored");
+                } else {
+                    println!("{}", providers.join("\n"));
+                }
+                return Ok(());
+            }
+            return setup::login(provider.as_deref()).await;
+        }
+        Some(Command::Logout { provider }) => {
+            let provider = provider.as_deref().unwrap_or("chatgpt").to_ascii_lowercase();
+            if provider == "chatgpt" {
+                chatgpt::logout(&provider::http()).await?;
+                println!("signed out of ChatGPT");
+            } else if setup::remove_key(&provider)? {
+                println!("removed stored {provider} credential");
+            } else {
+                println!("no stored {provider} credential");
+            }
             return Ok(());
         }
+        Some(Command::Api { action }) => match action {
+            ApiAction::Serve { addr } => return api::serve(addr.as_deref()).await,
+            ApiAction::Key { rotate } => {
+                let key = if rotate { api::rotate_key()? } else { api::ensure_key()?.0 };
+                println!("{key}");
+                return Ok(());
+            }
+        },
         _ => {}
     }
     let mut cfg = Config::load()?;

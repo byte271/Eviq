@@ -264,6 +264,11 @@ fn path() -> Result<std::path::PathBuf> {
     Ok(crate::config::config_dir().context("no config directory")?.join("chatgpt.json"))
 }
 
+/// Whether a ChatGPT credential file exists. Its validity is checked only when tokens are used.
+pub fn logged_in() -> bool {
+    path().is_ok_and(|p| p.is_file())
+}
+
 fn load() -> Result<Creds> {
     let text = std::fs::read_to_string(path()?).context("not signed in to ChatGPT; run `eviq login`")?;
     Ok(serde_json::from_str(&text)?)
