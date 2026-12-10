@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 
+use crate::cancel::Cancel;
 use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
 
 pub struct Script {
@@ -31,7 +32,7 @@ impl Script {
         Ok(script)
     }
 
-    pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {
+    pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         self.seen.lock().unwrap().push(req.clone());
         let blocks = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| vec![Block::Text { text: "(script finished)".into() }]);
         if let [Block::Text { text }] = blocks.as_slice()
@@ -43,7 +44,18 @@ impl Script {
             match b {
                 Block::Text { text } => {
                     for chunk in text.split_inclusive(' ') {
+                        if cancel.is_fired() {
+                            anyhow::bail!("cancelled");
+                        }
                         on(Delta::Text(chunk.to_string()));
+                    }
+                }
+                Block::Thinking { text, .. } => {
+                    for chunk in text.split_inclusive(' ') {
+                        if cancel.is_fired() {
+                            anyhow::bail!("cancelled");
+                        }
+                        on(Delta::Thinking(chunk.to_string()));
                     }
                 }
                 Block::ToolUse { id, name, .. } => on(Delta::ToolStart { id: id.clone(), name: name.clone() }),
