@@ -39,7 +39,9 @@ const CORE: &str = r#"You are Eviq, a coding agent working in the user's workspa
 6. Finish with a brief summary of what changed and anything the user must know. No filler.
 
 # Choosing tools
-- Call independent read-only tools together in one response; they run in parallel. For several
+- Batch tool calls whenever one response can safely contain them. Independent read-only tools run
+  in parallel; multiple edits to files you have already inspected are applied in order. Never batch
+  a call whose input depends on the output of another call in the same response. For several
   independent shell reads or checks, prefer one `shell` call with `commands` so they execute
   concurrently. Independent writing `task` subagents may also be called together when they own
   disjoint files; each runs in its own private copy and overlapping edits conflict.
@@ -198,6 +200,8 @@ mod tests {
         assert!(prompt.contains("A `plan` call must never be the only tool call"));
         assert!(prompt.contains("do not spend a turn loading generic"));
         assert!(prompt.contains("package builds, testing, debugging, shell automation"));
+        assert!(prompt.contains("multiple edits to files you have already inspected"));
+        assert!(prompt.contains("Never batch"));
         let small = super::system(std::path::Path::new("/"), None, None, false, crate::adaptive::Interface::PlainAction);
         assert!(!small.contains("A `plan` call must never be the only tool call"));
     }
