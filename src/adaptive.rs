@@ -12,6 +12,7 @@ pub enum Family {
     Claude,
     Gpt,
     Deepseek,
+    Muse,
     Hermes,
     Qwen,
     Llama,
@@ -26,6 +27,7 @@ impl Family {
             Family::Claude => "claude",
             Family::Gpt => "gpt",
             Family::Deepseek => "deepseek",
+            Family::Muse => "muse",
             Family::Hermes => "hermes",
             Family::Qwen => "qwen",
             Family::Llama => "llama",
@@ -105,6 +107,7 @@ impl Fingerprint {
             ("hermes", Family::Hermes),
             ("qwen", Family::Qwen),
             ("claude", Family::Claude),
+            ("muse", Family::Muse),
             ("gpt", Family::Gpt),
             ("llama", Family::Llama),
             ("mistral", Family::Mistral),
@@ -140,11 +143,15 @@ impl Fingerprint {
         let reasoning = haystack.contains("deepseek-r1")
             || haystack.contains("-r1")
             || haystack.contains("reasoning")
+            || haystack.contains("muse-")
             || haystack.contains("o1")
             || haystack.contains("o3")
             || haystack.contains("o4")
             || haystack.contains("gpt-5");
-        let coder = haystack.contains("coder") || haystack.contains("code") || matches!(family, Family::Hermes | Family::Qwen) && local;
+        let coder = haystack.contains("coder")
+            || haystack.contains("code")
+            || matches!(family, Family::Muse)
+            || matches!(family, Family::Hermes | Family::Qwen) && local;
         if reasoning {
             evidence.push("reasoning-model marker".into());
         }
@@ -364,12 +371,13 @@ impl RuntimeProfile {
         };
 
         let compact = interface.compact();
+        let full_context_cap = if matches!(fp.family, Family::Muse | Family::Gemini) { 768_000 } else { 160_000 };
         let context = if compact {
             fp.context.map_or(16_000, |c| (c * 3 / 4).clamp(2_048, 16_000))
         } else if interface == Interface::NativeCompact {
             fp.context.map_or(96_000, |c| (c * 3 / 4).clamp(32_000, 96_000))
         } else {
-            fp.context.map_or(120_000, |c| (c * 3 / 4).clamp(32_000, 160_000))
+            fp.context.map_or(120_000, |c| (c * 3 / 4).clamp(32_000, full_context_cap))
         };
         let max_tokens = if compact {
             512
@@ -464,6 +472,8 @@ fn infer_context(haystack: &str, local: bool) -> Option<usize> {
         Some(400_000)
     } else if haystack.contains("deepseek") {
         Some(128_000)
+    } else if haystack.contains("muse-") {
+        Some(1_048_576)
     } else if haystack.contains("gemini") {
         Some(1_000_000)
     } else if local {
@@ -530,6 +540,19 @@ mod tests {
         assert_eq!(fp.family, Family::Deepseek);
         assert_eq!(runtime.interface, Interface::NativeCompact);
         assert!(!runtime.small_model);
+    }
+
+    #[test]
+    fn muse_ember_uses_native_tools_and_its_full_long_context() {
+        let p = openai("muse-ember-1.1", "https://api.meta.ai/v1");
+        let fp = Fingerprint::detect(&p, None);
+        let runtime = RuntimeProfile::build(&fp, 32_000, None);
+        assert_eq!(fp.family, Family::Muse);
+        assert_eq!(fp.context, Some(1_048_576));
+        assert!(fp.reasoning);
+        assert!(fp.coder);
+        assert_eq!(runtime.interface, Interface::NativeFull);
+        assert_eq!(runtime.context, 768_000);
     }
 
     #[test]

@@ -27,7 +27,7 @@ Eviq fingerprints the model you actually connected — provider, endpoint, serve
 native-tool support, architecture, parameter size and quantization — then builds a runtime profile
 for it: full native tools, cost-controlled native tools, hybrid native compact mode, or the plain
 one-action protocol. The choice and its evidence are printed at startup, and explicit config still
-wins. Hosted DeepSeek/Hermes/Qwen/Claude/GPT/Gemini-style models and local Ollama models do not all
+wins. Hosted DeepSeek/Hermes/Qwen/Claude/GPT/Muse/Gemini-style models and local Ollama models do not all
 get the same prompt, budgets or recovery harness.
 
 New here? [Eviq in ten minutes](docs/TUTORIAL.md) covers everything, and `/tutorial` shows it inside
@@ -64,7 +64,7 @@ To use a local model:
 EVIQ_PROVIDER=openai EVIQ_BASE_URL=http://localhost:11434/v1 EVIQ_MODEL=qwen3-coder eviq
 ```
 
-Named services: `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `xai`, `together`,
+Named services: `meta`, `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `xai`, `together`,
 `fireworks`, `cerebras`, `moonshot`, `qwen`, `zai`, `minimax`, `nvidia`, `huggingface`.
 `eviq setup` walks you through choosing one. A ChatGPT Plus or Pro plan works through `eviq login`.
 Claude subscription plans cannot be used by third-party tools.

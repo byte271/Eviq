@@ -78,7 +78,16 @@ pub async fn run() -> Result<()> {
         if found.is_empty() { String::new() } else { format!(", {} models", found.len()) }
     );
     let model = if found.is_empty() {
-        ask("Model", if provider == "anthropic" { crate::config::DEFAULT_CLAUDE } else { "gpt-5" })?
+        ask(
+            "Model",
+            if provider == "anthropic" {
+                crate::config::DEFAULT_CLAUDE
+            } else if provider == "meta" {
+                "muse-ember-1.1"
+            } else {
+                "gpt-5"
+            },
+        )?
     } else {
         let shown: Vec<String> = found.iter().take(15).cloned().collect();
         let default = best(provider, &found);
@@ -106,7 +115,7 @@ async fn quick(http: &reqwest::Client) -> Result<bool> {
     println!(
         "{}",
         dim(
-            "Paste an Anthropic or OpenAI API key to start right away, or press Enter for more choices\n(ChatGPT sign-in, local models, other providers)."
+            "Paste an Anthropic, OpenAI, or Meta Model API key to start right away, or press Enter for more choices\n(ChatGPT sign-in, local models, other providers)."
         )
     );
     let key = secret("API key")?;
@@ -116,6 +125,8 @@ async fn quick(http: &reqwest::Client) -> Result<bool> {
     }
     let (provider, base) = if key.starts_with("sk-ant-") {
         ("anthropic", "https://api.anthropic.com")
+    } else if key.starts_with("LLM_") {
+        ("meta", "https://api.meta.ai/v1")
     } else if key.starts_with("sk-") && !key.starts_with("sk-or-") {
         ("openai", "https://api.openai.com/v1")
     } else {
@@ -143,13 +154,27 @@ fn best(provider: &str, found: &[String]) -> String {
     if let Some(m) = found.iter().find(|m| *m == crate::config::DEFAULT_CLAUDE) {
         return m.clone();
     }
-    let prefer: &[&str] = if provider == "anthropic" { &["opus", "sonnet"] } else { &["gpt-5"] };
+    let prefer: &[&str] = if provider == "anthropic" {
+        &["opus", "sonnet"]
+    } else if provider == "meta" {
+        &["muse-spark-1.3", "muse-ember-1.1"]
+    } else {
+        &["gpt-5"]
+    };
     for p in prefer {
         if let Some(m) = found.iter().find(|m| m.contains(p) && !m.contains("mini") && !m.contains("nano")) {
             return m.clone();
         }
     }
-    found.first().cloned().unwrap_or_else(|| if provider == "anthropic" { crate::config::DEFAULT_CLAUDE.into() } else { "gpt-5".into() })
+    found.first().cloned().unwrap_or_else(|| {
+        if provider == "anthropic" {
+            crate::config::DEFAULT_CLAUDE.into()
+        } else if provider == "meta" {
+            "muse-ember-1.1".into()
+        } else {
+            "gpt-5".into()
+        }
+    })
 }
 
 /// Offers a fast, cheap model to answer simple questions and suggest habits; skipping is fine.

@@ -377,6 +377,13 @@ async fn reasoning_items_are_kept_and_sent_back() {
     assert!(items.iter().any(|i| i["type"] == "reasoning" && i["encrypted_content"] == "ENC" && i["summary"][0]["text"] == "plan"));
 }
 
+#[test]
+fn muse_responses_replay_encrypted_reasoning() {
+    let body = super::responses::body("muse-ember-1.1", &request(), Some("max"), true);
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body["reasoning"]["effort"], "max");
+}
+
 #[tokio::test]
 async fn a_stream_cut_off_after_output_is_asked_again() {
     let partial = sse(&[json!({"choices": [{"index": 0, "delta": {"content": "par"}}]})]);

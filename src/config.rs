@@ -115,7 +115,8 @@ pub fn data_dir() -> Result<PathBuf> {
 
 /// OpenAI-compatible services selectable by name as `provider`: id, base URL, key variable.
 /// Each base URL was checked to answer `GET /models`.
-pub const PRESETS: [(&str, &str, &str); 15] = [
+pub const PRESETS: [(&str, &str, &str); 16] = [
+    ("meta", "https://api.meta.ai/v1", "MODEL_API_KEY"),
     ("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
     ("deepseek", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
@@ -167,6 +168,8 @@ impl Config {
                 Some("anthropic".into())
             } else if env("OPENAI_API_KEY").is_some() || self.base_url.is_some() {
                 Some("openai".into())
+            } else if env("MODEL_API_KEY").is_some() {
+                Some("meta".into())
             } else {
                 None
             }
@@ -196,13 +199,31 @@ impl Config {
                     Some("responses") => true,
                     Some("chat") => false,
                     Some(other) => bail!("api must be `responses` or `chat`, not `{other}`"),
-                    None => base.trim_end_matches('/') == OPENAI,
+                    None => base.trim_end_matches('/') == OPENAI || base.trim_end_matches('/') == "https://api.meta.ai/v1",
                 };
                 match (responses, key) {
                     (true, Some(k)) => {
                         Ok(Provider::Responses(Responses { http: http(), base, model, effort: self.effort.clone(), auth: Auth::Key(k) }))
                     }
                     (_, key) => Ok(Provider::OpenAi(OpenAi { http: http(), base, key, model, effort: self.effort.clone() })),
+                }
+            }
+            Some("meta") => {
+                let base = base.unwrap_or_else(|| "https://api.meta.ai/v1".into());
+                let key = key("MODEL_API_KEY")
+                    .or_else(|| crate::setup::stored_key("meta"))
+                    .context("no Meta Model API key; run `eviq setup` or set MODEL_API_KEY")?;
+                let model = model.unwrap_or_else(|| "muse-ember-1.1".into());
+                let responses = match self.api.as_deref() {
+                    Some("responses") => true,
+                    Some("chat") => false,
+                    Some(other) => bail!("api must be `responses` or `chat`, not `{other}`"),
+                    None => true,
+                };
+                if responses {
+                    Ok(Provider::Responses(Responses { http: http(), base, model, effort: self.effort.clone(), auth: Auth::Key(key) }))
+                } else {
+                    Ok(Provider::OpenAi(OpenAi { http: http(), base, key: Some(key), model, effort: self.effort.clone() }))
                 }
             }
             Some("chatgpt") => Ok(Provider::Responses(Responses {
