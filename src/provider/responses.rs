@@ -41,10 +41,13 @@ impl Responses {
         on: &mut (dyn FnMut(Delta) + Send),
         cancel: &Cancel,
     ) -> Result<Completion> {
+        let effort = super::effort()
+            .map(|e| if self.model.rsplit('/').next().unwrap_or(&self.model).starts_with("muse-") { e.name() } else { e.openai() })
+            .or(self.effort.as_deref());
         let builder = self.http.post(format!("{}/responses", self.base.trim_end_matches('/'))).bearer_auth(token).json(&body(
             &self.model,
             req,
-            super::effort().map(super::Effort::openai).or(self.effort.as_deref()),
+            effort,
             matches!(self.auth, Auth::Key(_)),
         ));
         let resp = send(builder, cancel).await?;
@@ -147,7 +150,12 @@ impl Responses {
 /// Reasoning models take `reasoning` options and return encrypted reasoning items.
 fn reasons(model: &str) -> bool {
     let m = model.rsplit('/').next().unwrap_or(model);
-    m.starts_with("gpt-5") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("codex")
+    m.starts_with("gpt-5")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("muse-")
+        || m.contains("codex")
 }
 
 /// `limit` sends `max_output_tokens`, which the plan route does not take.
