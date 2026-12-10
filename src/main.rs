@@ -289,8 +289,19 @@ enum SkillAction {
         #[arg(long)]
         research: bool,
     },
-    /// List skills available in this workspace.
+    /// List skills visible in this workspace, including shadowed, pending and denied ones.
     List,
+    /// Show Claude, Codex and ~/.agents skill directories and whether Eviq reads them.
+    Sources,
+    /// Audit and allow skills from claude, codex or agents without copying them.
+    Enable {
+        source: String,
+        /// Allow every skill in the source, including ones the audit marks above low risk.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop reading a skill source. Earlier allow and deny decisions stay recorded.
+    Disable { source: String },
     /// Remove an installed skill.
     #[command(alias = "remove")]
     Rm { name: String },
@@ -431,9 +442,58 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             SkillAction::List => {
-                for s in skill::available(&root, config::config_dir().as_deref(), trust::is_trusted(&root)) {
-                    let from = if s.builtin.is_some() { "built-in".to_string() } else { s.dir.display().to_string() };
-                    println!("{}  {}  {}", s.name, s.description, ui::dim(&from));
+                for entry in skill::catalog(&root, config::config_dir().as_deref(), trust::is_trusted(&root))? {
+                    println!("{}  {}  {}", entry.skill.name, entry.skill.description, ui::dim(&entry.label()));
+                }
+            }
+            SkillAction::Sources => {
+                let config = config::config_dir();
+                let listed = skill::catalog(&root, config.as_deref(), trust::is_trusted(&root))?;
+                for info in skill::source_reports(config.as_deref())? {
+                    if !info.enabled {
+                        println!("{}  {}  disabled", info.name, info.path.display());
+                        continue;
+                    }
+                    if !info.present {
+                        println!("{}  {}  enabled, directory missing", info.name, info.path.display());
+                        continue;
+                    }
+                    let rows: Vec<_> = listed.iter().filter(|e| e.skill.origin.label() == info.name).collect();
+                    let loaded = rows.iter().filter(|e| e.visibility == skill::Visibility::Loaded).count();
+                    let blocked = rows.len() - loaded;
+                    println!("{}  {}  enabled  {loaded} loaded, {blocked} blocked", info.name, info.path.display());
+                }
+            }
+            SkillAction::Enable { source, yes } => {
+                let config = config::config_dir().context("no config directory")?;
+                let src = skill::Source::parse(source)?;
+                let skill_root = src.root().context("no home directory")?;
+                let reviewed = skill::enable_source(source, &skill_root, &config, *yes, |name, report| {
+                    print!("{}", report.markdown(name));
+                    if !std::io::stdin().is_terminal() {
+                        eprintln!("not allowing {name} ({} risk) without a terminal; pass --yes to allow it", report.risk());
+                        return false;
+                    }
+                    eprint!("allow {name} despite {} risk? [y/N] ", report.risk());
+                    let _ = std::io::stderr().flush();
+                    let mut answer = String::new();
+                    let _ = std::io::stdin().read_line(&mut answer);
+                    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                })?;
+                println!("enabled {} ({})", src.name(), skill_root.display());
+                if !skill_root.is_dir() {
+                    println!("no skills found");
+                }
+                for item in reviewed {
+                    println!("{}  {}  {}", item.name, item.decision, item.risk);
+                }
+            }
+            SkillAction::Disable { source } => {
+                let config = config::config_dir().context("no config directory")?;
+                if skill::disable_source(source, &config)? {
+                    println!("disabled {source}");
+                } else {
+                    println!("{source} was not enabled");
                 }
             }
             SkillAction::Rm { name } => skill::remove(name, &dest)?,
@@ -799,7 +859,7 @@ async fn run(cli: Cli) -> Result<()> {
     let interactive = !cli.print && cli.script.is_none() && !matches!(cli.command, Some(Command::Prompt));
     let keys = tui::keys::KeyMap::new(&cfg.key_map()).context("config [keys]")?;
     let trusted = trust::decide(&root, interactive);
-    let found = skill::available(&root, config::config_dir().as_deref(), trusted);
+    let found = skill::available(&root, config::config_dir().as_deref(), trusted)?;
     let custom = cfg.custom_prompt()?;
     let replace = cfg.system_prompt_replace.unwrap_or(false);
     let voice = match cfg.personality.as_deref() {
