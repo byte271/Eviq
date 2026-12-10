@@ -328,7 +328,7 @@ async fn chatgpt_responses_stream_with_tool_call() {
         json!({"type": "response.output_text.delta", "delta": "Reading."}),
         json!({"type": "response.output_item.added", "item": {"type": "function_call", "call_id": "c1", "name": "read"}}),
         json!({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{\"path\":\"a\"}"}}),
-        json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 4}}}}),
+        json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 4}, "output_tokens_details": {"reasoning_tokens": 2}}}}),
     ]);
     let (base, server) = serve(vec![(200, stream)]).await;
     let p = Responses { http: http(), base, model: "m".into(), effort: None, auth: Auth::ChatGpt };
@@ -344,7 +344,7 @@ async fn chatgpt_responses_stream_with_tool_call() {
         .push(Message { role: Role::User, blocks: vec![Block::ToolResult { id: "c0".into(), content: "B".into(), is_error: false }] });
     let done = p.complete_as("t", &req, &mut |_| {}, &Cancel::default()).await.unwrap();
     assert_eq!(done.stop, Stop::ToolUse);
-    assert_eq!((done.usage.input, done.usage.cache_read, done.usage.output), (6, 4, 3));
+    assert_eq!((done.usage.input, done.usage.cache_read, done.usage.output, done.usage.reasoning), (6, 4, 3, 2));
     assert_eq!(done.message.blocks[0], Block::Text { text: "Reading.".into() });
     assert_eq!(done.message.blocks[1], Block::ToolUse { id: "c1".into(), name: "read".into(), input: json!({"path": "a"}) });
     let body = &server.await.unwrap()[0];
