@@ -808,7 +808,12 @@ async fn run(cli: Cli) -> Result<()> {
         Some(other) => bail!("personality must be `warm` or `plain`, not `{other}`"),
     };
     let system_base = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface);
-    let system_extra = voice.to_string() + &skill::prompt_section(&found);
+    let mut system_extra = voice.to_string() + &skill::prompt_section(&found);
+    if !interactive {
+        system_extra.push_str(
+            "\n\n# Noninteractive session\nNobody can answer questions in this session. Never use `ask`: make a reasonable safe assumption, state it, and continue. If every safe choice would be destructive or irreversible, stop and report the blocker instead.",
+        );
+    }
     let system = system_base + &system_extra;
     if let Some(Command::Prompt) = cli.command {
         println!("{system}");
