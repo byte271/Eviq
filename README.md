@@ -281,6 +281,7 @@ Sessions and snapshots stay in `~/.local/share/eviq`, and `eviq session rm` dele
 
 ## More
 
+[Alpha release notes](docs/RELEASE-v0.3.0-alpha.1.md) · [Tutorial](docs/TUTORIAL.md) ·
 [DESIGN.md](DESIGN.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) ·
 [CONTRIBUTORS.md](CONTRIBUTORS.md) · [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md)
 

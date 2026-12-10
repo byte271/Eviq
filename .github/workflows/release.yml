@@ -29,6 +29,7 @@ jobs:
           mkdir "$dir/docs"
           cp target/${{ matrix.target }}/release/eviq README.md LICENSE CHANGELOG.md "$dir/"
           cp docs/TUTORIAL.md "$dir/docs/"
+          if [ -f "docs/RELEASE-${GITHUB_REF_NAME}.md" ]; then cp "docs/RELEASE-${GITHUB_REF_NAME}.md" "$dir/docs/"; fi
           tar -czf "$dir.tar.gz" -C "$dir" .
           if command -v sha256sum >/dev/null; then sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"; else shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"; fi
       - name: Smoke-test the installer against this archive
