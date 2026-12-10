@@ -41,9 +41,14 @@ impl Responses {
         on: &mut (dyn FnMut(Delta) + Send),
         cancel: &Cancel,
     ) -> Result<Completion> {
-        let effort = super::effort()
-            .map(|e| if self.model.rsplit('/').next().unwrap_or(&self.model).starts_with("muse-") { e.name() } else { e.openai() })
-            .or(self.effort.as_deref());
+        let effort = if super::deepseek_v4(&self.model) {
+            super::openai_effort_value(&self.model, super::effort(), self.effort.as_deref(), true)
+        } else {
+            super::effort()
+                .map(|e| if self.model.rsplit('/').next().unwrap_or(&self.model).starts_with("muse-") { e.name() } else { e.openai() })
+                .or(self.effort.as_deref())
+                .map(|e| json!(e))
+        };
         let builder = self.http.post(format!("{}/responses", self.base.trim_end_matches('/'))).bearer_auth(token).json(&body(
             &self.model,
             req,
@@ -127,7 +132,7 @@ impl Responses {
                     let code = e["code"].as_str().unwrap_or("error");
                     let msg = format!("{code}: {}", e["message"].as_str().unwrap_or("the response failed"));
                     if matches!(code, "server_error" | "rate_limit_exceeded" | "server_is_overloaded") {
-                        bail!(Transient(msg));
+                        bail!(Transient::new(msg));
                     }
                     bail!(msg);
                 }
@@ -136,7 +141,7 @@ impl Responses {
             Ok(true)
         })
         .await?;
-        let Some(stop) = stop else { bail!(Transient("the response stream ended before it completed".into())) };
+        let Some(stop) = stop else { bail!(Transient::new("the response stream ended before it completed")) };
         if fence_stopped && usage.output == 0 {
             usage.output = crate::context::text_tokens(&text) as u64;
         }
@@ -160,7 +165,7 @@ fn reasons(model: &str) -> bool {
 }
 
 /// `limit` sends `max_output_tokens`, which the plan route does not take.
-pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, limit: bool) -> Value {
+pub(crate) fn body(model: &str, req: &Request, effort: Option<Value>, limit: bool) -> Value {
     let mut input = Vec::new();
     for m in &req.messages {
         let mut content = Vec::new();
@@ -202,7 +207,7 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, limit: bool
         body["reasoning"] = json!({"summary": "auto"});
     }
     if let Some(e) = effort {
-        body["reasoning"]["effort"] = json!(e);
+        body["reasoning"]["effort"] = e;
     }
     body
 }

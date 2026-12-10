@@ -1,7 +1,6 @@
 //! OpenAI-compatible Chat Completions (OpenAI, OpenRouter, Ollama, vLLM, LM Studio, ...).
 
 use anyhow::{Result, anyhow};
-use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::{events, send, tool_input};
@@ -35,9 +34,7 @@ impl OpenAi {
         let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
             &self.model,
             req,
-            // Servers other than OpenAI's may reject the field, so a level chosen in the session
-            // applies there only when the config already sends one.
-            super::effort().filter(|_| official || self.effort.is_some()).map(super::Effort::openai).or(self.effort.as_deref()),
+            super::openai_effort_value(&self.model, super::effort(), self.effort.as_deref(), official),
             official,
             local,
         ));
@@ -122,7 +119,7 @@ impl OpenAi {
         })
         .await?;
         if !finished {
-            anyhow::bail!(super::Transient("the response stream ended before it completed".into()));
+            anyhow::bail!(super::Transient::new("the response stream ended before it completed"));
         }
         let tail = gate.finish();
         if !tail.is_empty() {
@@ -156,7 +153,7 @@ impl OpenAi {
         let mut gate = super::Gate::new(&req.tools);
         ndjson_events(resp, cancel, |v| {
             if let Some(msg) = v["error"].as_str() {
-                anyhow::bail!(super::Transient(msg.to_string()));
+                anyhow::bail!(super::Transient::new(msg.to_string()));
             }
             let message = &v["message"];
             if let Some(s) = message["thinking"].as_str().filter(|s| !s.is_empty()) {
@@ -207,7 +204,7 @@ impl OpenAi {
             }
         }
         if !finished {
-            anyhow::bail!(super::Transient("the response stream ended before it completed".into()));
+            anyhow::bail!(super::Transient::new("the response stream ended before it completed"));
         }
         let tail = gate.finish();
         if !tail.is_empty() {
@@ -247,15 +244,11 @@ fn finish_completion(
 }
 
 async fn ndjson_events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(Value) -> Result<bool>) -> Result<()> {
+    let idle = if super::local_endpoint(resp.url().as_str()) { std::time::Duration::from_secs(300) } else { super::STREAM_IDLE };
     let mut stream = resp.bytes_stream();
     let mut pending: Vec<u8> = Vec::new();
     loop {
-        let chunk = tokio::select! {
-            c = stream.next() => c,
-            _ = cancel.fired() => return Err(anyhow!("cancelled")),
-        };
-        let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|e| anyhow!(super::Transient(format!("stream interrupted: {e}"))))?;
+        let Some(chunk) = super::next_stream_chunk_within(&mut stream, cancel, idle).await? else { break };
         pending.extend_from_slice(&chunk);
         while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = pending.drain(..=pos).collect();
@@ -369,7 +362,7 @@ pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Va
 
 /// `official` is OpenAI's own endpoint, whose reasoning models take `max_completion_tokens` and
 /// reject `max_tokens`; compatible servers expect `max_tokens`.
-pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: bool, local: bool) -> Value {
+pub(crate) fn body(model: &str, req: &Request, effort: Option<Value>, official: bool, local: bool) -> Value {
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
         match m.role {
@@ -433,7 +426,7 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<&str>, official: b
         body["tool_choice"] = json!("required");
     }
     if let Some(e) = effort {
-        body["reasoning_effort"] = json!(e);
+        body["reasoning_effort"] = e;
     }
     if let Some(schema) = &req.response_schema {
         body["response_format"] = json!({
