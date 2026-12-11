@@ -66,8 +66,9 @@ and tells you which step was interrupted. A message you were still typing comes 
 
 ## 6. It checks its own work
 
-Eviq parses every file it edits and, unless you set your own check, runs your project's type checker
-after each change, telling the model only about errors it introduced. To make a command the bar
+Eviq parses every file it edits. In a workspace you explicitly trust with `eviq trust add`,
+it can also run the project's type checker inside the sandbox and tell the model only about new
+errors. Automatic type checking is skipped when the sandbox is off or unavailable. To make a command the bar
 every change must pass:
 
 ```

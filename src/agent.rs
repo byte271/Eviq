@@ -2626,7 +2626,7 @@ impl Agent {
             return;
         }
         let root = self.root().to_path_buf();
-        if crate::tools::diag_checker(&root).is_none() {
+        if !crate::sandbox::active() || !crate::trust::is_trusted(&root) || crate::tools::diag_checker(&root).is_none() {
             return;
         }
         self.typecheck.pending =

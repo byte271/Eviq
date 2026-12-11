@@ -131,11 +131,26 @@ pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> Result<std::pro
 /// `bash -c cmd`, wrapped in the sandbox when it is enabled and supported, with one additional
 /// private directory the call may write.
 pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant: Grant) -> Result<tokio::process::Command> {
-    let root = canonical_root(root);
-    let root = root.as_path();
-    let s = get();
-    let net = grant.network || s.network;
     if active() {
+        return confined_command_with_writable(root, extra, cmd, grant);
+    }
+    let mut c = crate::child_env::async_command("bash");
+    c.arg("-c").arg(cmd);
+    Ok(c)
+}
+
+pub(crate) fn confined_command(root: &Path, cmd: &str) -> Result<tokio::process::Command> {
+    anyhow::ensure!(active(), "sandbox unavailable");
+    confined_command_with_writable(root, None, cmd, Grant::default())
+}
+
+fn confined_command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant: Grant) -> Result<tokio::process::Command> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let root = canonical_root(root);
+        let root = root.as_path();
+        let s = get();
+        let net = grant.network || s.network;
         #[cfg(target_os = "linux")]
         {
             let (exe, protect) = linux_launcher(s, grant)?;
@@ -146,18 +161,20 @@ pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant
                 .context("resolving the sandbox's private writable directory")?
                 .unwrap_or_default();
             c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg(extra).arg(cmd);
-            return Ok(c);
+            Ok(c)
         }
         #[cfg(target_os = "macos")]
         {
             let mut c = crate::child_env::async_command("/usr/bin/sandbox-exec");
             c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, extra)).args(["bash", "-c", cmd]);
-            return Ok(c);
+            Ok(c)
         }
     }
-    let mut c = crate::child_env::async_command("bash");
-    c.arg("-c").arg(cmd);
-    Ok(c)
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (root, extra, cmd, grant);
+        anyhow::bail!("sandbox unavailable");
+    }
 }
 
 #[cfg(target_os = "linux")]
