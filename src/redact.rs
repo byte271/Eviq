@@ -76,6 +76,54 @@ pub fn redact(text: &str) -> String {
     out.into_owned()
 }
 
+static MACHINE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:/Users|/home|/tmp|/opt|/workspace|/private/var|/var/folders)(?:/[^\s'"]*)?|[A-Za-z]:\\[^\s]+"#).unwrap()
+});
+
+/// A commit message with secrets masked and with notes that do not belong in history removed:
+/// session ids, machine paths, and remarks that the project is English-only.
+pub fn commit_message(text: &str) -> String {
+    let text = redact(text);
+    let mut kept = Vec::new();
+    for line in text.split('\n') {
+        if drop_commit_line(line) {
+            continue;
+        }
+        let line = MACHINE_PATH.replace_all(line, "").to_string();
+        if line.trim().is_empty() {
+            if kept.last().is_some_and(|last: &String| !last.is_empty()) {
+                kept.push(String::new());
+            }
+            continue;
+        }
+        kept.push(line.trim_end().to_string());
+    }
+    while kept.last().is_some_and(|line| line.is_empty()) {
+        kept.pop();
+    }
+    kept.join("\n")
+}
+
+fn drop_commit_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("仅限英文") || trimmed.contains("此项目仅限") || lower.contains("english only") || lower.contains("english-only")
+    {
+        return true;
+    }
+    if trimmed.starts_with("会话:") || trimmed.starts_with("会话：") || lower.starts_with("session:") || lower.starts_with("session：")
+    {
+        return true;
+    }
+    if trimmed.starts_with("本地路径") || lower.starts_with("local path:") || lower.starts_with("local path：") {
+        return true;
+    }
+    false
+}
+
 /// Identifiers like `config.api_token` or `changeme` placeholders are not secrets.
 fn looks_like_code(v: &str) -> bool {
     v.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c == '.')
@@ -117,5 +165,25 @@ let skip = 3;";
         assert!(!r.contains("hunter2") && !r.contains("correctHorse") && !r.contains("abcdefghijklmnopqrstuvwxyz1234567890"), "{r}");
         assert!(r.contains("+export OPENAI_API_KEY=[redacted secret]"), "{r}");
         assert!(r.contains("-DB_PASSWORD=[redacted secret]"), "{r}");
+    }
+
+    #[test]
+    fn commit_messages_drop_secrets_sessions_and_machine_paths() {
+        let raw = "\
+fix(shell): scrub commit messages
+
+此项目仅限英文
+会话：abc123
+Session: workspace-9
+本地路径：/Users/me/proj
+Local path: /home/me/proj
+keep src/main.rs
+key sk-proj-abcdefghijklmnopqrstuvwx";
+        let got = commit_message(raw);
+        assert!(got.starts_with("fix(shell): scrub commit messages"), "{got}");
+        assert!(got.contains("keep src/main.rs"), "{got}");
+        assert!(!got.contains("仅限英文") && !got.contains("abc123") && !got.contains("workspace-9"), "{got}");
+        assert!(!got.contains("/Users") && !got.contains("/home") && !got.contains("sk-proj"), "{got}");
+        assert!(got.contains("[redacted secret]"), "{got}");
     }
 }

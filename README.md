@@ -84,7 +84,7 @@ Inside a session:
 
 Enter while it works queues a message. `ctrl+s` sends it after the current step. `ctrl+o` opens a collapsed tool call, thought, or diff. `/help` is the short map. `/help COMMAND` explains one feature.
 
-Permission modes are `plan` (read-only), `ask`, `guarded` (the default), `auto`, and `full` (no sandbox and no approvals).
+Permission modes are `plan` (read-only), `ask`, `guarded` (the default), `go`, `auto`, and `full` (no sandbox and no approvals). `go` keeps the sandbox and runs ordinary commands. It still asks before a delete, a push, an install, or the network.
 
 ## What the model can call
 

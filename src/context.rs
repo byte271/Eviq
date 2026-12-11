@@ -298,32 +298,46 @@ fn spread_positions(len: usize, cap: usize) -> Vec<usize> {
     out.into_iter().collect()
 }
 
+fn pin_user(which: &str, i: usize, text: &str, width: usize) -> String {
+    format!("- User [m{i}] ({which}): {}\n", one_line(text, width))
+}
+
+/// First and last user messages stay at higher fidelity. The middle is sampled.
+/// Nothing here is written by a model.
 fn compact_user_section(users: &[(usize, String)]) -> String {
-    for (width, cap) in [(COMPACT_USER_EXCERPT, 12), (100, 18), (70, 24), (45, 32)] {
-        let positions = spread_positions(users.len(), cap);
-        let mut out = String::new();
-        for pos in &positions {
-            let (i, text) = &users[*pos];
-            let _ = writeln!(out, "- User [m{i}]: {}", one_line(text, width));
+    if users.is_empty() {
+        return String::new();
+    }
+    for pin_width in [500, 240, 120] {
+        let mut out = pin_user("first", users[0].0, &users[0].1, pin_width);
+        if users.len() > 2 {
+            let middle = &users[1..users.len() - 1];
+            let positions = spread_positions(middle.len(), 12);
+            for pos in &positions {
+                let (i, text) = &middle[*pos];
+                let _ = writeln!(out, "- User [m{i}]: {}", one_line(text, COMPACT_USER_EXCERPT));
+            }
+            if positions.len() < middle.len() {
+                let _ = writeln!(
+                    out,
+                    "- … {} further user messages are only in the exact log (recall by their words).",
+                    middle.len() - positions.len()
+                );
+            }
         }
-        if positions.len() < users.len() {
-            let _ = writeln!(
-                out,
-                "- … {} further user messages are only in the exact log (recall by their words).",
-                users.len() - positions.len()
-            );
+        if users.len() > 1 {
+            let (i, text) = users.last().unwrap();
+            out.push_str(&pin_user("last", *i, text, pin_width));
         }
         if out.len() <= USER_SECTION_CHARS {
             return out;
         }
     }
-    let positions = spread_positions(users.len(), 8);
-    let mut out = String::new();
-    for pos in positions {
-        let (i, text) = &users[pos];
-        let _ = writeln!(out, "- User [m{i}]: {}", one_line(text, 40));
+    let (i, text) = &users[0];
+    let mut out = pin_user("first", *i, text, 80);
+    if let Some((i, text)) = users.last().filter(|_| users.len() > 1) {
+        out.push_str(&pin_user("last", *i, text, 80));
     }
-    let _ = writeln!(out, "- … {} further user messages are only in the exact log (recall by their words).", users.len().saturating_sub(8));
     out
 }
 
@@ -639,8 +653,8 @@ mod tests {
         assert!(text.len() <= LEDGER_CHARS, "{} > {LEDGER_CHARS}", text.len());
         assert!(text.contains("deterministic condensed evidence"), "{text}");
         assert!(text.contains("use `recall`"), "{text}");
-        assert!(text.contains("- User [m0]: prompt 0"), "{text}");
-        assert!(text.contains("- User [m636]: prompt 159"), "{text}");
+        assert!(text.contains("- User [m0] (first): prompt 0"), "{text}");
+        assert!(text.contains("- User [m636] (last): prompt 159"), "{text}");
         assert!(text.contains("further user messages"), "{text}");
     }
 

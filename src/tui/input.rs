@@ -50,9 +50,88 @@ impl Input {
     }
 
     pub fn insert(&mut self, s: &str) {
-        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        let s = Self::plain_paste(s);
         self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
+    }
+
+    /// Paste from a browser or editor: drop ANSI and OSC controls, turn RTF into text, and
+    /// normalize newlines. The characters that remain are what the user meant to insert.
+    pub fn plain_paste(s: &str) -> String {
+        let s = if s.contains("{\\rtf") { Self::rtf_text(s) } else { s.to_string() };
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        while chars.next().is_some_and(|c| !c.is_ascii_alphabetic()) {}
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while chars.next().is_some_and(|c| c != '\u{7}') {}
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+                continue;
+            }
+            if c != '\0' {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn rtf_text(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let Some(n) = chars.peek().copied() else { break };
+                if n == '\'' {
+                    chars.next();
+                    let hex: String = chars.by_ref().take(2).collect();
+                    if let Ok(b) = u8::from_str_radix(&hex, 16) {
+                        out.push(b as char);
+                    }
+                    continue;
+                }
+                if n == '\\' || n == '{' || n == '}' {
+                    out.push(n);
+                    chars.next();
+                    continue;
+                }
+                while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&' ') {
+                    chars.next();
+                } else if chars.peek() == Some(&'-') || chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    if chars.peek() == Some(&'-') {
+                        chars.next();
+                    }
+                    while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        chars.next();
+                    }
+                    if chars.peek() == Some(&' ') {
+                        chars.next();
+                    }
+                }
+                continue;
+            }
+            if c != '{' && c != '}' {
+                out.push(c);
+            }
+        }
+        out
     }
 
     fn prev(&self, i: usize) -> usize {
@@ -300,6 +379,16 @@ mod tests {
         assert!(i.recall(false));
         assert!(i.recall(false));
         assert_eq!(i.text, "draft");
+    }
+
+    #[test]
+    fn paste_drops_controls_and_rich_text() {
+        let mut i = Input::default();
+        i.insert("a\r\nb\u{1b}[31mred\u{1b}[0m\0");
+        assert_eq!(i.text, "a\nbred");
+        i.set("");
+        i.insert("{\\rtf1 hello \\b world}");
+        assert_eq!(i.text, "hello world");
     }
 
     #[test]

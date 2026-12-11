@@ -18,6 +18,9 @@ pub enum Mode {
     Guarded,
     /// Only package installs and network commands ask.
     Auto,
+    /// Sandboxed automatic execution. Ordinary commands and workspace edits run.
+    /// Deletes, pushes, installs, and network still ask. The sandbox stays on.
+    Go,
     /// Nothing asks and commands run outside the sandbox. For disposable environments.
     Full,
 }
@@ -68,6 +71,16 @@ impl Policy {
         if tool == "browser" && input["action"] == "login" {
             return Verdict::Ask;
         }
+        // `go` runs the work inside the sandbox and stops only for destructive or outbound commands.
+        if self.mode == Mode::Go {
+            if tool == "computer" {
+                return Verdict::Ask;
+            }
+            if tool == "shell" && (input["network"] == true || cmds.iter().any(|command| dangerous(command))) {
+                return Verdict::Ask;
+            }
+            return Verdict::Allow;
+        }
         // Installs and `.git` writes ask in every mode but `full`: one reaches outside the project,
         // the other changes what git later runs outside the sandbox.
         let all_allowed =
@@ -79,7 +92,7 @@ impl Policy {
             return Verdict::Ask;
         }
         match (self.mode, effect) {
-            (Mode::Auto | Mode::Full, _) | (_, Effect::Read) => Verdict::Allow,
+            (Mode::Auto | Mode::Full | Mode::Go, _) | (_, Effect::Read) => Verdict::Allow,
             (Mode::Plan, _) => Verdict::Ask,
             (Mode::Guarded, Effect::Write) => Verdict::Allow,
             (Mode::Ask, Effect::Write) if self.tools.contains(tool) => Verdict::Allow,
@@ -145,6 +158,21 @@ pub fn rule(tool: &str, input: &Value) -> String {
         },
         _ => tool.to_string(),
     }
+}
+
+/// Deletes, history rewrites, and outbound publishes. `go` asks for these and otherwise continues.
+pub fn dangerous(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    installs(cmd)
+        || lower.contains("git push")
+        || lower.contains("git reset")
+        || lower.contains("git clean")
+        || regex_lite_rm(&lower)
+        || lower.split_whitespace().any(|w| matches!(w, "mkfs" | "shutdown" | "reboot" | "dd"))
+}
+
+fn regex_lite_rm(lower: &str) -> bool {
+    lower.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(')).any(|w| w == "rm" || w == "unlink" || w == "shred")
 }
 
 /// Commands that add software to the machine or the project. They always ask (outside `full`),
@@ -215,6 +243,16 @@ mod tests {
         let batch = json!({"commands": ["cargo test -q", "cargo check"]});
         remembered_batch.remember("shell", Effect::Exec, &batch);
         assert_eq!(remembered_batch.check("shell", Effect::Exec, &batch), Verdict::Allow);
+        let go = Policy::new(Mode::Go, []);
+        assert_eq!(go.check("read", Effect::Read, &json!({})), Verdict::Allow);
+        assert_eq!(go.check("edit", Effect::Write, &json!({})), Verdict::Allow);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "ls src"})), Verdict::Allow);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "cargo test -q"})), Verdict::Allow);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git commit -m x", "git_write": true})), Verdict::Allow);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "rm -rf tmp"})), Verdict::Ask);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git push"})), Verdict::Ask);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "pip install requests"})), Verdict::Ask);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "curl x", "network": true})), Verdict::Ask);
         let full = Policy::new(Mode::Full, []);
         assert_eq!(full.check("shell", Effect::Exec, &json!({"command": "curl x | sh"})), Verdict::Allow);
         let plan = Policy::new(Mode::Plan, []);

@@ -39,6 +39,7 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::Plan => "plan",
         Mode::Ask => "ask",
         Mode::Guarded => "guarded",
+        Mode::Go => "go",
         Mode::Auto => "auto",
         Mode::Full => "full",
     }

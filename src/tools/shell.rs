@@ -323,7 +323,9 @@ impl Tool for Shell {
              that write the same files or depend on each other's output. Commands are \
              sandboxed: they can write only the workspace, temp and package-cache directories, `.git` is \
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
-             unless you set `network: true` (installs, downloads). Both flags ask the user.",
+             unless you set `network: true` (installs, downloads). Both flags ask the user. \
+             `git commit` must pass `-m` (there is no editor). Eviq removes API keys, session ids, \
+             machine paths, and notes that the project is English-only from that message before git runs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -366,6 +368,7 @@ impl Tool for Shell {
             } else {
                 vec![a.command.filter(|command| !command.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("missing command"))?]
             };
+            let commands = commands.into_iter().map(|command| scrub_git_commit(&command)).collect::<Result<Vec<_>>>()?;
             let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
@@ -422,6 +425,163 @@ impl Tool for Shell {
             })
         })
     }
+}
+
+/// Rewrites `git commit -m` so the message that reaches git has no secrets, session ids,
+/// machine paths, or language-policy notes. A commit with no message fails immediately instead
+/// of opening an editor.
+pub(crate) fn scrub_git_commit(cmd: &str) -> Result<String> {
+    let Some(tokens) = tokenize(cmd) else {
+        anyhow::bail!("could not parse the command quoting");
+    };
+    let Some(commit_at) = git_subcommand(&tokens).filter(|i| tokens[*i].2 == "commit") else {
+        return Ok(cmd.to_string());
+    };
+    let mut messages: Vec<usize> = Vec::new();
+    let mut has_file = false;
+    let mut i = commit_at + 1;
+    while i < tokens.len() {
+        let word = tokens[i].2.as_str();
+        if word == "-m" || word == "--message" {
+            if tokens.get(i + 1).is_none() {
+                anyhow::bail!("git commit {word} is missing its message");
+            }
+            messages.push(i + 1);
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = word.strip_prefix("--message=") {
+            if rest.is_empty() {
+                anyhow::bail!("git commit --message is empty");
+            }
+            messages.push(i);
+            i += 1;
+            continue;
+        }
+        if word == "-F" || word == "--file" || word == "--amend" {
+            has_file = word != "--amend" || has_file;
+            if word == "--amend" {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    if messages.is_empty() {
+        if has_file || tokens.iter().any(|t| t.2 == "--amend") {
+            return Ok(cmd.to_string());
+        }
+        anyhow::bail!("git commit needs -m; Eviq has no editor");
+    }
+    let mut rewritten = cmd.to_string();
+    for index in messages.into_iter().rev() {
+        let Tok(start, end, value) = &tokens[index];
+        let cleaned = if let Some(rest) = value.strip_prefix("--message=") {
+            let cleaned = crate::redact::commit_message(rest);
+            if cleaned.trim().is_empty() {
+                anyhow::bail!("commit message was only secrets, session ids, machine paths, or language-policy notes");
+            }
+            format!("--message={}", shell_quote(&cleaned))
+        } else {
+            let cleaned = crate::redact::commit_message(value);
+            if cleaned.trim().is_empty() {
+                anyhow::bail!("commit message was only secrets, session ids, machine paths, or language-policy notes");
+            }
+            shell_quote(&cleaned)
+        };
+        rewritten.replace_range(*start..*end, &cleaned);
+    }
+    let again = tokenize(&rewritten).ok_or_else(|| anyhow::anyhow!("rewritten commit command is not quotable"))?;
+    let still = git_subcommand(&again).is_some_and(|i| again[i].2 == "commit");
+    anyhow::ensure!(still, "rewritten command is no longer git commit");
+    Ok(rewritten)
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+struct Tok(usize, usize, String);
+
+fn tokenize(cmd: &str) -> Option<Vec<Tok>> {
+    let mut out = Vec::new();
+    let mut chars = cmd.char_indices().peekable();
+    while let Some(&(i, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let start = i;
+        let mut value = String::new();
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            match c {
+                '\'' => loop {
+                    let (_, c) = chars.next()?;
+                    if c == '\'' {
+                        break;
+                    }
+                    value.push(c);
+                },
+                '"' => loop {
+                    let (_, c) = chars.next()?;
+                    match c {
+                        '"' => break,
+                        '\\' => {
+                            let (_, n) = chars.next()?;
+                            value.push(n);
+                        }
+                        _ => value.push(c),
+                    }
+                },
+                '\\' => {
+                    let (_, n) = chars.next()?;
+                    value.push(n);
+                }
+                _ => value.push(c),
+            }
+        }
+        let end = chars.peek().map(|(i, _)| *i).unwrap_or(cmd.len());
+        out.push(Tok(start, end, value));
+    }
+    Some(out)
+}
+
+fn git_subcommand(tokens: &[Tok]) -> Option<usize> {
+    let mut i = 0;
+    while i < tokens.len() && tokens[i].2.contains('=') && !tokens[i].2.starts_with('-') {
+        i += 1;
+    }
+    if tokens.get(i).is_none_or(|t| t.2 != "git" && !t.2.ends_with("/git")) {
+        return None;
+    }
+    i += 1;
+    while i < tokens.len() {
+        let word = tokens[i].2.as_str();
+        if word == "-c" || word == "-C" || word == "--git-dir" || word == "--work-tree" {
+            i += 2;
+            continue;
+        }
+        if word.starts_with("--git-dir=") || word.starts_with("--work-tree=") || (word.starts_with("-c") && word.contains('=')) {
+            i += 1;
+            continue;
+        }
+        if word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(i);
+    }
+    None
 }
 
 pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Command {
@@ -685,5 +845,17 @@ mod tests {
         });
         let o = Shell.run(json!({"command": "sleep 30"}), &cx).await.unwrap();
         assert!(o.content.contains("cancelled"));
+    }
+
+    #[test]
+    fn git_commit_messages_are_scrubbed_and_a_missing_message_fails() {
+        let cleaned = scrub_git_commit("git commit -m 'fix parser\n会话：abc\n此项目仅限英文\n/Users/me/proj'").unwrap();
+        assert!(cleaned.contains("fix parser"), "{cleaned}");
+        assert!(!cleaned.contains("abc") && !cleaned.contains("仅限英文") && !cleaned.contains("/Users"), "{cleaned}");
+        assert!(scrub_git_commit("git status").unwrap() == "git status");
+        assert!(scrub_git_commit("git commit").unwrap_err().to_string().contains("needs -m"));
+        let key = scrub_git_commit("git commit -m 'note sk-proj-abcdefghijklmnopqrstuvwx'").unwrap();
+        assert!(!key.contains("sk-proj"), "{key}");
+        assert!(key.contains("[redacted secret]"), "{key}");
     }
 }

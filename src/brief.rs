@@ -327,6 +327,12 @@ impl Agent {
                 let _ = writeln!(s, "Added while you worked: {}", added.join(" / "));
             }
         }
+        if msgs.len() > PIN_TASK_AFTER
+            && let Some((name, text)) = crate::prompt::project_instruction(self.root())
+        {
+            let body = crate::tools::clip(text.trim(), 1_600);
+            let _ = writeln!(s, "Project rules (exact text from {name}; not a summary):\n{body}");
+        }
         let st = self.ctx.state.lock().unwrap();
         if !st.plan.is_empty() {
             let _ = write!(s, "Plan:\n{}", render_plan(&st.plan));
