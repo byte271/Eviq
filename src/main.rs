@@ -22,6 +22,8 @@ mod index;
 mod mcp;
 mod memory;
 mod message;
+#[cfg(target_os = "linux")]
+mod network;
 mod orchestrate;
 mod policy;
 mod pressure;
@@ -398,6 +400,28 @@ fn main() {
     #[cfg(target_os = "linux")]
     if args.get(1).is_some_and(|a| a == "__sandbox") {
         sandbox::enter(&args[2..]);
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__network-broker") {
+        let result = match &args[2..] {
+            [socket, data, origin] => network::serve(Path::new(socket), Path::new(data), origin),
+            _ => Err(anyhow::anyhow!("invalid network broker arguments")),
+        };
+        if let Err(error) = result {
+            eprintln!("[eviq] network broker: {error:#}");
+            std::process::exit(126);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let [_, mode, socket] = args.as_slice()
+        && mode == "__network-bridge"
+    {
+        if let Err(error) = network::bridge(Path::new(socket)) {
+            eprintln!("[eviq] isolated network bridge: {error:#}");
+            std::process::exit(126);
+        }
+        return;
     }
     #[cfg(unix)]
     if args.get(1).is_some_and(|a| a == "__reaper") {

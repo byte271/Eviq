@@ -250,6 +250,7 @@ Raw output:
         let copy = store.fork(dir.path());
         let ctx = Ctx {
             root: dir.path().to_path_buf(),
+            session_id: self.ctx.session_id.clone(),
             state: Default::default(),
             cancel: self.ctx.cancel.clone(),
             jobs: Default::default(),

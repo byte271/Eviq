@@ -289,6 +289,7 @@ impl Agent {
         let state = State { plan: session.plan.clone(), focus: session.focus.clone(), notes: session.notes.clone(), ..State::default() };
         let ctx = Ctx {
             root: store.root().to_path_buf(),
+            session_id: session.id.clone(),
             state: Arc::new(Mutex::new(state)),
             cancel: Cancel::default(),
             jobs: Arc::default(),
@@ -2883,6 +2884,7 @@ impl Agent {
         *self.brief.lock().unwrap() = crate::brief::Brief::default();
         self.undone.clear();
         s.mark_live();
+        self.ctx.session_id = s.id.clone();
         self.session = s;
     }
 
@@ -4249,6 +4251,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
         }
         let ctx = Ctx {
             root: ws,
+            session_id: self.ctx.session_id.clone(),
             state: Default::default(),
             cancel: self.ctx.cancel.clone(),
             jobs: Default::default(),

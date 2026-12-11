@@ -47,3 +47,75 @@ fn network_denied_shell_has_no_host_network_namespace() {
     assert_ne!(child_namespace, host_namespace.to_str().unwrap());
     eprintln!("verified: child namespace differs from the host and direct TCP failed");
 }
+
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn network_granted_shell_connects_only_through_the_managed_bridge() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::time::{Duration, Instant};
+
+    let exe = env!("CARGO_BIN_EXE_eviq");
+    if !Command::new(exe).args(["__sandbox", "--probe"]).status().unwrap().success() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let network = dir.path().join("network");
+    std::fs::DirBuilder::new().mode(0o700).create(&network).unwrap();
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(network.join("rules.json"))
+        .unwrap()
+        .write_all(br#"{"domains":{"127.0.0.1":"allow"}}"#)
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    conn.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut read = BufReader::new(&conn);
+                    let mut line = String::new();
+                    read.read_line(&mut line).unwrap();
+                    assert_eq!(line, "GET /sample HTTP/1.1\r\n");
+                    while line != "\r\n" {
+                        line.clear();
+                        assert_ne!(read.read_line(&mut line).unwrap(), 0);
+                    }
+                    conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes").unwrap();
+                    return true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < limit => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => return false,
+            }
+        }
+    });
+    let cmd = format!(
+        "! (echo > /dev/tcp/127.0.0.1/{port}) && \
+         exec 3<> /dev/tcp/127.0.0.1/${{http_proxy##*:}} && \
+         printf 'GET http://127.0.0.1:{port}/sample HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n\\r\\n' >&3 && cat <&3"
+    );
+    let output = Command::new(exe)
+        .current_dir(dir.path())
+        .env("EVIQ_MANAGED_NETWORK_DIR", &network)
+        .env("EVIQ_MANAGED_NETWORK_SESSION", "fixture-session")
+        .arg("__sandbox")
+        .arg(dir.path().canonicalize().unwrap())
+        .args(["1", "all", "", &cmd])
+        .output()
+        .unwrap();
+    let reached = server.join().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(reached && output.stdout.ends_with(b"yes"));
+    let audit = std::fs::read_to_string(network.join("connections.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows.last().unwrap()["verdict"], "allowed");
+    assert_eq!(rows.last().unwrap()["origin"]["session"], "fixture-session");
+}

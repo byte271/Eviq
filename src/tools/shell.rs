@@ -683,6 +683,10 @@ fn git_subcommand(tokens: &[Tok]) -> Option<usize> {
 
 pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> Result<tokio::process::Command> {
     let mut c = crate::sandbox::command_with_writable(&cx.root, cx.home.as_deref(), cmd, grant)?;
+    #[cfg(target_os = "linux")]
+    if crate::sandbox::active() && (grant.network || crate::sandbox::get().network) && !cx.session_id.is_empty() {
+        c.env("EVIQ_MANAGED_NETWORK_SESSION", &cx.session_id);
+    }
     c.current_dir(&cx.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

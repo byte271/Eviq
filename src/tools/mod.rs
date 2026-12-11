@@ -50,6 +50,8 @@ pub use patch::{apply_update_text, patch_paths, patch_text};
 pub use readonly::is_read_only;
 pub(crate) use readonly::{command_segments, command_words};
 pub(crate) use shell::clean as clean_terminal;
+#[cfg(target_os = "linux")]
+pub(crate) use web::public as public_web_ip;
 pub use web::{WebSearch, host};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -96,6 +98,8 @@ pub struct State {
 
 pub struct Ctx {
     pub root: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub session_id: String,
     pub state: Arc<Mutex<State>>,
     pub cancel: Cancel,
     pub jobs: Arc<Jobs>,
@@ -466,6 +470,7 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 pub(crate) fn test_ctx(root: &Path) -> Ctx {
     Ctx {
         root: root.to_path_buf(),
+        session_id: String::new(),
         state: Arc::default(),
         cancel: Cancel::default(),
         jobs: Arc::default(),

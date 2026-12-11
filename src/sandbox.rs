@@ -133,6 +133,9 @@ pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> Result<std::pro
                 let (exe, protect) = linux_launcher(s, grant)?;
                 let mut c = crate::child_env::command(exe);
                 c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg("").arg(cmd);
+                if net {
+                    c.env("EVIQ_MANAGED_NETWORK_DIR", crate::config::data_dir()?.join("network"));
+                }
                 return Ok(c);
             }
             #[cfg(target_os = "macos")]
@@ -183,6 +186,9 @@ fn confined_command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, 
                 .context("resolving the sandbox's private writable directory")?
                 .unwrap_or_default();
             c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg(extra).arg(cmd);
+            if net {
+                c.env("EVIQ_MANAGED_NETWORK_DIR", crate::config::data_dir()?.join("network"));
+            }
             Ok(c)
         }
         #[cfg(target_os = "macos")]
@@ -324,14 +330,39 @@ pub fn enter(args: &[String]) -> ! {
         let _ = std::fs::remove_dir(&dir);
         std::process::exit(if ok { 0 } else { 1 });
     }
-    let [root, net, protect, extra, cmd] = args else {
+    if args.get(1).is_some_and(|net| net == "1") {
+        match crate::network::supervise(args) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("[eviq] managed network setup failed; refusing to run the command: {e:#}");
+                std::process::exit(126);
+            }
+        }
+    }
+    let [root, net, protect, extra, cmd, tail @ ..] = args else {
         eprintln!("usage: eviq __sandbox ROOT NET PROTECT EXTRA CMD");
         std::process::exit(2);
     };
+    if !matches!((net.as_str(), tail), ("0", []) | ("2", [_, _])) {
+        std::process::exit(126);
+    }
     let extra = (!extra.is_empty()).then(|| Path::new(extra.as_str()));
-    if let Err(e) = enforce_linux(Path::new(root), net, protect, extra) {
+    let managed = match tail {
+        [socket, data] => Some((Path::new(socket), Path::new(data))),
+        _ => None,
+    };
+    if let Err(e) = enforce_linux(Path::new(root), net, protect, extra, managed) {
         eprintln!("[eviq] sandbox setup failed; refusing to run the command: {e:#}");
         std::process::exit(126);
+    }
+    if let Some((socket, _)) = managed {
+        match crate::network::run_isolated_shell(socket, cmd) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("[eviq] isolated network setup failed; refusing to run the command: {e:#}");
+                std::process::exit(126);
+            }
+        }
     }
     let err = crate::child_env::command("bash").arg("-c").arg(cmd).exec();
     eprintln!("[eviq] exec bash: {err}");
@@ -339,14 +370,22 @@ pub fn enter(args: &[String]) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>) -> Result<()> {
+fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>, managed: Option<(&Path, &Path)>) -> Result<()> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
     };
 
     anyhow::ensure!(root.is_absolute() && root.is_dir(), "sandbox root is not an absolute directory");
-    anyhow::ensure!(matches!(net, "0" | "1") && matches!(protect, "all" | "config"), "invalid sandbox capabilities");
-    make_read_only(&protected(root, protect == "config"), net == "0").context("setting up sandbox namespaces")?;
+    anyhow::ensure!(matches!(net, "0" | "2") && matches!(protect, "all" | "config"), "invalid sandbox capabilities");
+    let mut protected = protected(root, protect == "config");
+    if let Some((socket, data)) = managed {
+        let bridge_dir = socket.parent().context("missing bridge directory")?;
+        for location in [bridge_dir, data] {
+            anyhow::ensure!(location.is_absolute() && location.is_dir(), "invalid network sandbox mount");
+            protected.push(location.to_path_buf());
+        }
+    }
+    make_read_only(&protected, true).context("setting up sandbox namespaces")?;
 
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
     let version = unsafe {

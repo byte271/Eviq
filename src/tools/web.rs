@@ -442,7 +442,7 @@ fn public_addresses(host: &str, addresses: impl IntoIterator<Item = std::net::So
 }
 
 /// Whether `ip` is reachable on the public internet rather than this machine or its networks.
-fn public(ip: std::net::IpAddr) -> bool {
+pub(crate) fn public(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();

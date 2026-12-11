@@ -198,6 +198,7 @@ impl Agent {
             memory: None,
             ctx: Ctx {
                 root: root.to_path_buf(),
+                session_id: self.ctx.session_id.clone(),
                 state: Arc::default(),
                 cancel: Cancel::default(),
                 jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
