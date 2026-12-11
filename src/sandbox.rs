@@ -4,8 +4,9 @@
 //! network unless the call sets `network`.
 //!
 //! Linux: a private mount namespace makes the protected paths read-only, then Landlock limits
-//! writes and TCP. Both are applied in a fresh single-threaded process (`eviq __sandbox`) that then
-//! becomes bash. macOS: one Seatbelt profile (`sandbox-exec`) does both.
+//! writes and TCP. Network-denied commands also get a new network namespace with no routes.
+//! These restrictions are applied in a fresh single-threaded process (`eviq __sandbox`) that then
+//! becomes bash. macOS: one Seatbelt profile (`sandbox-exec`) confines writes and network access.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -258,15 +259,16 @@ pub fn can_protect() -> bool {
 
 /// Makes `paths` read-only for this process and its children, in a new mount namespace.
 #[cfg(target_os = "linux")]
-fn make_read_only(paths: &[PathBuf]) -> std::io::Result<()> {
+fn make_read_only(paths: &[PathBuf], isolate_network: bool) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let paths: Vec<&PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink())).collect();
     let err = std::io::Error::last_os_error;
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let own_ns = uid == 0 && unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0;
+    let namespaces = libc::CLONE_NEWNS | if isolate_network { libc::CLONE_NEWNET } else { 0 };
+    let own_ns = uid == 0 && unsafe { libc::unshare(namespaces) } == 0;
     if !own_ns {
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | namespaces) } != 0 {
             return Err(err());
         }
         std::fs::write("/proc/self/setgroups", "deny")?;
@@ -317,7 +319,7 @@ pub fn enter(args: &[String]) -> ! {
     if args.first().is_some_and(|a| a == "--probe") {
         let dir = std::env::temp_dir().join(format!("eviq-probe-{}", std::process::id()));
         let ok = std::fs::create_dir_all(&dir).is_ok()
-            && make_read_only(std::slice::from_ref(&dir)).is_ok()
+            && make_read_only(std::slice::from_ref(&dir), false).is_ok()
             && std::fs::write(dir.join("x"), "").is_err();
         let _ = std::fs::remove_dir(&dir);
         std::process::exit(if ok { 0 } else { 1 });
@@ -344,7 +346,7 @@ fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>) ->
 
     anyhow::ensure!(root.is_absolute() && root.is_dir(), "sandbox root is not an absolute directory");
     anyhow::ensure!(matches!(net, "0" | "1") && matches!(protect, "all" | "config"), "invalid sandbox capabilities");
-    make_read_only(&protected(root, protect == "config")).context("protecting workspace metadata")?;
+    make_read_only(&protected(root, protect == "config"), net == "0").context("setting up sandbox namespaces")?;
 
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
     let version = unsafe {
