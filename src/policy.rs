@@ -150,10 +150,11 @@ impl Policy {
     }
 }
 
-/// What an "always" approval of a non-shell tool covers: fetches are approved per host.
+/// What an "always" approval of a non-shell tool covers.
 pub fn rule(tool: &str, input: &Value) -> String {
     match tool {
         "fetch" => format!("fetch {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
+        "read" | "find" | "grep" | "outline" => format!("{tool} {}", input["path"].as_str().unwrap_or("")),
         "computer" => format!("computer {}", input.get("action").and_then(Value::as_str).unwrap_or("")),
         "browser" => match input.get("action").and_then(Value::as_str).unwrap_or("") {
             "open" => format!("browser open {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),

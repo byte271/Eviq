@@ -419,9 +419,13 @@ impl Agent {
             None if name == "revert" => Effect::Write,
             None => Effect::Read,
         };
+        let read_outside = Ctx::read_target(name, input).is_some_and(|p| {
+            let lexical = self.ctx.path(p);
+            !lexical.starts_with(&self.ctx.root) || self.ctx.readable(p).is_ok_and(|real| !real.starts_with(&self.ctx.root))
+        });
         let path = input.get("path").and_then(Value::as_str).map(|p| self.ctx.path(p));
         match (effect, name, path) {
-            (Effect::Read, "read" | "find" | "grep" | "outline", Some(p)) if !p.starts_with(&self.ctx.root) => Effect::Exec,
+            (Effect::Read, _, _) if read_outside => Effect::Exec,
             (Effect::Write, "edit" | "write", Some(p)) if crate::tools::is_agent_config(&self.ctx.rel(&p)) => Effect::Exec,
             (Effect::Write, "apply_patch", _)
                 if crate::tools::patch_paths(crate::tools::patch_text(input))
@@ -1983,7 +1987,7 @@ impl Agent {
                 let outs = join_all(batch.iter().zip(refused).map(|((_, name, input), no)| async move {
                     match no {
                         Some(o) => o,
-                        None => this.call(name, input.clone()).await,
+                        None => this.call_file_read(name, input.clone(), None).await,
                     }
                 }))
                 .await;
@@ -2002,22 +2006,41 @@ impl Agent {
             }
             let effect = self.effect(name, input);
             let title = self.title(name, input);
+            let resolved = Ctx::read_target(name, input).map(|p| self.ctx.readable(p));
+            let mut approval_input = input.clone();
+            let approval_title = match resolved.as_ref() {
+                Some(Ok(path)) => {
+                    if let Some(path) = path.to_str() {
+                        approval_input["path"] = Value::String(path.to_owned());
+                    }
+                    if path.starts_with(&self.ctx.root) { title.clone() } else { format!("{title} → {}", path.display()) }
+                }
+                _ => title.clone(),
+            };
             host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
             let verdict = match self.guard(name, input, host).await {
                 Some(o) => Verdict::Deny(o.content),
-                None => self.verdict(name, effect, input),
+                None if self.depth > 0 && effect == Effect::Exec && resolved.is_some() => {
+                    Verdict::Deny("Subagents cannot read outside their workspace.".into())
+                }
+                None if effect == Effect::Read
+                    && resolved.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|path| !path.starts_with(&self.ctx.root))) =>
+                {
+                    Verdict::Deny("The read target changed; try again to review its location.".into())
+                }
+                None => self.verdict(name, effect, &approval_input),
             };
             let allowed = match verdict {
                 Verdict::Allow if name == "task" => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
                 Verdict::Allow => Ok(()),
                 Verdict::Deny(why) => Err(Outcome::fail(why)),
-                Verdict::Ask => match host.approve(name, &title, input) {
+                Verdict::Ask => match host.approve(name, &approval_title, &approval_input) {
                     Approval::Once => Ok(()),
                     Approval::Always => {
                         if name == "task" {
                             self.settings.ask_subagents = false;
                         }
-                        if let Some(rule) = self.policy.remember(name, effect, input) {
+                        if let Some(rule) = self.policy.remember(name, effect, &approval_input) {
                             host.event(Event::Notice { text: format!("Allowed for this session: {rule}") });
                         }
                         Ok(())
@@ -2053,7 +2076,7 @@ impl Agent {
             };
             let outcome = match allowed {
                 Ok(()) => {
-                    let o = self.call(name, input.clone()).await;
+                    let o = self.call_file_read(name, input.clone(), resolved).await;
                     self.record_tool_outcome(
                         name,
                         input,
@@ -2172,6 +2195,26 @@ impl Agent {
         }
         self.sync_state()?;
         Ok(changed)
+    }
+
+    async fn call_file_read(&self, name: &str, mut input: Value, resolved: Option<Result<std::path::PathBuf>>) -> Outcome {
+        if let Some(raw) = Ctx::read_target(name, &input) {
+            let path = match resolved {
+                Some(Ok(path)) => path,
+                Some(Err(err)) => return Outcome::fail(format!("{err:#}")),
+                None => match self.ctx.readable(raw) {
+                    Ok(path) if path.starts_with(&self.ctx.root) => path,
+                    Ok(_) => return Outcome::fail("The read target changed; try again to review its location."),
+                    Err(err) => return Outcome::fail(format!("{err:#}")),
+                },
+            };
+            if !path.canonicalize().is_ok_and(|actual| actual == path) {
+                return Outcome::fail("The read target changed; try again to review its location.");
+            }
+            let Some(path) = path.to_str() else { return Outcome::fail("The read target is not UTF-8.") };
+            input["path"] = Value::String(path.to_owned());
+        }
+        self.call(name, input).await
     }
 
     pub(crate) fn call<'a>(&'a self, name: &'a str, input: Value) -> Pin<Box<dyn Future<Output = Outcome> + Send + 'a>> {
@@ -6761,6 +6804,29 @@ pub(crate) mod tests {
         for p in ["AGENTS.md", ".eviq/agents/review.md", ".claude/skills/x/SKILL.md"] {
             assert_eq!(a.effect("write", &json!({"path": p})), Effect::Exec, "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn external_links_require_explicit_read_approval_and_are_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let outside = dir.path().join("outside.py");
+        std::fs::write(&outside, "def external_fixture(): pass\n").unwrap();
+        std::os::unix::fs::symlink(&outside, a.root().join("alias.py")).unwrap();
+        let mut host = Recorder { deny: Some("not this file".into()), ..Default::default() };
+        let calls = vec![("r".into(), "read".into(), json!({"path":"alias.py"}))];
+        let mut evidence = Evidence::Clear;
+        a.execute(calls, None, &mut evidence, false, None, &mut host).await.unwrap();
+        assert_eq!(host.asked, 1);
+        for (tool, input) in
+            [("grep", json!({"pattern":"external_fixture"})), ("outline", json!({})), ("search", json!({"query":"/external_fixture/"}))]
+        {
+            let outcome = a.call(tool, input).await;
+            assert!(!outcome.content.contains("def external_fixture"), "{tool}: {}", outcome.content);
+        }
+        let allowed = a.call_file_read("read", json!({"path":"alias.py"}), Some(Ok(outside))).await;
+        assert!(allowed.content.contains("def external_fixture"), "{}", allowed.content);
+        assert!(a.ctx.writable("alias.py").is_err());
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, spec, str_arg};
+use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, scoped_file, spec, str_arg};
 use crate::anchor::{self, Op};
 use crate::message::ToolSpec;
 use crate::snapshot::{Digest, MAX_FILE, walk};
@@ -163,7 +163,8 @@ impl Tool for Find {
             let pattern = if a.pattern.contains('/') { a.pattern.clone() } else { format!("**/{}", a.pattern) };
             let glob = globset::GlobBuilder::new(&pattern).literal_separator(true).build()?.compile_matcher();
             let base = cx.rel(&dir);
-            let hits: Vec<String> = walk(&cx.root, &dir)?
+            let scope = if dir.starts_with(&cx.root) { &cx.root } else { &dir };
+            let hits: Vec<String> = walk(scope, &dir)?
                 .into_iter()
                 .filter(|p| {
                     let local =
@@ -234,7 +235,9 @@ impl Tool for Grep {
             let a: GrepArgs = args(input)?;
             let re = regex::RegexBuilder::new(&a.pattern).case_insensitive(a.ignore_case).build()?;
             let target = cx.path(a.path.as_deref().unwrap_or("."));
-            let files = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target)? };
+            let single = target.is_file();
+            let scope = if target.starts_with(&cx.root) { &cx.root } else { &target };
+            let files = if single { vec![cx.rel(&target)] } else { walk(scope, &target)? };
             let glob = match &a.glob {
                 Some(g) => {
                     let g = if g.contains('/') { g.clone() } else { format!("**/{g}") };
@@ -248,7 +251,7 @@ impl Tool for Grep {
                 .par_iter()
                 .filter(|p| glob.as_ref().is_none_or(|g| g.is_match(p.as_str())))
                 .filter_map(|p| {
-                    let path = cx.root.join(p);
+                    let path = if single { target.clone() } else { scoped_file(scope, &scope.join(p))? };
                     let meta = stdfs::metadata(&path).ok()?;
                     if !meta.is_file() || meta.len() > MAX_FILE {
                         return None;

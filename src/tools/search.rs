@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Effect, Outcome, Tool, args, is_binary, spec, str_arg};
+use super::{Ctx, Effect, Outcome, Tool, args, is_binary, scoped_file, spec, str_arg};
 use crate::anchor;
 use crate::message::ToolSpec;
 use crate::snapshot::{MAX_FILE, walk};
@@ -121,7 +121,8 @@ impl Tool for Search {
                 seen
             };
             for path in &files {
-                let Ok(bytes) = stdfs::read(cx.root.join(path)) else { continue };
+                let Some(file) = scoped_file(&cx.root, &cx.root.join(path)) else { continue };
+                let Ok(bytes) = stdfs::read(file) else { continue };
                 let text = crate::redact::redact(&String::from_utf8_lossy(&bytes));
                 let lines: Vec<&str> = text.lines().collect();
                 for h in found.hits.iter().filter(|h| h.path == *path) {
@@ -169,7 +170,7 @@ async fn regex_search(cx: &Ctx, re: &str, query: &str, limit: usize, keep: Scope
             .par_iter()
             .filter(|p| keep(p))
             .filter_map(|p| {
-                let bytes = stdfs::read(root.join(p)).ok()?;
+                let bytes = stdfs::read(scoped_file(&root, &root.join(p))?).ok()?;
                 if bytes.len() as u64 > MAX_FILE || is_binary(&bytes) {
                     return None;
                 }

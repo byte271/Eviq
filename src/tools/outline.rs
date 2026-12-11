@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Effect, Outcome, Tool, args, clip, is_binary, spec, str_arg};
+use super::{Ctx, Effect, Outcome, Tool, args, clip, is_binary, scoped_file, spec, str_arg};
 use crate::anchor::tag;
 use crate::message::ToolSpec;
 use crate::snapshot::{MAX_FILE, walk};
@@ -124,14 +124,15 @@ impl Tool for Outline {
                     format!("outline {rel} (whole file, {n} lines)"),
                 ));
             }
-            let files: Vec<String> = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target)? };
-            let root = cx.root.clone();
+            let single = target.is_file();
+            let scope = if target.starts_with(&cx.root) { &cx.root } else { &target };
+            let files = if single { vec![cx.rel(&target)] } else { walk(scope, &target)? };
             let parts: Vec<(String, String)> = files
                 .par_iter()
                 .filter_map(|rel| {
                     let ext = rel.rsplit_once('.')?.1.to_ascii_lowercase();
                     pattern(&ext)?;
-                    let path = root.join(rel);
+                    let path = if single { target.clone() } else { scoped_file(scope, &scope.join(rel))? };
                     if std::fs::metadata(&path).ok()?.len() > MAX_FILE {
                         return None;
                     }

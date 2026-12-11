@@ -114,6 +114,19 @@ impl Ctx {
         out
     }
 
+    pub fn readable(&self, p: &str) -> Result<PathBuf> {
+        let path = self.path(p);
+        path.canonicalize().map_err(|e| anyhow!("{}: {e}", self.rel(&path)))
+    }
+
+    pub fn read_target<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+        match name {
+            "read" => input.get("path").and_then(Value::as_str),
+            "find" | "grep" | "outline" => Some(input.get("path").and_then(Value::as_str).unwrap_or(".")),
+            _ => None,
+        }
+    }
+
     /// Like `path`, but only inside the workspace, where the time machine can undo changes.
     pub fn writable(&self, p: &str) -> Result<PathBuf> {
         let path = self.path(p);
@@ -124,10 +137,12 @@ impl Ctx {
         if path.strip_prefix(&self.root)?.components().any(|c| c.as_os_str() == ".git") {
             bail!("refusing to write repository metadata: {p}");
         }
-        if let Ok(m) = std::fs::symlink_metadata(&path)
-            && (!m.is_file() || m.len() > crate::snapshot::MAX_FILE)
-        {
-            bail!("{p} must be a regular file within the snapshot size limit");
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if !m.is_file() || m.len() > crate::snapshot::MAX_FILE => {
+                bail!("{p} must be a regular file within the snapshot size limit");
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
         Ok(path)
     }
@@ -165,6 +180,11 @@ impl Ctx {
         }
         Ok(bytes)
     }
+}
+
+pub(crate) fn scoped_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    (path.starts_with(root) && path.is_file()).then_some(path)
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
