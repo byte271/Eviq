@@ -16,6 +16,7 @@ import { WorkGroup, type Work } from "./work";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
+import TitleBar from "./titlebar";
 import { Appearance, applyTheme, changeLook, currentLook, restoreLook, zoomBy, type Snapshot } from "./theme";
 import "./look.css";
 import "./style.css";
@@ -1053,4 +1054,4 @@ function diffLines(before: string, after: string) {
 }
 
 applyTheme();
-render(() => <><ErrorBoundary fallback={(_, reset) => <ReportError retry={reset} />}><App /></ErrorBoundary><ContextMenu /></>, document.getElementById("root")!);
+render(() => <><TitleBar /><ErrorBoundary fallback={(_, reset) => <ReportError retry={reset} />}><App /></ErrorBoundary><ContextMenu /></>, document.getElementById("root")!);

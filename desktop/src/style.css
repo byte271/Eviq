@@ -54,7 +54,7 @@ button span + span, button > span:last-child:not(:first-child) { margin-left: 8p
 .brand.small svg { width: 25px; height: 25px; }
 .eyebrow { color: var(--dim); letter-spacing: .14em; font: 650 .69rem/1.4 var(--mono); }
 h1, h2, h3, p { margin: 0; }
-.setup { min-height: 100vh; padding: 32px 30px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 17px; }
+.setup { min-height: calc(100vh - var(--bar)); padding: 32px 30px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 17px; }
 .setup h1 { font-size: clamp(2.4rem, 5.4vw, 4.7rem); line-height: 1.06; letter-spacing: -.065em; text-align: center; }
 .setup p { color: var(--muted); text-align: center; }
 .welcome { background: radial-gradient(ellipse at 50% 47%, color-mix(in srgb, var(--ink) 11.8%, var(--bg)) 0%, color-mix(in srgb, var(--ink) 8%, var(--bg)) 32%, var(--bg) 68%); }
@@ -91,7 +91,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .modal { box-shadow: var(--shadow-3); }
 .modal p { text-align: left; }
 .check { display: flex; align-items: center; gap: 9px; font-size: .88rem; }
-.workspace { height: 100vh; display: grid; grid-template: 53px minmax(0, 1fr) / minmax(169px, .83fr) minmax(350px, 2.7fr) minmax(200px, 1.1fr); }
+.workspace { height: calc(100vh - var(--bar)); display: grid; grid-template: 53px minmax(0, 1fr) / minmax(169px, .83fr) minmax(350px, 2.7fr) minmax(200px, 1.1fr); }
 .host-access { position: fixed; z-index: 20; inset: 62px 14px auto auto; display: flex; flex-wrap: wrap; align-items: end; gap: 12px; max-width: min(440px, calc(100vw - 28px)); padding: 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--raised); box-shadow: 0 10px 28px #0008; }
 .host-access-active { border-color: var(--ink); align-items: center; }
 .host-access strong, .host-access span { display: block; }

@@ -1,0 +1,10 @@
+:root { --bar: 0px; }
+:root[data-os="windows"] { --bar: calc(32px / var(--zoom, 1)); }
+.titlebar { display: flex; justify-content: flex-end; height: 32px; background: var(--bg); user-select: none; app-region: drag; }
+.titlebar:has(~ .workspace) { background: var(--panel); }
+.titlebar button { app-region: no-drag; display: grid; place-items: center; width: 46px; height: 32px; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; color: var(--ink); cursor: default; transition: none; }
+.titlebar button:hover { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+.titlebar button:active { background: color-mix(in srgb, var(--ink) 16%, transparent); }
+.titlebar .titlebar-close:hover { background: #c42b1c; color: #fff; }
+.titlebar .titlebar-close:active { background: #b3271a; color: #fff; }
+.titlebar svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1; pointer-events: none; }

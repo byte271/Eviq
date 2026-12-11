@@ -1,6 +1,24 @@
 {
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Eviq",
+        "width": 1240,
+        "height": 800,
+        "minWidth": 820,
+        "minHeight": 600,
+        "backgroundColor": "#101010",
+        "decorations": false
+      }
+    ]
+  },
   "bundle": {
-    "targets": ["nsis"],
-    "icon": ["icons/icon.ico"]
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ]
   }
 }

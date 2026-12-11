@@ -68,8 +68,11 @@ const zooms = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
 const textScale: Record<string, number> = { small: 0.9, medium: 1, large: 1.2 };
 const readZoom = () => { try { const value = Number(localStorage.getItem("eviq.zoom")); return zooms.includes(value) ? value : 1; } catch { return 1; } };
 const [zoom, setZoom] = createSignal(readZoom());
+/** The factor the whole window is drawn at. */
+export const windowScale = () => zoom() * (textScale[look().text ?? "medium"] ?? 1);
 function applyZoom() {
-  try { void getCurrentWebview().setZoom(zoom() * (textScale[look().text ?? "medium"] ?? 1)).catch(() => {}); } catch { /* no native window, as in a browser preview */ }
+  document.documentElement.style.setProperty("--zoom", String(windowScale()));
+  try { void getCurrentWebview().setZoom(windowScale()).catch(() => {}); } catch { /* no native window, as in a browser preview */ }
 }
 /** Steps the zoom in (1), out (-1), or back to 100% (0). */
 export function zoomBy(step: -1 | 0 | 1) {
