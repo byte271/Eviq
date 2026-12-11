@@ -122,7 +122,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(hide = true)]
-    DesktopSession { id: Option<String> },
+    DesktopSession {
+        id: Option<String>,
+        #[arg(long, requires = "id")]
+        export_timeline: Option<PathBuf>,
+    },
     #[command(hide = true)]
     DesktopNetwork {
         #[arg(long)]
@@ -483,8 +487,8 @@ async fn run(cli: Cli) -> Result<()> {
     // workspace configuration.
     let data = std::env::var_os("EVIQ_PROJECT_DIR").map(PathBuf::from).map_or_else(|| project_dir(&root), Ok)?;
     let sessions = data.join("sessions");
-    if let Some(Command::DesktopSession { id }) = &cli.command {
-        return desktop::sessions(&sessions, id.as_deref());
+    if let Some(Command::DesktopSession { id, export_timeline }) = &cli.command {
+        return desktop::sessions(&sessions, id.as_deref(), export_timeline.as_deref());
     }
     if let Some(Command::Export { file, code, redact }) = &cli.command {
         let path = session::latest_closed(&sessions).context("no closed session to export")?;

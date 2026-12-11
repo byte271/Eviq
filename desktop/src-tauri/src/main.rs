@@ -141,15 +141,18 @@ fn core(root: &Path) -> Result<Command, String> {
 }
 
 #[tauri::command]
-async fn session_data(project: String, session: Option<String>) -> Result<Value, String> {
+async fn session_data(project: String, session: Option<String>, export_timeline: Option<String>) -> Result<Value, String> {
     let mut command = core(&project_root(&project)?)?;
     command.arg("desktop-session");
     if let Some(id) = session {
         command.arg(id);
     }
+    if let Some(path) = export_timeline {
+        command.arg("--export-timeline").arg(path);
+    }
     let output = command.output().await.map_err(|_| "Could not start the bundled Eviq core.")?;
     if !output.status.success() {
-        return Err("Could not read the workspace session.".into());
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
     serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the session response.".into())
 }

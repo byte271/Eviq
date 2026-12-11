@@ -40,6 +40,28 @@ impl Checkpoint {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    Wait,
+    Run,
+    View,
+    Search,
+    Install,
+    Tool,
+    Model,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Action {
+    pub kind: ActionKind,
+    pub name: String,
+    pub time_ms: u64,
+    pub duration_ms: u64,
+    pub result: String,
+    pub at_msg: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Record {
@@ -95,6 +117,9 @@ pub enum Record {
     Notes {
         notes: Vec<Note>,
     },
+    Action {
+        action: Action,
+    },
 }
 
 #[derive(Default)]
@@ -118,6 +143,7 @@ pub struct Session {
     /// to a history that has since changed.
     pub epoch: usize,
     pub usage: Usage,
+    pub actions: Vec<Action>,
     /// Directory of the log, for starting sibling sessions.
     pub dir: Option<PathBuf>,
     file: Option<File>,
@@ -399,6 +425,7 @@ impl Session {
                 self.epoch = self.epoch.min(len);
             }
             Record::Usage { u } => self.usage.add(u),
+            Record::Action { action } => self.actions.push(action),
             Record::Name { name } => self.name = Some(name),
             Record::Import { hash, .. } => self.imported = Some(hash),
         }
@@ -470,6 +497,9 @@ impl Session {
         }
         for c in self.checkpoints.iter().filter(|c| c.at_msg <= upto) {
             s.record(Record::Checkpoint { c: c.clone() })?;
+        }
+        for action in self.actions.iter().filter(|action| action.at_msg <= upto) {
+            s.record(Record::Action { action: action.clone() })?;
         }
         if let Some(snap) = self.baseline {
             s.record(Record::Baseline { snap })?;
@@ -552,6 +582,27 @@ mod tests {
         let f = Session::open(&dir.path().join(format!("{}.jsonl", f.id))).unwrap();
         assert_eq!((f.messages.len(), f.checkpoints.len(), f.title().as_str()), (1, 1, "retry"));
         assert_eq!(Session::open(&dir.path().join(format!("{}.jsonl", s.id))).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn action_timeline_replays_and_forks_without_future_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        for (at_msg, kind) in [(1, ActionKind::View), (2, ActionKind::Run)] {
+            session.record(Record::Msg { m: Message::user_text("fixture") }).unwrap();
+            session
+                .record(Record::Action {
+                    action: Action { kind, at_msg, name: "fixture".into(), time_ms: 100, duration_ms: 25, result: "Succeeded".into() },
+                })
+                .unwrap();
+        }
+        let replay = Session::read(&session.path().unwrap()).unwrap();
+        assert_eq!(replay.actions[0].duration_ms, 25);
+        assert_eq!(replay.actions[0].result, "Succeeded");
+        assert_eq!(replay.actions[1].kind, ActionKind::Run);
+        let fork = replay.fork(dir.path(), 1).unwrap();
+        assert_eq!(fork.actions.len(), 1);
+        assert_eq!(fork.actions[0].kind, ActionKind::View);
     }
 
     #[test]

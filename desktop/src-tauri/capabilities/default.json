@@ -3,5 +3,5 @@
   "identifier": "main",
   "description": "Desktop window access to agent events and the native folder picker",
   "windows": ["main"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "dialog:allow-open"]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "dialog:allow-open", "dialog:allow-save"]
 }

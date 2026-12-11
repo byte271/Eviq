@@ -20,7 +20,7 @@ use crate::proof::{self, Evidence};
 use crate::redact;
 use crate::repair_mutation::{check_failure_score, comparison_mutations, mutation_label, mutation_priority, python_error_lines};
 use crate::role::{self, Role as AgentRole};
-use crate::session::{Record, Session};
+use crate::session::{Action, ActionKind, Record, Session};
 use crate::snapshot::{self, Change, ChangeKind, Digest, Store};
 use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, spec};
 
@@ -94,6 +94,9 @@ pub enum Event {
     /// What the task brief knows after each step, for live displays.
     State {
         state: crate::brief::TaskState,
+    },
+    Action {
+        action: Action,
     },
 }
 
@@ -834,7 +837,7 @@ impl Agent {
             }
         };
         for step in 0..self.settings.max_steps {
-            crate::pressure::hold(&cancel).await;
+            self.wait_for_pressure(&cancel, host).await?;
             if self.settings.small_model && evidence == Evidence::CheckFailed && !fast_oracle_checked {
                 fast_oracle_checked = true;
                 fast_oracle_provider = fast_local_oracle_provider(&self.provider).await;
@@ -952,6 +955,7 @@ impl Agent {
             let max_oracle_rounds = if implementation_files > 1 { 4 } else { 2 };
             let mut oracle_call = None;
             let mut oracle_samples = 1;
+            let model_started = std::time::Instant::now();
             host.begin_response();
             if completion_only && self.settings.small_model {
                 host.event(Event::Text { text: "Fixed the implementation; the project check passes.".into() });
@@ -1066,6 +1070,12 @@ impl Agent {
                 };
                 self.provider.complete(&req, &mut on, &request_cancel).await
             };
+            let model_result = match &done {
+                Ok(done) => format!("{:?}", done.stop),
+                Err(_) if cancel.is_fired() => "Cancelled".into(),
+                Err(_) => "Failed".into(),
+            };
+            self.record_action(host, ActionKind::Model, "Model response", model_started.elapsed(), model_result)?;
             let done = match done {
                 Ok(done) => done,
                 Err(_) if thinking_interrupted && !cancel.is_fired() => {
@@ -1834,6 +1844,62 @@ impl Agent {
     /// Runs tool calls in order, parallelizing consecutive read-only calls. Returns whether any
     /// call could have changed the workspace.
     /// `repeat_note` is appended to break a loop of identical calls.
+    fn record_action(
+        &mut self,
+        host: &mut dyn Host,
+        kind: ActionKind,
+        name: &str,
+        duration: std::time::Duration,
+        result: String,
+    ) -> Result<()> {
+        let action = Action {
+            kind,
+            name: name.into(),
+            duration_ms: duration.as_millis() as u64,
+            time_ms: crate::session::now_ns() / 1_000_000,
+            result,
+            at_msg: self.session.messages.len(),
+        };
+        self.session.record(Record::Action { action: action.clone() })?;
+        host.event(Event::Action { action });
+        Ok(())
+    }
+
+    async fn wait_for_pressure(&mut self, cancel: &Cancel, host: &mut dyn Host) -> Result<()> {
+        if crate::pressure::paused() {
+            let started = std::time::Instant::now();
+            crate::pressure::hold(cancel).await;
+            self.record_action(
+                host,
+                ActionKind::Wait,
+                "Paused for system resources",
+                started.elapsed(),
+                if cancel.is_fired() { "Cancelled".into() } else { "Resumed".into() },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finish_tool_action(
+        &mut self,
+        host: &mut dyn Host,
+        name: &str,
+        input: &Value,
+        duration: std::time::Duration,
+        outcome: &Outcome,
+    ) -> Result<()> {
+        let kind = match name {
+            "ask" => ActionKind::Wait,
+            "jobs" if input["wait"].as_u64().is_some_and(|secs| secs > 0) && input["kill"] != true => ActionKind::Wait,
+            "shell" if crate::policy::shell_commands(input).into_iter().any(crate::policy::installs) => ActionKind::Install,
+            "shell" => ActionKind::Run,
+            "read" | "list" | "fetch" | "browser_snapshot" | "browser_screenshot" => ActionKind::View,
+            "grep" | "glob" | "search" | "web_search" => ActionKind::Search,
+            _ => ActionKind::Tool,
+        };
+        self.record_action(host, kind, name, duration, if outcome.error { "Failed".into() } else { "Succeeded".into() })
+    }
+
     async fn execute(
         &mut self,
         calls: Vec<(String, String, Value)>,
@@ -1870,7 +1936,7 @@ impl Agent {
         let mut mutated_before_check = false;
         let mut i = 0;
         while i < calls.len() {
-            crate::pressure::hold(&cancel).await;
+            self.wait_for_pressure(&cancel, host).await?;
             if cancel.is_fired() {
                 for (id, name, input) in &calls[i..] {
                     results.push((id.clone(), self.title(name, input), Outcome::fail("Not run: the user interrupted.")));
@@ -1886,6 +1952,7 @@ impl Agent {
                     let batch = &calls[i..end];
                     let mut permitted = Vec::with_capacity(batch.len());
                     for (id, name, input) in batch {
+                        let started = std::time::Instant::now();
                         let title = self.title(name, input);
                         host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
                         let effect = self.effect(name, input);
@@ -1915,19 +1982,21 @@ impl Agent {
                                 }
                             },
                         };
-                        permitted.push(allowed);
+                        permitted.push((started, allowed));
                     }
                     let this = &*self;
-                    let outs = join_all(batch.iter().zip(permitted).map(|((_, name, input), allowed)| async move {
-                        match allowed {
+                    let outs = join_all(batch.iter().zip(permitted).map(|((_, name, input), (started, allowed))| async move {
+                        let outcome = match allowed {
                             Ok(()) => this.call(name, input.clone()).await,
                             Err(o) => o,
-                        }
+                        };
+                        (started.elapsed(), outcome)
                     }))
                     .await;
                     let mut any_success = false;
-                    for ((id, name, input), outcome) in batch.iter().zip(outs) {
+                    for ((id, name, input), (duration, outcome)) in batch.iter().zip(outs) {
                         any_success |= !outcome.error;
+                        self.finish_tool_action(host, name, input, duration, &outcome)?;
                         let title = self.title(name, input);
                         host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
                         results.push((id.clone(), title, outcome));
@@ -1944,6 +2013,7 @@ impl Agent {
                     let batch = &calls[i..end];
                     let mut permitted = Vec::with_capacity(batch.len());
                     for (id, name, input) in batch {
+                        let started = std::time::Instant::now();
                         let title = self.title(name, input);
                         host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
                         let effect = self.effect(name, input);
@@ -1972,17 +2042,18 @@ impl Agent {
                                 }
                             },
                         };
-                        permitted.push(allowed);
+                        permitted.push((started, allowed));
                     }
                     let this = &*self;
-                    let outs = join_all(batch.iter().zip(permitted).map(|((_, name, input), allowed)| async move {
-                        match allowed {
+                    let outs = join_all(batch.iter().zip(permitted).map(|((_, name, input), (started, allowed))| async move {
+                        let (executed, outcome) = match allowed {
                             Ok(()) => (true, this.call(name, input.clone()).await),
                             Err(o) => (false, o),
-                        }
+                        };
+                        (started.elapsed(), executed, outcome)
                     }))
                     .await;
-                    for ((id, name, input), (executed, outcome)) in batch.iter().zip(outs) {
+                    for ((id, name, input), (duration, executed, outcome)) in batch.iter().zip(outs) {
                         let outcome = if executed {
                             self.record_tool_outcome(
                                 name,
@@ -2000,6 +2071,7 @@ impl Agent {
                         } else {
                             outcome
                         };
+                        self.finish_tool_action(host, name, input, duration, &outcome)?;
                         let title = self.title(name, input);
                         host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
                         results.push((id.clone(), title, outcome));
@@ -2013,27 +2085,33 @@ impl Agent {
                 let batch = &calls[i..end];
                 let mut refused = Vec::with_capacity(batch.len());
                 for (id, name, input) in batch {
+                    let started = std::time::Instant::now();
                     let title = self.title(name, input);
                     host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
                     let blocked = self.guard(name, input, host).await;
-                    refused.push(blocked.or_else(|| match name.as_str() {
-                        "task" => self.ask_spawn(&title, input, host),
-                        "ask" if self.depth == 0 => Some(ask_user(input, host)),
-                        "remember" if self.depth == 0 => self.memory.as_ref().map(|m| remember(m, input)),
-                        _ => None,
-                    }));
+                    refused.push((
+                        started,
+                        blocked.or_else(|| match name.as_str() {
+                            "task" => self.ask_spawn(&title, input, host),
+                            "ask" if self.depth == 0 => Some(ask_user(input, host)),
+                            "remember" if self.depth == 0 => self.memory.as_ref().map(|m| remember(m, input)),
+                            _ => None,
+                        }),
+                    ));
                 }
                 let this = &*self;
-                let outs = join_all(batch.iter().zip(refused).map(|((_, name, input), no)| async move {
-                    match no {
+                let outs = join_all(batch.iter().zip(refused).map(|((_, name, input), (started, no))| async move {
+                    let outcome = match no {
                         Some(o) => o,
                         None => this.call_file_read(name, input.clone(), None).await,
-                    }
+                    };
+                    (started.elapsed(), outcome)
                 }))
                 .await;
                 let mut informed = false;
-                for ((id, name, input), outcome) in batch.iter().zip(outs) {
+                for ((id, name, input), (duration, outcome)) in batch.iter().zip(outs) {
                     informed |= !outcome.error && !matches!(name.as_str(), "task" | "ask" | "remember");
+                    self.finish_tool_action(host, name, input, duration, &outcome)?;
                     let title = self.title(name, input);
                     host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
                     results.push((id.clone(), title, outcome));
@@ -2045,6 +2123,7 @@ impl Agent {
                 continue;
             }
             let mut effect = self.effect(name, input);
+            let started = std::time::Instant::now();
             let title = self.title(name, input);
             let resolved = Ctx::read_target(name, input).map(|p| self.ctx.readable(p));
             let revert = (name == "revert" && self.store.is_some()).then(|| self.revert_paths(input));
@@ -2176,6 +2255,7 @@ impl Agent {
                 Err(o) => o,
             };
             host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
+            self.finish_tool_action(host, name, input, started.elapsed(), &outcome)?;
             results.push((id.clone(), title, outcome));
             i += 1;
         }
@@ -6836,6 +6916,15 @@ pub(crate) mod tests {
         assert!(seen[1].messages.len() <= seen[0].messages.len());
         drop(seen);
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("context window"))));
+        let model_results: Vec<_> = host
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Action { action } if action.kind == ActionKind::Model => Some(action.result.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(model_results, ["Failed", "EndTurn"]);
         assert_eq!(a.session.messages.last().unwrap().text(), "Done.");
     }
 

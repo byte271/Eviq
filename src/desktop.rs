@@ -194,11 +194,25 @@ fn chat_history(messages: &[Message]) -> Vec<Value> {
     history
 }
 
-pub(crate) fn sessions(dir: &Path, id: Option<&str>) -> Result<()> {
+pub(crate) fn session_path(dir: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(!id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'), "invalid session ID");
+    Ok(dir.join(format!("{id}.jsonl")))
+}
+
+pub(crate) fn sessions(dir: &Path, id: Option<&str>, export: Option<&Path>) -> Result<()> {
     if let Some(id) = id {
-        ensure!(!id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'), "invalid session ID");
-        let s = Session::read(&dir.join(format!("{id}.jsonl")))?;
-        emit(&chat_history(&s.messages));
+        let s = Session::read(&session_path(dir, id)?)?;
+        if let Some(path) = export {
+            let mut jsonl = Vec::new();
+            for action in s.actions {
+                serde_json::to_writer(&mut jsonl, &action)?;
+                jsonl.push(b'\n');
+            }
+            crate::snapshot::durable_write_new(path, &jsonl, Some(0o600))?;
+            emit(&json!({"exported": true}));
+        } else {
+            emit(&json!({"messages": chat_history(&s.messages), "actions": s.actions}));
+        }
     } else {
         let sessions = crate::session::list(dir)
             .into_iter()

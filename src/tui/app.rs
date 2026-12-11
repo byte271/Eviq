@@ -1053,6 +1053,7 @@ impl App {
                 }
             }
             Event::State { state } => self.task = Some(state),
+            Event::Action { .. } => {}
         }
     }
 
