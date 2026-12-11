@@ -15,6 +15,10 @@ const Timeline = lazy(() => import("./timeline"));
 const Transfer = lazy(() => import("./transfer"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
+const ecosystems: ReadonlyMap<string, string> = new Map([
+  ["Claude Code", "claude-code"], ["Codex", "codex"], ["Cursor", "cursor"],
+  ["OpenCode", "open-code"], ["Gemini CLI", "gemini-cli"],
+]);
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai";
 type Session = { id: string; title: string };
@@ -268,7 +272,7 @@ function App() {
     const prompt = draft().trim();
     setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false);
     setMessages(old => [...old, { role: "user", text: prompt }]);
-    try { await invoke("send_prompt", { project: project(), session: session(), prompt }); }
+    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystems.get(choice()) }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
   }
 

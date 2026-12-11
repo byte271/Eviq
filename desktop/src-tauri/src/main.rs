@@ -211,7 +211,13 @@ async fn workspace_transfer(state: State<'_, Desktop>, project: String, request:
 }
 
 #[tauri::command]
-async fn send_prompt(app: AppHandle, project: String, session: Option<String>, prompt: String) -> Result<(), String> {
+async fn send_prompt(
+    app: AppHandle,
+    project: String,
+    session: Option<String>,
+    prompt: String,
+    ecosystem: Option<String>,
+) -> Result<(), String> {
     let state = app.state::<Desktop>();
     let mut turn = state.turn.lock().await;
     if turn.is_some() {
@@ -224,6 +230,12 @@ async fn send_prompt(app: AppHandle, project: String, session: Option<String>, p
     let root = project_root(&project)?;
     let mut command = core(&root)?;
     command.args(["--print", "--desktop-json"]);
+    if let Some(ecosystem) = ecosystem {
+        if !matches!(ecosystem.as_str(), "claude-code" | "codex" | "cursor" | "open-code" | "gemini-cli") {
+            return Err("Unknown ecosystem profile.".into());
+        }
+        command.arg("--ecosystem").arg(ecosystem);
+    }
     if let Some(id) = &session {
         if id.is_empty() || id.len() > 80 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
             return Err("Invalid session ID.".into());

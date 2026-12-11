@@ -147,17 +147,6 @@ filler or flattery. A light, dry joke is welcome when the moment allows (a win, 
 over), at most one per reply, never at the user's expense, and never while the user is frustrated, \
 something is broken in production, or the topic is security. Substance always comes first.";
 
-/// Instruction files read from the project root, in order. The first found per directory wins.
-const PROJECT_FILES: [&str; 3] = ["EVIQ.md", "AGENTS.md", "CLAUDE.md"];
-
-/// The first project instruction file in the same precedence order as the normal system prompt.
-pub(crate) fn project_instruction(root: &Path) -> Option<(&'static str, String)> {
-    if crate::transfer::lacks_workspace_trust(root) {
-        return None;
-    }
-    PROJECT_FILES.iter().find_map(|n| fs::read_to_string(root.join(n)).ok().map(|text| (*n, text)))
-}
-
 /// The full system prompt. Nothing is sent that this function does not return; `eviq prompt`
 /// prints it verbatim.
 pub fn system(
@@ -166,6 +155,7 @@ pub fn system(
     custom: Option<&str>,
     replace: bool,
     interface: crate::adaptive::Interface,
+    ecosystem: crate::ecosystem::Ecosystem,
 ) -> String {
     let core = match interface {
         crate::adaptive::Interface::PlainAction => SMALL,
@@ -208,7 +198,7 @@ pub fn system(
             );
         }
     }
-    if let Some((name, text)) = project_instruction(root) {
+    for (name, text) in ecosystem.instructions(root) {
         let _ = write!(out, "\n\n# Project instructions ({name})\n{}", text.trim());
     }
     out
@@ -218,14 +208,16 @@ pub fn system(
 mod tests {
     #[test]
     fn native_prompt_keeps_meta_tools_action_oriented() {
-        let prompt = super::system(std::path::Path::new("/"), None, None, false, crate::adaptive::Interface::NativeFull);
+        let prompt =
+            super::system(std::path::Path::new("/"), None, None, false, crate::adaptive::Interface::NativeFull, Default::default());
         assert!(prompt.contains("A `plan` call must never be the only tool call"));
         assert!(prompt.contains("do not spend a turn loading generic"));
         assert!(prompt.contains("package builds, testing, debugging, shell automation"));
         assert!(prompt.contains("multiple edits to files you have already inspected"));
         assert!(prompt.contains("verification may follow an edit"));
         assert!(prompt.contains("Never batch"));
-        let small = super::system(std::path::Path::new("/"), None, None, false, crate::adaptive::Interface::PlainAction);
+        let small =
+            super::system(std::path::Path::new("/"), None, None, false, crate::adaptive::Interface::PlainAction, Default::default());
         assert!(!small.contains("A `plan` call must never be the only tool call"));
     }
 }

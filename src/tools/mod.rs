@@ -433,7 +433,8 @@ impl Toolbox {
 /// Writing them asks first, because they steer every later session.
 pub fn is_agent_config(rel: &str) -> bool {
     let first = rel.split('/').next().unwrap_or("");
-    matches!(first, ".eviq" | ".claude" | ".agents") || matches!(rel, "EVIQ.md" | "AGENTS.md" | "CLAUDE.md")
+    matches!(first, ".eviq" | ".claude" | ".agents" | ".codex" | ".cursor")
+        || matches!(rel, "EVIQ.md" | "AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md" | ".cursorrules")
 }
 
 /// Keeps the head and tail of long output, which is where errors and summaries live.

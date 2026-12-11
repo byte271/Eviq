@@ -150,6 +150,7 @@ pub struct Question {
 
 #[derive(Clone)]
 pub struct Settings {
+    pub(crate) ecosystem: crate::ecosystem::Ecosystem,
     pub system: String,
     pub max_tokens: u32,
     pub thinking: Option<u32>,
@@ -6324,6 +6325,7 @@ pub(crate) mod tests {
         let store = Store::open(&ws, &dir.join("data")).unwrap();
         let session = Session::create(&dir.join("data/sessions"), &ws).unwrap();
         let settings = Settings {
+            ecosystem: Default::default(),
             system: "sys".into(),
             max_tokens: 1000,
             thinking: None,
@@ -7319,6 +7321,7 @@ pub(crate) mod tests {
             None,
             false,
             crate::adaptive::Interface::NativeFull,
+            Default::default(),
         );
         assert!(prompt.contains("# What you know about this user") && prompt.contains("[dislike] emoji"));
     }
@@ -7893,7 +7896,7 @@ def get(self, key):
         for interface in [Interface::NativeFull, Interface::NativeCompact, Interface::HybridCompact, Interface::PlainAction] {
             a.settings.interface = interface;
             a.settings.small_model = interface.compact();
-            let prompt = crate::prompt::system(a.root(), None, None, false, interface);
+            let prompt = crate::prompt::system(a.root(), None, None, false, interface, Default::default());
             let mut specs = a.specs();
             if !interface.compact() {
                 specs.extend(a.tools.specs());

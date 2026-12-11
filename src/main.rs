@@ -15,6 +15,7 @@ mod context;
 mod desktop;
 mod diff;
 mod doctor;
+mod ecosystem;
 mod hook;
 mod html;
 mod import;
@@ -94,6 +95,9 @@ struct Cli {
     /// Permission mode.
     #[arg(long, value_enum)]
     mode: Option<Mode>,
+    /// Select a familiar ecosystem's project instructions and command aliases.
+    #[arg(long, value_enum, default_value_t = ecosystem::Ecosystem::Eviq)]
+    ecosystem: ecosystem::Ecosystem,
     #[arg(short, long)]
     model: Option<String>,
     /// Command to run after every step that changes files, e.g. "cargo check -q"; failures go back to the model.
@@ -976,7 +980,7 @@ async fn run(cli: Cli) -> Result<()> {
         None | Some("warm" | "plain") => "",
         Some(other) => bail!("personality must be `warm` or `plain`, not `{other}`"),
     };
-    let system_base = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface);
+    let system_base = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface, cli.ecosystem);
     let mut system_extra = voice.to_string() + &skill::prompt_section(&found);
     if !interactive {
         system_extra.push_str(
@@ -1027,6 +1031,7 @@ async fn run(cli: Cli) -> Result<()> {
     reaper::start();
     let store = Store::open(&root, &data)?;
     let settings = Settings {
+        ecosystem: cli.ecosystem,
         system,
         max_tokens: cfg.max_tokens.unwrap_or(runtime.max_tokens),
         thinking: cfg.thinking.filter(|&t| t > 0),

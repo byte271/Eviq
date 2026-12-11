@@ -38,7 +38,7 @@ pub struct Grant {
 /// Workspace paths that commands may read but not change. Git runs hooks from `.git` outside any
 /// sandbox, and the agent directories hold instructions that later sessions follow.
 #[cfg(unix)]
-pub const PROTECTED: [&str; 4] = [".git", ".eviq", ".claude", ".agents"];
+pub const PROTECTED: [&str; 6] = [".git", ".eviq", ".claude", ".agents", ".codex", ".cursor"];
 
 /// Package download caches below the home directory. Directories holding programs that other tools
 /// run later (`~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, `~/.npm/_npx`) are deliberately absent.

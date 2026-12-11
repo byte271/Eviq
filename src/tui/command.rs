@@ -890,7 +890,7 @@ async fn chrome(agent: &mut Agent, what: &str, io: &mut Io) -> Result<()> {
 /// Runs a slash command; true means quit.
 fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
     let mut words = cmd.split_whitespace();
-    let name = words.next().unwrap_or("");
+    let name = agent.settings.ecosystem.command(words.next().unwrap_or(""));
     let args: Vec<&str> = words.collect();
     let ui = &io.ui;
     match name {
@@ -1104,6 +1104,7 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 agent.settings.system_custom.as_deref(),
                 agent.settings.system_replace,
                 runtime.interface,
+                agent.settings.ecosystem,
             ) + &agent.settings.system_extra.clone();
             agent.ctx.small = runtime.small_model;
             ui.note(Tone::Info, format!("model: {} ({})", agent.provider.label(), runtime.describe(&fingerprint)));
