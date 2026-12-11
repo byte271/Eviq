@@ -8,6 +8,7 @@ import "./style.css";
 import "./polish.css";
 
 const Markdown = lazy(() => import("./markdown"));
+const NetworkPanel = lazy(() => import("./network"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
@@ -92,6 +93,7 @@ function ReportError(props: { retry: () => void }) {
 
 function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
+  const [network, setNetwork] = createSignal(false);
   const [choice, setChoice] = createSignal(readPreference("eviq.agent", ""));
   const [provider, setProvider] = createSignal<Provider>(readPreference("eviq.provider", "local"));
   const [model, setModel] = createSignal(readPreference("eviq.model", "qwen3-coder"));
@@ -326,8 +328,10 @@ function App() {
     <Show when={screen() === "workspace"}>
       <main class="workspace">
         <header class="top"><Logo small /><span class="top-label">WORKSPACE</span>
+          <button class="quiet" onClick={() => setNetwork(true)}>Network</button>
           <button class="quiet" disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
         </header>
+        <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
         <aside class="side">
           <div class="pane-heading"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}><PlusIcon /></button></div>
           <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path =>

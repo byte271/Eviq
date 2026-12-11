@@ -16,6 +16,11 @@ use crate::message::ToolSpec;
 const MAX_BYTES: usize = 4 << 20;
 const MAX_CHARS: usize = 40_000;
 
+#[cfg(target_os = "linux")]
+type Client = crate::network::HttpClient;
+#[cfg(not(target_os = "linux"))]
+type Client = reqwest::Client;
+
 pub struct Fetch;
 
 #[derive(Deserialize)]
@@ -53,7 +58,7 @@ impl Tool for Fetch {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("only http and https URLs can be fetched");
             }
-            let client = client_for(&url).await?;
+            let client = client_for_origin(&url, "fetch", Some(&cx.session_id)).await?;
             let get = async {
                 let resp = client.get(url.clone()).send().await?;
                 let status = resp.status();
@@ -141,8 +146,21 @@ impl WebSearch {
     }
 
     /// Raw search results, shared by the model-facing tool and install-time reputation research.
-    pub(crate) async fn query(&self, query: &str, n: usize, cancel: &crate::cancel::Cancel) -> Result<Vec<SearchResult>> {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+    pub(crate) async fn query(
+        &self,
+        query: &str,
+        n: usize,
+        cancel: &crate::cancel::Cancel,
+        session: Option<&str>,
+    ) -> Result<Vec<SearchResult>> {
+        let builder = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none());
+        #[cfg(target_os = "linux")]
+        let http = crate::network::http_client(builder, "web_search", session, crate::network::Destinations::ConfiguredService).await?;
+        #[cfg(not(target_os = "linux"))]
+        let http = {
+            let _ = session;
+            builder.build()?
+        };
         let with = |base: &str, pairs: &[(&str, &str)]| -> Result<reqwest::Url> {
             let mut u = reqwest::Url::parse(base)?;
             u.query_pairs_mut().extend_pairs(pairs);
@@ -273,12 +291,12 @@ fn evidence_passages(markdown: &str, query: &str, max: usize) -> Vec<String> {
     passages.into_iter().take(max).map(|(_, _, p)| p).collect()
 }
 
-async fn fetch_evidence(url: &str, query: &str) -> Result<(usize, Vec<String>)> {
+async fn fetch_evidence(url: &str, query: &str, session: &str) -> Result<(usize, Vec<String>)> {
     let url = reqwest::Url::parse(url)?;
     if !matches!(url.scheme(), "http" | "https") {
         bail!("unsupported scheme");
     }
-    let client = client_for(&url).await?;
+    let client = client_for_origin(&url, "web_search", Some(session)).await?;
     let resp = client.get(url.clone()).send().await?;
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status());
@@ -340,7 +358,7 @@ impl Tool for WebSearch {
         Box::pin(async move {
             let a: SearchArgs = args(input)?;
             let n = a.limit.unwrap_or(5).clamp(1, 10);
-            let mut results = self.query(&a.query, n, &cx.cancel).await?;
+            let mut results = self.query(&a.query, n, &cx.cancel, Some(&cx.session_id)).await?;
             let mut seen = std::collections::BTreeSet::new();
             results.retain(|r| seen.insert(canonical_url(&r.url)));
             results.truncate(n);
@@ -355,7 +373,7 @@ impl Tool for WebSearch {
             let fetches = futures_util::future::join_all(results.iter().take(fetch_count).map(|r| {
                 let url = r.url.clone();
                 let query = a.query.clone();
-                async move { (url.clone(), fetch_evidence(&url, &query).await) }
+                async move { (url.clone(), fetch_evidence(&url, &query, &cx.session_id).await) }
             }))
             .await;
             let mut evidence: std::collections::BTreeMap<String, Result<(usize, Vec<String>)>> = std::collections::BTreeMap::new();
@@ -409,27 +427,42 @@ Source type: {} ({})",
 }
 
 /// A client for one fetch that never follows redirects and refuses loopback, private, link-local
-/// and metadata addresses. Hosts are resolved here and pinned even when a proxy is configured.
-/// Names that cannot be locally resolved fail closed: allowing a proxy to resolve them would make
-/// the destination's private/public status unverifiable.
-pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
+/// and metadata addresses. On Linux the broker resolves and checks the actual destination; other
+/// platforms resolve and pin locally without a proxy.
+pub(crate) async fn client_for(url: &reqwest::Url) -> Result<Client> {
+    client_for_origin(url, "skill_research", None).await
+}
+
+async fn client_for_origin(url: &reqwest::Url, tool: &str, session: Option<&str>) -> Result<Client> {
     let host = url.host_str().context("fetch URL has no host")?.trim_matches(['[', ']']);
-    let mut builder = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none());
+    let builder = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none());
     if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         bail!("refusing to fetch {host}: it is this machine");
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !public(ip) {
-            bail!("refusing to fetch {ip}: not a public address");
-        }
-    } else {
-        let port = url.port_or_known_default().unwrap_or(443);
-        let addrs = tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolving {host}"))?;
-        builder = builder.resolve_to_addrs(host, &public_addresses(host, addrs)?);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && !public(ip)
+    {
+        bail!("refusing to fetch {ip}: not a public address");
     }
-    Ok(builder.build()?)
+    #[cfg(target_os = "linux")]
+    {
+        crate::network::http_client(builder, tool, session, crate::network::Destinations::PublicOnly).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (tool, session);
+        let builder = if host.parse::<std::net::IpAddr>().is_err() {
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addrs = tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolving {host}"))?;
+            builder.resolve_to_addrs(host, &public_addresses(host, addrs)?)
+        } else {
+            builder
+        };
+        Ok(builder.build()?)
+    }
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn public_addresses(host: &str, addresses: impl IntoIterator<Item = std::net::SocketAddr>) -> Result<Vec<std::net::SocketAddr>> {
     let addresses: Vec<_> = addresses.into_iter().collect();
     if addresses.is_empty() {
@@ -531,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn local_hosts_are_refused_before_connecting() {
         for url in ["http://localhost:8080/", "http://127.0.0.1/", "http://[::1]/", "http://169.254.169.254/latest/meta-data/"] {
-            let e = client_for(&reqwest::Url::parse(url).unwrap()).await.unwrap_err().to_string();
+            let e = client_for(&reqwest::Url::parse(url).unwrap()).await.err().unwrap().to_string();
             assert!(e.starts_with("refusing"), "{url}: {e}");
         }
     }

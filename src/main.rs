@@ -123,6 +123,11 @@ struct Cli {
 enum Command {
     #[command(hide = true)]
     DesktopSession { id: Option<String> },
+    #[command(hide = true)]
+    DesktopNetwork {
+        #[arg(long)]
+        update: bool,
+    },
     /// List or delete this workspace's sessions.
     #[command(alias = "sessions")]
     Session {
@@ -450,6 +455,23 @@ fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::DesktopNetwork { update }) = &cli.command {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read;
+            let mut input = String::new();
+            if *update {
+                std::io::stdin().take(65_537).read_to_string(&mut input)?;
+            }
+            println!("{}", network::desktop(update.then_some(input.as_str()))?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::ensure!(!update, "managed network mode is unavailable on this platform");
+            println!("{}", serde_json::json!({"supported": false}));
+        }
+        return Ok(());
+    }
     let root = workspace(cli.dir.as_deref())?;
     if let Some(Command::Import { source: Some(source), yes, sha256, scan_only }) = &cli.command
         && (source.to_ascii_lowercase().ends_with(".eviq") || sha256.is_some())
@@ -1039,7 +1061,7 @@ async fn run(cli: Cli) -> Result<()> {
         agent.tools.add(tools::computer::Computer::new());
     }
     if !cfg.mcp.is_empty() {
-        let (tools, errors) = mcp::connect(&cfg.mcp, &root).await;
+        let (tools, errors) = mcp::connect(&cfg.mcp, &root, &agent.session.id).await;
         for e in errors {
             eprintln!("{} {e}", ui::paint("33", "warning:"));
         }

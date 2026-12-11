@@ -798,7 +798,7 @@ pub async fn research_network(report: &AuditReport) -> String {
             }
         }
         if let Some(search) = &search {
-            match search.query(&format!("\"{domain}\" security abuse reviews"), 3, &cancel).await {
+            match search.query(&format!("\"{domain}\" security abuse reviews"), 3, &cancel, None).await {
                 Ok(results) if !results.is_empty() => {
                     let _ = writeln!(out, "  community/search evidence:");
                     for r in results.iter().take(2) {

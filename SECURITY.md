@@ -61,14 +61,14 @@ These are trusted: you, your user account, your config directory and the model e
 - Package caches are writable, so a command could alter cached sources that a later unsandboxed
   build uses.
 - On Linux, sandboxed commands require Landlock with filesystem truncation protection (Linux 6.2+) and private mount and network namespaces. Commands without a network grant also require Landlock TCP restrictions (Linux 6.7+); their network namespace does not isolate filesystem Unix sockets.
-- Network-granted Linux sandbox commands on x86-64 and ARM64 use a private loopback connection to Eviq's proxy. There is no external route in the namespace, and the command cannot create host IPC sockets to request network access from another process. Programs that ignore the proxy cannot connect directly. Eviq refuses to run if it cannot establish the restrictions. This does not cover unrestricted commands, hooks, browser, MCP, model providers, or other processes.
+- Network-granted Linux sandbox commands, MCP servers and the built-in browser on x86-64 and ARM64 use a private loopback connection to Eviq's proxy. There is no external route in the namespace, and those processes cannot create host IPC sockets to request network access from another process. Programs that ignore the proxy cannot connect directly. Eviq refuses to launch them if it cannot establish the restrictions. Built-in web fetch and search use the same policy and audit log. This does not cover unrestricted commands, hooks, model providers, or other processes.
 - The proxy reads `network/rules.json` from the Eviq data directory. The owner-only file can set `"offline": true` to deny new proxy connections, `"domains": {"example.com": "deny", "*.example.net": "allow"}` for exact and subdomain rules, and `"upstream": {"kind": "http", "address": "127.0.0.1:8080"}` (also supports `socks5` without authentication). Offline and deny rules apply before destination lookup. Private destinations require explicit allow; unavailable upstreams never trigger a direct connection. Rules apply to the requested destination, not the contents of encrypted tunnels. Existing tunnels may finish when a rule changes.
 - Proxy attempts with a parsed destination are recorded in owner-only `network/connections.jsonl`. Records include connection metadata and, when available, a final verdict and byte totals. Abrupt termination can leave an attempt pending. Logs are local and retained until deleted; redaction is best effort, so avoid passing secrets in command lines.
 - An application-wide offline guarantee is not available on Windows or macOS. On macOS, Seatbelt's Shell restrictions do not cover separate tool processes such as MCP servers.
 - Windows has no sandbox yet. `full` mode turns off the sandbox and skips ordinary approvals. Recognized high-risk shell commands still require one-time interactive confirmation in every mode that can run them. This command classification is not a sandbox.
 - Shells, checkers, hooks, MCP servers and desktop/browser tools inherit only selected runtime and toolchain variables by default. Use `tool_env_allow = ["VARIABLE_NAME"]` in your user config to pass additional names; configured provider keys and recognized credentials remain blocked. MCP configuration can explicitly pass variables to its server. This is not isolation from credentials stored in files.
-- Built-in tools, hooks and MCP servers run as you, outside the sandbox, so configure only hooks and
-  MCP servers you trust.
+- Hooks and some built-in tools run as you, outside the sandbox. On non-Linux platforms, MCP servers
+  also run outside the managed sandbox. Only configure hooks and MCP servers you trust.
 - MCP tools default to execution-capable. For a server marked `trusted = true`, Eviq honors each tool's
   `readOnlyHint`. In user configuration, set `[mcp.SERVER.read_only]` entries to `true` or `false`
   using exact remote tool names to override the hints for that trusted server. These classifications
@@ -78,8 +78,8 @@ These are trusted: you, your user account, your config directory and the model e
   `watch = false` turns it off.
 - Fencing untrusted content lowers the risk of prompt injection but does not remove it.
 - Computer use (`computer = true`) acts on your real desktop, outside the sandbox and the snapshots.
-- Eviq's browser runs outside the sandbox, as you, and can reach any site, including local ones.
-  Saved logins are stored unencrypted (mode 0600), like `~/.git-credentials`.
+- Eviq's browser runs outside the managed sandbox on macOS. Saved logins are stored unencrypted
+  (mode 0600), like `~/.git-credentials`.
 - Snapshots are not a backup. They skip `.git`, ignored files and files over 16 MiB.
 
 `eviq doctor` shows which of these defenses are active on your machine.

@@ -74,7 +74,7 @@ impl Tool for Browser {
         }
     }
 
-    fn run<'a>(&'a self, input: Value, _: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let a: Args = args(input)?;
             let action = a.action.clone();
@@ -87,8 +87,9 @@ impl Tool for Browser {
                     bail!("`open` needs an http, https or file URL");
                 }
             }
+            let session = cx.session_id.clone();
             let done = tokio::task::spawn_blocking(move || {
-                crate::browser::with(|b| {
+                crate::browser::with(&session, |b| {
                     let mut note = String::new();
                     match a.action.as_str() {
                         "open" => b.open(a.url.as_deref().unwrap_or(""))?,

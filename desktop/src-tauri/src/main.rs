@@ -155,6 +155,31 @@ async fn session_data(project: String, session: Option<String>) -> Result<Value,
 }
 
 #[tauri::command]
+async fn network_data(policy: Option<Value>) -> Result<Value, String> {
+    let root = std::env::current_dir().map_err(|_| "Could not locate the application directory.")?;
+    let mut command = core(&root)?;
+    command.arg("desktop-network").stdout(Stdio::piped()).stderr(Stdio::piped());
+    if policy.is_some() {
+        command.arg("--update").stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(|_| "Could not start the bundled Eviq core.")?;
+    if let Some(policy) = policy {
+        child
+            .stdin
+            .take()
+            .ok_or("Could not open the rules input.")?
+            .write_all(&serde_json::to_vec(&policy).map_err(|_| "Could not encode the rules.")?)
+            .await
+            .map_err(|_| "Could not send the rules.")?;
+    }
+    let output = child.wait_with_output().await.map_err(|_| "Could not read the network response.")?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the network response.".into())
+}
+
+#[tauri::command]
 async fn send_prompt(app: AppHandle, project: String, session: Option<String>, prompt: String) -> Result<(), String> {
     let state = app.state::<Desktop>();
     let mut turn = state.turn.lock().await;
@@ -303,7 +328,7 @@ fn main() {
         .manage(Desktop::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![connect, session_data, send_prompt, respond, stop, report_issue])
+        .invoke_handler(tauri::generate_handler![connect, session_data, network_data, send_prompt, respond, stop, report_issue])
         .run(tauri::generate_context!())
         .expect("could not start Eviq Desktop");
 }

@@ -48,10 +48,9 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn start(name: &str, cfg: &ServerConfig, root: &std::path::Path) -> Result<Arc<Self>> {
-        let mut child = crate::child_env::async_command(&cfg.command)
-            .args(&cfg.args)
-            .envs(&cfg.env)
+    pub async fn start(name: &str, cfg: &ServerConfig, root: &std::path::Path, session: &str) -> Result<Arc<Self>> {
+        let mut command = server_command(name, cfg, root, session)?;
+        let mut child = command
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -163,6 +162,29 @@ impl Client {
     }
 }
 
+fn server_command(name: &str, cfg: &ServerConfig, root: &std::path::Path, session: &str) -> Result<tokio::process::Command> {
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) {
+        let launch = crate::network::Launch { program: cfg.command.clone(), args: cfg.args.clone(), chrome: false };
+        let root = root.canonicalize()?;
+        let mut command = crate::child_env::async_command(std::env::current_exe()?);
+        command.arg("__sandbox").arg(root).args(["3", "all", "", &serde_json::to_string(&launch)?]);
+        command
+            .env("EVIQ_MANAGED_NETWORK_DIR", crate::config::data_dir()?.join("network"))
+            .env("EVIQ_MANAGED_NETWORK_SESSION", session)
+            .env("EVIQ_MANAGED_NETWORK_TOOL", format!("mcp:{name}"))
+            .env("EVIQ_MANAGED_NETWORK_COMMAND", &cfg.command);
+        for (name, value) in &cfg.env {
+            command.env(format!("EVIQ_MANAGED_CHILD_{name}"), value);
+        }
+        return Ok(command);
+    }
+    let _ = (name, root, session);
+    let mut command = crate::child_env::async_command(&cfg.command);
+    command.args(&cfg.args).envs(&cfg.env);
+    Ok(command)
+}
+
 /// `mcp__<server>__<tool>`: the source is visible in the name, and no MCP tool can take the
 /// name of a built-in. Provider tool names allow `[a-zA-Z0-9_-]{1,64}`.
 fn tool_name(server: &str, tool: &str) -> String {
@@ -233,11 +255,12 @@ impl Tool for McpTool {
 }
 
 /// Starts every configured server concurrently. Returns the tools, and one line per failure.
-pub async fn connect(servers: &BTreeMap<String, ServerConfig>, root: &std::path::Path) -> (Vec<McpTool>, Vec<String>) {
+pub async fn connect(servers: &BTreeMap<String, ServerConfig>, root: &std::path::Path, session: &str) -> (Vec<McpTool>, Vec<String>) {
     let starts = servers.iter().map(|(name, cfg)| async move {
         let r = async {
-            let c =
-                tokio::time::timeout(Duration::from_secs(15), Client::start(name, cfg, root)).await.map_err(|_| anyhow!("timed out"))??;
+            let c = tokio::time::timeout(Duration::from_secs(15), Client::start(name, cfg, root, session))
+                .await
+                .map_err(|_| anyhow!("timed out"))??;
             c.tools(cfg).await
         }
         .await;
@@ -286,7 +309,7 @@ for line in sys.stdin:
             read_only: BTreeMap::new(),
         };
         let servers = BTreeMap::from([("t s".to_string(), cfg)]);
-        let (tools, errors) = connect(&servers, dir.path()).await;
+        let (tools, errors) = connect(&servers, dir.path(), "").await;
         assert!(errors.is_empty(), "{errors:?}");
         let names: Vec<String> = tools.iter().map(|t| t.spec.name.clone()).collect();
         assert_eq!(names, ["mcp__t_s__echo", "mcp__t_s__boom_now"]);
@@ -310,7 +333,7 @@ for line in sys.stdin:
             read_only: BTreeMap::from([("echo".into(), true)]),
         };
         let servers = BTreeMap::from([("fixture".to_owned(), cfg)]);
-        let (tools, errors) = connect(&servers, dir.path()).await;
+        let (tools, errors) = connect(&servers, dir.path(), "").await;
         assert!(errors.is_empty(), "{errors:?}");
         let hinted = tools.iter().find(|tool| tool.remote == "echo").unwrap();
         let input = json!({"x": "hi"});
@@ -332,7 +355,7 @@ echo = false
         )
         .unwrap();
         cfg.args = vec!["-c".into(), SERVER.into()];
-        let (tools, errors) = connect(&BTreeMap::from([("fixture".into(), cfg)]), dir.path()).await;
+        let (tools, errors) = connect(&BTreeMap::from([("fixture".into(), cfg)]), dir.path(), "").await;
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!((tools[0].effect, tools[1].effect), (Effect::Exec, Effect::Read));
     }

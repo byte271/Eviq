@@ -103,17 +103,14 @@ fn pipe() -> Result<(i32, i32)> {
 
 impl Cdp {
     #[cfg(windows)]
-    fn launch(_: &Path, _: &Path) -> Result<Self> {
+    fn launch(_: &Path, _: &Path, _: &str) -> Result<Self> {
         bail!("the private Chrome debugging transport is unavailable on Windows");
     }
 
     #[cfg(unix)]
-    fn launch(exe: &Path, profile: &Path) -> Result<Self> {
+    fn launch(exe: &Path, profile: &Path, agent_session: &str) -> Result<Self> {
         std::fs::create_dir_all(profile)?;
-        let (chrome_reads, we_write) = pipe()?;
-        let (we_read, chrome_writes) = pipe()?;
-        let mut cmd = crate::child_env::command(exe);
-        cmd.args([
+        let mut args = [
             "--headless=new",
             "--remote-debugging-pipe",
             "--no-first-run",
@@ -127,14 +124,42 @@ impl Cdp {
             "--hide-scrollbars",
             "--mute-audio",
             "--window-size=1280,900",
-        ])
-        .arg(format!("--user-data-dir={}", profile.display()));
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        args.push(format!("--user-data-dir={}", profile.display()));
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             // Chrome refuses to run its own sandbox as root, which containers often are.
-            cmd.arg("--no-sandbox");
+            args.push("--no-sandbox".into());
         }
-        cmd.arg("about:blank").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        args.push("about:blank".into());
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let directory = home()?.canonicalize()?;
+            let launch =
+                crate::network::Launch { program: exe.to_str().context("Chrome path is not UTF-8")?.to_owned(), args, chrome: true };
+            let mut cmd = crate::child_env::command(std::env::current_exe()?);
+            cmd.arg("__sandbox")
+                .arg(directory)
+                .args(["3", "all", ""])
+                .arg(serde_json::to_string(&launch)?)
+                .env("EVIQ_MANAGED_NETWORK_DIR", crate::config::data_dir()?.join("network"))
+                .env("EVIQ_MANAGED_NETWORK_SESSION", agent_session)
+                .env("EVIQ_MANAGED_NETWORK_TOOL", "browser")
+                .env("EVIQ_MANAGED_NETWORK_COMMAND", exe);
+            cmd
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = {
+            let _ = agent_session;
+            let mut cmd = crate::child_env::command(exe);
+            cmd.args(args);
+            cmd
+        };
+        let (chrome_reads, we_write) = pipe()?;
+        let (we_read, chrome_writes) = pipe()?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // SAFETY: only async-signal-safe calls between fork and exec. The pipe ends move to the
         // descriptors Chrome expects. They are first copied above 10, because an end that already
         // is fd 3 or 4 would otherwise keep close-on-exec (dup2 onto itself changes nothing) or be
@@ -215,21 +240,22 @@ impl Drop for Cdp {
 pub struct Browser {
     cdp: Cdp,
     session: String,
+    agent_session: String,
 }
 
 static BROWSER: Mutex<Option<Browser>> = Mutex::new(None);
 
 /// Runs `f` with the browser, starting it first if needed.
-pub fn with<T>(f: impl FnOnce(&Browser) -> Result<T>) -> Result<T> {
+pub fn with<T>(agent_session: &str, f: impl FnOnce(&Browser) -> Result<T>) -> Result<T> {
     let mut slot = BROWSER.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_some_and(|b| b.cdp.call("Browser.getVersion", json!({}), None).is_err()) {
+    if slot.as_ref().is_some_and(|b| b.agent_session != agent_session || b.cdp.call("Browser.getVersion", json!({}), None).is_err()) {
         *slot = None;
     }
     if slot.is_none() {
         let exe = find().ok_or_else(|| {
             anyhow!("no Chrome found. Run /chrome and choose install, install Chrome or Chromium, or set EVIQ_CHROME to its path")
         })?;
-        *slot = Some(Browser::start(&exe)?);
+        *slot = Some(Browser::start(&exe, agent_session)?);
     }
     f(slot.as_ref().expect("started"))
 }
@@ -257,8 +283,8 @@ const SNAPSHOT: &str = r#"(() => {
 })()"#;
 
 impl Browser {
-    fn start(exe: &Path) -> Result<Self> {
-        let cdp = Cdp::launch(exe, &profile()?)?;
+    fn start(exe: &Path, agent_session: &str) -> Result<Self> {
+        let cdp = Cdp::launch(exe, &profile()?, agent_session)?;
         let targets = cdp.call("Target.getTargets", json!({}), None)?;
         let page = targets["targetInfos"]
             .as_array()
@@ -272,7 +298,7 @@ impl Browser {
         let attached = cdp.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None)?;
         let session = attached["sessionId"].as_str().context("no page session")?.to_string();
         cdp.call("Page.enable", json!({}), Some(&session))?;
-        Ok(Self { cdp, session })
+        Ok(Self { cdp, session, agent_session: agent_session.into() })
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value> {
@@ -639,7 +665,7 @@ mod tests {
             <input name="u" placeholder="email"><input type="password" name="p"><button>Go</button></form></body></html>"#,
         )
         .unwrap();
-        with(|b| {
+        with("fixture-session", |b| {
             b.open(&format!("file://{}", page.display()))?;
             let (title, _, md) = b.snapshot()?;
             println!("{title}\n{md}");
@@ -669,7 +695,7 @@ mod tests {
         });
         vault::DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
         vault::add("127.0.0.1", "ada", "pw-9876-secret").unwrap();
-        with(|b| {
+        with("fixture-session", |b| {
             b.open(&format!("http://127.0.0.1:{port}/login"))?;
             let note = b.login()?;
             assert!(note.contains("ada") && !note.contains("pw-9876"), "{note}");

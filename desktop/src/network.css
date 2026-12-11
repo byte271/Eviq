@@ -1,0 +1,28 @@
+.workspace-dialog {
+  width: min(880px, calc(100vw - 36px));
+  max-height: calc(100vh - 36px);
+  overflow: auto;
+  padding: 26px;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.5);
+  box-shadow: var(--shadow-3);
+}
+.workspace-dialog::backdrop { background: #080605b8; }
+.workspace-dialog > header, .network-mode, .network-rule { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.workspace-dialog h2, .workspace-dialog h3 { margin: 0 0 5px; }
+.workspace-dialog section { margin-top: 20px; }
+.workspace-dialog .hint { margin: 3px 0 10px; }
+.network-mode, .network-policy > section { padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.network-policy { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.network-policy form { display: flex; flex-wrap: wrap; gap: 8px; }
+.workspace-dialog :is(input:not([type=checkbox]), select) { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--raised); color: var(--ink); }
+.network-policy input { flex: 1; width: 110px; }
+.network-rule { margin-top: 8px; }
+.network-rule code { flex: 1; overflow-wrap: anywhere; }
+.connection-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; padding: 9px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.connection-row small { color: var(--muted); }
+.connection-verdict, .network-live { color: var(--accent); letter-spacing: .05em; font-size: .75rem; text-transform: uppercase; }
+.connection-allowed { color: var(--add); }
+@media (max-width: 650px) { .network-policy { grid-template-columns: 1fr; gap: 0; } }

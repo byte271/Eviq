@@ -330,7 +330,7 @@ pub fn enter(args: &[String]) -> ! {
         let _ = std::fs::remove_dir(&dir);
         std::process::exit(if ok { 0 } else { 1 });
     }
-    if args.get(1).is_some_and(|net| net == "1") {
+    if args.get(1).is_some_and(|net| matches!(net.as_str(), "1" | "3")) {
         match crate::network::supervise(args) {
             Ok(code) => std::process::exit(code),
             Err(e) => {
@@ -343,7 +343,7 @@ pub fn enter(args: &[String]) -> ! {
         eprintln!("usage: eviq __sandbox ROOT NET PROTECT EXTRA CMD");
         std::process::exit(2);
     };
-    if !matches!((net.as_str(), tail), ("0", []) | ("2", [_, _])) {
+    if !matches!((net.as_str(), tail), ("0", []) | ("2" | "4", [_, _])) {
         std::process::exit(126);
     }
     let extra = (!extra.is_empty()).then(|| Path::new(extra.as_str()));
@@ -356,7 +356,7 @@ pub fn enter(args: &[String]) -> ! {
         std::process::exit(126);
     }
     if let Some((socket, _)) = managed {
-        match crate::network::run_isolated_shell(socket, cmd) {
+        match crate::network::run_isolated(socket, cmd, net == "2") {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("[eviq] isolated network setup failed; refusing to run the command: {e:#}");
@@ -376,7 +376,7 @@ fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>, ma
     };
 
     anyhow::ensure!(root.is_absolute() && root.is_dir(), "sandbox root is not an absolute directory");
-    anyhow::ensure!(matches!(net, "0" | "2") && matches!(protect, "all" | "config"), "invalid sandbox capabilities");
+    anyhow::ensure!(matches!(net, "0" | "2" | "4") && matches!(protect, "all" | "config"), "invalid sandbox capabilities");
     let mut protected = protected(root, protect == "config");
     if let Some((socket, data)) = managed {
         let bridge_dir = socket.parent().context("missing bridge directory")?;
