@@ -1,0 +1,1 @@
+git status --short && printf '%s\n' 'one two' | head -n 1

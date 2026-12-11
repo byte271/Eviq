@@ -304,7 +304,7 @@ pub(super) fn has_plain_action_marker(text: &str) -> bool {
     })
 }
 
-pub(super) fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
+pub(crate) fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     if let Some(action) = displayed_plain_action(text) {
         return Some(action);
     }

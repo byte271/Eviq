@@ -1,4 +1,4 @@
-//! Eviq: a coding agent with an exact workspace time machine and a deterministic context.
+// Eviq: a coding agent with an exact workspace time machine and a deterministic context.
 
 mod adaptive;
 mod agent;

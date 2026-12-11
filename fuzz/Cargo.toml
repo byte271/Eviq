@@ -1,0 +1,40 @@
+[package]
+name = "eviq-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+eviq = { path = "..", features = ["fuzzing"] }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "textual_tool_call"
+path = "fuzz_targets/textual_tool_call.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shell_policy"
+path = "fuzz_targets/shell_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "workspace_import"
+path = "fuzz_targets/workspace_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_loader"
+path = "fuzz_targets/session_loader.rs"
+test = false
+doc = false
+bench = false

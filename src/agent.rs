@@ -25,7 +25,7 @@ use crate::snapshot::{self, Change, ChangeKind, Digest, Store};
 use crate::tools::{Ctx, Effect, Outcome, State, Toolbox, spec};
 
 #[path = "agent_action.rs"]
-mod action;
+pub(crate) mod action;
 use action::{control_line, displayed_plain_action, displayed_shell_command, displayed_tool_call, has_plain_action_marker};
 
 /// Hidden reasoning is useful only when it ends in an action. Past roughly fifteen hundred

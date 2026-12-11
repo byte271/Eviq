@@ -117,7 +117,19 @@ fn open(bytes: &[u8], key: &[u8; 32]) -> Result<Package> {
     let plain = XChaCha20Poly1305::new(key.into())
         .decrypt(XNonce::from_slice(nonce), Payload { msg: ciphertext, aad: MAGIC })
         .map_err(|_| anyhow!("package authentication failed; check the key and package"))?;
-    serde_json::from_slice(&plain).map_err(|_| anyhow!("invalid package payload"))
+    parse_package(&plain)
+}
+
+fn parse_package(plain: &[u8]) -> Result<Package> {
+    serde_json::from_slice(plain).map_err(|_| anyhow!("invalid package payload"))
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_package(bytes: &[u8]) {
+    let _ = open(bytes, &[0; 32]);
+    if let Ok(pkg) = parse_package(bytes) {
+        let _ = scan(&pkg, Path::new("."));
+    }
 }
 
 fn verify_hash(bytes: &[u8], expected: &[u8; 32]) -> Result<()> {

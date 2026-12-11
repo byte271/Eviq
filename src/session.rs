@@ -346,6 +346,13 @@ impl Session {
 
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let reader = BufReader::new(File::open(path).with_context(|| format!("opening {}", path.display()))?);
+        let mut s = Self::read_records(reader, |i, e| eprintln!("eviq: skipping unreadable session line {}: {e}", i + 1))?;
+        s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        s.dir = path.parent().map(Path::to_path_buf);
+        Ok(s)
+    }
+
+    pub(crate) fn read_records(reader: impl BufRead, mut unreadable: impl FnMut(usize, serde_json::Error)) -> Result<Self> {
         let mut s = Self::default();
         for (i, line) in reader.lines().enumerate() {
             let line = line?;
@@ -355,11 +362,9 @@ impl Session {
             match serde_json::from_str::<Record>(&line) {
                 Ok(r) => s.apply(r),
                 // A crash can leave a torn final line; everything before it is intact.
-                Err(e) => eprintln!("eviq: skipping unreadable session line {}: {e}", i + 1),
+                Err(e) => unreadable(i, e),
             }
         }
-        s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        s.dir = path.parent().map(Path::to_path_buf);
         Ok(s)
     }
 
