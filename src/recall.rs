@@ -494,7 +494,8 @@ mod tests {
         let mut a = crate::agent::tests::agent(dir.path(), vec![]);
         let sessions = a.session.dir.clone().unwrap();
         let mut old = Session::create(&sessions, a.root()).unwrap();
-        old.record(Record::Msg { m: Message::user_text("alpha appears here without beta") }).unwrap();
+        old.record(Record::Meta { root: a.root().to_path_buf(), created: a.session.created + 1 }).unwrap();
+        old.record(Record::Msg { m: Message::user_text("alpha appears here alone") }).unwrap();
         a.session
             .record(Record::Msg {
                 m: Message {
