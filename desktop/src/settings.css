@@ -1,0 +1,24 @@
+.settings { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 28px; align-items: start; }
+.settings > nav { position: sticky; top: 76px; display: grid; gap: 2px; }
+.settings > nav .row[aria-current="page"] { background: color-mix(in srgb, var(--ink) 7.8%, transparent); color: var(--ink); }
+.settings-pane { min-width: 0; }
+.settings-title { margin: 0 0 14px; font-size: 1.05rem; letter-spacing: -.01em; }
+.page-embed h3 { margin: 22px 0 10px; font-size: .8rem; color: var(--dim); font-weight: 560; }
+.page-embed h3:first-of-type { margin-top: 0; }
+.page-embed > .page-actions { margin: 0 0 12px; justify-content: flex-start; }
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 14px 0; border-bottom: 1px solid var(--border); }
+.setting:last-child { border-bottom: 0; }
+.setting b { display: block; font-size: .88rem; font-weight: 600; }
+.setting small { display: block; margin-top: 3px; color: var(--dim); font-size: .78rem; line-height: 1.45; }
+.setting-control { flex: none; display: flex; align-items: center; gap: 8px; min-width: 190px; justify-content: flex-end; }
+.setting-control code { font-size: .76rem; color: var(--dim); overflow-wrap: anywhere; text-align: right; }
+.settings-model form { width: min(100%, 520px); box-shadow: none; }
+.settings-state { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 14px; font-size: .84rem; color: var(--dim); }
+.settings-state i { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+.settings-state.on i { background: var(--ok); }
+@media (max-width: 900px) { .settings { grid-template-columns: 1fr; } .settings > nav { position: static; display: flex; flex-wrap: wrap; } .settings > nav .row { width: auto; } }
+.settings > nav .row { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--r-sm); background: none; color: var(--muted); font-size: .86rem; font-weight: 520; text-align: left; }
+.settings > nav .row:hover { background: color-mix(in srgb, var(--ink) 3.9%, transparent); color: var(--ink); }
+.settings > nav .row .icon { color: var(--dim); flex: none; }
+.provider label.check { display: flex; align-items: center; gap: 9px; font-weight: 520; }
+.provider label.check input { flex: none; width: auto; }

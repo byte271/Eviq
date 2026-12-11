@@ -271,6 +271,14 @@ pub(crate) fn provider() -> Result<Provider> {
             auth: Auth::Key(std::env::var("EVIQ_API_KEY")?),
             effort: None,
         }),
+        // A server the user named that speaks the OpenAI chat API; the desktop app has checked the address.
+        "custom" => Provider::OpenAi(OpenAi {
+            http,
+            base: std::env::var("EVIQ_BASE_URL")?,
+            model,
+            key: std::env::var("EVIQ_API_KEY").ok().filter(|key| !key.is_empty()),
+            effort: std::env::var("EVIQ_EFFORT").ok().and_then(|raw| crate::provider::Effort::parse(&raw)).map(|e| e.name().to_string()),
+        }),
         _ => anyhow::bail!("unknown desktop provider"),
     })
 }

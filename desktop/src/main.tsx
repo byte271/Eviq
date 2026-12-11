@@ -10,6 +10,7 @@ import { Menu } from "./menu";
 import HostAccess from "./host";
 import { ContextMenu, menuAt, selection } from "./context";
 import Page from "./page";
+import Settings, { Setting } from "./settings";
 import { Icon, type IconName } from "./icons";
 import type { Step } from "./step";
 import { WorkGroup, type Work } from "./work";
@@ -35,7 +36,9 @@ const CaptchaLive = lazy(() => import("./captcha"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
-type Provider = "local" | "anthropic" | "openai";
+type Provider = "local" | "anthropic" | "openai" | "custom";
+/** Services that speak the OpenAI chat API, offered as suggestions for a custom address. */
+const endpoints = ["https://openrouter.ai/api/v1", "https://api.deepseek.com/v1", "https://api.groq.com/openai/v1", "https://api.mistral.ai/v1", "https://api.x.ai/v1", "https://api.together.xyz/v1", "https://api.fireworks.ai/inference/v1", "https://api.cerebras.ai/v1", "https://generativelanguage.googleapis.com/v1beta/openai", "https://api.moonshot.ai/v1", "https://integrate.api.nvidia.com/v1", "https://router.huggingface.co/v1", "http://127.0.0.1:1234/v1", "http://127.0.0.1:8080/v1"];
 /** A saved session as the core returns it: prompts, replies, and the tool calls between them. */
 type Saved = { role: "user" | "assistant"; text: string } | ({ role: "step" } & Step);
 const replayed = (saved: Saved[]): Message[] => saved.map(item => item.role === "step" ? { role: "step", text: item.id } : item);
@@ -141,7 +144,9 @@ function Copy(props: { text: () => string }) {
 function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
   /** The tool shown in the main area in place of the conversation; nothing opens as a popup. */
-  const [page, setPage] = createSignal<"network" | "mcp" | "skills" | "timeline" | "live" | "export" | "import" | "team" | "checkpoints" | "apps" | "appearance">();
+  const [page, setPage] = createSignal<"network" | "mcp" | "skills" | "timeline" | "live" | "export" | "import" | "team" | "checkpoints" | "apps" | "appearance" | "settings">();
+  const [settingsAt, setSettingsAt] = createSignal("model");
+  const openSettings = (at: string) => { setSettingsAt(at); setPage("settings"); };
   const closePage = () => { setPage(undefined); queueMicrotask(() => composer?.focus()); };
   let pages: HTMLDivElement | undefined;
   const [activity, setActivity] = createSignal<Action[]>([]);
@@ -149,6 +154,7 @@ function App() {
   const ecosystem = () => ecosystemFor(choice());
   const [provider, setProvider] = createSignal<Provider>(readPreference("eviq.provider", "local"));
   const [model, setModel] = createSignal(readPreference("eviq.model", "qwen3-coder"));
+  const [base, setBase] = createSignal(readPreference("eviq.base", ""));
   const [key, setKey] = createSignal("");
   const [rememberKey, setRememberKey] = createSignal(false);
   const [legacyKey, setLegacyKey] = createSignal(false);
@@ -337,7 +343,7 @@ function App() {
     const selected = provider();
     setLegacyKey(false);
     setMigrateKey(false);
-    if (screen() !== "provider" || selected === "local") return;
+    if ((screen() !== "provider" && page() !== "settings") || selected === "local" || selected === "custom") return;
     let current = true;
     onCleanup(() => { current = false; });
     void invoke<boolean>("legacy_key_available", { provider: selected }).then(available => {
@@ -554,9 +560,38 @@ function App() {
 
   /** Brings back the last working connection at launch. The key, if any, comes from the OS keychain; a failure just leaves the model unconnected. */
   const restored = readPreference("eviq.connected", false)
-    ? invoke("connect", { connection: { provider: provider(), model: model().trim(), key: "" }, remember: false, migrate: false })
+    ? invoke("connect", { connection: { provider: provider(), model: model().trim(), key: "", base: base().trim() }, remember: false, migrate: false })
       .then(() => { setConnected(true); }, () => {})
     : Promise.resolve();
+
+  /** The fields that name a model and how to reach it, shared by first-run setup and Settings. */
+  const providerFields = () => <>
+          <div class="provider-field"><span>Provider</span><Select<Provider> label="Provider" value={provider()} disabled={testing()} options={[
+            { value: "local", label: "Local (Ollama)" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" }, { value: "custom", label: "Custom (OpenAI-compatible)" },
+          ]} onChange={selected => {
+            setProvider(selected); setKey(""); setProviderIssue("");
+            setModel(selected === "local" ? "qwen3-coder" : selected === "anthropic" ? "claude-sonnet-4-6" : selected === "openai" ? "gpt-5" : "");
+          }} /></div>
+          <Show when={provider() === "custom"}>
+            <label>API address<input required type="url" list="eviq-services" disabled={testing()} value={base()} onInput={e => setBase(e.currentTarget.value)} placeholder="https://openrouter.ai/api/v1" spellcheck={false} /></label>
+            <datalist id="eviq-services"><For each={endpoints}>{address => <option value={address} />}</For></datalist>
+            <p class="hint">Any server that speaks the OpenAI chat API, such as OpenRouter, LM Studio, vLLM or llama.cpp. Plain http is accepted only for this computer or a private network address.</p>
+          </Show>
+          <label>Model<input required disabled={testing()} value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
+          <Show when={provider() !== "local"} fallback={<p class="hint">Tests the local model service at 127.0.0.1:11434.</p>}>
+            <label>API key<input type="password" disabled={testing() || migrateKey()} value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
+            <p class="hint">{provider() === "custom" ? "Leave blank if the server needs no key, or to use the key saved for this address. " : "Leave blank to use the key saved for this provider. "}Keys are never saved in desktop preferences or included in reports.</p>
+            <label class="check"><input type="checkbox" checked={rememberKey()} disabled={testing()} onChange={e => {
+              setRememberKey(e.currentTarget.checked);
+              if (!e.currentTarget.checked) setMigrateKey(false);
+            }} /> Save this key in the OS keychain after testing</label>
+            <Show when={legacyKey()}>
+              <label class="check"><input type="checkbox" checked={migrateKey()} disabled={testing() || !rememberKey() || !!key()} onChange={e => setMigrateKey(e.currentTarget.checked)} /> Move the existing Eviq CLI key into the OS keychain</label>
+              <p class="hint">After testing and saving, Eviq removes this provider’s plaintext CLI key. The CLI will then need an environment key or a separate login.</p>
+            </Show>
+            <button type="button" disabled={testing()} onClick={() => void forgetKey()}>Forget saved key</button>
+          </Show>
+  </>;
 
   async function connect() {
     if (testing()) return;
@@ -564,13 +599,14 @@ function App() {
     setProviderIssue("");
     try {
       await invoke("connect", {
-        connection: { provider: provider(), model: model().trim(), key: key() },
+        connection: { provider: provider(), model: model().trim(), key: key(), base: base().trim() },
         remember: rememberKey(),
         migrate: migrateKey(),
       });
       setConnected(true);
       savePreference("eviq.provider", provider());
       savePreference("eviq.model", model().trim());
+      savePreference("eviq.base", base().trim());
       savePreference("eviq.connected", true);
       setKey("");
       finishSetup();
@@ -723,26 +759,7 @@ function App() {
           <p>Use a local model or connect directly to your provider.</p>
         </div>
         <form onSubmit={e => { e.preventDefault(); void connect(); }}>
-          <div class="provider-field"><span>Provider</span><Select<Provider> label="Provider" value={provider()} disabled={testing()} options={[
-            { value: "local", label: "Local (Ollama)" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" },
-          ]} onChange={selected => {
-            setProvider(selected); setKey(""); setProviderIssue("");
-            setModel(selected === "local" ? "qwen3-coder" : selected === "anthropic" ? "claude-sonnet-4-6" : "gpt-5");
-          }} /></div>
-          <label>Model<input required disabled={testing()} value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
-          <Show when={provider() !== "local"} fallback={<p class="hint">Tests the local model service at 127.0.0.1:11434.</p>}>
-            <label>API key<input type="password" disabled={testing() || migrateKey()} value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
-            <p class="hint">Leave blank to use the key saved for this provider. Keys are never saved in desktop preferences or included in reports.</p>
-            <label class="check"><input type="checkbox" checked={rememberKey()} disabled={testing()} onChange={e => {
-              setRememberKey(e.currentTarget.checked);
-              if (!e.currentTarget.checked) setMigrateKey(false);
-            }} /> Save this key in the OS keychain after testing</label>
-            <Show when={legacyKey()}>
-              <label class="check"><input type="checkbox" checked={migrateKey()} disabled={testing() || !rememberKey() || !!key()} onChange={e => setMigrateKey(e.currentTarget.checked)} /> Move the existing Eviq CLI key into the OS keychain</label>
-              <p class="hint">After testing and saving, Eviq removes this provider’s plaintext CLI key. The CLI will then need an environment key or a separate login.</p>
-            </Show>
-            <button type="button" disabled={testing()} onClick={() => void forgetKey()}>Forget saved key</button>
-          </Show>
+          {providerFields()}
           <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
           <p class="hint">Shortcuts and commands follow {choice() && choice() !== "None of these" ? choice() : "Eviq defaults"}. <button type="button" class="link" disabled={testing()} onClick={() => setScreen("agents")}>Change</button></p>
           <div class="actions">
@@ -791,6 +808,41 @@ function App() {
           <Show when={!captcha()}>
             <Switch>
               <Match when={page() === "appearance"}><Appearance close={closePage} /></Match>
+              <Match when={page() === "settings"}><Settings at={settingsAt()} pick={setSettingsAt} close={closePage} sections={[
+                { id: "model", label: "Model", icon: "plug", body: () => <div class="provider settings-model">
+                  <p classList={{ "settings-state": true, on: connected() }}><i />{connected() ? `Connected to ${readPreference("eviq.model", model())} · ${({ local: "Local (Ollama)", anthropic: "Anthropic", openai: "OpenAI", custom: readPreference("eviq.base", "Custom") } as Record<Provider, string>)[readPreference<Provider>("eviq.provider", "local")]}` : "No model connected"}</p>
+                  <form onSubmit={e => { e.preventDefault(); void connect(); }}>
+                    {providerFields()}
+                    <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
+                    <div class="actions"><button type="submit" class="primary" disabled={testing() || busy()}>{testing() ? "Testing…" : "Test & connect"}</button></div>
+                  </form>
+                </div> },
+                { id: "behaviour", label: "Behaviour", icon: "shield", body: () => <>
+                  <Setting name="Permission mode" hint={modes.find(item => item.value === mode())?.hint}>
+                    <Select<Mode> label="Permission mode" value={mode()} options={modes.map(item => ({ value: item.value, label: item.label }))} onChange={pickMode} />
+                  </Setting>
+                  <Setting name="Thinking depth" hint="How hard the model reasons before it answers. Deeper is slower and uses more tokens.">
+                    <Select<Effort | ""> label="Thinking depth" value={effort()} options={[{ value: "", label: "Default" }, ...efforts.map(item => ({ value: item.value, label: item.label }))]} onChange={pickEffort} />
+                  </Setting>
+                  <Setting name="Shortcuts and commands" hint="Keys and slash commands follow the agent you already know.">
+                    <Select<string> label="Shortcuts and commands" value={choice() || "None of these"} options={agents.filter(agent => agent !== "Surprise me").map(agent => ({ value: agent, label: agent === "None of these" ? "Eviq defaults" : agent }))} onChange={picked => { setChoice(picked); savePreference("eviq.agent", picked); }} />
+                  </Setting>
+                </> },
+                { id: "appearance", label: "Appearance", icon: "spark", body: () => <Appearance close={closePage} /> },
+                { id: "network", label: "Network", icon: "globe", body: () => <NetworkPanel close={closePage} /> },
+                { id: "mcp", label: "MCP servers", icon: "plug", body: () => <McpPanel project={project()} profile={ecosystem()} close={closePage} /> },
+                { id: "data", label: "Data and privacy", icon: "lock", body: () => <>
+                  <Setting name="Where your work is kept" hint="Sessions and checkpoints are files on this computer, in Eviq's folder under your user data. Eviq has no account and no server of its own.">
+                    <span class="dim">On this computer</span>
+                  </Setting>
+                  <Setting name="Saved API key" hint="Kept in the operating system's keychain, never in a file.">
+                    <button type="button" disabled={testing() || provider() === "local"} onClick={() => void forgetKey()}>Forget saved key</button>
+                  </Setting>
+                  <Setting name="Start over" hint="Clears this app's preferences and shows the first-run setup again. Sessions and projects are not deleted.">
+                    <button type="button" class="danger" disabled={busy()} onClick={() => { Object.keys(localStorage).filter(name => name.startsWith("eviq.")).forEach(name => localStorage.removeItem(name)); location.reload(); }}>Reset preferences</button>
+                  </Setting>
+                </> },
+              ]} /></Match>
               <Match when={page() === "network"}><NetworkPanel close={closePage} /></Match>
               <Match when={page() === "skills"}><SkillLibrary project={project()} close={closePage} /></Match>
               <Match when={page() === "mcp"}><McpPanel project={project()} profile={ecosystem()} close={closePage} /></Match>
@@ -849,11 +901,9 @@ function App() {
                 </Peek>
               </Show>
               <Menu label="Workspace" icon="more" align="right" items={[
-                { label: "Appearance", hint: "Theme, light or dark", icon: "spark", run: () => setPage("appearance") },
-                { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setPage("network") },
+                { label: "Settings", hint: "Model, behaviour, appearance, tools", icon: "sliders", run: () => openSettings("model") },
                 { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setPage("timeline") },
                 { label: "Screen", hint: "Watch Eviq's display, or take control", icon: "screen", disabled: !session() || !!captcha(), run: () => { setPage(undefined); setScreenOpen(true); openTab("screen"); } },
-                { label: "MCP servers", hint: "Connect tools", icon: "plug", disabled: busy(), run: () => setPage("mcp") },
                 { label: "Work in my apps", hint: "Let Eviq use one open app", icon: "screen", disabled: busy() || !session(), run: () => setPage("apps") },
               ]} />
               <Show when={home()} fallback={<button class="quiet head-action" aria-label="Export chat" title="Save this chat as an encrypted .eviq file" disabled={busy() || !session()} onClick={() => setPage("export")}><Icon name="export" /><span>Export chat</span></button>}>
@@ -950,7 +1000,7 @@ function App() {
                       { label: "Default", hint: "Whatever the model normally uses", icon: "depth0", current: effort() === "", run: () => pickEffort("") },
                       ...efforts.map((item, at) => ({ label: item.label, hint: item.hint, icon: `depth${at + 1}` as IconName, current: effort() === item.value, run: () => pickEffort(item.value) })),
                     ] },
-                    { label: "Change model", hint: "Another model or provider", icon: "plug", run: () => setScreen("provider") },
+                    { label: "Change model", hint: "Another model or provider", icon: "plug", run: () => openSettings("model") },
                   ]}><span class="model-name">{model()}</span><Show when={effort()}><span class="model-depth">{depthName()}</span></Show><Icon name="chevron" /></Menu></div>
                 </Show>
                 <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPage("team") : setScreen("provider")}><Icon name="team" /></button>

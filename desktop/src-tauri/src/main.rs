@@ -23,6 +23,8 @@ enum Provider {
     Local,
     Anthropic,
     Openai,
+    /// Any server that speaks the OpenAI chat API at an address the user gives.
+    Custom,
 }
 
 #[derive(Clone, Deserialize)]
@@ -30,6 +32,9 @@ struct Connection {
     provider: Provider,
     model: String,
     key: String,
+    /// The address of a `Custom` provider's API, up to and including `/v1`.
+    #[serde(default)]
+    base: String,
 }
 
 impl Provider {
@@ -38,6 +43,7 @@ impl Provider {
             Self::Local => Err("Local models do not use API keys.".into()),
             Self::Anthropic => Ok("anthropic"),
             Self::Openai => Ok("openai"),
+            Self::Custom => Ok("custom"),
         }
     }
 }
@@ -87,6 +93,14 @@ impl Connection {
         }
         let prefix = match self.provider {
             Provider::Local => return Ok(()),
+            Provider::Custom => {
+                self.endpoint()?;
+                return if self.key.len() > 512 || !self.key.bytes().all(|b| b.is_ascii_graphic()) {
+                    Err("The API key has characters a key cannot contain.".into())
+                } else {
+                    Ok(())
+                };
+            }
             Provider::Anthropic => "sk-ant-",
             Provider::Openai => "sk-",
         };
@@ -101,6 +115,31 @@ impl Connection {
         Ok(())
     }
 
+    /// The custom address, accepted only if nothing on the way can read the conversation:
+    /// HTTPS anywhere, plain HTTP only to this computer or a private network address.
+    fn endpoint(&self) -> Result<reqwest::Url, String> {
+        let url = reqwest::Url::parse(self.base.trim()).map_err(|_| "Enter the API address, for example https://openrouter.ai/api/v1.")?;
+        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err("The API address cannot carry a login, a query or a fragment.".into());
+        }
+        let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let private = host == "localhost"
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+                std::net::IpAddr::V6(ip) => ip.is_loopback(),
+            });
+        match url.scheme() {
+            "https" => Ok(url),
+            "http" if private => Ok(url),
+            "http" => Err("Plain HTTP is allowed only to this computer or a private network address. Use https.".into()),
+            _ => Err("The API address must start with https:// or http://.".into()),
+        }
+    }
+
+    fn address(&self) -> &str {
+        self.base.trim().trim_end_matches('/')
+    }
+
     fn apply(&self, command: &mut Command) {
         for name in ["EVIQ_BASE_URL", "EVIQ_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
             command.env_remove(name);
@@ -110,6 +149,12 @@ impl Connection {
             Provider::Local => command.env("EVIQ_DESKTOP_PROVIDER", "local"),
             Provider::Anthropic => command.env("EVIQ_DESKTOP_PROVIDER", "anthropic").env("EVIQ_API_KEY", &self.key),
             Provider::Openai => command.env("EVIQ_DESKTOP_PROVIDER", "openai").env("EVIQ_API_KEY", &self.key),
+            Provider::Custom => {
+                if !self.key.is_empty() {
+                    command.env("EVIQ_API_KEY", &self.key);
+                }
+                command.env("EVIQ_DESKTOP_PROVIDER", "custom").env("EVIQ_BASE_URL", self.address())
+            }
         };
     }
 }
@@ -120,12 +165,23 @@ async fn connect(state: State<'_, Desktop>, mut connection: Connection, remember
     let hosted = connection.provider.credential_name().ok();
     if let Some(provider) = hosted {
         if migrate {
+            if matches!(connection.provider, Provider::Custom) {
+                return Err("There is no CLI key to move for a custom address.".into());
+            }
             if !remember || !connection.key.is_empty() {
                 return Err("Leave the key blank and enable keychain storage to move a legacy key.".into());
             }
             connection.key = credentials::legacy::<Option<String>>(provider, "read", None).await?.ok_or("No stored CLI key was found.")?;
         } else if connection.key.is_empty() {
-            connection.key = credentials::load(provider).await?.ok_or("Enter an API key; no key is saved for this provider.")?;
+            let saved = credentials::load(provider).await?;
+            connection.key = match connection.provider {
+                // A custom server may need no key at all.
+                // It is kept with the address it was saved for, and is never sent to another.
+                Provider::Custom => saved
+                    .and_then(|saved| saved.split_once('\n').filter(|(base, _)| *base == connection.address()).map(|(_, key)| key.to_owned()))
+                    .unwrap_or_default(),
+                _ => saved.ok_or("Enter an API key; no key is saved for this provider.")?,
+            };
         }
     } else {
         connection.key.clear();
@@ -143,13 +199,21 @@ async fn connect(state: State<'_, Desktop>, mut connection: Connection, remember
             client.get("https://api.anthropic.com/v1/models").header("x-api-key", &connection.key).header("anthropic-version", "2023-06-01")
         }
         Provider::Openai => client.get("https://api.openai.com/v1/models").bearer_auth(&connection.key),
+        Provider::Custom => {
+            let request = client.get(format!("{}/models", connection.address()));
+            if connection.key.is_empty() { request } else { request.bearer_auth(&connection.key) }
+        }
     };
     let response = request.send().await.map_err(|_| "Could not connect to the provider.")?;
     if !response.status().is_success() {
         return Err(format!("The provider declined the connection (HTTP {}).", response.status().as_u16()));
     }
-    if let Some(provider) = hosted.filter(|_| remember) {
-        credentials::save(provider, connection.key.clone(), migrate).await?;
+    if let Some(provider) = hosted.filter(|_| remember && !connection.key.is_empty()) {
+        let kept = match connection.provider {
+            Provider::Custom => format!("{}\n{}", connection.address(), connection.key),
+            _ => connection.key.clone(),
+        };
+        credentials::save(provider, kept, migrate).await?;
         if migrate {
             credentials::legacy::<bool>(provider, "remove", Some(&connection.key))
                 .await
