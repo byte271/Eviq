@@ -152,6 +152,9 @@ const PROJECT_FILES: [&str; 3] = ["EVIQ.md", "AGENTS.md", "CLAUDE.md"];
 
 /// The first project instruction file in the same precedence order as the normal system prompt.
 pub(crate) fn project_instruction(root: &Path) -> Option<(&'static str, String)> {
+    if crate::transfer::lacks_workspace_trust(root) {
+        return None;
+    }
     PROJECT_FILES.iter().find_map(|n| fs::read_to_string(root.join(n)).ok().map(|text| (*n, text)))
 }
 

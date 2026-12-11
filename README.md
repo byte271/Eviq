@@ -95,6 +95,21 @@ Three things can leave: requests to the model endpoint you configured, calls you
 
 The limits of the sandbox, the browser, and desktop control are in [SECURITY.md](SECURITY.md).
 
+## Move a session
+
+`eviq export handoff.eviq` exports the latest closed session without workspace files.
+Use `--code diff` for changes since the last task started or `--code full` for the workspace
+and checkpoint history. `--redact` masks common personal identifiers in the transcript and
+refuses code that would need the same treatment. Review the session and source before sharing:
+automated secret detection cannot recognize every private value.
+
+Export prints a SHA-256 digest and a separate 64-character key. Share the key privately and
+verify the digest with the sender. In the destination workspace, pipe the key from a private
+source into `eviq import handoff.eviq --sha256 DIGEST --scan-only`. Review the report, then
+repeat with `--yes` instead of `--scan-only` to restore. Full imports need an empty workspace;
+diff imports need files that match the recorded base. The import prints the command to resume.
+Imported workspaces do not load project instructions until explicitly trusted.
+
 ## Docs
 
 [Tutorial](docs/TUTORIAL.md) · [Alpha notes](docs/RELEASE-v0.1.0.md) · [Design](DESIGN.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
