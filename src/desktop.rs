@@ -239,6 +239,7 @@ fn run_command(agent: &mut crate::agent::Agent, text: &str) -> Result<bool> {
             agent.session.record(crate::session::Record::Name { name: name.clone() })?;
             notice(format!("Renamed this session to `{name}`."));
         }
+        "roles" => emit(&json!({ "type": "roles", "items": roles(agent) })),
         "usage" => notice(crate::ui::usage_line(&agent.session.usage)),
         "export" if args.is_empty() => {
             let path = agent.root().join(format!("eviq-{}.md", agent.session.id));
@@ -248,6 +249,42 @@ fn run_command(agent: &mut crate::agent::Agent, text: &str) -> Result<bool> {
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// `/team [ROLE] PROMPT`: runs a writing role or team in a private copy and merges completed work.
+/// The desktop asks before it sends this, so the core starts at once.
+pub(crate) async fn team(agent: &mut crate::agent::Agent, host: &mut DesktopHost, rest: &str) -> Result<()> {
+    let rest = rest.trim();
+    let (name, prompt) = match rest.split_once(char::is_whitespace) {
+        Some((first, prompt)) if agent.roles.iter().any(|role| role.name == first) => (first, prompt.trim()),
+        _ => ("fix", rest),
+    };
+    let Some(role) = agent.roles.iter().find(|role| role.name == name) else { anyhow::bail!("unknown team `{name}`") };
+    if prompt.is_empty() {
+        anyhow::bail!("usage: /team [ROLE] PROMPT");
+    }
+    if !role.writes {
+        anyhow::bail!("`{name}` is read-only; a team runs roles that can change files");
+    }
+    if agent.policy.mode == Mode::Plan {
+        anyhow::bail!("A team changes files; switch out of plan mode first.");
+    }
+    let members = if role.steps.is_empty() { vec![role.name.clone()] } else { role.steps.clone() };
+    emit(&json!({ "type": "team_plan", "role": name, "members": members, "rounds": role.rounds }));
+    let name = name.to_owned();
+    agent.begin_direct_change(&format!("/team {name} {prompt}"))?;
+    let out = agent.task(json!({ "agent": name, "description": format!("team {name}"), "prompt": prompt })).await;
+    agent.finish_direct_change(out.content, host)
+}
+
+/// The writing roles a team can be started with.
+pub(crate) fn roles(agent: &crate::agent::Agent) -> Value {
+    agent
+        .roles
+        .iter()
+        .filter(|role| role.writes)
+        .map(|role| json!({ "name": role.name, "description": role.description, "members": role.steps }))
+        .collect()
 }
 
 fn session_allowance(tool: &str, effect: Effect, input: &Value) -> Option<Policy> {

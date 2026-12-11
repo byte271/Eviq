@@ -17,6 +17,7 @@ import "./polish.css";
 import "./home.css";
 
 const Markdown = lazy(() => import("./markdown"));
+import { TeamDialog, TeamPanel, type Member, type Plan } from "./team";
 const NetworkPanel = lazy(() => import("./network"));
 const McpPanel = lazy(() => import("./mcp"));
 const Timeline = lazy(() => import("./timeline"));
@@ -41,6 +42,8 @@ type AgentEvent =
   | { type: "notice"; text: string }
   | { type: "reload"; prompt: string | null }
   | { type: "checkpoints"; items: Checkpoint[] }
+  | ({ type: "team_plan" } & Plan)
+  | ({ type: "team" } & Member)
   | { type: "usage"; usage: { input: number; cache_read: number; cache_write: number } }
   | { type: "action"; action: Action }
   | ({ type: "captcha_start" } & import("./captcha").Captcha)
@@ -169,6 +172,9 @@ function App() {
   const [mode, setMode] = createSignal<Mode>((saved => saved === "full" || !modes.some(item => item.value === saved) ? "ask" : saved)(readPreference<Mode>("eviq.mode", "ask")));
   const [checkpoints, setCheckpoints] = createSignal<Checkpoint[]>();
   const [renaming, setRenaming] = createSignal<string>();
+  const [teamPlan, setTeamPlan] = createSignal<Plan>();
+  const [teamMembers, setTeamMembers] = createSignal<Member[]>([]);
+  const [pickTeam, setPickTeam] = createSignal(false);
   let reload: { prompt: string | null } | undefined;
   let quiet = false;
   const [confirmFull, setConfirmFull] = createSignal(false);
@@ -267,7 +273,7 @@ function App() {
   function clearTurn() {
     glide(() => {
       setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
-      setApproval(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
+      setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
       setNotice("");
     });
   }
@@ -328,6 +334,8 @@ function App() {
       case "notice": setNotice(event.text); break;
       case "reload": reload = event; break;
       case "checkpoints": setCheckpoints(event.items); break;
+      case "team_plan": setTeamPlan(event); setTeamMembers([]); follow(); break;
+      case "team": setTeamMembers(old => old.some(item => item.id === event.id) ? old.map(item => item.id === event.id ? event : item) : [...old, event]); break;
       case "captcha_start": setShowLive(false); setCaptcha(event); break;
       case "captcha_frame": setCaptcha(old => old && { ...old, png: event.png }); break;
       case "captcha_end": setCaptcha(undefined); break;
@@ -465,7 +473,7 @@ function App() {
     liftDraft(prompt);
     setSentPulse(true);
     glide(() => {
-      setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice("");
+      setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice(""); setTeamPlan(undefined); setTeamMembers([]);
       if (ecosystem() !== "claude-code" || prompt !== "/compact") setMessages(old => [...old, { role: "user", text: prompt }]);
       fit();
     });
@@ -619,6 +627,7 @@ function App() {
                 ? <Show when={steps().find(step => step.id === message.text)}>{step => <StepCard step={step()} />}</Show>
                 : <article class={`message ${message.role}`}><span class="sr-only">{message.role === "user" ? "You" : "Eviq"}</span><Markdown text={message.text} /></article>}</For>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
+              <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} />}</Show>
               <Show when={approval()}>{card => <div class="reveal"><div><ApprovalCard card={card()} decide={decision => void decide(decision)} /></div></div>}</Show>
             </div>
           </div>
@@ -639,6 +648,7 @@ function App() {
               <div class="compose-actions">
                 <button type="button" class="icon-button" aria-label="Attach files from this project" title="Attach files from this project" disabled={!project()} onClick={() => void attach()}><Icon name="plus" /></button>
                 <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
+                <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPickTeam(true) : setScreen("provider")}><Icon name="team" /></button>
                 <Menu label="Thinking depth" icon="spark" up={!home()} disabled={busy()} title="How hard the model thinks before it answers" items={[
                   { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => { setEffort(""); savePreference("eviq.effort", ""); } },
                   ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => { setEffort(item.value); savePreference("eviq.effort", item.value); } })),
@@ -680,6 +690,7 @@ function App() {
             <div class="modal-actions"><button ref={el => queueMicrotask(() => el.focus())} onClick={() => setCheckpoints(undefined)}>Close</button></div>
           </section>
         </div>}</Show>
+        <Show when={pickTeam()}><TeamDialog draft={draft()} close={() => setPickTeam(false)} start={(role, task) => { setPickTeam(false); setDraft(`/team ${role} ${task}`); void send(); }} /></Show>
         <Show when={renaming() !== undefined}>
           <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setRenaming(undefined); }}>
             <form class="modal" role="dialog" aria-modal="true" aria-labelledby="rename-title" onSubmit={e => {

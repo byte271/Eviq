@@ -128,3 +128,30 @@ fn desktop_fork_continues_in_a_new_session() {
     assert_ne!(session_id(&events), id);
     assert!(events.iter().any(|event| event["type"] == "reload"));
 }
+
+#[test]
+fn desktop_team_reports_each_member_and_merges_the_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = serde_json::json!([
+        [{"type":"text","text":"Explored: create team.txt."}],
+        [{"type":"tool_use","id":"1","name":"write","input":{"path":"team.txt","content":"done\n"}}],
+        [{"type":"text","text":"Implemented team.txt."}],
+        [{"type":"text","text":"Verification passed."}],
+        [{"type":"text","text":"Tests passed."}],
+        [{"type":"text","text":"The change is correct.\nVERDICT: approve"}]
+    ]);
+    let events = frame(dir.path(), Some(script), "ask", None, "/team Create team.txt");
+    let plan = events.iter().find(|event| event["type"] == "team_plan").expect("team plan");
+    let members = plan["members"].as_array().unwrap();
+    assert!(members.len() > 1, "{plan}");
+    for member in members {
+        assert!(
+            events.iter().any(|event| event["type"] == "team" && event["member"] == *member && event["state"] == "done"),
+            "{member} never finished: {events:?}"
+        );
+    }
+    assert!(events.iter().any(|event| event["type"] == "team"
+        && event["state"] == "working"
+        && event["detail"].as_str().is_some_and(|d| d.starts_with("write"))));
+    assert!(dir.path().join("workspace/team.txt").exists());
+}

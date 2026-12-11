@@ -229,13 +229,18 @@ impl Agent {
             parent.fired().await;
             child.fire();
         });
+        let id = MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        activity(id, &role.name, "working", "");
         let result = if sub.store.is_some() {
-            sub.prompt(&brief, &mut Confined).await
+            sub.prompt(&brief, &mut Watched { id, role: role.name.clone(), host: Confined }).await
         } else {
             sub.session.record(Record::Msg { m: Message::user_text(brief) })?;
-            sub.run(&mut Silent, None, false, None).await
+            sub.run(&mut Watched { id, role: role.name.clone(), host: Silent }, None, false, None).await
         };
         relay.abort();
+        if let Err(why) = &result {
+            activity(id, &role.name, "failed", &format!("{why:#}"));
+        }
         result?;
         let mut report = sub.session.messages.last().map(Message::text).unwrap_or_default();
         let verdict_missing =
@@ -255,8 +260,10 @@ impl Agent {
             }
         }
         if report.trim().is_empty() {
+            activity(id, &role.name, "failed", "finished without a report");
             bail!("{} finished without a report", role.name);
         }
+        activity(id, &role.name, "done", &crate::redact::redact(&report));
         Ok(report)
     }
 
@@ -367,6 +374,55 @@ impl Agent {
             let _ = write!(out, "\nTeam log:\n{}", log.trim());
         }
         Ok(Outcome::ok(clip(&out, TASK_LIMIT), format!("{what}: {} merged", merge.len())))
+    }
+}
+
+static OBSERVER: std::sync::OnceLock<fn(&Value)> = std::sync::OnceLock::new();
+static MEMBERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sends subagent activity to a front end that shows it. Subagents stay silent without one.
+pub(crate) fn observe(observer: fn(&Value)) {
+    let _ = OBSERVER.set(observer);
+}
+
+fn activity(id: usize, role: &str, state: &str, detail: &str) {
+    if let Some(observer) = OBSERVER.get() {
+        let detail = detail.lines().find(|line| !line.trim().is_empty()).unwrap_or("").chars().take(160).collect::<String>();
+        observer(&serde_json::json!({ "type": "team", "id": id, "member": role, "state": state, "detail": detail }));
+    }
+}
+
+/// Reports what a subagent is doing while leaving every decision to the host it wraps.
+struct Watched<H> {
+    id: usize,
+    role: String,
+    host: H,
+}
+
+impl<H: Host> Host for Watched<H> {
+    fn event(&mut self, event: Event) {
+        if let Event::Call { tool, title, .. } = &event {
+            activity(self.id, &self.role, "working", &crate::redact::redact(&format!("{tool} {title}")));
+        }
+        self.host.event(event);
+    }
+    fn begin_response(&mut self) {
+        self.host.begin_response();
+    }
+    fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
+        self.host.approve(tool, title, input)
+    }
+    fn approve_with_effect(&mut self, tool: &str, title: &str, input: &Value, effect: crate::tools::Effect) -> Approval {
+        self.host.approve_with_effect(tool, title, input, effect)
+    }
+    fn confirm_shell_risk(&mut self, input: &Value, risk: &str) -> std::result::Result<(), String> {
+        self.host.confirm_shell_risk(input, risk)
+    }
+    fn ask(&mut self, questions: &[crate::agent::Question]) -> Option<Vec<String>> {
+        self.host.ask(questions)
+    }
+    fn steer(&mut self) -> Vec<String> {
+        self.host.steer()
     }
 }
 
