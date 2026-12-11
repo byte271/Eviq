@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,6 +34,20 @@ struct Turn {
 struct Desktop {
     connection: Mutex<Option<Connection>>,
     turn: Mutex<Option<Turn>>,
+    allowances: Mutex<BTreeMap<(PathBuf, String), SessionAllowances>>,
+}
+
+#[derive(Default, Clone, Serialize)]
+struct SessionAllowances {
+    commands: BTreeSet<String>,
+    tools: BTreeSet<String>,
+}
+
+impl SessionAllowances {
+    fn add(&mut self, event: &Value) {
+        self.commands.extend(event["commands"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+        self.tools.extend(event["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+    }
 }
 
 impl Connection {
@@ -92,11 +107,15 @@ async fn connect(state: State<'_, Desktop>, connection: Connection) -> Result<()
     Ok(())
 }
 
-fn core(root: &str) -> Result<Command, String> {
+fn project_root(root: &str) -> Result<PathBuf, String> {
     let root = PathBuf::from(root).canonicalize().map_err(|_| "Could not open the project directory.")?;
     if !root.is_dir() {
         return Err("Select a directory for the project.".into());
     }
+    Ok(root)
+}
+
+fn core(root: &Path) -> Result<Command, String> {
     let mut bin = std::env::current_exe().map_err(|_| "Could not locate the desktop executable.")?;
     bin.set_file_name(if cfg!(windows) { "eviq-core.exe" } else { "eviq-core" });
     let mut command = Command::new(bin);
@@ -123,7 +142,7 @@ fn core(root: &str) -> Result<Command, String> {
 
 #[tauri::command]
 async fn session_data(project: String, session: Option<String>) -> Result<Value, String> {
-    let mut command = core(&project)?;
+    let mut command = core(&project_root(&project)?)?;
     command.arg("desktop-session");
     if let Some(id) = session {
         command.arg(id);
@@ -146,14 +165,20 @@ async fn send_prompt(app: AppHandle, project: String, session: Option<String>, p
     if prompt.trim().is_empty() || prompt.len() > 262_144 {
         return Err("Enter a message no longer than 256 KiB.".into());
     }
-    let mut command = core(&project)?;
+    let root = project_root(&project)?;
+    let mut command = core(&root)?;
     command.args(["--print", "--desktop-json"]);
-    if let Some(id) = session {
+    if let Some(id) = &session {
         if id.is_empty() || id.len() > 80 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
             return Err("Invalid session ID.".into());
         }
         command.arg("--resume").arg(id);
     }
+    let allowances = if let Some(id) = &session {
+        state.allowances.lock().await.get(&(root.clone(), id.clone())).cloned().unwrap_or_default()
+    } else {
+        SessionAllowances::default()
+    };
     connection.apply(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
@@ -162,7 +187,8 @@ async fn send_prompt(app: AppHandle, project: String, session: Option<String>, p
         .spawn()
         .map_err(|_| "Could not start the bundled Eviq core.")?;
     let mut stdin = child.stdin.take().ok_or("Could not connect to the Eviq core input.")?;
-    let mut response = serde_json::to_vec(&json!({ "prompt": prompt })).map_err(|_| "Could not encode the prompt.")?;
+    let mut response =
+        serde_json::to_vec(&json!({ "prompt": prompt, "allowances": allowances })).map_err(|_| "Could not encode the prompt.")?;
     response.push(b'\n');
     stdin.write_all(&response).await.map_err(|_| "The Eviq core closed before receiving the prompt.")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("Could not read the Eviq core output.")?).lines();
@@ -170,6 +196,7 @@ async fn send_prompt(app: AppHandle, project: String, session: Option<String>, p
     *turn = Some(Turn { stdin, cancel: Some(cancel) });
     drop(turn);
     tauri::async_runtime::spawn(async move {
+        let mut current_session = None;
         let finished = loop {
             tokio::select! {
                 _ = &mut cancelled => {
@@ -179,7 +206,18 @@ async fn send_prompt(app: AppHandle, project: String, session: Option<String>, p
                 line = lines.next_line() => match line {
                     Ok(Some(line)) => {
                         if let Ok(event) = serde_json::from_str::<Value>(&line) {
-                            let _ = app.emit("agent", event);
+                            match event["type"].as_str() {
+                                Some("session_allowance") => {
+                                    if let Some(id) = &current_session {
+                                        app.state::<Desktop>().allowances.lock().await.entry((root.clone(), String::clone(id))).or_default().add(&event);
+                                    }
+                                }
+                                Some("session") => {
+                                    current_session = event["id"].as_str().map(str::to_owned);
+                                    let _ = app.emit("agent", event);
+                                }
+                                _ => { let _ = app.emit("agent", event); }
+                            }
                         }
                     }
                     _ => break if child.wait().await.is_ok_and(|s| s.success()) { "done" } else { "error" }

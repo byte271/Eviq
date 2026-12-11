@@ -5,6 +5,7 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { ErrorBoundary, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
+import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import "./style.css";
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
@@ -14,7 +15,6 @@ type Session = { id: string; title: string };
 type Message = { role: "user" | "assistant"; text: string };
 type Diff = { path: string; before: string; after: string };
 type Step = { id: string; tool: string; title: string; content?: string; summary?: string; error?: boolean };
-type Approval = { id: number; title: string; description: string; command: string; reason: string; risk: string; files: string[]; network: string };
 type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
   | { type: "text"; text: string }
@@ -256,11 +256,11 @@ function App() {
     catch (err) { setBusy(false); setIssue(String(err)); }
   }
 
-  async function decide(allow: boolean) {
+  async function decide(decision: ApprovalDecision) {
     const id = approval()?.id;
     if (id === undefined) return;
     try {
-      await invoke("respond", { decision: { id, allow } });
+      await invoke("respond", { decision: { id, decision } });
       if (approval()?.id === id) setApproval(undefined);
     } catch (err) { setIssue(String(err)); }
   }
@@ -347,12 +347,7 @@ function App() {
               <Show when={reply()}><article class="message assistant"><span class="eyebrow">EVIQ</span><Markdown text={reply()} /></article></Show>
               <For each={steps()}>{step => <details class="step"><summary><span>{step.error ? "!" : "○"} {step.tool}</span>{step.title}</summary><pre>{step.content ?? "Running…"}</pre></details>}</For>
             </Show>
-            <Show when={approval()}>{card => <article class="approval">
-              <span class="eyebrow">APPROVAL REQUIRED</span><h3>{card().title}</h3>
-              <Show when={card().command}><pre>{card().command}</pre></Show>
-              <dl><dt>Description</dt><dd>{card().description}</dd><dt>Reason</dt><dd>{card().reason}</dd><dt>Risk</dt><dd>{card().risk}</dd><dt>Files</dt><dd>{card().files.join(", ") || "Not specified"}</dd><dt>Network</dt><dd>{card().network}</dd></dl>
-              <div class="actions"><button onClick={() => void decide(false)}>Deny</button><button class="primary" onClick={() => void decide(true)}>Allow once</button></div>
-            </article>}</Show>
+            <Show when={approval()}>{card => <ApprovalCard card={card()} decide={decision => void decide(decision)} />}</Show>
           </div>
           <Show when={issue()}><p class="warning chat-warning" role="alert">{issue()}</p></Show>
           <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>

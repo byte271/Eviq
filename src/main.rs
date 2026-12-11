@@ -1026,13 +1026,14 @@ async fn run(cli: Cli) -> Result<()> {
 
     if cli.desktop_json {
         let prompt = desktop::read_prompt()?;
-        if prompt.trim().is_empty() {
+        if prompt.text.trim().is_empty() {
             bail!("empty prompt");
         }
-        let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context);
+        prompt.apply_allowances(&mut agent.policy);
+        let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
         agent.arm();
         let start = agent.session.messages.len();
-        agent.prompt(&prompt, &mut host).await?;
+        agent.prompt(&prompt.text, &mut host).await?;
         host.finish(agent.session.messages.get(start..).unwrap_or_default());
         return Ok(());
     }

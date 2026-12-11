@@ -107,6 +107,9 @@ pub trait Host: Send {
     fn event(&mut self, e: Event);
     fn begin_response(&mut self) {}
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval;
+    fn approve_with_effect(&mut self, tool: &str, title: &str, input: &Value, _effect: Effect) -> Approval {
+        self.approve(tool, title, input)
+    }
     fn confirm_shell_risk(&mut self, _input: &Value, _risk: &str) -> std::result::Result<(), String> {
         Err("This command needs explicit interactive approval.".into())
     }
@@ -1892,7 +1895,7 @@ impl Agent {
                         let allowed = match verdict {
                             Verdict::Allow => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
                             Verdict::Deny(why) => Err(Outcome::fail(why)),
-                            Verdict::Ask => match host.approve(name, &title, input) {
+                            Verdict::Ask => match host.approve_with_effect(name, &title, input, effect) {
                                 Approval::Once => Ok(()),
                                 Approval::Always => {
                                     self.settings.ask_subagents = false;
@@ -1950,7 +1953,7 @@ impl Agent {
                         let allowed = match verdict {
                             Verdict::Allow => Ok(()),
                             Verdict::Deny(why) => Err(Outcome::fail(why)),
-                            Verdict::Ask => match host.approve(name, &title, input) {
+                            Verdict::Ask => match host.approve_with_effect(name, &title, input, effect) {
                                 Approval::Once => Ok(()),
                                 Approval::Always => {
                                     if let Some(rule) = self.policy.remember(name, effect, input) {
@@ -2104,7 +2107,7 @@ impl Agent {
                         Outcome::fail(format!("{why} It was not run; do not retry it."))
                     })
                 }
-                Verdict::Ask => match host.approve(name, &approval_title, &approval_input) {
+                Verdict::Ask => match host.approve_with_effect(name, &approval_title, &approval_input, effect) {
                     Approval::Once => Ok(()),
                     Approval::Always => {
                         if name == "task" {

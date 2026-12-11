@@ -1,16 +1,24 @@
+mod approval;
+
+use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agent::{Approval, Event, Host};
 use crate::message::{Block, Message, Role};
+use crate::policy::{Mode, Policy};
 use crate::provider::{Anthropic, Auth, OpenAi, Provider, Responses};
 use crate::session::Session;
+use crate::tools::Effect;
 
 pub(crate) struct DesktopHost {
     next_id: u64,
+    root: PathBuf,
+    small: bool,
 }
 
 fn emit(event: &impl serde::Serialize) {
@@ -35,9 +43,29 @@ fn read_frame(limit: usize) -> Result<Value> {
     }
 }
 
-pub(crate) fn read_prompt() -> Result<String> {
-    let frame = read_frame(2 << 20)?;
-    Ok(frame["prompt"].as_str().context("expected a desktop prompt")?.to_owned())
+#[derive(Default, Deserialize)]
+struct Allowances {
+    commands: BTreeSet<String>,
+    tools: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Prompt {
+    #[serde(rename = "prompt")]
+    pub text: String,
+    #[serde(default)]
+    allowances: Allowances,
+}
+
+impl Prompt {
+    pub(crate) fn apply_allowances(&self, policy: &mut Policy) {
+        policy.commands.extend(self.allowances.commands.iter().cloned());
+        policy.tools.extend(self.allowances.tools.iter().cloned());
+    }
+}
+
+pub(crate) fn read_prompt() -> Result<Prompt> {
+    serde_json::from_value(read_frame(2 << 20)?).context("expected a desktop prompt")
 }
 
 pub(crate) fn provider() -> Result<Provider> {
@@ -69,40 +97,17 @@ pub(crate) fn provider() -> Result<Provider> {
     })
 }
 
-fn approval_card(id: u64, tool: &str, title: &str, input: &Value, risk: Option<&str>) -> Value {
-    let commands = input["commands"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
-    let command = input["command"].as_str().map_or_else(|| commands.join("\n"), str::to_owned);
-    let files = input["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).chain(input["path"].as_str()).collect::<Vec<_>>();
-    let description = match tool {
-        "shell" => "Run the displayed command in the current workspace.",
-        "write" | "edit" | "apply_patch" => "Change workspace files.",
-        "read" | "find" | "grep" => "Read from the requested location.",
-        "revert" => "Restore files to an earlier workspace checkpoint.",
-        "task" => "Start another agent to work on a delegated task.",
-        "computer" => "Interact with the computer's desktop.",
-        "browser" => "Control the browser or use a browser session.",
-        _ => "Run the displayed tool operation.",
-    };
-    let network = if let Some(url) = input["url"].as_str() {
-        url
-    } else if input["network"] == true {
-        "Additional network access requested"
-    } else {
-        "No additional network access requested"
-    };
-    json!({
-        "type": "approval", "id": id, "title": title, "command": command, "description": description,
-        "reason": input["reason"].as_str().unwrap_or("The agent requested this action to continue your task."),
-        "risk": risk.unwrap_or("This operation requires your explicit permission."),
-        "files": files, "network": network
-    })
+fn session_allowance(tool: &str, effect: Effect, input: &Value) -> Option<Policy> {
+    let mut policy = Policy::new(Mode::Ask, []);
+    policy.remember(tool, effect, input)?;
+    Some(policy)
 }
 
 impl DesktopHost {
-    pub(crate) fn new(session: &Session, context_limit: usize) -> Self {
+    pub(crate) fn new(session: &Session, context_limit: usize, root: PathBuf, small: bool) -> Self {
         emit(&json!({ "type": "session", "id": session.id, "context_limit": context_limit }));
         emit(&json!({ "type": "context", "tokens": crate::context::size(&crate::context::project(session)) }));
-        Self { next_id: 0 }
+        Self { next_id: 0, root, small }
     }
 
     pub(crate) fn finish(&self, messages: &[Message]) {
@@ -111,10 +116,24 @@ impl DesktopHost {
         emit(&json!({ "type": "response_final", "text": text }));
     }
 
-    fn review(&mut self, tool: &str, title: &str, input: &Value, risk: Option<&str>) -> bool {
+    fn review(&mut self, tool: &str, input: &Value, effect: Effect, risk: Option<&str>, scoped: bool) -> Approval {
         self.next_id += 1;
-        emit(&approval_card(self.next_id, tool, title, input, risk));
-        read_frame(32_768).is_ok_and(|decision| decision["id"] == self.next_id && decision["allow"] == true)
+        let allowance = if scoped && risk.is_none() { session_allowance(tool, effect, input) } else { None };
+        let workspace = approval::Workspace { root: &self.root, small: self.small };
+        emit(&approval::card(self.next_id, tool, input, effect, workspace, risk, allowance.is_some()));
+        if let Ok(response) = read_frame(32_768)
+            && response["id"] == self.next_id
+        {
+            match response["decision"].as_str() {
+                Some("once") => return Approval::Once,
+                Some("session") if let Some(allowance) = allowance => {
+                    emit(&json!({ "type": "session_allowance", "commands": allowance.commands, "tools": allowance.tools }));
+                    return Approval::Always;
+                }
+                _ => {}
+            }
+        }
+        Approval::Deny("The desktop user did not approve this action.".into())
     }
 }
 
@@ -127,18 +146,19 @@ impl Host for DesktopHost {
         emit(&json!({ "type": "response_start" }));
     }
 
-    fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
-        if self.review(tool, title, input, None) {
-            Approval::Once
-        } else {
-            Approval::Deny("The desktop user did not approve this action.".into())
-        }
+    fn approve(&mut self, tool: &str, _title: &str, input: &Value) -> Approval {
+        self.review(tool, input, Effect::Exec, None, false)
+    }
+
+    fn approve_with_effect(&mut self, tool: &str, _title: &str, input: &Value, effect: Effect) -> Approval {
+        self.review(tool, input, effect, None, true)
     }
 
     fn confirm_shell_risk(&mut self, input: &Value, risk: &str) -> std::result::Result<(), String> {
-        self.review("shell", "Review a high-risk command", input, Some(risk))
-            .then_some(())
-            .ok_or_else(|| "The desktop user did not approve this high-risk command.".into())
+        match self.review("shell", input, Effect::Exec, Some(risk), false) {
+            Approval::Once => Ok(()),
+            _ => Err("The desktop user did not approve this high-risk command.".into()),
+        }
     }
 }
 
@@ -222,17 +242,30 @@ mod tests {
 
     #[test]
     fn approval_discloses_command_batch_and_scope() {
-        let card = approval_card(
+        let card = approval::card(
             2,
             "shell",
-            "Review command",
             &json!({ "commands": ["one", "two"], "paths": ["work/file"], "network": true }),
-            Some("High risk"),
+            Effect::Exec,
+            approval::Workspace { root: Path::new("workspace"), small: false },
+            Some("Can stop or restart services or the operating system."),
+            false,
         );
         assert_eq!(card["id"], 2);
         assert_eq!(card["command"], "one\ntwo");
-        assert_eq!(card["files"][0], "work/file");
-        assert_eq!(card["risk"], "High risk");
+        assert_eq!(card["files"][0]["path"], Path::new("work/file").as_os_str().to_string_lossy().as_ref());
+        assert_eq!(card["risk"], "Critical");
         assert_eq!(card["network"], "Additional network access requested");
+        assert_eq!(card["remember"], false);
+    }
+
+    #[test]
+    fn session_approval_uses_the_same_scope_and_one_time_exceptions_as_policy() {
+        let path = json!({"path":"/project/notes.txt"});
+        let grant = session_allowance("edit", Effect::Write, &path).unwrap();
+        assert_eq!(grant.check("edit", Effect::Write, &path), crate::policy::Verdict::Allow);
+        assert_eq!(grant.check("edit", Effect::Write, &json!({"path": "/project/other.txt"})), crate::policy::Verdict::Ask);
+        assert!(session_allowance("browser", Effect::Exec, &json!({"action": "login"})).is_none());
+        assert!(session_allowance("shell", Effect::Exec, &json!({"command": "git status"})).is_none());
     }
 }

@@ -1,0 +1,8 @@
+.approval-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.risk { padding: 2px 8px; border: 1px solid currentColor; border-radius: 999px; font: 650 .7rem/1.5 var(--mono); white-space: nowrap; }
+.risk-low { color: #a9dfb7; background: #1d2b22; }
+.risk-medium { color: #f3cd87; background: #392e1c; }
+.risk-high { color: #ffaf88; background: #41261e; }
+.risk-critical { color: #ff9eac; background: #441d28; }
+.approval-path { display: inline-block; margin: 0 8px 2px 0; font-family: var(--mono); }
+.approval .approval-diff { max-height: 10rem; overflow: auto; }
