@@ -54,6 +54,13 @@ struct PairPage: View {
                             .padding(.horizontal, 18).frame(height: 45).crystal(Capsule())
                     }
                     .transition(.opacity)
+                } else if !camera {
+                    Menu {
+                        AppearancePicker()
+                    } label: {
+                        Image(systemName: "circle.lefthalf.filled").font(.headline)
+                            .frame(width: 45, height: 45).crystal(Circle())
+                    }.accessibilityLabel("Appearance")
                 }
             }.padding(.horizontal, 18).padding(.top, 6)
             GeometryReader { proxy in

@@ -37,6 +37,10 @@
 	<string>Scan your Eviq pairing code to connect to your computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to the computer you choose to control Eviq.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Use the microphone for live captions and voice conversations.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Transcribe your voice on this iPhone while voice mode is open.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UILaunchScreen</key>

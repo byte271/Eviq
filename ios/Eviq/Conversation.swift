@@ -2,7 +2,15 @@ import SwiftUI
 
 struct Conversation: View {
     @Bindable var remote: Remote
-    @State private var panel = false
+    enum Panel: String, Identifiable {
+        case sessions, connection, tools, models
+        var id: String { rawValue }
+    }
+    @State private var panel: Panel?
+    @State private var speaker = Speaker()
+    @State private var voice: Voice?
+    @Environment(\.scenePhase) private var scene
+    @AppStorage("appearance") private var appearance = Appearance.system
     @State private var showSteps = false
     @State private var pinned = true
     @State private var nearEnd = true
@@ -29,52 +37,89 @@ struct Conversation: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if remote.online, let state { composer(state) }
+            if let voice {
+                VoicePanel(voice: voice, close: closeVoice) { input in
+                    remote.draft += (remote.draft.isEmpty ? "" : "\n") + input
+                    closeVoice()
+                    typing = true
+                }
+                .task { await voice.start(context: state?.chat.last?.text ?? "") }
+                .transition(reduce ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            } else if remote.online, let state { composer(state) }
         }
         .background(Color(uiColor: .systemBackground))
         .buttonStyle(Press())
         .sensoryFeedback(.selection, trigger: panel)
-        .sheet(isPresented: $panel) { Sessions(remote: remote) }
+        .sheet(item: $panel) { page in
+            Group {
+                switch page {
+                case .sessions: Sessions(remote: remote)
+                case .connection: ConnectionDetails(remote: remote)
+                case .tools, .models: WorkspaceSheet(remote: remote, models: page == .models)
+                }
+            }.preferredColorScheme(appearance.scheme)
+        }
         .onOpenURL { url in
             guard url == RunAttributes.url else { return }
-            panel = false
+            panel = nil
             typing = false
             end()
         }
         .onChange(of: state?.approval != nil) { _, active in
-            if active { panel = false; typing = false; end() }
+            if active { closeVoice(); panel = nil; typing = false; end() }
         }
         .onChange(of: state?.session) { _, _ in
-            panel = false
+            speaker.stop()
+            closeVoice()
+            panel = nil
             showSteps = false
             end()
         }
+        .onChange(of: scene) { if scene == .background { closeVoice(); speaker.stop() } }
+        .onChange(of: remote.online) { if !remote.online { closeVoice(); speaker.stop() } }
+        .onDisappear { speaker.stop(); closeVoice() }
+    }
+
+    private func closeVoice() {
+        voice?.end()
+        withAnimation(reduce ? nil : .settle) { voice = nil }
     }
 
     private var title: some View {
         HStack {
-            Button { typing = false; panel = true } label: {
+            Button { typing = false; panel = .sessions } label: {
                 Image(systemName: "line.3.horizontal.decrease").font(.title3.weight(.medium))
                     .frame(width: 46, height: 46).crystal(Circle())
             }.accessibilityLabel("Sessions and connection")
             Spacer()
-            VStack(spacing: 2) {
+            Button { typing = false; panel = .connection } label: {
+              VStack(spacing: 2) {
                 Text(state?.session == "" ? "New session" : state?.title ?? "Eviq").font(.headline).lineLimit(1)
                 HStack(spacing: 4) {
                     Image(systemName: remote.online ? "lock.fill" : "wifi.slash").font(.caption2)
                     Text(state?.project ?? remote.pair?.host ?? "").lineLimit(1)
                 }.font(.caption).foregroundStyle(.secondary)
-            }
+              }.frame(minHeight: 44).contentShape(Rectangle())
+            }.accessibilityHint("Show connection and appearance")
             Spacer()
-            Button {
-                remote.act("new")
-                typing = true
-            } label: {
-                Image(systemName: "square.and.pencil").font(.title3.weight(.medium))
-                    .frame(width: 46, height: 46).crystal(Circle())
-            }.accessibilityLabel("New session")
-                .disabled(!ready || state?.busy == true || !text.isEmpty)
-        }.padding(.horizontal, 17).padding(.vertical, 8)
+            HStack(spacing: 0) {
+                Button {
+                    speaker.stop()
+                    typing = false
+                    withAnimation(reduce ? nil : .settle) { voice = Voice() }
+                } label: {
+                    Image(systemName: "waveform").frame(width: 44, height: 46)
+                }.accessibilityLabel("Voice mode")
+                    .disabled(!remote.online || state?.approval != nil)
+                Button {
+                    remote.act("new")
+                    typing = true
+                } label: {
+                    Image(systemName: "square.and.pencil").frame(width: 44, height: 46)
+                }.accessibilityLabel("New session")
+                    .disabled(!ready || state?.busy == true || !text.isEmpty)
+            }.font(.title3.weight(.medium)).padding(.horizontal, 3).crystal(Capsule())
+        }.padding(.horizontal, 17).padding(.vertical, 8).disabled(voice != nil)
     }
 
     private var offline: some View {
@@ -109,11 +154,14 @@ struct Conversation: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
-                    ForEach(Array(state.chat.enumerated()), id: \.offset) { _, entry in
+                    ForEach(Array(state.chat.enumerated()), id: \.offset) { index, entry in
                         if entry.role == "user" {
                             bubble(entry.text)
                         } else {
-                            Response(text: entry.text)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Response(text: entry.text).equatable()
+                                replyActions(state, at: index)
+                            }
                         }
                     }
                     if !remote.outgoing.isEmpty && state.chat.last != Workspace.Chat(role: "user", text: remote.outgoing) {
@@ -122,22 +170,26 @@ struct Conversation: View {
                     if state.busy || !state.steps.isEmpty {
                         work(state)
                     }
+                    if let tools = state.controls, tools.planned && state.mode == "plan" {
+                        Button { remote.act("carry") } label: {
+                            Label("Carry out plan", systemImage: "play.fill")
+                                .font(.subheadline.weight(.medium)).padding(12).crystal(Capsule())
+                        }.disabled(!ready || state.busy)
+                    }
                     if !state.reply.isEmpty {
-                        Response(text: state.reply)
+                        Response(text: state.reply, streaming: true).equatable()
                     }
                     if let card = state.approval {
-                        Decision(card: card, decide: { remote.act($0) })
+                        Decision(card: card, canRemember: state.controls != nil, decide: { remote.act($0) })
                             .disabled(!ready)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    if !state.busy, let last = state.chat.last, last.role == "assistant" {
-                        CopyAnswer(text: last.text)
                     }
                 }
                 .padding(.horizontal, 20).padding(.vertical, 18)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollPosition($position).defaultScrollAnchor(.bottom, for: .initialOffset)
+            .disabled(voice != nil)
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) { info in
                 info.contentSize.height - info.visibleRect.maxY < 65
@@ -156,6 +208,60 @@ struct Conversation: View {
                 }
             }
         }
+    }
+
+    private func replyActions(_ state: Workspace, at index: Int) -> some View {
+        let answer = state.chat[index].text
+        let prompt = state.chat.prefix(index).last { $0.role == "user" }?.text
+        let speaking = speaker.owner == index
+        let latest = index == state.chat.count - 1
+        return HStack(spacing: 0) {
+            CopyAnswer(text: answer)
+            Button {
+                speaker.stop()
+                if !speaking {
+                    let plain = ReplyBlock.parse(answer).map { String($0.content.characters) }.joined(separator: "\n")
+                    speaker.speak(plain, owner: index)
+                }
+            } label: {
+                actionIcon(speaking ? "stop.fill" : "speaker.wave.2")
+                    .contentTransition(.symbolEffect(.replace))
+            }.accessibilityLabel(speaking ? "Stop reading" : "Read aloud")
+            ShareLink(item: answer) { actionIcon("square.and.arrow.up") }
+                .accessibilityLabel("Share reply")
+            Menu {
+                Section(state.project) {
+                    if state.controls != nil {
+                        Button(latest ? "Branch in new chat" : "Fork session", systemImage: "arrow.triangle.branch") {
+                            remote.act("sessionCommand", text: "fork")
+                        }.disabled(!ready || state.busy || state.session.isEmpty || !text.isEmpty)
+                    }
+                    Button("Quote in draft", systemImage: "text.quote") {
+                        remote.draft += (remote.draft.isEmpty ? "" : "\n\n") + "> " + answer.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n"
+                        typing = true
+                    }
+                }
+                Section("Current model · " + state.model) {
+                    if let prompt {
+                        Button("Retry", systemImage: "arrow.triangle.2.circlepath") {
+                            remote.act("send", text: prompt)
+                        }.disabled(!ready || state.busy || !text.isEmpty)
+                    }
+                    if state.controls != nil {
+                        Button("Model settings", systemImage: "slider.horizontal.3") { panel = .models }
+                    }
+                }
+            } label: { actionIcon("ellipsis") }
+            .accessibilityLabel("More reply actions")
+        }
+        .padding(.leading, -8)
+        .tint(.primary)
+    }
+
+    private func actionIcon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 15, weight: .medium))
+            .foregroundStyle(Color.primary.opacity(0.72))
+            .frame(width: 32, height: 44).contentShape(Rectangle())
     }
 
     private func bubble(_ text: String) -> some View {
@@ -198,22 +304,39 @@ struct Conversation: View {
         typing = false
         withAnimation(reduce ? .linear(duration: 0.12) : .spring(duration: 0.44, bounce: 0.15)) {
             end()
-            remote.act(state.busy ? "steer" : "send", text: text)
+            _ = remote.act(state.busy ? "steer" : "send", text: text)
         }
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }
 
     private func composer(_ state: Workspace) -> some View {
         VStack(alignment: .leading, spacing: 9) {
+            if let tools = state.controls, !tools.queue.isEmpty || (state.busy && !text.isEmpty) {
+                HStack {
+                    Button { typing = false; panel = .tools } label: {
+                        Label("\(tools.queue.count) queued", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    Spacer()
+                    if state.busy && !text.isEmpty {
+                        Button("Send later") { remote.act("later", text: text) }
+                            .disabled(!ready || state.approval != nil)
+                    }
+                }.font(.subheadline.weight(.medium)).padding(.horizontal, 11).padding(.top, 5)
+            }
             TextField(state.busy ? "Guide Eviq…" : "Message Eviq", text: $remote.draft, axis: .vertical)
                 .lineLimit(1...6).focused($typing).padding(.horizontal, 11).padding(.top, 10)
                 .disabled(state.approval != nil)
             HStack(spacing: 9) {
-                Button { typing = false; panel = true } label: {
+                Button { typing = false; panel = .tools } label: {
                     Image(systemName: "plus").font(.system(size: 19, weight: .medium))
                         .frame(width: 40, height: 40).background(.primary.opacity(0.055), in: Circle())
-                }.accessibilityLabel("Session menu")
-                Text(state.model).font(.subheadline.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                }.accessibilityLabel("Workspace tools")
+                Button { typing = false; panel = .models } label: {
+                    HStack(spacing: 5) {
+                        Text(state.model).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                    }.font(.subheadline.weight(.medium)).foregroundStyle(.secondary).frame(minHeight: 40)
+                }.accessibilityLabel("Model and permissions")
                 Spacer(minLength: 0)
                 if typing {
                     Button { typing = false } label: {
@@ -266,46 +389,12 @@ private struct Pulse: View {
     }
 }
 
-private struct Response: View {
-    let text: String
-    var body: some View {
-        let parts = text.components(separatedBy: "\u{60}\u{60}\u{60}")
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(parts.indices, id: \.self) { i in
-                let content = parts[i].trimmingCharacters(in: .newlines)
-                if i.isMultiple(of: 2) {
-                    Text((try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(content))
-                        .lineSpacing(4)
-                } else {
-                    ScrollView(.horizontal) {
-                        Text(content).font(.footnote.monospaced()).padding(14)
-                    }.background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
-                }
-            }
-        }.textSelection(.enabled)
-    }
-}
-
-private struct CopyAnswer: View {
-    let text: String
-    @State private var copied = false
-    var body: some View {
-        Button {
-            UIPasteboard.general.string = text
-            copied = true
-        } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .contentTransition(.symbolEffect(.replace)).frame(width: 44, height: 44)
-        }.foregroundStyle(.secondary).accessibilityLabel("Copy reply")
-        .task(id: copied) {
-            if copied { try? await Task.sleep(for: .seconds(1.6)); copied = false }
-        }
-    }
-}
 
 private struct Decision: View {
     let card: Workspace.Approval
+    let canRemember: Bool
     let decide: (String) -> Void
+    @State private var confirm = false
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("\(card.risk) risk", systemImage: "hand.raised").font(.subheadline.weight(.semibold))
@@ -323,6 +412,13 @@ private struct Decision: View {
             HStack {
                 Button("Deny") { decide("deny") }.frame(maxWidth: .infinity)
                 Button { decide("once") } label: { Text("Allow once").actionPill() }
+            }
+            if canRemember && card.remember == true {
+                Button("Always allow for this session") { confirm = true }
+                    .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
+                    .confirmationDialog("Allow matching actions for this session?", isPresented: $confirm, titleVisibility: .visible) {
+                        Button("Allow for session") { decide("session") }
+                    }
             }
         }.padding(18).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 24))
     }
@@ -363,6 +459,7 @@ private struct Sessions: View {
                         if !canSwitch { Text("Switch sessions after the task finishes and your draft is clear.") }
                     }
                     Section("Desktop") {
+                        AppearancePicker()
                         LabeledContent("Model", value: state.model)
                         LabeledContent("Mode", value: state.mode.capitalized)
                         LabeledContent("Private address", value: remote.pair?.host ?? "")
@@ -380,5 +477,32 @@ private struct Sessions: View {
         .presentationDetents([.fraction(0.56), .large])
         .presentationDragIndicator(.visible)
         .tint(.primary)
+    }
+}
+
+private struct ConnectionDetails: View {
+    let remote: Remote
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Label(remote.online ? "Encrypted connection" : "Offline",
+                          systemImage: remote.online ? "lock.fill" : "wifi.slash")
+                        .font(.headline)
+                    LabeledContent("Project", value: remote.workspace?.project ?? "—")
+                    LabeledContent("Address", value: remote.pair?.host ?? "—")
+                    if remote.online { LabeledContent("Encryption", value: "TLS 1.3") }
+                } footer: {
+                    Text("The lock shows that messages and actions are encrypted between this iPhone and your paired computer.")
+                }
+                Section("Appearance") { AppearancePicker().pickerStyle(.segmented) }
+            }
+            .navigationTitle("Connection").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+        .presentationDetents([.fraction(0.61), .large])
+        .presentationDragIndicator(.visible)
     }
 }

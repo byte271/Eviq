@@ -7,11 +7,15 @@ struct Workspace: Decodable {
     struct Chat: Decodable, Equatable { let role, text: String }
     struct Session: Decodable, Identifiable { let id, title: String }
     struct Step: Decodable { let title: String; let done, error: Bool }
-    struct Receipt: Decodable { let id, error: String }
+    struct Receipt: Decodable {
+        let id, error: String
+        let rows: [ToolRow]?
+    }
     struct Approval: Decodable {
         struct File: Decodable { let full_path: String }
         let title, description, command, risk, risk_detail, network: String
         let reason: String?
+        let remember: Bool?
         let files: [File]
         let preview: [String]?
     }
@@ -22,6 +26,36 @@ struct Workspace: Decodable {
     let steps: [Step]
     let approval: Approval?
     let ack: Receipt
+    let controls: Controls?
+}
+
+struct ToolRow: Decodable {
+    let title: String
+    let detail, body, value: String?
+    let selected: Bool?
+}
+
+struct Controls: Decodable {
+    struct Option: Decodable { let value, label, hint: String }
+    struct Member: Decodable, Identifiable { let id: Int; let member, state, detail: String }
+    struct Agent: Decodable, Identifiable {
+        let id, name, model: String
+        let enabled: Bool
+        let models: [String]
+    }
+    struct Checkpoint: Decodable { let n: Int; let label: String; let time: Double }
+    struct PlanItem: Decodable { let text, status: String }
+
+    let branch, notice, effort, aside: String
+    let context, limit: Int
+    let ensemble, planned: Bool
+    let profiles: [ToolRow]
+    let modes, efforts: [Option]
+    let agents: [Agent]
+    let members: [Member]
+    let queue, changes: [String]
+    let tasks: [PlanItem]
+    let checkpoints: [Checkpoint]?
 }
 
 struct Pairing: Codable, Equatable {

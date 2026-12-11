@@ -14,9 +14,14 @@
 		6191A4F2CCF5B9BC9331ED19 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2639FCE8E7DEB97C21BBC95F /* Assets.xcassets */; };
 		6FDAAA34A2260C8D7DFCA98E /* RunAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0DF1DA016AFF74E48438CD6 /* RunAttributes.swift */; };
 		811285A38E40E0DF07A6A240 /* Remote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1644F7148CE31E228603A6A5 /* Remote.swift */; };
+		92EF3177BECB492FB72B9A9E /* Response.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6AF6420A0308DE46A3DC329 /* Response.swift */; };
+		9370A383F4F346B6F8B551B6 /* SessionTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F4BF8A75E8C2CA3D1C372E4 /* SessionTools.swift */; };
 		99B2D12F2759EA65B730A4B9 /* RunAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0DF1DA016AFF74E48438CD6 /* RunAttributes.swift */; };
+		C4D3677970CFE4AF825BFE53 /* Voice.swift in Sources */ = {isa = PBXBuildFile; fileRef = A71EF8565707AE9A94A8408D /* Voice.swift */; };
 		C8F7761475146E39ADA21F8B /* EviqLive.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 111F3E4EF13B94540D4BFD30 /* EviqLive.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		CAE6D9A971D19F157416DF99 /* RunActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F29061B2848B0326F2EB22E3 /* RunActivity.swift */; };
+		CC03E4E2B6B40CB640808461 /* WorkspaceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80FB0E4EA6770A5925E4EA97 /* WorkspaceSheet.swift */; };
+		CEAF5F9C29B54A76A7F97081 /* VoicePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2126BD3063FA6B68023257A9 /* VoicePanel.swift */; };
 		F6A9FA55A8FE70299D6E7F0E /* Conversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36ACD9F6652B0822D2C014C9 /* Conversation.swift */; };
 		F72BC7BF8562AEE6A5996C93 /* PairPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47184D96EF4DD24D7F44CD0E /* PairPage.swift */; };
 		FE82ABF395221D3377A3D5F5 /* Motion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3571D4E9B7935676C1D36B6D /* Motion.swift */; };
@@ -57,6 +62,8 @@
 		04195C47C51D92A2D5B3A440 /* Eviq.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Eviq.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		111F3E4EF13B94540D4BFD30 /* EviqLive.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = EviqLive.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		1644F7148CE31E228603A6A5 /* Remote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Remote.swift; sourceTree = "<group>"; };
+		1F4BF8A75E8C2CA3D1C372E4 /* SessionTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionTools.swift; sourceTree = "<group>"; };
+		2126BD3063FA6B68023257A9 /* VoicePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePanel.swift; sourceTree = "<group>"; };
 		2639FCE8E7DEB97C21BBC95F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		34443633E2B624359D25ECFE /* EviqTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = EviqTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		3571D4E9B7935676C1D36B6D /* Motion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Motion.swift; sourceTree = "<group>"; };
@@ -65,9 +72,12 @@
 		47184D96EF4DD24D7F44CD0E /* PairPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairPage.swift; sourceTree = "<group>"; };
 		4D38AB6C675EE770EECFC932 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		529985AB03C3240A48FC78F6 /* EviqLive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EviqLive.swift; sourceTree = "<group>"; };
+		80FB0E4EA6770A5925E4EA97 /* WorkspaceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSheet.swift; sourceTree = "<group>"; };
 		879878A0194E3BEC262D1082 /* RemoteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTests.swift; sourceTree = "<group>"; };
 		A0DF1DA016AFF74E48438CD6 /* RunAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunAttributes.swift; sourceTree = "<group>"; };
+		A71EF8565707AE9A94A8408D /* Voice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Voice.swift; sourceTree = "<group>"; };
 		BB16913CB82320A699212099 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
+		C6AF6420A0308DE46A3DC329 /* Response.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Response.swift; sourceTree = "<group>"; };
 		CD2E48FBC0F17F911CB1580C /* EviqApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EviqApp.swift; sourceTree = "<group>"; };
 		F29061B2848B0326F2EB22E3 /* RunActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunActivity.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -122,7 +132,12 @@
 				47184D96EF4DD24D7F44CD0E /* PairPage.swift */,
 				BB16913CB82320A699212099 /* Protocol.swift */,
 				1644F7148CE31E228603A6A5 /* Remote.swift */,
+				C6AF6420A0308DE46A3DC329 /* Response.swift */,
 				F29061B2848B0326F2EB22E3 /* RunActivity.swift */,
+				1F4BF8A75E8C2CA3D1C372E4 /* SessionTools.swift */,
+				A71EF8565707AE9A94A8408D /* Voice.swift */,
+				2126BD3063FA6B68023257A9 /* VoicePanel.swift */,
+				80FB0E4EA6770A5925E4EA97 /* WorkspaceSheet.swift */,
 			);
 			path = Eviq;
 			sourceTree = "<group>";
@@ -253,8 +268,13 @@
 				F72BC7BF8562AEE6A5996C93 /* PairPage.swift in Sources */,
 				1ED8DF4612E702DAC56F37AF /* Protocol.swift in Sources */,
 				811285A38E40E0DF07A6A240 /* Remote.swift in Sources */,
+				92EF3177BECB492FB72B9A9E /* Response.swift in Sources */,
 				CAE6D9A971D19F157416DF99 /* RunActivity.swift in Sources */,
 				99B2D12F2759EA65B730A4B9 /* RunAttributes.swift in Sources */,
+				9370A383F4F346B6F8B551B6 /* SessionTools.swift in Sources */,
+				C4D3677970CFE4AF825BFE53 /* Voice.swift in Sources */,
+				CEAF5F9C29B54A76A7F97081 /* VoicePanel.swift in Sources */,
+				CC03E4E2B6B40CB640808461 /* WorkspaceSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

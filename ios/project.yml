@@ -33,6 +33,8 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         CADisableMinimumFrameDurationOnPhone: true
         NSCameraUsageDescription: Scan your Eviq pairing code to connect to your computer.
+        NSMicrophoneUsageDescription: Use the microphone for live captions and voice conversations.
+        NSSpeechRecognitionUsageDescription: Transcribe your voice on this iPhone while voice mode is open.
         NSLocalNetworkUsageDescription: Connect to the computer you choose to control Eviq.
   EviqLive:
     type: app-extension

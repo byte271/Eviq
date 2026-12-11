@@ -2,6 +2,38 @@ import XCTest
 @testable import Eviq
 
 final class RemoteTests: XCTestCase {
+    func testVoiceSnapshotsReadEachSentenceOnce() {
+        var transcript = VoiceTranscript()
+        XCTAssertEqual(transcript.update("It costs 3.", final: false), "")
+        XCTAssertEqual(transcript.update("It costs 3.5. Use", final: false), "It costs 3.5.")
+        XCTAssertEqual(transcript.update("It costs 3.5. Use this!", final: false), "Use this!")
+        XCTAssertEqual(transcript.update("It costs 3.5. Use this!", final: true), "")
+        var chinese = VoiceTranscript()
+        XCTAssertEqual(chinese.update("收到。接下", final: false), "收到。")
+        XCTAssertEqual(chinese.update("收到。接下来", final: true), "接下来")
+    }
+
+    func testStreamingMarkdown() {
+        func last(_ source: String) -> String? {
+            ReplyBlock.parse(source, streaming: true).last.map { String($0.content.characters) }
+        }
+        XCTAssertEqual(last("Keep it **sim"), "Keep it sim")
+        XCTAssertEqual(last("Keep it **simple*"), "Keep it simple")
+        XCTAssertEqual(last("Keep it **simple**"), "Keep it simple")
+        XCTAssertEqual(last("Use `Note"), "Use Note")
+        XCTAssertEqual(last("2 * 3"), "2 * 3")
+        XCTAssertEqual(last("```python\nfn(**args"), "fn(**args\n")
+    }
+
+    func testReplyLayout() {
+        let blocks = ReplyBlock.parse("## Next\n\n2. **Save** now\n   - Nested\n3. Finish\n\n```swift\n    let count = 2")
+        XCTAssertEqual(blocks.first?.heading, 2)
+        XCTAssertEqual(blocks.map(\.marker), ["", "2.", "•", "3.", ""])
+        XCTAssertEqual(blocks.map(\.depth), [0, 1, 2, 1, 0])
+        XCTAssertEqual(blocks.last?.language, "swift")
+        XCTAssertEqual(blocks.last.map { String($0.content.characters) }, "    let count = 2\n")
+    }
+
     func testApprovalWithoutReasonOrPreview() throws {
         let data = Data("""
         {"title":"Review write","description":"Create a file","command":"","reason":null,

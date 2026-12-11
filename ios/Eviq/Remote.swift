@@ -165,24 +165,26 @@ final class Remote {
         problem = error
     }
 
-    func act(_ type: String, text: String = "") {
-        guard let workspace, online, pending.isEmpty else { return }
+    @discardableResult
+    func act(_ type: String, text: String = "") -> String? {
+        guard let workspace, online, pending.isEmpty else { return nil }
         let id = UUID().uuidString
         let fields = ["type": type, "scope": workspace.scope, "id": id, "text": text]
         guard Frames.request(fields) != nil, type != "steer" || text.utf8.count <= 12000 else {
             problem = "Shorten the message and try again."
-            return
+            return nil
         }
         pending = id
         problem = ""
-        if type == "send" || type == "steer" {
+        if type == "send" || type == "steer" || type == "later" {
             outgoing = text
             draft = ""
         }
         channel?.send(fields)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (type == "scan" || type == "model" ? 45 : 12)) { [weak self] in
             guard let self, pending == id else { return }
             recover("No confirmation yet. Check the conversation before trying again.")
         }
+        return id
     }
 }
