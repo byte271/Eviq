@@ -312,6 +312,22 @@ fn captured_worker_output(data: &Path, task: usize, session_id: &str, max_bytes:
     Ok(bounded_exact_tail(&text, max_bytes))
 }
 
+fn has_worker_capture(data: &Path, task: usize) -> Result<bool> {
+    let dir = data.join("worker-results");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("listing worker captures in {}", dir.display())),
+    };
+    let prefix = format!("{task}-");
+    for entry in entries {
+        if entry?.file_name().to_str().is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".txt")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Exact evidence from one worker invocation. The captured final response is primary evidence
 /// because it is tied to the process invocation rather than whatever a reused session later contains; for older
 /// unshared sessions the transcript final response remains compatible evidence. The headless output
@@ -335,6 +351,11 @@ fn dependency_worker_output(
         } else {
             Ok(None)
         };
+    }
+    // A reused display name can resolve to a different canonical id. A capture for the task
+    // still rules out legacy fallback: the resolved transcript is not that worker invocation.
+    if has_worker_capture(data, task.id)? {
+        return Ok(None);
     }
     if !shared_session && let Some(text) = final_assistant_text(&session).and_then(|text| bounded_exact_tail(&text, max_bytes)) {
         return Ok(Some(text));
@@ -1939,9 +1960,10 @@ Verification: the focused test passes."
         let old_path = old.path().unwrap();
         drop(old);
         write_invocation_output(&data, dependency, &old_id, "dependency worker prompt", "deleted session output");
-        std::fs::remove_file(old_path).unwrap();
 
         let mut replacement = Session::create(&sessions, &root).unwrap();
+        assert_ne!(replacement.id, old_id);
+        std::fs::remove_file(old_path).unwrap();
         replacement.record(crate::session::Record::Name { name: "reused result".into() }).unwrap();
         record_text(&mut replacement, crate::message::Role::Assistant, "replacement session reply");
         drop(replacement);
