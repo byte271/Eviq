@@ -199,6 +199,27 @@ pub(crate) fn session_path(dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{id}.jsonl")))
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Transfer {
+    Export { file: PathBuf, session: String, code: crate::transfer::Code, redact: bool },
+    Import { file: PathBuf, sha256: String, key: String, apply: bool },
+}
+
+pub(crate) fn transfer(root: &Path, data: &Path, sessions: &Path) -> Result<()> {
+    match serde_json::from_value::<Transfer>(read_frame(32_768)?)? {
+        Transfer::Export { file, session, code, redact } => {
+            let log = session_path(sessions, &session)?;
+            ensure!(!crate::session::live_ids(sessions).contains(&session), "wait for the session to finish before exporting");
+            emit(&crate::transfer::write_package(&file, root, data, &log, code, redact)?);
+        }
+        Transfer::Import { file, sha256, key, apply } => {
+            emit(&crate::transfer::inspect_or_restore(&file, root, data, &sha256, key, apply)?);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn sessions(dir: &Path, id: Option<&str>, export: Option<&Path>) -> Result<()> {
     if let Some(id) = id {
         let s = Session::read(&session_path(dir, id)?)?;

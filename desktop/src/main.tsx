@@ -11,6 +11,7 @@ import "./polish.css";
 const Markdown = lazy(() => import("./markdown"));
 const NetworkPanel = lazy(() => import("./network"));
 const Timeline = lazy(() => import("./timeline"));
+const Transfer = lazy(() => import("./transfer"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
@@ -98,6 +99,7 @@ function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
   const [network, setNetwork] = createSignal(false);
   const [showTimeline, setShowTimeline] = createSignal(false);
+  const [transfer, setTransfer] = createSignal<"export" | "import">();
   const [activity, setActivity] = createSignal<Action[]>([]);
   const [choice, setChoice] = createSignal(readPreference("eviq.agent", ""));
   const [provider, setProvider] = createSignal<Provider>(readPreference("eviq.provider", "local"));
@@ -343,6 +345,12 @@ function App() {
         </header>
         <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
         <Show when={showTimeline()}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={() => setShowTimeline(false)} /></Show>
+        <Show when={transfer()} keyed>{mode => <Transfer mode={mode} project={project()} session={session()} close={() => setTransfer(undefined)}
+          restored={(target, id) => {
+            setTransfer(undefined);
+            pickProject(target);
+            void loadSession(id);
+          }} />}</Show>
         <aside class="side">
           <div class="pane-heading"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}><PlusIcon /></button></div>
           <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path =>
@@ -350,6 +358,9 @@ function App() {
           }</For>
           <div class="pane-heading session-header"><span>SESSIONS</span><button aria-label="New session" disabled={busy() || !project()} onClick={clearTurn}><PlusIcon /></button></div>
           <For each={sessions()} fallback={<p class="hint">No saved sessions here yet.</p>}>{item => <button classList={{ row: true, current: item.id === session() }} disabled={busy()} onClick={() => void loadSession(item.id)}>{item.title || item.id}</button>}</For>
+          <div class="pane-heading session-header">WORKSPACE TRANSFER</div>
+          <button class="row" disabled={busy() || !session()} onClick={() => setTransfer("export")}>Export workspace</button>
+          <button class="row" disabled={busy()} onClick={() => setTransfer("import")}>Import workspace</button>
           <span class="sidebar-foot">{choice() && choice() !== "None of these" ? `Familiar with ${choice()}` : "Your work stays in view."}</span>
         </aside>
         <section class="chat">

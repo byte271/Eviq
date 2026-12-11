@@ -183,6 +183,34 @@ async fn network_data(policy: Option<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn workspace_transfer(state: State<'_, Desktop>, project: String, request: Value) -> Result<Value, String> {
+    let turn = state.turn.lock().await;
+    if turn.is_some() {
+        return Err("Wait for the current turn to finish.".into());
+    }
+    let mut frame = serde_json::to_vec(&request).map_err(|_| "Could not encode the transfer request.")?;
+    frame.push(b'\n');
+    if frame.len() > 32_768 {
+        return Err("Transfer request is too large.".into());
+    }
+    let mut command = core(&project_root(&project)?)?;
+    command.arg("desktop-transfer").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|_| "Could not start the bundled Eviq core.")?;
+    child
+        .stdin
+        .take()
+        .ok_or("Could not open the transfer input.")?
+        .write_all(&frame)
+        .await
+        .map_err(|_| "Could not send the transfer request.")?;
+    let output = child.wait_with_output().await.map_err(|_| "Could not read the transfer response.")?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the transfer response.".into())
+}
+
+#[tauri::command]
 async fn send_prompt(app: AppHandle, project: String, session: Option<String>, prompt: String) -> Result<(), String> {
     let state = app.state::<Desktop>();
     let mut turn = state.turn.lock().await;
@@ -331,7 +359,16 @@ fn main() {
         .manage(Desktop::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![connect, session_data, network_data, send_prompt, respond, stop, report_issue])
+        .invoke_handler(tauri::generate_handler![
+            connect,
+            session_data,
+            network_data,
+            workspace_transfer,
+            send_prompt,
+            respond,
+            stop,
+            report_issue
+        ])
         .run(tauri::generate_context!())
         .expect("could not start Eviq Desktop");
 }

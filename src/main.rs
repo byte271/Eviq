@@ -132,6 +132,8 @@ enum Command {
         #[arg(long)]
         update: bool,
     },
+    #[command(hide = true)]
+    DesktopTransfer,
     /// List or delete this workspace's sessions.
     #[command(alias = "sessions")]
     Session {
@@ -489,6 +491,9 @@ async fn run(cli: Cli) -> Result<()> {
     let sessions = data.join("sessions");
     if let Some(Command::DesktopSession { id, export_timeline }) = &cli.command {
         return desktop::sessions(&sessions, id.as_deref(), export_timeline.as_deref());
+    }
+    if matches!(cli.command, Some(Command::DesktopTransfer)) {
+        return desktop::transfer(&root, &data, &sessions);
     }
     if let Some(Command::Export { file, code, redact }) = &cli.command {
         let path = session::latest_closed(&sessions).context("no closed session to export")?;

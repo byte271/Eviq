@@ -1,0 +1,14 @@
+.transfer-dialog { width: min(620px, calc(100vw - 36px)); }
+.transfer-dialog fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.transfer-dialog label { display: grid; gap: 6px; margin: 14px 0; font-size: .87rem; }
+.transfer-dialog .transfer-checkbox { display: flex; align-items: center; gap: 8px; }
+.transfer-dialog input { font-family: var(--mono); }
+.transfer-path, .transfer-copy { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.transfer-path { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.transfer-path small { display: block; margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }
+.transfer-copy input { flex: 1; }
+.transfer-report { border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+.transfer-report[data-status="Safe"] h3 { color: var(--add); }
+.transfer-report[data-status="Risky"] h3 { color: var(--accent); }
+.transfer-report[data-status="Rejected"] h3 { color: var(--del); }
+.transfer-dialog .actions { margin-top: 18px; }

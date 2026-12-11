@@ -461,8 +461,21 @@ fn store_manifest(store: &Store, manifest: &Manifest, objects: &mut BTreeMap<Dig
 }
 
 pub(crate) fn export_package(file: &Path, root: &Path, data: &Path, log: &Path, code: Code, personal: bool) -> Result<()> {
+    let receipt = write_package(file, root, data, log, code, personal)?;
+    println!("SHA-256: {}", receipt.sha256);
+    println!("Key: {}", receipt.key);
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct Receipt {
+    sha256: String,
+    key: String,
+}
+
+pub(crate) fn write_package(file: &Path, root: &Path, data: &Path, log: &Path, code: Code, personal: bool) -> Result<Receipt> {
     ensure!(file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("eviq")), "use the .eviq extension");
-    let s = Session::open(log)?;
+    let s = Session::read(log)?;
     let scrub = Scrub::new(root, personal);
     let cfg = crate::config::Config::load()?;
     let memory = crate::config::config_dir()
@@ -527,9 +540,7 @@ pub(crate) fn export_package(file: &Path, root: &Path, data: &Path, log: &Path, 
     getrandom::getrandom(&mut key).map_err(|e| anyhow!("cannot generate package key: {e}"))?;
     let bytes = seal(&pkg, &key)?;
     snapshot::durable_write_new(file, &bytes, Some(0o600))?;
-    println!("SHA-256: {}", hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()));
-    println!("Key: {}", hex(&key));
-    Ok(())
+    Ok(Receipt { sha256: hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()), key: hex(&key) })
 }
 
 fn target_entry(root: &Path, rel: &str, old: Option<&Entry>) -> Result<()> {
@@ -599,23 +610,58 @@ fn restore(pkg: Package, root: &Path, data: &Path) -> Result<String> {
     Ok(s.id.clone())
 }
 
-pub(crate) fn import_package(file: &Path, root: &Path, expected: Option<&str>, yes: bool, scan_only: bool) -> Result<()> {
-    let result = (|| {
+fn inspect_package(
+    file: &Path,
+    root: &Path,
+    expected: Option<&str>,
+    read_key: impl FnOnce() -> Result<String>,
+) -> Result<(Package, BTreeSet<&'static str>)> {
+    (|| {
         let expected = parse_hex(expected.context("supply the sender's SHA-256 with --sha256")?)?;
         let absolute = file.canonicalize().context("opening workspace package")?;
         let bytes = crate::tools::read_open_file(&crate::tools::open_read_path(&absolute)?, MAX_PACKAGE)?;
         verify_hash(&bytes, &expected)?;
+        let pkg = open(&bytes, &parse_hex(&read_key()?)?)?;
+        let report = scan(&pkg, root)?;
+        applicable(&pkg, root)?;
+        Ok((pkg, report))
+    })()
+    .map_err(|e: anyhow::Error| anyhow!("Rejected: {e}"))
+}
+
+pub(crate) fn inspect_or_restore(
+    file: &Path,
+    root: &Path,
+    data: &Path,
+    expected: &str,
+    key: String,
+    apply: bool,
+) -> Result<serde_json::Value> {
+    let (pkg, report) = match inspect_package(file, root, Some(expected), || Ok(key)) {
+        Ok(result) => result,
+        Err(e) => return Ok(serde_json::json!({"status": "Rejected", "details": [e.to_string()]})),
+    };
+    let status = if report.is_empty() { "Safe" } else { "Risky" };
+    let session = if apply {
+        crate::snapshot::create_private_dir(data)?;
+        let _write = crate::tasks::lock_workspace_write(data)?;
+        Some(restore(pkg, root, data)?)
+    } else {
+        None
+    };
+    Ok(serde_json::json!({"status": status, "details": report, "session": session}))
+}
+
+pub(crate) fn import_package(file: &Path, root: &Path, expected: Option<&str>, yes: bool, scan_only: bool) -> Result<()> {
+    let (pkg, report) = inspect_package(file, root, expected, || {
         let stdin = std::io::stdin();
         ensure!(!stdin.is_terminal(), "supply the key on standard input from a private pipe or file");
         let mut key = String::new();
         use std::io::Read;
         stdin.lock().take(67).read_line(&mut key)?;
-        let pkg = open(&bytes, &parse_hex(key.trim_end_matches(['\r', '\n']))?)?;
-        let report = scan(&pkg, root)?;
-        applicable(&pkg, root)?;
-        Ok::<_, anyhow::Error>((pkg, report))
-    })();
-    let (pkg, report) = result.map_err(|e| anyhow!("Rejected: {e}"))?;
+        key.truncate(key.trim_end_matches(['\r', '\n']).len());
+        Ok(key)
+    })?;
     if report.is_empty() {
         println!("Safe: no known package risks detected.");
     } else {
@@ -651,6 +697,31 @@ mod tests {
             history: BTreeMap::new(),
             objects: BTreeMap::from([(id, content.into())]),
         }
+    }
+
+    #[test]
+    fn desktop_scan_requires_matching_hash_and_never_restores_until_apply() {
+        let workspace = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let data = workspace.path().join("data");
+        let file = workspace.path().join("fixture.eviq");
+        let key = [9; 32];
+        for (name, expected) in [("fixture.txt", "Safe"), ("build.rs", "Risky")] {
+            let bytes = seal(&package(name, "fixture"), &key).unwrap();
+            let sum = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+            fs::write(&file, bytes).unwrap();
+            let inspect = |sha: &str, apply| inspect_or_restore(&file, destination.path(), &data, sha, hex(&key), apply).unwrap();
+            assert_eq!(inspect(&"0".repeat(64), true)["status"], "Rejected");
+            assert_eq!(inspect(&sum, false)["status"], expected);
+            assert!(!data.exists());
+            assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+        }
+        let bytes = fs::read(&file).unwrap();
+        let sum = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+        let restored = inspect_or_restore(&file, destination.path(), &data, &sum, hex(&key), true).unwrap();
+        assert!(restored["session"].is_string());
+        assert_eq!(fs::read_to_string(destination.path().join("build.rs")).unwrap(), "fixture");
+        assert!(data.join("imported-workspace").is_file());
     }
 
     #[test]
