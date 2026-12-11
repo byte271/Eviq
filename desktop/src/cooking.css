@@ -20,7 +20,7 @@
 
 .cooking-label { position: absolute; left: 70px; bottom: 11px; color: var(--muted); font-size: .8rem; font-weight: 560; white-space: nowrap; opacity: 0; translate: -6px 0; transition: opacity 260ms var(--ease) 120ms, translate 260ms var(--ease) 120ms; }
 .cooking-label:not([data-state="idle"]) { opacity: 1; translate: 0 0; }
-.cooking-label[data-state="waiting"] { color: var(--accent); }
+.cooking-label[data-state="waiting"] { color: var(--warn); }
 .cooking-label[data-state="served"] { color: var(--add); }
 .cooking-label[data-state="trouble"] { color: var(--remove); }
 

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Show, createSignal, onCleanup, onMount } from "solid-js";
+import Page from "./page";
 import "./live.css";
 
 type Mode = "agent" | "paused" | "manual" | "stopped";
@@ -73,11 +74,7 @@ export default function LivePanel(props: { project: string; session: string; bus
     void send({ action: "key", key: event.key });
   }
 
-  return <section class="live-panel" aria-labelledby="live-heading">
-    <header>
-      <div><span class="eyebrow">SANDBOXED DISPLAY</span><h2 id="live-heading">Live desktop</h2></div>
-      <button disabled={starting()} onClick={props.close}>Close</button>
-    </header>
+  return <Page id="live-heading" class="live-page" eyebrow="SANDBOXED DISPLAY" title="Live desktop" back={props.close} locked={starting()}>
     <p class="live-status" role="status"><span classList={{ online: mode() !== "stopped" }} />{labels[mode()]}</p>
     <Show when={issue()}><p class="issue" role="alert">{issue()}</p></Show>
     <Show when={image()} fallback={<p class="live-empty">Start an isolated display to see approved Computer Use actions here. No host windows, files, or pointer are shared.</p>}>
@@ -103,5 +100,5 @@ export default function LivePanel(props: { project: string; session: string; bus
     <p class="hint">{mode() === "manual" ? "Click or type in the preview. Press Escape to leave keyboard control."
       : mode() === "stopped" ? "Starts before the next agent turn. Preview frames aren't saved."
       : "Agent actions still require approval. Pause or take over blocks new actions; Stop ends the display immediately."}</p>
-  </section>;
+  </Page>;
 }

@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import { For, Show, createSignal, onMount } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
 import { Select } from "./select";
 import "./network.css";
+import Page from "./page";
 import "./transfer.css";
 
 type Code = "none" | "diff" | "full";
@@ -14,7 +15,6 @@ export default function Transfer(props: {
   mode: "export" | "import"; project: string; session?: string;
   close: () => void; restored: (project: string, session: string) => void;
 }) {
-  let dialog!: HTMLDialogElement;
   const [code, setCode] = createSignal<Code>("none");
   const [redact, setRedact] = createSignal(true);
   const [file, setFile] = createSignal("");
@@ -26,7 +26,6 @@ export default function Transfer(props: {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const [copied, setCopied] = createSignal("");
-  onMount(() => dialog.showModal());
 
   async function choose(kind: "file" | "destination") {
     try {
@@ -80,10 +79,7 @@ export default function Transfer(props: {
     }
   }
 
-  return <dialog class="workspace-dialog transfer-dialog" ref={dialog} onClose={props.close}
-    onCancel={event => { if (busy()) event.preventDefault(); }} aria-labelledby="transfer-heading">
-    <header><div><span class="eyebrow">WORKSPACE TRANSFER</span><h2 id="transfer-heading">{props.mode === "export" ? "Export workspace" : "Import workspace"}</h2></div>
-      <button disabled={busy()} onClick={() => dialog.close()}>Close</button></header>
+  return <Page id="transfer-heading" class="transfer-page" eyebrow="WORKSPACE TRANSFER" title={props.mode === "export" ? "Export workspace" : "Import workspace"} back={props.close} locked={busy()}>
     <Show when={error()}><p class="issue" role="alert">{error()}</p></Show>
     <Show when={props.mode === "export"} fallback={
       <form onSubmit={event => { event.preventDefault(); void importPackage(false); }}>
@@ -138,5 +134,5 @@ export default function Transfer(props: {
         </section>;
       }}</Show>
     </Show>
-  </dialog>;
+  </Page>;
 }

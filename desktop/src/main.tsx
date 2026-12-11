@@ -1,14 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ErrorBoundary, For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
+import { ErrorBoundary, For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import { Logo } from "./brand";
 import { Mascot, kitchenState } from "./cooking";
 import { Menu } from "./menu";
 import HostAccess from "./host";
+import Page from "./page";
 import { Icon } from "./icons";
-import { StepCard, type Step } from "./step";
+import type { Step } from "./step";
+import { WorkGroup, type Work } from "./work";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
@@ -17,7 +19,7 @@ import "./polish.css";
 import "./home.css";
 
 const Markdown = lazy(() => import("./markdown"));
-import { MemberSession, TeamDialog, TeamPanel, fullName, logged, person, type Entry, type Member, type Plan } from "./team";
+import { MemberSession, TeamStart, TeamPanel, fullName, logged, person, type Entry, type Member, type Plan } from "./team";
 const NetworkPanel = lazy(() => import("./network"));
 const McpPanel = lazy(() => import("./mcp"));
 const SkillLibrary = lazy(() => import("./skills"));
@@ -30,11 +32,12 @@ const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aid
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai";
 type Session = { id: string; title: string };
-type Message = { role: "user" | "assistant" | "step"; text: string };
+type Message = { role: "user" | "assistant" | "step" | "thought"; text: string; at?: number; end?: number };
 type Diff = { path: string; before: string; after: string };
 type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
   | { type: "text"; text: string }
+  | { type: "thinking"; text: string }
   | { type: "response_start" }
   | { type: "response_final"; text: string | null }
   | { type: "call"; id: string; tool: string; title: string }
@@ -83,8 +86,8 @@ function ReportError(props: { retry: () => void }) {
       <button onClick={() => setPreview(true)}>Report on GitHub <span>↗</span></button>
     </div>
     <Show when={preview()}>
-      <div class="scrim">
-        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="report-title">
+      <div class="report-inline">
+        <section class="modal" aria-labelledby="report-title">
           <span class="eyebrow">DISCLOSURE PREVIEW</span>
           <h2 id="report-title">What we'll send</h2>
           <p>GitHub opens with a draft. You decide whether to submit it.</p>
@@ -109,12 +112,10 @@ function ReportError(props: { retry: () => void }) {
 
 function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
-  const [network, setNetwork] = createSignal(false);
-  const [mcp, setMcp] = createSignal(false);
-  const [skills, setSkills] = createSignal(false);
-  const [showTimeline, setShowTimeline] = createSignal(false);
-  const [showLive, setShowLive] = createSignal(false);
-  const [transfer, setTransfer] = createSignal<"export" | "import">();
+  /** The tool shown in the main area in place of the conversation; nothing opens as a popup. */
+  const [page, setPage] = createSignal<"network" | "mcp" | "skills" | "timeline" | "live" | "export" | "import" | "team" | "checkpoints" | "apps">();
+  const closePage = () => { setPage(undefined); queueMicrotask(() => composer?.focus()); };
+  let pages: HTMLDivElement | undefined;
   const [activity, setActivity] = createSignal<Action[]>([]);
   const [choice, setChoice] = createSignal(readPreference("eviq.agent", ""));
   const ecosystem = () => ecosystemFor(choice());
@@ -133,7 +134,7 @@ function App() {
   const [session, setSession] = createSignal<string>();
   const liveScope = createMemo(() => {
     const id = session();
-    return showLive() && id && project() ? { id, project: project() } : undefined;
+    return page() === "live" && id && project() ? { id, project: project() } : undefined;
   });
   const hostScope = createMemo(() => {
     const id = session();
@@ -178,13 +179,18 @@ function App() {
   const [renaming, setRenaming] = createSignal<string>();
   const [teamPlan, setTeamPlan] = createSignal<Plan>();
   const [teamMembers, setTeamMembers] = createSignal<Member[]>([]);
-  const [pickTeam, setPickTeam] = createSignal(false);
   const [teamLog, setTeamLog] = createSignal<Entry[]>([]);
   const [openMember, setOpenMember] = createSignal<number>();
   const member = () => teamMembers().find(item => item.id === openMember());
   let reload: { prompt: string | null } | undefined;
   let quiet = false;
   const [confirmFull, setConfirmFull] = createSignal(false);
+  function rename(save: boolean) {
+    const name = (renaming() ?? "").replace(/\s+/g, " ").trim();
+    if (renaming() === undefined) return;
+    setRenaming(undefined);
+    if (save && name && name !== sessionTitle()) void run(`/name ${name}`);
+  }
   const pickMode = (value: Mode) => { setMode(value); savePreference("eviq.mode", value); };
   const [folded, setFolded] = createSignal(readPreference("eviq.sidebar.folded", false));
   const fold = () => { setFolded(value => !value); savePreference("eviq.sidebar.folded", folded()); };
@@ -334,13 +340,31 @@ function App() {
     } catch (err) { setIssue(String(err)); }
   }
 
+  const endThought = () => setMessages(old => {
+    const last = old.at(-1);
+    return last?.role === "thought" && !last.end ? [...old.slice(0, -1), { ...last, end: Date.now() }] : old;
+  });
+  /** The conversation as shown: what Eviq did between two replies is one folded group, not a row per step. */
+  const blocks = createMemo(() => {
+    const out: ({ role: "user" | "assistant"; text: string } | { role: "work"; items: Work[] })[] = [];
+    for (const message of messages()) {
+      if (message.role === "user" || message.role === "assistant") { out.push({ role: message.role, text: message.text }); continue; }
+      const step = message.role === "step" ? steps().find(item => item.id === message.text) : undefined;
+      const item: Work | undefined = message.role === "thought" ? { kind: "thought", text: message.text, at: message.at ?? 0, end: message.end } : step ? { kind: "step", step } : undefined;
+      if (!item) continue;
+      const last = out.at(-1);
+      if (last?.role === "work") last.items.push(item); else out.push({ role: "work", items: [item] });
+    }
+    return out;
+  });
+
   function agentEvent(event: AgentEvent) {
     switch (event.type) {
       case "session": setSession(event.id); setContextLimit(event.context_limit); break;
       case "context": setContext(event.tokens); break;
       case "notice": setNotice(event.text); break;
       case "reload": reload = event; break;
-      case "checkpoints": setCheckpoints(event.items); break;
+      case "checkpoints": setCheckpoints(event.items); setPage("checkpoints"); break;
       case "team_plan": setTeamPlan(event); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); follow(); break;
       case "undelivered":
         if (!draft()) { setDraft(event.notes.map(note => note.text).join("\n")); fit(); }
@@ -348,7 +372,7 @@ function App() {
         break;
       case "team_log": setTeamLog(old => logged(old, event)); if (openMember() === event.id) follow(); break;
       case "team": setTeamMembers(old => old.some(item => item.id === event.id) ? old.map(item => item.id === event.id ? event : item) : [...old, event]); break;
-      case "captcha_start": setShowLive(false); setCaptcha(event); break;
+      case "captcha_start": setPage(undefined); setCaptcha(event); break;
       case "captcha_frame": setCaptcha(old => old && { ...old, png: event.png }); break;
       case "captcha_end": setCaptcha(undefined); break;
       case "action": setActivity(actions => [...actions, event.action]); break;
@@ -359,6 +383,7 @@ function App() {
       }
       case "response_start": setReply(""); break;
       case "response_final":
+        endThought();
         setReply("");
         if (event.text) {
           const text = event.text;
@@ -366,17 +391,26 @@ function App() {
         }
         follow();
         break;
+      case "thinking":
+        setMessages(old => {
+          const last = old.at(-1);
+          return last?.role === "thought" && !last.end ? [...old.slice(0, -1), { ...last, text: last.text + event.text }] : [...old, { role: "thought", text: event.text, at: Date.now() }];
+        });
+        follow();
+        break;
       case "text":
+        endThought();
         setReply(old => old + event.text);
         follow();
         break;
       case "call":
-        setSteps(old => [...old, { id: event.id, tool: event.tool, title: event.title }]);
+        endThought();
+        setSteps(old => [...old, { id: event.id, tool: event.tool, title: event.title, at: Date.now() }]);
         setMessages(old => [...old, { role: "step", text: event.id }]);
         follow();
         break;
       case "result": {
-        setSteps(old => old.map(step => step.id === event.id ? { ...step, ...event.outcome } : step));
+        setSteps(old => old.map(step => step.id === event.id ? { ...step, ...event.outcome, end: Date.now() } : step));
         const change = event.outcome.diff;
         if (change) setDiffs(old => [...old.filter(item => item.path !== change.path), change]);
         break;
@@ -560,7 +594,7 @@ function App() {
         </div>
         <form onSubmit={e => { e.preventDefault(); void connect(); }}>
           <div class="provider-field"><span>Provider</span><Select<Provider> label="Provider" value={provider()} disabled={testing()} options={[
-            { value: "local", label: "Local · Ollama" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" },
+            { value: "local", label: "Local (Ollama)" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" },
           ]} onChange={selected => {
             setProvider(selected); setKey(""); setProviderIssue("");
             setModel(selected === "local" ? "qwen3-coder" : selected === "anthropic" ? "claude-sonnet-4-6" : "gpt-5");
@@ -590,25 +624,12 @@ function App() {
     </Show>
     <Show when={screen() === "workspace"}>
       <main classList={{ workspace: true, reviewing: diffs().length > 0, folded: folded() }}>
-        <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
-        <Show when={skills()}><SkillLibrary project={project()} close={() => setSkills(false)} /></Show>
-        <Show when={mcp()}><McpPanel project={project()} profile={ecosystem()} close={() => setMcp(false)} /></Show>
-        <Show when={showTimeline()}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={() => setShowTimeline(false)} /></Show>
-        <Show when={liveScope()} keyed>{scope =>
-          <LivePanel project={scope.project} session={scope.id} busy={busy()} close={() => setShowLive(false)} />
-        }</Show>
-        <Show when={captcha()}>{challenge => <CaptchaLive challenge={challenge()} />}</Show>
-        <Show when={transfer()} keyed>{mode => <Transfer mode={mode} project={project()} session={session()} close={() => setTransfer(undefined)}
-          restored={(target, id) => {
-            setTransfer(undefined);
-            pickProject(target);
-            void loadSession(id);
-          }} />}</Show>
         <aside class="side" inert={folded()}>
           <div class="side-brand"><Logo small /></div>
-          <button classList={{ row: true, nav: true, current: home() }} disabled={busy()} onClick={clearTurn}><Icon name="home" />Home</button>
+          <button classList={{ row: true, nav: true, current: home() && !page() }} disabled={busy()} onClick={() => { setPage(undefined); clearTurn(); }}><Icon name="home" />Home</button>
           <label class="side-search"><Icon name="search" /><input type="search" aria-label="Search sessions" placeholder="Search sessions" value={query()} onInput={e => setQuery(e.currentTarget.value)} spellcheck={false} /></label>
-          <button class="row nav" disabled={busy() || !project()} onClick={() => { clearTurn(); composer?.focus(); }}><Icon name="plus" />New session</button>
+          <button class="row nav" disabled={busy() || !project()} onClick={() => { setPage(undefined); clearTurn(); composer?.focus(); }}><Icon name="plus" />New session</button>
+          <button classList={{ row: true, nav: true, current: page() === "skills" }} onClick={() => setPage(page() === "skills" ? undefined : "skills")}><Icon name="book" />Skills</button>
           <div class="pane-heading session-header"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}><Icon name="plus" /></button></div>
           <div class="side-scroll">
             <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path => <>
@@ -616,17 +637,53 @@ function App() {
               <Show when={path === project()}>
                 <div class="session-list">
                   <For each={shownSessions()} fallback={<p class="hint">{query().trim() ? "No sessions match." : "No saved sessions here yet."}</p>}>{item =>
-                    <button classList={{ row: true, current: item.id === session() }} title={item.title || item.id} disabled={busy()} onClick={() => void loadSession(item.id)}>{item.title || item.id}</button>
+                    <button classList={{ row: true, current: item.id === session() }} title={item.title || item.id} disabled={busy()} onClick={() => { setPage(undefined); void loadSession(item.id); }}>{item.title || item.id}</button>
                   }</For>
                 </div>
               </Show>
             </>}</For>
           </div>
         </aside>
-        <section classList={{ chat: true, home: home() }}>
+        <div class="pages" ref={pages} hidden={!page() && !captcha()}>
+          <Show when={captcha()}>{challenge => <CaptchaLive challenge={challenge()} />}</Show>
+          <Show when={!captcha()}>
+            <Switch>
+              <Match when={page() === "network"}><NetworkPanel close={closePage} /></Match>
+              <Match when={page() === "skills"}><SkillLibrary project={project()} close={closePage} /></Match>
+              <Match when={page() === "mcp"}><McpPanel project={project()} profile={ecosystem()} close={closePage} /></Match>
+              <Match when={page() === "timeline"}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={closePage} /></Match>
+              <Match when={page() === "live" && liveScope()} keyed>{scope => <LivePanel project={scope.project} session={scope.id} busy={busy()} close={closePage} />}</Match>
+              <Match when={page() === "export"}><Transfer mode="export" project={project()} session={session()} close={closePage} restored={() => {}} /></Match>
+              <Match when={page() === "import"}><Transfer mode="import" project={project()} session={session()} close={closePage}
+                restored={(target, id) => { setPage(undefined); pickProject(target); void loadSession(id); }} /></Match>
+              <Match when={page() === "team"}><TeamStart draft={draft()} close={closePage} start={(role, task) => { setPage(undefined); setDraft(`/team ${role} ${task}`); void send(); }} /></Match>
+              <Match when={page() === "checkpoints"}>
+                <Page id="checkpoints-title" eyebrow="THIS SESSION" title="Checkpoints" back={closePage}>
+                  <Show when={checkpoints()?.length} fallback={<p class="dim">No checkpoints yet. Eviq saves one before every prompt and every change.</p>}>
+                    <ul class="checkpoints">
+                      <For each={checkpoints()}>{item => <li>
+                        <span class="checkpoint-n">#{item.n}</span>
+                        <span class="checkpoint-label" title={item.label}>{item.label}<small>{item.prompt ? "Prompt" : "Step"}, {new Date(item.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></span>
+                        <button class="quiet" title="Restore files and conversation to this point" onClick={() => { setPage(undefined); void run(`/rewind ${item.n}`); }}>Rewind</button>
+                        <button class="quiet" title="Restore only the files; keep the conversation" onClick={() => { setPage(undefined); void run(`/rewind ${item.n} code`); }}>Files only</button>
+                        <button class="quiet" title="Continue from here in a new session" onClick={() => { setPage(undefined); void run(`/fork ${item.n}`); }}>Fork</button>
+                      </li>}</For>
+                    </ul>
+                  </Show>
+                </Page>
+              </Match>
+            </Switch>
+          </Show>
+        </div>
+        <section classList={{ chat: true, home: home() }} hidden={!!page() || !!captcha()}>
           <div class="chat-head">
             <button class="icon-button" aria-label={folded() ? "Show sidebar" : "Hide sidebar"} title={`${folded() ? "Show" : "Hide"} sidebar (Ctrl+B)`} aria-pressed={!folded()} onClick={fold}><Icon name="sidebar" /></button>
-            <h2>{home() ? "" : sessionTitle()}</h2>
+            <Show when={renaming() !== undefined} fallback={<h2>{home() ? "" : sessionTitle()}</h2>}>
+              <form class="rename" onSubmit={e => { e.preventDefault(); rename(true); }}>
+                <input ref={el => queueMicrotask(() => { el.focus(); el.select(); })} aria-label="Session name" maxLength={80} value={renaming()} onInput={e => setRenaming(e.currentTarget.value)}
+                  onKeyDown={e => { if (e.key === "Escape") rename(false); }} onBlur={() => rename(true)} />
+              </form>
+            </Show>
             <nav class="workspace-nav" aria-label="Workspace tools">
               <Show when={contextLimit()}><span class="context" title={`${context()} tokens in active context`}>Context <b>{contextPercent()}%</b></span></Show>
               <Show when={session()}>
@@ -640,15 +697,16 @@ function App() {
                 ]} />
               </Show>
               <Menu label="Workspace" icon="more" align="right" items={[
-                { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setNetwork(true) },
-                { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setShowTimeline(true) },
-                { label: showLive() ? "Hide live desktop" : "Live desktop", hint: "Watch the isolated screen", icon: "screen", disabled: !session() || !!captcha(), run: () => setShowLive(open => !open) },
-                { label: "Skill library", hint: "Skills from Eviq and your other tools", icon: "book", run: () => setSkills(true) },
-                { label: "MCP servers", hint: "Connect tools", icon: "plug", disabled: busy(), run: () => setMcp(true) },
-                { label: "Export workspace", hint: "Pack this session as .eviq", icon: "export", disabled: busy() || !session(), run: () => setTransfer("export") },
-                { label: "Import workspace", hint: "Open a .eviq file", icon: "import", disabled: busy(), run: () => setTransfer("import") },
+                { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setPage("network") },
+                { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setPage("timeline") },
+                { label: "Live desktop", hint: "Watch the isolated screen", icon: "screen", disabled: !session() || !!captcha(), run: () => setPage("live") },
+                { label: "MCP servers", hint: "Connect tools", icon: "plug", disabled: busy(), run: () => setPage("mcp") },
+                { label: "Work in my apps", hint: "Let Eviq use one open app", icon: "screen", disabled: busy() || !session(), run: () => setPage("apps") },
               ]} />
-              <Show when={hostScope()} keyed>{scope => <HostAccess project={scope.project} session={scope.id} busy={busy()} />}</Show>
+              <Show when={home()} fallback={<button class="quiet head-action" title="Save this chat as an encrypted .eviq file" disabled={busy() || !session()} onClick={() => setPage("export")}><Icon name="export" />Export chat</button>}>
+                <button class="quiet head-action" title="Open a chat from a .eviq file" disabled={busy()} onClick={() => setPage("import")}><Icon name="import" />Import chat</button>
+              </Show>
+              <Show when={hostScope()} keyed>{scope => <HostAccess project={scope.project} session={scope.id} busy={busy()} open={page() === "apps"} show={open => open ? setPage("apps") : closePage()} mount={pages} />}</Show>
             </nav>
           </div>
           <div class="watermark" aria-hidden="true">eviq</div>
@@ -656,9 +714,12 @@ function App() {
             <div class="thread">
               <Show when={member()}>{open => <MemberSession member={open()} log={teamLog()} back={() => setOpenMember(undefined)} />}</Show>
               <Show when={!member()}>
-              <For each={messages()}>{message => message.role === "step"
-                ? <Show when={steps().find(step => step.id === message.text)}>{step => <StepCard step={step()} />}</Show>
-                : <article class={`message ${message.role}`}><span class="sr-only">{message.role === "user" ? "You" : "Eviq"}</span><Markdown text={message.text} /></article>}</For>
+              <Index each={blocks()}>{(block, index) => {
+                const now = block();
+                return now.role === "work"
+                  ? <WorkGroup items={(block() as { items: Work[] }).items} live={busy() && !reply() && index === blocks().length - 1} />
+                  : <article class={`message ${now.role}`}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /></article>;
+              }}</Index>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
               </Show>
@@ -668,6 +729,16 @@ function App() {
           <div class="dock" ref={dock}>
             <Show when={home()}><p class="home-lead">{project() ? "What should we work on?" : "Open a project to begin."}</p></Show>
             <Show when={issue()}><p class="warning chat-warning" role="alert">{issue()}</p></Show>
+            <Show when={confirmFull()}>
+              <section class="confirm-inline" role="group" aria-labelledby="full-title" onKeyDown={e => { if (e.key === "Escape") setConfirmFull(false); }}>
+                <div><h3 id="full-title">Turn on full access?</h3>
+                  <p>Eviq will run commands outside the sandbox and stop asking before it edits files, runs commands or uses the network. It can change anything your account can. Use this only in a disposable environment. It lasts until you pick another mode or quit Eviq.</p></div>
+                <div class="page-foot">
+                  <button ref={el => queueMicrotask(() => el.focus())} onClick={() => setConfirmFull(false)}>Keep asking</button>
+                  <button class="danger" onClick={() => { pickMode("full"); setConfirmFull(false); }}>Turn on full access</button>
+                </div>
+              </section>
+            </Show>
             <Mascot state={kitchen()} typing={!!draft()} />
             <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
               <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : member() && busy() ? (member()!.state === "working" ? `Tell ${person(member()!.member)} something while it works` : `${fullName(member()!.member)} has finished`) : busy() ? "Tell Eviq something while it works" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
@@ -682,7 +753,7 @@ function App() {
               <div class="compose-actions">
                 <button type="button" class="icon-button" aria-label="Attach files from this project" title="Attach files from this project" disabled={!project()} onClick={() => void attach()}><Icon name="plus" /></button>
                 <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
-                <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPickTeam(true) : setScreen("provider")}><Icon name="team" /></button>
+                <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPage("team") : setScreen("provider")}><Icon name="team" /></button>
                 <Menu label="Thinking depth" icon="spark" up={!home()} disabled={busy()} title="How hard the model thinks before it answers" items={[
                   { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => { setEffort(""); savePreference("eviq.effort", ""); } },
                   ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => { setEffort(item.value); savePreference("eviq.effort", item.value); } })),
@@ -708,52 +779,7 @@ function App() {
             </Show>
           </div>
         </section>
-        <Show when={checkpoints()}>{items => <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setCheckpoints(undefined); }} onClick={e => { if (e.target === e.currentTarget) setCheckpoints(undefined); }}>
-          <section class="modal checkpoints" role="dialog" aria-modal="true" aria-labelledby="checkpoints-title">
-            <h2 id="checkpoints-title">Checkpoints</h2>
-            <Show when={items().length} fallback={<p class="dim">No checkpoints yet. Eviq saves one before every prompt and every change.</p>}>
-              <ul>
-                <For each={items()}>{item => <li>
-                  <span class="checkpoint-n">#{item.n}</span>
-                  <span class="checkpoint-label" title={item.label}>{item.label}<small>{item.prompt ? "Prompt" : "Step"} · {new Date(item.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></span>
-                  <button class="quiet" title="Restore files and conversation to this point" onClick={() => { setCheckpoints(undefined); void run(`/rewind ${item.n}`); }}>Rewind</button>
-                  <button class="quiet" title="Restore only the files; keep the conversation" onClick={() => { setCheckpoints(undefined); void run(`/rewind ${item.n} code`); }}>Files only</button>
-                  <button class="quiet" title="Continue from here in a new session" onClick={() => { setCheckpoints(undefined); void run(`/fork ${item.n}`); }}>Fork</button>
-                </li>}</For>
-              </ul>
-            </Show>
-            <div class="modal-actions"><button ref={el => queueMicrotask(() => el.focus())} onClick={() => setCheckpoints(undefined)}>Close</button></div>
-          </section>
-        </div>}</Show>
-        <Show when={pickTeam()}><TeamDialog draft={draft()} close={() => setPickTeam(false)} start={(role, task) => { setPickTeam(false); setDraft(`/team ${role} ${task}`); void send(); }} /></Show>
-        <Show when={renaming() !== undefined}>
-          <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setRenaming(undefined); }}>
-            <form class="modal" role="dialog" aria-modal="true" aria-labelledby="rename-title" onSubmit={e => {
-              e.preventDefault();
-              const name = (renaming() ?? "").replace(/\s+/g, " ").trim();
-              setRenaming(undefined);
-              if (name) void run(`/name ${name}`);
-            }}>
-              <h2 id="rename-title">Rename session</h2>
-              <input ref={el => queueMicrotask(() => { el.focus(); el.select(); })} aria-label="Session name" maxLength={80} value={renaming()} onInput={e => setRenaming(e.currentTarget.value)} />
-              <div class="modal-actions"><button type="button" onClick={() => setRenaming(undefined)}>Cancel</button><button class="primary" type="submit">Rename</button></div>
-            </form>
-          </div>
-        </Show>
-        <Show when={confirmFull()}>
-          <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setConfirmFull(false); }}>
-            <section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="full-title" aria-describedby="full-text">
-              <h2 id="full-title">Turn on full access?</h2>
-              <p id="full-text">Eviq will run commands outside the sandbox and stop asking before it edits files, runs commands or uses the network. It can change anything your account can. Use this only in a disposable environment.</p>
-              <p class="dim">This lasts until you pick another mode or quit Eviq.</p>
-              <div class="modal-actions">
-                <button ref={el => queueMicrotask(() => el.focus())} onClick={() => setConfirmFull(false)}>Keep asking</button>
-                <button class="danger" onClick={() => { pickMode("full"); setConfirmFull(false); }}>Turn on full access</button>
-              </div>
-            </section>
-          </div>
-        </Show>
-        <Show when={diffs().length > 0}>
+        <Show when={diffs().length > 0 && !page()}>
           <aside class="review">
             <div class="pane-heading"><span>DIFF REVIEW</span><span class="count">{diffs().length}</span></div>
             <For each={diffs()}>{(diff, index) => <button classList={{ row: true, current: index() === selectedDiff() }} onClick={() => setSelectedDiff(index())}>{diff.path}</button>}</For>

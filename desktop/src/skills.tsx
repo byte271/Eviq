@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import "./network.css";
+import Page from "./page";
 import "./skills.css";
 
 type Skill = { name: string; description: string; source: string; source_title: string; path: string; state: string; risk: string; evidence: string[]; ignored: string[] };
@@ -8,7 +9,6 @@ const own = new Set(["eviq", "builtin", "project"]);
 
 /** Every skill on this machine, grouped by the tool that installed it. Skills from other tools are used where they are. */
 export default function SkillLibrary(props: { project: string; close: () => void }) {
-  let dialog!: HTMLDialogElement;
   const [skills, setSkills] = createSignal<Skill[]>();
   const [filter, setFilter] = createSignal("all");
   const [query, setQuery] = createSignal("");
@@ -26,7 +26,7 @@ export default function SkillLibrary(props: { project: string; close: () => void
     } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
   }
-  onMount(() => { dialog.showModal(); void request({ action: "list" }); });
+  onMount(() => void request({ action: "list" }));
 
   const groups = createMemo(() => {
     const seen = new Map<string, { source: string; title: string; count: number }>();
@@ -45,8 +45,7 @@ export default function SkillLibrary(props: { project: string; close: () => void
   });
   const adopt = (skill: Skill, force = false) => void request({ action: "adopt", source: skill.source, name: skill.name, force }, `${skill.name} is now in use. It stays where ${skill.source_title} put it.`);
 
-  return <dialog class="workspace-dialog skills-dialog" ref={dialog} onClose={props.close} aria-labelledby="skills-heading">
-    <header><div><span class="eyebrow">LIBRARY</span><h2 id="skills-heading">Skills</h2></div><button onClick={() => dialog.close()}>Close</button></header>
+  return <Page id="skills-heading" eyebrow="LIBRARY" title="Skills" back={props.close}>
     <p class="hint">Skills already installed by your other tools can be used here as they are. Nothing is copied or reinstalled, and a skill that changes later stops loading until you adopt it again.</p>
     <Show when={error()}><p class="issue" role="alert">{error()}</p></Show>
     <Show when={notice()}><p role="status">{notice()} New sessions pick it up.</p></Show>
@@ -85,14 +84,14 @@ export default function SkillLibrary(props: { project: string; close: () => void
         </ul>
       </Show>
     </Show></Show>
-    <Show when={review()}>{skill => <section class="skill-review" role="alertdialog" aria-labelledby="skill-review-title">
+    <Show when={review()}>{skill => <section class="skill-review" role="group" aria-labelledby="skill-review-title" ref={el => queueMicrotask(() => el.scrollIntoView({ block: "nearest" }))}>
       <h3 id="skill-review-title">Review {skill().name} before adopting it</h3>
       <p>The audit rates this skill <b>{skill().risk} risk</b>. It reads the files only; it cannot prove a skill is safe.</p>
       <ul><For each={skill().evidence}>{line => <li><code>{line}</code></li>}</For></ul>
-      <div class="modal-actions">
+      <div class="page-foot">
         <button ref={el => queueMicrotask(() => el.focus())} onClick={() => setReview(undefined)}>Cancel</button>
         <button class="danger" onClick={() => { adopt(skill(), true); setReview(undefined); }}>Adopt anyway</button>
       </div>
     </section>}</Show>
-  </dialog>;
+  </Page>;
 }

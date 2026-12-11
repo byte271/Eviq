@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { For, Show, createSignal, onMount } from "solid-js";
 import { Select } from "./select";
 import "./network.css";
+import Page from "./page";
 import "./mcp.css";
 
 type Server = { name: string; remote: boolean; trusted: boolean; disabled: string[] };
@@ -13,7 +14,6 @@ const sources: { value: Source; label: string }[] = [
 ];
 
 export default function McpPanel(props: { project: string; profile?: string; close: () => void }) {
-  let dialog!: HTMLDialogElement;
   const [servers, setServers] = createSignal<Server[]>();
   const [tools, setTools] = createSignal<Record<string, string[]>>({});
   const [source, setSource] = createSignal<Source>(sources.find(item => item.value === props.profile)?.value ?? "claude-code");
@@ -31,10 +31,9 @@ export default function McpPanel(props: { project: string; profile?: string; clo
     try { await work(); } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
   }
-  onMount(() => { dialog.showModal(); void act(refresh); });
+  onMount(() => void act(refresh));
 
-  return <dialog class="workspace-dialog mcp-dialog" ref={dialog} onClose={props.close} aria-labelledby="mcp-heading">
-    <header><div><span class="eyebrow">INTEGRATIONS</span><h2 id="mcp-heading">MCP servers</h2></div><button onClick={() => dialog.close()}>Close</button></header>
+  return <Page id="mcp-heading" class="mcp-page" eyebrow="INTEGRATIONS" title="MCP servers" back={props.close}>
     <p class="hint">Only test servers you recognize. A test starts a local command or connects to a remote endpoint and lists its tools.</p>
     <Show when={error()}><p class="issue" role="alert">{error()}</p></Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
@@ -89,5 +88,5 @@ export default function McpPanel(props: { project: string; profile?: string; clo
         })}>Import reviewed servers</button>
       </>}</Show>
     </section>
-  </dialog>;
+  </Page>;
 }

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { For, Show, createSignal, onMount } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
+import Page from "./page";
 import "./network.css";
 
 export type Action = {
@@ -12,10 +13,8 @@ export type Action = {
 };
 
 export default function Timeline(props: { actions: Action[]; project: string; session?: string; busy: boolean; close: () => void }) {
-  let dialog!: HTMLDialogElement;
   const [message, setMessage] = createSignal("");
   const [saving, setSaving] = createSignal(false);
-  onMount(() => dialog.showModal());
 
   async function exportTimeline() {
     const session = props.session;
@@ -32,19 +31,18 @@ export default function Timeline(props: { actions: Action[]; project: string; se
     finally { setSaving(false); }
   }
 
-  return <dialog class="workspace-dialog" ref={dialog} onClose={props.close} aria-labelledby="timeline-heading">
-    <header><div><span class="eyebrow">SESSION ACTIVITY</span><h2 id="timeline-heading">Action timeline</h2></div><button onClick={() => dialog.close()}>Close</button></header>
-    <p class="hint" role="status">{props.busy ? "Live · actions appear as they finish" : `${props.actions.length} recorded actions`}</p>
+  return <Page id="timeline-heading" eyebrow="SESSION ACTIVITY" title="Action timeline" back={props.close}>
+    <p class="hint" role="status">{props.busy ? "Live: actions appear as they finish" : `${props.actions.length} recorded actions`}</p>
     <section aria-label="Recorded actions">
       <For each={props.actions.slice().reverse()} fallback={<p class="hint">No recorded actions yet. (･ω･)</p>}>{action =>
         <div class="connection-row">
-          <div><span class="network-live">{action.kind}</span> · <strong>{action.name}</strong></div>
+          <div><span class="network-live">{action.kind}</span> <strong>{action.name}</strong></div>
           <span>{action.result}</span>
           <small>{new Date(action.time_ms).toLocaleTimeString()}</small>
           <small>{action.duration_ms.toLocaleString()} ms</small>
           <Show when={action.pictures?.length}>
             <details class="timeline-pictures">
-              <summary>Picture mode · {action.pictures!.length} {action.pictures!.length === 1 ? "frame" : "frames"}</summary>
+              <summary>Picture mode, {action.pictures!.length} {action.pictures!.length === 1 ? "frame" : "frames"}</summary>
               <For each={action.pictures}>{(png, index) =>
                 <Show when={/^iVBOR[A-Za-z0-9+/=]+$/.test(png)}>
                   <img loading="lazy" width="640" height="400" src={`data:image/png;base64,${png}`} alt={`Isolated desktop, step ${index() + 1}`} />
@@ -59,5 +57,5 @@ export default function Timeline(props: { actions: Action[]; project: string; se
       <Show when={message()}><span class="hint" role="status">{message()}</span></Show>
       <button disabled={!props.session || !props.actions.length || props.busy || saving()} onClick={() => void exportTimeline()}>Export JSONL</button>
     </div>
-  </dialog>;
+  </Page>;
 }

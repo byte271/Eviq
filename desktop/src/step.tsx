@@ -2,7 +2,7 @@ import { For, Show, createSignal, createUniqueId } from "solid-js";
 import { Icon } from "./icons";
 import { outputLines } from "./tool-output";
 
-export type Step = { id: string; tool: string; title: string; content?: string; summary?: string; error?: boolean };
+export type Step = { id: string; tool: string; title: string; content?: string; summary?: string; error?: boolean; at?: number; end?: number };
 
 export function StepCard(props: { step: Step }) {
   const [open, setOpen] = createSignal(false);

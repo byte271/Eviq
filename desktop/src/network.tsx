@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { Select } from "./select";
+import Page from "./page";
 import "./network.css";
 
 type Rule = "allow" | "deny";
@@ -17,7 +18,6 @@ type Connection = {
 type Network = { supported: false } | { supported: true; policy: Policy; connections: Connection[] };
 
 export default function NetworkPanel(props: { close: () => void }) {
-  let dialog!: HTMLDialogElement;
   const [data, setData] = createSignal<Network>();
   const [domain, setDomain] = createSignal("");
   const [rule, setRule] = createSignal<Rule>("deny");
@@ -45,7 +45,6 @@ export default function NetworkPanel(props: { close: () => void }) {
     finally { pending = false; if (active) setWriting(false); }
   }
   onMount(() => {
-    dialog.showModal();
     void refresh();
     const timer = window.setInterval(() => { if (!pending) void refresh(); }, 1500);
     onCleanup(() => { active = false; window.clearInterval(timer); });
@@ -54,8 +53,7 @@ export default function NetworkPanel(props: { close: () => void }) {
     const current = supported();
     if (current && !writing()) void refresh(change(current.policy));
   }
-  return <dialog class="workspace-dialog" ref={dialog} onClose={props.close} aria-labelledby="network-heading">
-    <header><div><span class="eyebrow">TOOL EGRESS</span><h2 id="network-heading">Network manager</h2></div><button onClick={() => dialog.close()}>Close</button></header>
+  return <Page id="network-heading" eyebrow="TOOL EGRESS" title="Network manager" back={props.close}>
     <Show when={error()}><p class="issue" role="alert">{error()}</p></Show>
     <Show when={data()?.supported === false}><p class="hint">Managed networking and the offline guarantee are not available on this platform.</p></Show>
     <Show when={supported()}>{current => <>
@@ -95,11 +93,11 @@ export default function NetworkPanel(props: { close: () => void }) {
           <article class="connection-row">
             <div><strong>{entry.host}:{entry.port}</strong><span class="hint"> {entry.ip ?? "Not resolved"}</span></div>
             <span classList={{ "connection-verdict": true, "connection-allowed": entry.verdict === "allowed" }}>{entry.verdict.replaceAll("_", " ")}</span>
-            <small title={entry.origin.command ?? undefined}>{entry.origin.tool} · {entry.origin.session ?? "No session"} · {new Date(entry.time_ms).toLocaleTimeString()}</small>
-            <small>↑ {entry.bytes_up.toLocaleString()} B · ↓ {entry.bytes_down.toLocaleString()} B</small>
+            <small title={entry.origin.command ?? undefined}>{entry.origin.tool}, {entry.origin.session ?? "no session"}, {new Date(entry.time_ms).toLocaleTimeString()}</small>
+            <small>↑ {entry.bytes_up.toLocaleString()} B  ↓ {entry.bytes_down.toLocaleString()} B</small>
           </article>
         }</For>
       </section>
     </>}</Show>
-  </dialog>;
+  </Page>;
 }

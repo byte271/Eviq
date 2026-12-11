@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { Icon } from "./icons";
+import Page from "./page";
 import Markdown from "./markdown";
 
 export type Member = { id: number; member: string; state: "working" | "done" | "failed"; detail: string };
@@ -13,26 +14,25 @@ const teams = [
 ];
 
 /** Asks which team to start and on what. Starting costs several times a normal prompt, so it is always confirmed here. */
-export function TeamDialog(props: { draft: string; close: () => void; start: (role: string, task: string) => void }) {
+export function TeamStart(props: { draft: string; close: () => void; start: (role: string, task: string) => void }) {
   const [role, setRole] = createSignal("fix");
   const [task, setTask] = createSignal(props.draft);
   const chosen = () => teams.find(team => team.name === role())!;
-  return <div class="scrim" onKeyDown={e => { if (e.key === "Escape") props.close(); }}>
-    <form class="modal team-dialog" role="dialog" aria-modal="true" aria-labelledby="team-title" onSubmit={e => { e.preventDefault(); if (task().trim()) props.start(role(), task().trim()); }}>
-      <h2 id="team-title">Start a team</h2>
+  return <Page id="team-title" eyebrow="SEVERAL AGENTS" title="Start a team" back={props.close}>
+    <form class="team-start" onSubmit={e => { e.preventDefault(); if (task().trim()) props.start(role(), task().trim()); }}>
       <p class="dim">Several agents work in a private copy of the project. Only finished, reviewed changes are merged back, and one undo removes them.</p>
       <div class="team-roles" role="radiogroup" aria-label="Team">
         <For each={teams}>{team => <button type="button" role="radio" aria-checked={role() === team.name} classList={{ on: role() === team.name }} onClick={() => setRole(team.name)}>{team.label}</button>}</For>
       </div>
       <p class="team-hint">{chosen().hint}</p>
       <ol class="team-line" aria-label="Members, in order">
-        <For each={chosen().members}>{name => <li>{fullName(name)}</li>}</For>
+        <For each={chosen().members}>{name => <li><Face role={name} /><Who role={name} /></li>}</For>
       </ol>
       <textarea ref={el => queueMicrotask(() => el.focus())} aria-label="Task for the team" placeholder="What should the team do?" rows={3} value={task()} onInput={e => setTask(e.currentTarget.value)} />
       <p class="dim">Expect several times the tokens of a normal prompt. Team members cannot use the network, install software or control the computer.</p>
-      <div class="modal-actions"><button type="button" onClick={props.close}>Cancel</button><button class="primary" type="submit" disabled={!task().trim()}>Start team</button></div>
+      <div class="page-foot"><button class="primary" type="submit" disabled={!task().trim()}>Start team</button></div>
     </form>
-  </div>;
+  </Page>;
 }
 
 const people: Record<string, string> = { explore: "Alex", implement: "Sam", test: "Riley", review: "Jordan", docs: "Morgan", plan: "Casey", design: "Taylor" };
@@ -40,7 +40,12 @@ const spare = ["Quinn", "Avery", "Rowan", "Skyler", "Emery", "Reese"];
 /** Every role keeps one name, so "Alex" is always the one who explores. */
 export const person = (role: string) => people[role] ?? spare[[...role].reduce((sum, c) => sum + c.charCodeAt(0), 0) % spare.length];
 const title = (role: string) => role.charAt(0).toUpperCase() + role.slice(1);
-export const fullName = (role: string) => `${person(role)} · ${title(role)}`;
+export const fullName = (role: string) => `${person(role)}, ${title(role)}`;
+
+/** A member as shown everywhere: the name, with the role in small type under it. */
+function Who(props: { role: string }) {
+  return <span class="team-who"><b>{person(props.role)}</b><small>{title(props.role)}</small></span>;
+}
 
 function Face(props: { role: string }) {
   return <span class="team-face" data-role={props.role} aria-hidden="true">{person(props.role).charAt(0)}</span>;
@@ -51,15 +56,15 @@ export function TeamPanel(props: { plan: Plan; members: Member[]; busy: boolean;
   const latest = (name: string) => props.members.filter(item => item.member === name).at(-1);
   const runs = (name: string) => props.members.filter(item => item.member === name).length;
   return <section class="team-panel" aria-label={`Team ${props.plan.role}`}>
-    <header><Icon name="team" /><b>Team · {title(props.plan.role)}</b><span class="dim">{props.busy ? "working in a private copy" : "finished"}</span></header>
+    <header><Icon name="team" /><b>{title(props.plan.role)} team</b><span class="dim">{props.busy ? "working in a private copy" : "finished"}</span></header>
     <ol>
       <For each={props.plan.members}>{name => {
         const state = () => latest(name)?.state ?? (props.busy ? "waiting" : "skipped");
         return <li data-state={state()}>
           <button type="button" disabled={!latest(name)} title={latest(name) ? `Open ${person(name)}'s session` : `${person(name)} has not started`} onClick={() => { const run = latest(name); if (run) props.open(run.id); }}>
             <Face role={name} />
-            <span class="team-name">{fullName(name)}<Show when={runs(name) > 1}><small> round {runs(name)}</small></Show></span>
-            <span class="team-detail">{latest(name)?.detail || (state() === "waiting" ? "Waiting for its turn" : state() === "working" ? "Starting…" : state() === "skipped" ? "Did not run" : "")}</span>
+            <Who role={name} />
+            <span class="team-detail"><Show when={runs(name) > 1}>Round {runs(name)}: </Show>{latest(name)?.detail || (state() === "waiting" ? "Waiting for its turn" : state() === "working" ? "Starting…" : state() === "skipped" ? "Did not run" : "")}</span>
             <span class="team-state"><span class="team-dot" aria-hidden="true" />{state()}</span>
             <Icon name="chevron" />
           </button>
@@ -94,7 +99,7 @@ export function MemberSession(props: { member: Member; log: Entry[]; back: () =>
     <header>
       <button type="button" class="quiet" onClick={props.back}><Icon name="chevron" />Team</button>
       <Face role={props.member.member} />
-      <div><b>{fullName(props.member.member)}</b><span class="dim" data-state={props.member.state}><span class="team-dot" aria-hidden="true" />{props.member.state === "working" ? "Working in a private copy" : props.member.state === "done" ? "Finished" : "Failed"}</span></div>
+      <div><b>{person(props.member.member)}</b><span class="dim" data-state={props.member.state}><span class="team-dot" aria-hidden="true" />{title(props.member.member)}, {props.member.state === "working" ? "working in a private copy" : props.member.state === "done" ? "finished" : "failed"}</span></div>
     </header>
     <Show when={mine().length} fallback={<p class="dim">{person(props.member.member)} has not reported anything yet.</p>}>
       <For each={mine()}>{entry => {

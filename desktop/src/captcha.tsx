@@ -23,8 +23,8 @@ export default function CaptchaLive(props: { challenge: Captcha }) {
     } catch (error) { setIssue(String(error)); }
     finally { setSending(false); }
   }
-  return <section class="live-panel" aria-labelledby="captcha-heading">
-    <header><div><span class="eyebrow">LIVE BROWSER</span><h2 id="captcha-heading">Human verification</h2></div></header>
+  return <section class="page live-page" aria-labelledby="captcha-heading">
+    <header class="page-head"><div><span class="eyebrow">LIVE BROWSER</span><h2 id="captcha-heading">Human verification</h2></div></header>
     <p class="live-status" role="status">
       Eviq has paused on {props.challenge.host || "this page"}. Solve the challenge here within {props.challenge.timeout} seconds.
     </p>
