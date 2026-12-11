@@ -20,6 +20,9 @@ pub struct Config {
     pub base_url: Option<String>,
     /// Name of the environment variable holding the API key.
     pub api_key_env: Option<String>,
+    /// Additional parent environment variable names to pass to tools.
+    #[serde(default)]
+    pub tool_env_allow: Vec<String>,
     pub mode: Option<Mode>,
     /// Extra system instructions, inline or `@path`. Appended to Eviq's prompt, or replaces it
     /// when `system_prompt_replace = true`.
