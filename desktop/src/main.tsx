@@ -110,6 +110,15 @@ function ReportError(props: { retry: () => void }) {
   </main>;
 }
 
+/** The small copy control under a reply; it shows a check for a moment once the text is on the clipboard. */
+function Copy(props: { text: () => string }) {
+  const [done, setDone] = createSignal(false);
+  return <button type="button" class="copy" classList={{ done: done() }} aria-label={done() ? "Copied" : "Copy reply"} title="Copy"
+    onClick={() => void navigator.clipboard?.writeText(props.text()).then(() => { setDone(true); setTimeout(() => setDone(false), 1400); })}>
+    <Icon name={done() ? "check" : "copy"} />
+  </button>;
+}
+
 function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
   /** The tool shown in the main area in place of the conversation; nothing opens as a popup. */
@@ -191,6 +200,11 @@ function App() {
     setRenaming(undefined);
     if (save && name && name !== sessionTitle()) void run(`/name ${name}`);
   }
+  /** The mode to return to when leaving plan mode, and whether the last turn ended on a plan to carry out. */
+  let beforePlan: Mode = "ask";
+  const [planned, setPlanned] = createSignal(false);
+  const togglePlan = () => { if (mode() === "plan") pickMode(beforePlan); else { beforePlan = mode() === "full" ? "ask" : mode(); pickMode("plan"); } };
+  const runPlan = () => { pickMode(beforePlan); setPlanned(false); setDraft("Carry out the plan above."); void send(); };
   const pickMode = (value: Mode) => { setMode(value); savePreference("eviq.mode", value); };
   const [folded, setFolded] = createSignal(readPreference("eviq.sidebar.folded", false));
   const fold = () => { setFolded(value => !value); savePreference("eviq.sidebar.folded", folded()); };
@@ -424,6 +438,7 @@ function App() {
       case "cancelled":
         if (event.type === "error") setFailed(true);
         setTeamLog(old => old.map(item => item.pending ? { ...item, pending: false, lost: true } : item));
+        setPlanned(event.type === "done" && !quiet && mode() === "plan");
         setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project());
         if (reload) { void refresh(reload.prompt); reload = undefined; }
         break;
@@ -514,6 +529,7 @@ function App() {
   async function send() {
     if (busy()) { await interject(); return; }
     if (!draft().trim()) return;
+    setPlanned(false);
     const prompt = draft().trim();
     if (session() && !prompt.includes("\n") && sessionCommands.has(prompt.split(/\s+/)[0])) { setDraft(""); fit(); await run(prompt); return; }
     const command = workflowCommand(ecosystem(), prompt);
@@ -678,7 +694,7 @@ function App() {
         <section classList={{ chat: true, home: home() }} hidden={!!page() || !!captcha()}>
           <div class="chat-head">
             <button class="icon-button" aria-label={folded() ? "Show sidebar" : "Hide sidebar"} title={`${folded() ? "Show" : "Hide"} sidebar (Ctrl+B)`} aria-pressed={!folded()} onClick={fold}><Icon name="sidebar" /></button>
-            <Show when={renaming() !== undefined} fallback={<h2>{home() ? "" : sessionTitle()}</h2>}>
+            <Show when={renaming() !== undefined} fallback={<h2 class="chat-title"><Show when={!home() && sessionTitle()}><button type="button" title="Rename" disabled={busy()} onClick={() => setRenaming(sessionTitle() ?? "")}><b>{sessionTitle()}</b><Show when={project()}><small>{project()!.split(/[\\/]/).filter(Boolean).at(-1)}</small></Show></button></Show></h2>}>
               <form class="rename" onSubmit={e => { e.preventDefault(); rename(true); }}>
                 <input ref={el => queueMicrotask(() => { el.focus(); el.select(); })} aria-label="Session name" maxLength={80} value={renaming()} onInput={e => setRenaming(e.currentTarget.value)}
                   onKeyDown={e => { if (e.key === "Escape") rename(false); }} onBlur={() => rename(true)} />
@@ -718,10 +734,13 @@ function App() {
                 const now = block();
                 return now.role === "work"
                   ? <WorkGroup items={(block() as { items: Work[] }).items} live={busy() && !reply() && index === blocks().length - 1} />
-                  : <article class={`message ${now.role}`}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /></article>;
+                  : <article class={`message ${now.role}`}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /><Show when={now.role === "assistant"}><Copy text={() => (block() as { text: string }).text} /></Show></article>;
               }}</Index>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
+              </Show>
+              <Show when={planned() && !busy()}>
+                <div class="plan-ready"><span>This is a plan. Nothing has been changed.</span><button type="button" class="quiet" onClick={() => { setPlanned(false); composer?.focus(); }}>Revise</button><button type="button" class="primary" onClick={runPlan}>Run this plan</button></div>
               </Show>
               <Show when={approval()}>{card => <div class="reveal"><div><ApprovalCard card={card()} decide={decision => void decide(decision)} /></div></div>}</Show>
             </div>
@@ -742,6 +761,7 @@ function App() {
             <Mascot state={kitchen()} typing={!!draft()} />
             <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
               <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : member() && busy() ? (member()!.state === "working" ? `Tell ${person(member()!.member)} something while it works` : `${fullName(member()!.member)} has finished`) : busy() ? "Tell Eviq something while it works" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
+                if (e.key === "Tab" && e.shiftKey && !busy()) { e.preventDefault(); togglePlan(); return; }
                 const action = composerKey(ecosystem(), e);
                 if (action === "send") { e.preventDefault(); void send(); }
                 if (action === "newline") {
@@ -754,6 +774,7 @@ function App() {
                 <button type="button" class="icon-button" aria-label="Attach files from this project" title="Attach files from this project" disabled={!project()} onClick={() => void attach()}><Icon name="plus" /></button>
                 <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
                 <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPage("team") : setScreen("provider")}><Icon name="team" /></button>
+                <button type="button" classList={{ quiet: true, "plan-toggle": true, on: mode() === "plan" }} aria-pressed={mode() === "plan"} title="Plan first: Eviq reads and proposes, and changes nothing (Shift+Tab)" disabled={busy()} onClick={togglePlan}><Icon name="check" />Plan</button>
                 <Menu label="Thinking depth" icon="spark" up={!home()} disabled={busy()} title="How hard the model thinks before it answers" items={[
                   { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => { setEffort(""); savePreference("eviq.effort", ""); } },
                   ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => { setEffort(item.value); savePreference("eviq.effort", item.value); } })),

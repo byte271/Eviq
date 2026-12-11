@@ -327,3 +327,37 @@ ul.checkpoints { display: flex; flex-direction: column; gap: 2px; margin: 0; pad
 .host-apps button strong, .host-apps button b { font-weight: 560; }
 .host-apps button span { margin: 0; color: var(--dim); font-size: .8rem; font-weight: 400; }
 .host-pick-foot { margin-top: 12px; }
+
+/* Quiet surface: true black, greys for depth, hairlines only where two areas meet. */
+:root { --bg: #000; --panel: #0a0a0b; --raised: #161618; --border: #232326; --line: #19191b; font-size: 15px; }
+body, .shell { background: #000; }
+.chat { border-color: var(--line); }
+.chat-head h2.chat-title { display: flex; justify-content: center; }
+.chat-title button { display: flex; flex-direction: column; align-items: center; max-width: min(100%, 420px); margin: 0; padding: 4px 16px 5px; border: 0; border-radius: 999px; background: var(--raised); box-shadow: none; line-height: 1.2; }
+.chat-title button:hover:not(:disabled) { background: #222225; }
+.chat-title button:disabled { opacity: 1; cursor: default; }
+.chat-title b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8rem; font-weight: 600; }
+.chat-title small { color: var(--dim); font-size: .66rem; font-weight: 450; }
+.message.user { padding: 8px 14px; border: 0; border-radius: 18px; background: #1c1c1f; font-size: .88rem; line-height: 1.5; }
+.message.assistant { font-size: .88rem; line-height: 1.6; }
+.copy { display: grid; place-items: center; width: 26px; height: 26px; margin: 6px 0 0 -5px; padding: 0; border: 0; border-radius: 8px; background: none; box-shadow: none; color: var(--dim); opacity: .55; transition: opacity var(--fast) var(--ease), background var(--fast) var(--ease), color var(--fast) var(--ease), scale 160ms var(--spring, var(--ease)); }
+.copy:hover:not(:disabled) { opacity: 1; background: #ffffff0f; color: var(--ink); }
+.copy:active:not(:disabled) { scale: .88; transform: none; }
+.copy.done { opacity: 1; color: var(--ok); }
+.copy .icon { width: 14px; height: 14px; }
+.composer { border-color: transparent; background: #161618; border-radius: 24px; box-shadow: 0 0 0 1px #ffffff0d; }
+.composer:focus-within { border-color: transparent; box-shadow: 0 0 0 1px #ffffff24; }
+.composer textarea { border-radius: 24px 24px 0 0; font-size: .9rem; }
+.side .row { border-radius: 9px; font-size: .82rem; font-weight: 480; }
+.side .row.current { background: #1c1c1f; }
+.icon-button, .send { border-radius: 50%; }
+
+.plan-toggle { display: inline-flex; align-items: center; gap: 5px; margin: 0; padding: 5px 10px; border-radius: 999px; color: var(--dim); font-size: .8rem; font-weight: 520; transition: background var(--normal) var(--ease), color var(--normal) var(--ease); }
+.plan-toggle .icon { width: 13px; height: 13px; opacity: 0; margin-left: -18px; transition: opacity var(--normal) var(--ease), margin var(--normal) var(--ease); }
+.plan-toggle.on { background: var(--ink); color: #000; }
+.plan-toggle.on:hover:not(:disabled) { background: #fff; color: #000; }
+.plan-toggle.on .icon { opacity: 1; margin-left: 0; }
+.plan-ready { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 16px; border-radius: 16px; background: var(--raised); font-size: .84rem; color: var(--muted); animation: rise-in 280ms var(--ease) both; }
+.plan-ready span { flex: 1; }
+.plan-ready button { margin: 0; padding: 6px 14px; border-radius: 999px; }
+@supports (corner-shape: round) { .send, .icon-button, .team-face, .team-dot, .switch-track, .switch-track::before, .live-status span, .chat-title button, .plan-toggle, .plan-ready button, .tag, .risk, .skills-tabs button, .skills-bar input, .team-line li { corner-shape: round; } }
