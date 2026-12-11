@@ -91,6 +91,8 @@ pub(crate) struct Prompt {
     #[serde(default)]
     allowances: Allowances,
     #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
     pub live_computer: bool,
     #[serde(default)]
     pub host_computer: bool,
@@ -100,6 +102,13 @@ impl Prompt {
     pub(crate) fn apply_allowances(&self, policy: &mut Policy) {
         policy.commands.extend(self.allowances.commands.iter().cloned());
         policy.tools.extend(self.allowances.tools.iter().cloned());
+    }
+}
+
+impl Prompt {
+    /// The thinking depth picked in the desktop composer; anything unrecognized keeps the default.
+    pub(crate) fn effort(&self) -> Option<crate::provider::Effort> {
+        self.effort.as_deref().and_then(crate::provider::Effort::parse)
     }
 }
 
@@ -117,7 +126,14 @@ pub(crate) fn provider() -> Result<Provider> {
         .build()?;
     let kind = std::env::var("EVIQ_DESKTOP_PROVIDER")?;
     Ok(match kind.as_str() {
-        "local" => Provider::OpenAi(OpenAi { http, base: "http://127.0.0.1:11434/v1".into(), model, key: None, effort: None }),
+        // A local server is sent a thinking depth only when the user picked one in the composer.
+        "local" => Provider::OpenAi(OpenAi {
+            http,
+            base: "http://127.0.0.1:11434/v1".into(),
+            model,
+            key: None,
+            effort: std::env::var("EVIQ_EFFORT").ok().and_then(|raw| crate::provider::Effort::parse(&raw)).map(|e| e.name().to_string()),
+        }),
         "anthropic" => Provider::Anthropic(Anthropic {
             http,
             base: "https://api.anthropic.com".into(),

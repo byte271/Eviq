@@ -970,7 +970,8 @@ async fn run(cli: Cli) -> Result<()> {
         setup::run().await?;
         cfg = Config::load()?;
     }
-    let mode = if cli.desktop_json { Mode::Ask } else { cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded) };
+    // The desktop app never inherits a mode from config: it asks unless the user picked one there.
+    let mode = if cli.desktop_json { cli.mode.unwrap_or(Mode::Ask) } else { cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded) };
     sandbox::full_access(mode == Mode::Full);
     let enabled = cli.desktop_json || (!cli.no_sandbox && cfg.sandbox.unwrap_or(true));
     let protect = enabled && sandbox::can_protect();
@@ -1136,6 +1137,9 @@ async fn run(cli: Cli) -> Result<()> {
             bail!("empty prompt");
         }
         prompt.apply_allowances(&mut agent.policy);
+        if let Some(effort) = prompt.effort() {
+            provider::set_effort(effort);
+        }
         #[cfg(unix)]
         if agent.tools.remove("browser") {
             agent.tools.add(tools::DesktopBrowser::desktop(cfg.captcha_timeout_secs.unwrap_or(120)));
