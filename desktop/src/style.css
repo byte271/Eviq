@@ -70,13 +70,14 @@ h1, h2, h3, p { margin: 0; }
 .setup h1 { font-size: clamp(2.4rem, 5.4vw, 4.7rem); line-height: 1.06; letter-spacing: -.065em; text-align: center; }
 .setup p { color: var(--muted); text-align: center; }
 .welcome { background: radial-gradient(ellipse at 50% 47%, #2a1d14 0%, #171411 32%, var(--bg) 68%); }
-.welcome > * { animation: welcome var(--slow) var(--ease) both; }
+.welcome > * { animation: welcome-first-paint var(--normal) var(--ease) both; }
 .welcome p { max-width: 34rem; font-size: 1.11rem; }
 .welcome button { margin-top: 12px; padding: 12px 18px; }
 .welcome small { color: var(--muted); margin-top: 5px; font-size: .77rem; }
 .welcome-art { width: 130px; height: 130px; border-radius: 28px; display: grid; place-items: center; margin: 8px 0 10px; box-shadow: var(--shadow-2); border: 1px solid #6d4530; background: linear-gradient(150deg,#3f2a1e,#1b1511); }
 .welcome-art span { color: var(--accent); font: 5rem/1 var(--mono); text-shadow: 0 0 27px #ff994f48; }
 @keyframes welcome { from { opacity: 0; transform: translateY(-12px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes welcome-first-paint { from { opacity: .65; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
 .setup-heading { display: grid; gap: 9px; text-align: center; animation: welcome var(--slow) var(--ease) both; }
 .chooser h1, .provider h1 { font-size: clamp(2.3rem, 4.5vw, 3.5rem); }
 .choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; width: min(100%, 748px); }

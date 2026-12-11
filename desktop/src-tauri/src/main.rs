@@ -269,7 +269,36 @@ fn report_issue(app: AppHandle, version: bool, platform: bool, error: bool) -> R
     app.opener().open_url(url.as_str(), None::<&str>).map_err(|_| "Could not open GitHub.".into())
 }
 
+#[cfg(target_os = "linux")]
+fn software_x11_renderer(display: &str, wayland: bool, drm: &Path, dev: &Path) -> bool {
+    let local = display.strip_prefix(':').and_then(|display| display.split('.').next());
+    if wayland || !local.is_some_and(|display| !display.is_empty() && display.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let Ok(drm) = std::fs::read_dir(drm) else { return false };
+    let Ok(dev) = std::fs::read_dir(dev) else { return false };
+    drm.into_iter().all(|entry| entry.is_ok_and(|entry| entry.file_name() == "version"))
+        && dev.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                let name = entry.file_name();
+                name != "dri" && !name.to_string_lossy().starts_with("nvidia")
+            })
+        })
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && software_x11_renderer(
+            &std::env::var("DISPLAY").unwrap_or_default(),
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            Path::new("/sys/class/drm"),
+            Path::new("/dev"),
+        )
+    {
+        // SAFETY: runs before Tauri initializes the webview or starts worker threads.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
     tauri::Builder::default()
         .manage(Desktop::default())
         .plugin(tauri_plugin_dialog::init())
@@ -277,4 +306,19 @@ fn main() {
         .invoke_handler(tauri::generate_handler![connect, session_data, send_prompt, respond, stop, report_issue])
         .run(tauri::generate_context!())
         .expect("could not start Eviq Desktop");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_probe_requires_local_x11_and_gpu_inventory() {
+        let missing = Path::new("/eviq-missing-gpu-inventory");
+        let devices = Path::new("/dev");
+        assert!(!software_x11_renderer(":0", false, missing, devices));
+        assert!(!software_x11_renderer("remote:0", false, devices, devices));
+        assert!(!software_x11_renderer(":0", true, devices, devices));
+        assert!(!software_x11_renderer(":0", false, devices, devices));
+    }
 }
