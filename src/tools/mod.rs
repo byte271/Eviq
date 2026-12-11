@@ -1,6 +1,11 @@
 //! Tools the model can call. Each declares its effect so policy can be decided before it runs.
 
 mod browser;
+#[cfg(target_os = "linux")]
+#[path = "computer_linux.rs"]
+pub mod computer;
+#[cfg(not(target_os = "linux"))]
+#[path = "computer_unavailable.rs"]
 pub mod computer;
 mod diag;
 mod fs;

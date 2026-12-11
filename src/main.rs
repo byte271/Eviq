@@ -1103,7 +1103,7 @@ async fn run(cli: Cli) -> Result<()> {
         eprintln!("eviq: web_search uses {}", search.service());
         agent.tools.add(search);
     }
-    if cfg.computer.unwrap_or(false) {
+    if cfg!(target_os = "linux") && cfg.computer.unwrap_or(false) {
         agent.tools.add(tools::computer::Computer::new());
     }
     if !cfg.mcp.is_empty() {

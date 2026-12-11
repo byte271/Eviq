@@ -80,7 +80,10 @@ These are trusted: you, your user account, your config directory and the model e
   file as yours, so a program that writes one there can still steer Eviq. `/watch off` or
   `watch = false` turns it off.
 - Fencing untrusted content lowers the risk of prompt injection but does not remove it.
-- Computer use (`computer = true`) acts on your real desktop, outside the sandbox and the snapshots.
+- Computer use (`computer = true`) runs only on Linux in a Bubblewrap sandbox with its own Xvfb
+  display, D-Bus session and network namespace. It does not mount the user's home or working
+  directory. Each call requires approval; `/computer off` drops the terminal session. Only apps in
+  the user's `[computer_apps]` may be launched. There is no fallback to the host desktop.
 - Eviq's browser runs outside the managed sandbox on macOS. Saved logins are stored unencrypted
   (mode 0600), like `~/.git-credentials`.
 - Snapshots are not a backup. They skip `.git`, ignored files and files over 16 MiB.

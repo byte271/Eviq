@@ -44,7 +44,11 @@ pub(super) fn card(
         ("shell", _) => format!("Run {} in this workspace.", count(commands.len(), "shell command")),
         ("read" | "find" | "grep" | "outline", _) => format!("Inspect {path}."),
         ("task", _) => "Start a delegated agent task.".into(),
-        ("computer", _) => "Interact with the computer's desktop.".into(),
+        ("computer", _) => format!(
+            "Run {} in the isolated desktop{}.",
+            input["action"].as_str().unwrap_or("an action"),
+            input["app"].as_str().map_or_else(String::new, |app| format!(" for {app}"))
+        ),
         ("browser", _) if input["action"] == "login" => "Fill the saved sign-in credentials in the browser.".into(),
         ("browser", _) => format!("Run the browser action: {}.", input["action"].as_str().unwrap_or("unspecified")),
         ("fetch", _) => "Download content from the supplied URL.".into(),
@@ -72,7 +76,7 @@ pub(super) fn card(
         url
     } else if input["network"] == true {
         "Additional network access requested"
-    } else if matches!(tool, "browser" | "computer") {
+    } else if tool == "browser" {
         "The application may initiate connections"
     } else {
         "No additional network access requested"

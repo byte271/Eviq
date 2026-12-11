@@ -42,7 +42,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("name", "NAME  name this session for --resume"),
     ("copy", "copy the last reply"),
     ("export", "[FILE]  write the conversation as Markdown"),
-    ("computer", "[on|off]  let Eviq see and control the desktop"),
+    ("computer", "[on|off]  isolated Linux desktop"),
     ("chrome", "Eviq's browser: saved logins, cookies and site data, profile"),
     ("main", "ask the main model the question the scout just answered"),
     ("review", "[BRANCH]  review uncommitted changes, or everything since BRANCH"),
@@ -1199,13 +1199,16 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 Some(_) => bail!("usage: /computer [on|off]"),
             };
             if on {
+                let ready = crate::tools::computer::readiness();
+                if !cfg!(target_os = "linux") {
+                    bail!("{ready}");
+                }
                 if agent.tools.get("computer").is_none() {
                     agent.tools.add(crate::tools::computer::Computer::new());
                 }
-                let ready = crate::tools::computer::readiness();
                 ui.note(
                     Tone::Warn,
-                    format!("Desktop control is on: Eviq can take screenshots and use the mouse and keyboard, asking before each action. {ready}"),
+                    format!("Isolated desktop is on. Only configured apps can be opened, and each call requires approval. {ready}"),
                 );
             } else {
                 agent.tools.remove("computer");

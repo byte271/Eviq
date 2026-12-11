@@ -54,6 +54,9 @@ pub struct Config {
     pub network: Option<bool>,
     /// Give the model the `computer` tool (screenshots, mouse, keyboard). Off by default.
     pub computer: Option<bool>,
+    /// Absolute executable paths for applications allowed in the isolated computer session.
+    #[serde(default)]
+    pub computer_apps: std::collections::BTreeMap<String, PathBuf>,
     /// `ask` (default) asks before each subagent starts; `auto` starts them without asking.
     pub subagents: Option<String>,
     /// Sampling temperature; small-model mode defaults to 0.2 when unset.

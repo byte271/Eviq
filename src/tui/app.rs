@@ -458,7 +458,7 @@ fn command_detail(topic: &str) -> Option<&'static str> {
             "Usage: /watch on|off\n\nWhen enabled, saving a new comment ending in eviq! asks Eviq to make the change, and eviq? asks a question. Only newly written comments count.",
         ),
         "computer" => Some(
-            "Usage: /computer on|off\n\nLets Eviq see and control the desktop when you enable it. Keep it off when the task only needs project files and shell commands.",
+            "Usage: /computer on|off\n\nEnables an isolated Linux desktop. Configure allowed apps in [computer_apps]. The real desktop is not accessible.",
         ),
         "chrome" => Some(
             "Usage: /chrome\n\nOpens browser settings: profile, cookies/site data and saved logins. Saved passwords are filled into pages only after approval and are never shown to the model.",
@@ -2227,7 +2227,7 @@ impl App {
         };
         spans.push(Span::styled(ctx, p.faint()));
         if s.computer {
-            spans.push(Span::styled("  desktop on", p.fg(p.warn)));
+            spans.push(Span::styled("  isolated desktop on", p.fg(p.warn)));
         }
         if s.watching {
             spans.push(Span::styled("  watching", p.faint()));

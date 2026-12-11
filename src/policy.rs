@@ -56,6 +56,9 @@ impl Policy {
     }
 
     pub fn check(&self, tool: &str, effect: Effect, input: &Value) -> Verdict {
+        if tool == "computer" {
+            return if self.mode == Mode::Plan { Verdict::Deny("Plan mode does not allow computer control.".into()) } else { Verdict::Ask };
+        }
         if tool == "shell" && shell_risk(input).is_some() {
             return if self.mode == Mode::Plan {
                 Verdict::Deny("Plan mode is read-only. This command can make destructive changes.".into())
@@ -91,9 +94,6 @@ impl Policy {
         }
         // `go` runs the work inside the sandbox and stops only for destructive or outbound commands.
         if self.mode == Mode::Go {
-            if tool == "computer" {
-                return Verdict::Ask;
-            }
             if tool == "shell" && (input["network"] == true || parts.iter().flatten().chain(&cmds).any(|command| dangerous(command))) {
                 return Verdict::Ask;
             }
@@ -146,6 +146,9 @@ impl Policy {
 
     /// Remembers an approval so equivalent calls stop asking for the rest of the session.
     pub fn remember(&mut self, tool: &str, effect: Effect, input: &Value) -> Option<String> {
+        if tool == "computer" {
+            return None;
+        }
         match effect {
             Effect::Exec if tool == "shell" => {
                 if shell_risk(input).is_some() {
@@ -164,6 +167,18 @@ impl Policy {
             Effect::Read => None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn computer_control_is_never_automatic() {
+    let input = serde_json::json!({"action": "invoke"});
+    for mode in [Mode::Ask, Mode::Guarded, Mode::Auto, Mode::Go, Mode::Full] {
+        let mut policy = Policy::new(mode, []);
+        assert_eq!(policy.check("computer", Effect::Exec, &input), Verdict::Ask);
+        assert_eq!(policy.remember("computer", Effect::Exec, &input), None);
+    }
+    assert!(matches!(Policy::new(Mode::Plan, []).check("computer", Effect::Exec, &input), Verdict::Deny(_)));
 }
 
 pub(crate) fn shell_rules(input: &Value) -> Option<Vec<String>> {
@@ -194,7 +209,6 @@ pub fn rule(tool: &str, input: &Value) -> String {
         "fetch" => format!("fetch {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
         "read" | "find" | "grep" | "outline" | "edit" | "write" => format!("{tool} {}", input["path"].as_str().unwrap_or("")),
         "apply_patch" | "revert" => format!("{tool} {}", input["paths"]),
-        "computer" => format!("computer {}", input.get("action").and_then(Value::as_str).unwrap_or("")),
         "browser" => match input.get("action").and_then(Value::as_str).unwrap_or("") {
             "open" => format!("browser open {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
             action => format!("browser {action}"),

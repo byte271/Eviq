@@ -1,0 +1,260 @@
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+
+use super::{Ctx, Effect, Outcome, Tool, spec, str_arg};
+
+const HELPER: &str = include_str!("computer_linux.py");
+const PROGRAMS: &[&str] = &["/usr/bin/bwrap", "/usr/bin/dbus-run-session", "/usr/bin/xvfb-run", "/usr/bin/Xvfb", "/usr/bin/python3"];
+
+pub fn readiness() -> String {
+    match PROGRAMS.iter().find(|path| !std::path::Path::new(path).is_file()) {
+        Some(path) => format!("Missing {path}; isolated desktop is disabled."),
+        None => "Ready to try the isolated Xvfb desktop (requires Linux namespaces and Python GI/AT-SPI).".into(),
+    }
+}
+
+struct Session {
+    _process: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Session {
+    fn start() -> Result<Self> {
+        Self::start_with(HELPER)
+    }
+
+    fn start_with(helper: &str) -> Result<Self> {
+        let mut cmd = Command::new(PROGRAMS[0]);
+        cmd.env_clear().args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/run",
+            "--ro-bind-try",
+            "/etc/alternatives",
+            "/etc/alternatives",
+            "--ro-bind",
+            "/etc/passwd",
+            "/etc/passwd",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "GTK_MODULES",
+            "gail:atk-bridge",
+            "--setenv",
+            "NO_AT_BRIDGE",
+            "0",
+            "--",
+            "/usr/bin/dbus-run-session",
+            "--",
+            "/usr/bin/xvfb-run",
+            "-a",
+            "-s",
+            "-screen 0 1280x800x24 -nolisten tcp",
+            "/usr/bin/python3",
+            "-I",
+            "-u",
+            "-c",
+            helper,
+        ]);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("starting the isolated desktop; install bubblewrap, Xvfb, xauth and Python GI/AT-SPI")?;
+        let input = child.stdin.take().context("missing desktop request pipe")?;
+        let output = BufReader::new(child.stdout.take().context("missing desktop response pipe")?);
+        Ok(Self { _process: child, input, output })
+    }
+
+    async fn request(&mut self, value: &Value) -> Result<Value> {
+        let mut request = serde_json::to_vec(value)?;
+        ensure!(request.len() <= 16_384, "computer request exceeds 16 KiB");
+        request.push(b'\n');
+        self.input.write_all(&request).await?;
+        let mut output = (&mut self.output).take(8 * 1024 * 1024);
+        loop {
+            let mut line = String::new();
+            ensure!(output.read_line(&mut line).await? != 0, "isolated desktop exited or exceeded its response limit");
+            ensure!(line.ends_with('\n'), "incomplete or oversized desktop response");
+            if let Some(reply) = line.strip_prefix("EVIQ ") {
+                return Ok(serde_json::from_str(reply)?);
+            }
+        }
+    }
+}
+
+pub struct Computer {
+    session: Mutex<Option<(String, Session)>>,
+}
+
+impl Computer {
+    pub fn new() -> Self {
+        Self { session: Mutex::new(None) }
+    }
+}
+
+fn request(mut input: Value, apps: &std::collections::BTreeMap<String, std::path::PathBuf>) -> Result<Value> {
+    let action = str_arg(&input, "action");
+    ensure!(matches!(action, "open" | "tree" | "invoke" | "screenshot"), "unknown computer action");
+    if action == "invoke" {
+        ensure!(["name", "role", "operation"].iter().all(|key| !str_arg(&input, key).is_empty()), "invoke needs name, role and operation");
+    }
+    if action != "screenshot" {
+        let app = str_arg(&input, "app");
+        let path = apps.get(app).context("app is not permitted; add it to the user config's [computer_apps]")?;
+        if action == "open" {
+            let path = path.canonicalize().context("resolving the configured application")?;
+            ensure!(path.starts_with("/usr") && path.is_file(), "application must be an installed executable under /usr");
+            input["executable"] = json!(path);
+        }
+    }
+    Ok(input)
+}
+
+impl Tool for Computer {
+    fn spec(&self) -> crate::message::ToolSpec {
+        spec(
+            "computer",
+            "Control an isolated Linux desktop with no network or workspace access. Open an explicitly configured app by alias, inspect its AT-SPI tree, invoke a unique element by exact name and role without moving the pointer, or take a screenshot. Prefer files or the browser when suitable.",
+            json!({"type":"object","properties":{
+                "action":{"enum":["open","tree","invoke","screenshot"]},
+                "app":{"type":"string"},"name":{"type":"string"},"role":{"type":"string"},
+                "operation":{"type":"string","description":"Exact accessibility action listed in the tree"}
+            },"required":["action"]}),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Exec
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("isolated computer {} {}", str_arg(input, "action"), str_arg(input, "app"))
+    }
+
+    fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let input = request(input, &crate::config::Config::load()?.computer_apps)?;
+            let mut slot = self.session.lock().await;
+            let mut session = match slot.take() {
+                Some((id, session)) if id == cx.session_id => session,
+                _ => Session::start()?,
+            };
+            let response = tokio::select! {
+                biased;
+                _ = cx.cancel.fired() => anyhow::bail!("computer session stopped"),
+                result = tokio::time::timeout(Duration::from_secs(15), session.request(&input)) => result.context("isolated desktop timed out")??,
+            };
+            *slot = Some((cx.session_id.clone(), session));
+            if let Some(error) = response["error"].as_str() {
+                return Ok(Outcome::fail(crate::redact::redact(error)));
+            }
+            let mut result = Outcome::ok(crate::redact::redact(response["text"].as_str().unwrap_or_default()), self.title(&input));
+            result.image = response["png"].as_str().map(|png| ("image/png".into(), png.into()));
+            Ok(result)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_cannot_select_an_unpermitted_app_or_request_host_control() {
+        for call in [
+            json!({"action":"open","app":"unlisted","executable":"/usr/bin/bash"}),
+            json!({"action":"tree","app":"unlisted"}),
+            json!({"action":"real"}),
+            json!({"action":"invoke","app":"unlisted"}),
+        ] {
+            assert!(request(call, &Default::default()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bubblewrap, Xvfb, dbus and PyGObject with GTK 3 and AT-SPI"]
+    async fn private_display_and_atspi_are_available() {
+        let helper = format!(
+            "{}\n{HELPER}",
+            r#"
+from pathlib import Path
+import os
+assert not Path("/home").exists()
+assert not Path("/run/user").exists()
+assert not Path("/sys").exists()
+Path("/tmp/fixture").write_text('''#!/usr/bin/python3
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+window = Gtk.Window(title="Isolated fixture")
+button = Gtk.Button(label="Before")
+button.connect("clicked", lambda control: control.set_label("After"))
+window.add(button)
+window.show_all()
+Gtk.main()
+''')
+os.chmod("/tmp/fixture", 0o700)
+"#
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut session = Session::start_with(&helper).unwrap();
+            let open = session.request(&json!({"action":"open","app":"fixture","executable":"/tmp/fixture"})).await.unwrap();
+            assert!(open.get("error").is_none(), "{open}");
+            let tree = json!({"action":"tree","app":"fixture"});
+            loop {
+                let reply = session.request(&tree).await.unwrap();
+                if reply["text"].as_str().is_some_and(|text| text.contains("Before")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let click = json!({"action":"invoke","app":"fixture","name":"Before","role":"push button","operation":"click"});
+            let reply = session.request(&click).await.unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            let reply = session.request(&tree).await.unwrap();
+            assert!(reply["text"].as_str().is_some_and(|text| text.contains("After")), "{reply}");
+            let response = session.request(&json!({"action":"screenshot"})).await.unwrap();
+            assert!(response["png"].as_str().is_some_and(|image| image.starts_with("iVBOR")), "{response}");
+        })
+        .await
+        .unwrap();
+    }
+}
