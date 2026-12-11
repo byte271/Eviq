@@ -1,10 +1,34 @@
 # Eviq
 
-Eviq is a coding agent that lives in your terminal. You say what should change. It reads the project, edits the files, runs the commands, and checks the result. It runs on your machine, with whatever model you connect, and it sends nothing home.
+A coding agent for the command line.
 
-`v0.1.0` is the first public alpha. Expect breaking changes before stable. Review what it asks to run. Use version control. Snapshots let you rewind a step. They are not a backup.
+The model reasons. Eviq keeps the workspace, the task, and the record of what actually ran, so a long session does not depend on the model remembering. It is one static binary. It runs on your machine. It sends nothing home.
+
+<img src="docs/images/welcome.png" alt="Eviq waiting for a task: the name, the prompt, and the current mode" width="880">
+
+`v0.1.0` is the first public alpha. Expect breaking changes before stable. Review what it asks to run. Use version control. A snapshot can rewind a step. It is not a backup.
 
 The ten-minute tour is the [tutorial](docs/TUTORIAL.md).
+
+## A session
+
+<img src="docs/images/session.png" alt="Eviq reading a file, showing the edit in red and green, and recording a checkpoint" width="880">
+
+You name the change. Eviq reads the file, shows the diff, and checkpoints the workspace. `/undo` puts that step back. While it works, Enter queues a message for the end of the task, and `ctrl+s` hands the message over after the current step. `ctrl+o` opens a collapsed tool call, thought, or diff.
+
+## What it keeps straight
+
+Most coding agents ask the model to remember the task. Eviq does not.
+
+| | |
+|---|---|
+| **The workspace is the truth** | Files on disk, checks that ran, and calls you declined are restated before each request. The transcript is not. |
+| **History is append-only** | Nothing already sent is rewritten. When the window fills, older turns fold into excerpts cut from the log. `recall` still searches the original text. |
+| **A claim needs evidence** | "Tests pass" is sent back if Eviq never saw a passing run. A named file that does not exist is sent back. |
+| **Every change can be undone** | The workspace is snapshotted before each prompt and after each step: edits, commands, subagents, and your own editor. |
+| **Commands stay in a sandbox** | Writes are limited to the workspace, temp directories, and package caches. `.git` is read-only unless that command is granted the write. Linux uses Landlock. macOS uses Seatbelt. |
+
+Project instructions are read from `EVIQ.md`, then `AGENTS.md`, then `CLAUDE.md`. In a long session those words are put back in front of the model as the file wrote them.
 
 ## Get started
 
@@ -18,7 +42,7 @@ The ten-minute tour is the [tutorial](docs/TUTORIAL.md).
 
  The script downloads the release over HTTPS, checks its SHA-256, runs the binary once, and installs it into `~/.local/bin`. If a step fails, nothing is changed. `--prefix DIR` chooses another location.
 
- Prebuilt binaries exist for Linux x86_64, Linux aarch64, macOS Apple silicon, and macOS Intel. There is no Windows build yet, and Windows has no filesystem sandbox. Build from source on any of them:
+ Prebuilt binaries exist for Linux x86_64, Linux aarch64, macOS Apple silicon, and macOS Intel. There is no Windows build yet, and Windows has no filesystem sandbox. Build from source anywhere Rust runs:
 
  ```sh
  cargo install --git https://github.com/byte271/Eviq --tag v0.1.0 --locked
@@ -32,7 +56,7 @@ The ten-minute tour is the [tutorial](docs/TUTORIAL.md).
  eviq
  ```
 
- A local model works the same way:
+ A local model is the same command with a different endpoint:
 
  ```sh
  EVIQ_PROVIDER=openai \
@@ -43,17 +67,17 @@ The ten-minute tour is the [tutorial](docs/TUTORIAL.md).
 
  `eviq setup` chooses an endpoint. `eviq login` stores a key, or uses the official ChatGPT sign-in. `eviq doctor` checks the config, the endpoint, the sandbox, and the workspace.
 
-Built-in endpoints include `meta`, `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `xai`, `together`, `fireworks`, `qwen`, and `huggingface`. Claude subscription plans cannot be used by third-party tools.
+Seventeen named endpoints are built in, including `openrouter`, `gemini`, `deepseek`, `groq`, `mistral`, `qwen`, and `huggingface`. Claude subscription plans cannot be used by third-party tools.
 
-## Use it
+## The commands you will actually use
 
 ```sh
 eviq "add a --verbose flag"
 eviq -c                          # continue the last session
-eviq -p "explain src/lib.rs"    # one prompt, answer on stdout
+eviq -p "explain src/lib.rs"    # one prompt, the answer on stdout
 ```
 
-Inside a session, `/help` is the map and `/help COMMAND` explains one feature. The ones you will use first:
+Inside a session, `/help` lists every command. `/help COMMAND` explains one.
 
 | | |
 |---|---|
@@ -63,19 +87,13 @@ Inside a session, `/help` is the map and `/help COMMAND` explains one feature. T
 | `/mode` | how much it may do without asking |
 | `/model` `/think` | which model, and how hard it thinks |
 
-`guarded` is the default: edits run, and a command asks unless it only reads. `go` keeps the sandbox and runs ordinary commands. It still asks before a delete, a push, an install, or the network. `full` turns the sandbox and the prompts off. `shift+tab` cycles the modes and never lands on `full`.
+`guarded` is the default. Edits run. A command asks unless it only reads. `go` keeps the sandbox and runs ordinary commands. It still asks before a delete, a push, an install, or the network. `full` turns the sandbox and the prompts off. `shift+tab` cycles the modes and never lands on `full`.
 
-Type while it works and press Enter. The message waits until the task finishes. `ctrl+s` sends it after the current step. `ctrl+o` opens a collapsed tool call, thought, or diff.
+## What leaves the machine
 
-Project instructions are read from `EVIQ.md`, then `AGENTS.md`, then `CLAUDE.md`. In a long session those words are repeated from the file itself. Eviq does not summarize them.
+Three things can leave: requests to the model endpoint you configured, calls you approve, and MCP servers you configured. There is no telemetry and no account. Sessions and snapshots stay in `~/.local/share/eviq`. `eviq session rm` deletes them.
 
-## What stays on your machine
-
-Three things can leave the machine: requests to the model endpoint you configured, calls you approve, and MCP servers you configured. There is no telemetry and no account. Sessions and snapshots stay in `~/.local/share/eviq`. `eviq session rm` deletes them.
-
-Commands run in a sandbox. Writes stay in the workspace, temp directories, and package caches. `.git` stays read-only unless that command is granted the write. Linux uses Landlock. macOS uses Seatbelt. The limits are in [SECURITY.md](SECURITY.md).
-
-Every prompt and every step is snapshotted, so `/undo` can put the workspace back. When the context window fills, older turns fold into excerpts cut from the log. `recall` still searches the original text.
+The limits of the sandbox, the browser, and desktop control are in [SECURITY.md](SECURITY.md).
 
 ## Docs
 
