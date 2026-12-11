@@ -9,6 +9,7 @@ pub struct Role {
     pub name: String,
     pub description: String,
     pub prompt: String,
+    pub external: Option<External>,
     /// Tool names the role may use; `None` means every tool its kind allows.
     pub tools: Option<Vec<String>>,
     /// Changes files or runs commands, so it works in an isolated copy.
@@ -19,10 +20,25 @@ pub struct Role {
     pub rounds: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct External {
+    pub id: String,
+    pub model: Option<String>,
+}
+
 const MUTATING: [&str; 4] = ["write", "edit", "shell", "jobs"];
 
 fn role(name: &str, description: &str, writes: bool, prompt: &str) -> Role {
-    Role { name: name.into(), description: description.into(), prompt: prompt.into(), tools: None, writes, steps: Vec::new(), rounds: 0 }
+    Role {
+        name: name.into(),
+        description: description.into(),
+        prompt: prompt.into(),
+        external: None,
+        tools: None,
+        writes,
+        steps: Vec::new(),
+        rounds: 0,
+    }
 }
 
 fn team(name: &str, description: &str, steps: &[&str], rounds: usize) -> Role {
@@ -139,6 +155,7 @@ fn parse(text: &str, path: &Path) -> Option<Role> {
         name,
         description: crate::skill::field(front, "description").unwrap_or_default(),
         prompt: body.trim().to_string(),
+        external: None,
         tools,
         writes,
         steps,
@@ -171,9 +188,10 @@ mod tests {
         assert_eq!(roles.iter().filter(|r| r.name == "review").count(), 1);
         assert!(get("implement").writes);
         assert!(!available(&ws, Some(&cfg), false).iter().any(|r| r.name == "doc-check"), "untrusted projects add nothing");
-        std::fs::write(project.join("ship.md"), "---\nsteps: implement, review\nrounds: 1\n---\n").unwrap();
+        std::fs::write(project.join("ship.md"), "---\nsteps: implement, review\nrounds: 1\nexternal: grok-build\n---\n").unwrap();
         let ship = available(&ws, None, true).into_iter().find(|r| r.name == "ship").unwrap();
         assert_eq!(ship.steps, ["implement", "review"]);
         assert_eq!((ship.rounds, ship.writes), (1, true));
+        assert!(ship.external.is_none());
     }
 }

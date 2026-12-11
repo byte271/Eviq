@@ -18,7 +18,7 @@ use crate::session::{Record, Session};
 use crate::snapshot::Store;
 use crate::tools::{Ctx, Outcome, clip, spec};
 
-const TASK_LIMIT: usize = 24_000;
+pub(crate) const TASK_LIMIT: usize = 24_000;
 
 /// A per-worker artifact directory. Each writing subagent can run against a different private
 /// workspace copy, so sibling workers must not recall one another's copy-local evidence.
@@ -46,6 +46,13 @@ fn new_artifact_dir(base: &Path) -> Result<PathBuf> {
         }
     }
     bail!("could not create a unique subagent artifact directory")
+}
+
+fn external_team_steps<'a>(roles: &'a [AgentRole], role: &'a AgentRole) -> (Vec<&'a AgentRole>, usize) {
+    match roles.iter().find(|candidate| candidate.name == "review") {
+        Some(review) => (vec![role, review], 1),
+        None => (vec![role], 0),
+    }
 }
 
 pub(crate) fn task_label(input: &Value) -> String {
@@ -138,6 +145,13 @@ impl Agent {
             let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
             return Outcome::fail(format!("Unknown agent role; available: {}", names.join(", ")));
         };
+        if role.external.is_some() {
+            let (steps, rounds) = external_team_steps(&self.roles, role);
+            return self
+                .team(&steps, rounds, prompt, &what)
+                .await
+                .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
+        }
         if role.writes {
             let steps: Option<Vec<&AgentRole>> = if role.steps.is_empty() {
                 Some(vec![role])
@@ -164,6 +178,23 @@ impl Agent {
     /// Runs one subagent in `root` and returns how it ended and its final message. `data` is the
     /// snapshot store for roles that write; read-only roles get none.
     async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, home: Option<&Path>, brief: String) -> Result<String> {
+        if let Some(external) = &role.external {
+            let id = MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            activity(id, &role.name, "working", "");
+            said(id, "brief", &brief, Value::Null);
+            let result = crate::ensemble::run(external, root, &brief, self.policy.mode == Mode::Full, self.ctx.cancel.clone()).await;
+            if let Err(why) = &result {
+                activity(id, &role.name, "failed", &format!("{why:#}"));
+            }
+            let report = result?;
+            if report.trim().is_empty() {
+                activity(id, &role.name, "failed", "finished without a report");
+                bail!("{} finished without a report", role.name);
+            }
+            said(id, "report", &report, Value::Null);
+            activity(id, &role.name, "done", &crate::redact::redact(&report));
+            return Ok(report);
+        }
         let mut system = subagent_system(&self.settings.system, role);
         if root != self.root() {
             system = system.replace(&self.root().display().to_string(), &root.display().to_string());
@@ -622,6 +653,7 @@ mod tests {
             name: "narrow".into(),
             description: "read one file".into(),
             prompt: "Use only read.".into(),
+            external: None,
             tools: Some(vec!["read".into()]),
             writes: false,
             steps: Vec::new(),
@@ -806,6 +838,21 @@ mod tests {
             assert!(a.team(&steps, 0, "Write draft".into(), "doc").await.unwrap_err().to_string().contains("No files merged"));
             assert!(!a.root().join("draft.md").exists());
         }
+    }
+
+    #[test]
+    fn external_task_steps_add_review_or_fall_back_to_the_external_role() {
+        let external = crate::ensemble::roles(r#"[{"id":"opencode"}]"#).pop().unwrap();
+        let review = crate::role::builtin().into_iter().find(|role| role.name == "review").unwrap();
+        let roles = vec![external.clone(), review];
+        let (steps, rounds) = external_team_steps(&roles, &roles[0]);
+        assert_eq!(steps.iter().map(|role| role.name.as_str()).collect::<Vec<_>>(), ["opencode", "review"]);
+        assert_eq!(rounds, 1);
+
+        let roles = vec![external];
+        let (steps, rounds) = external_team_steps(&roles, &roles[0]);
+        assert_eq!(steps.iter().map(|role| role.name.as_str()).collect::<Vec<_>>(), ["opencode"]);
+        assert_eq!(rounds, 0);
     }
 
     #[tokio::test]
