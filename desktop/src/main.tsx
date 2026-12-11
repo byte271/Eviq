@@ -16,7 +16,8 @@ import { WorkGroup, type Work } from "./work";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
-import { Appearance, applyTheme } from "./theme";
+import { Appearance, applyTheme, changeLook, restoreLook, type Snapshot } from "./theme";
+import "./look.css";
 import "./style.css";
 import "./polish.css";
 import "./home.css";
@@ -45,6 +46,7 @@ type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
   | { type: "text"; text: string }
   | { type: "aside"; on: boolean }
+  | { type: "look"; changes: Record<string, unknown> }
   | { type: "services"; holder: number; items: Omit<Service, "holder">[] }
   | { type: "thinking"; text: string }
   | { type: "response_start" }
@@ -164,6 +166,8 @@ function App() {
   let asideBox: HTMLInputElement | undefined;
   /** The panel beside the conversation holds tabs: the side chat, the changes, the agent's screen. */
   type Tab = "side" | "changes" | "screen" | "running";
+  /** The look before Eviq last changed it, kept until the user keeps or undoes the change. */
+  const [lookBefore, setLookBefore] = createSignal<{ before: Snapshot; what: string }>();
   const [services, setServices] = createSignal<Service[]>([]);
   const [runningShut, setRunningShut] = createSignal(false);
   const [tab, setTab] = createSignal<Tab>();
@@ -464,6 +468,11 @@ function App() {
         const fresh = event.items.filter(item => !services().some(old => old.holder === event.holder && old.id === item.id));
         setServices(old => [...old.filter(item => item.holder !== event.holder), ...event.items.map(item => ({ ...item, holder: event.holder, started: Date.now() - item.started * 1000 }))]);
         if (fresh.some(item => item.keep)) { setRunningShut(false); if (!tabs().some(item => item.id === tab())) setTab("running"); }
+        break;
+      }
+      case "look": {
+        const before = changeLook(event.changes);
+        setLookBefore(old => ({ before: old?.before ?? before, what: Object.entries(event.changes).map(([key, value]) => value === true ? key : `${key} ${value}`).join(", ") }));
         break;
       }
       case "aside": setAside(old => old && { ...old, live: event.on }); break;
@@ -876,6 +885,12 @@ function App() {
               <Show when={queue().length > 0}><p><b>Held for later</b>{queue().length === 1 ? "1 message" : `${queue().length} messages`}</p></Show>
               <Show when={!approval() && !steps().some(step => step.content === undefined)}><p>{busy() ? "Thinking it over." : done() ? "All done. Tell me what's next." : "Nothing is running. Tell me what to build."}</p></Show>
             </Mascot>
+            <Show when={lookBefore()}>{change =>
+              <div class="look-card" role="status">
+                <span><b>Look changed</b> {change().what}</span>
+                <button type="button" class="quiet" onClick={() => { restoreLook(change().before); setLookBefore(); }}>Undo</button>
+                <button type="button" class="quiet" onClick={() => setLookBefore()}>Keep</button>
+              </div>}</Show>
             <Show when={queue().length > 0}>
               <ul class="held" aria-label="Messages held for later">
                 <For each={queue()}>{(text, index) => <li>

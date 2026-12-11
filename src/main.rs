@@ -1201,6 +1201,7 @@ async fn run(cli: Cli) -> Result<()> {
         if prompt.live_computer || prompt.host_computer {
             bail!("desktop control is unavailable on this platform");
         }
+        agent.tools.add(tools::Appearance);
         subagent::observe(desktop::emit, desktop::notes);
         desktop::listen();
         desktop::watch_services(agent.ctx.jobs.clone());
