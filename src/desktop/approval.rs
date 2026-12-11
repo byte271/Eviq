@@ -86,7 +86,7 @@ pub(super) fn card(
         ("browser", _) if input["action"] == "login" => "Fill the saved sign-in credentials in the browser.".into(),
         ("browser", _) => format!("Run the browser action: {}.", input["action"].as_str().unwrap_or("unspecified")),
         ("fetch", _) => "Download content from the supplied URL.".into(),
-        ("web_search", _) => "Send this query to the configured search service.".into(),
+        ("web_search", _) => "Send this query to the web search service (TinyFish unless Brave, Tavily or SearXNG is configured).".into(),
         _ => format!("Run the {tool} tool."),
     };
     let (level, detail) = match (tool, effect, risk) {
@@ -213,6 +213,10 @@ mod tests {
             false,
         );
         assert_eq!(review["command"], "Swift release notes");
+        assert_eq!(
+            review["description"],
+            "Send this query to the web search service (TinyFish unless Brave, Tavily or SearXNG is configured)."
+        );
         assert!(review["network"].as_str().unwrap().contains("search service"));
     }
 

@@ -34,6 +34,7 @@
 .setting-control { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .setting-control .dim, .setting-control code { color: var(--muted); font-size: .82rem; }
 .setting-control .select-trigger { gap: 6px; padding: 5px 8px; border: 0; border-radius: var(--r-xs); background: none; box-shadow: none; color: var(--ink); font-size: .84rem; font-weight: 560; }
+.setting-control .select-trigger:disabled { opacity: .45; cursor: default; }
 .setting-control .select-trigger:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 6%, transparent); }
 .setting-control .select-trigger svg { width: 13px; height: 13px; color: var(--dim); }
 .setting-control .select-options { inset: calc(100% + 4px) 0 auto auto; }

@@ -90,7 +90,7 @@ pub async fn run(root: &Path, data: &Path) -> Result<()> {
     }
     match crate::tools::WebSearch::from_env() {
         Some(s) => good("search", &format!("web_search uses {}", s.service())),
-        None => warn("search", "no web_search; set BRAVE_API_KEY, TAVILY_API_KEY or SEARXNG_URL to enable it"),
+        None => warn("search", "web_search is disabled by EVIQ_WEB_SEARCH=off"),
     }
     match crate::browser::find() {
         Some(p) => good("browser", &format!("Chrome at {}; /chrome manages saved logins and site data", p.display())),
