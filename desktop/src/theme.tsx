@@ -47,6 +47,7 @@ const save = () => {
   applyTheme();
 };
 /** Applies what Eviq asked for and returns how things were, for Undo. */
+export const currentLook = (): Record<string, string> => ({ theme: theme(), scheme: scheme(), ...look() });
 export function changeLook(changes: Record<string, unknown>): Snapshot {
   const before: Snapshot = { theme: theme(), scheme: scheme(), look: look() };
   if (changes.reset === true) { setLook({}); setTheme("mono"); setScheme("dark"); }

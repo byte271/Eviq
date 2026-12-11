@@ -216,6 +216,9 @@ pub(crate) struct Prompt {
     pub live_computer: bool,
     #[serde(default)]
     pub host_computer: bool,
+    /// How the app looks now, so a request to change it changes it.
+    #[serde(default)]
+    pub look: std::collections::BTreeMap<String, String>,
 }
 
 impl Prompt {

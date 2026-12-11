@@ -363,7 +363,10 @@ impl Agent {
             let loaded = self.session.messages.iter().rev().take_while(|m| !m.is_human_prompt()).find_map(|m| {
                 m.tool_uses().find_map(|(_, name, input)| (name == "tool_catalog").then(|| input["name"].as_str()).flatten())
             });
-            let base = |t: &ToolSpec| CORE.contains(&t.name.as_str()) || hybrid && matches!(t.name.as_str(), "grep" | "find");
+            // `appearance` exists only in the app, where "this input box" has to reach it directly.
+            let base = |t: &ToolSpec| {
+                CORE.contains(&t.name.as_str()) || t.name == "appearance" || hybrid && matches!(t.name.as_str(), "grep" | "find")
+            };
             let extra = if hybrid && let Some(index) = specs.iter().position(|t| loaded == Some(t.name.as_str()) && !base(t)) {
                 Some(specs.remove(index))
             } else {

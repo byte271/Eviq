@@ -396,6 +396,7 @@ async fn workspace_transfer(state: State<'_, Desktop>, project: String, request:
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn send_prompt(
     app: AppHandle,
     project: String,
@@ -404,7 +405,12 @@ async fn send_prompt(
     ecosystem: Option<String>,
     mode: Option<String>,
     effort: Option<String>,
+    look: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<(), String> {
+    let look = look.unwrap_or_default();
+    if look.len() > 16 || look.iter().any(|(key, value)| key.len() > 16 || value.len() > 16) {
+        return Err("Invalid appearance.".into());
+    }
     let state = app.state::<Desktop>();
     let mut turn = state.turn.lock().await;
     if turn.is_some() {
@@ -472,7 +478,7 @@ async fn send_prompt(
         .map_err(|_| "Could not start the bundled Eviq core.")?;
     let mut stdin = child.stdin.take().ok_or("Could not connect to the Eviq core input.")?;
     let mut response = serde_json::to_vec(
-        &json!({ "prompt": prompt, "allowances": allowances, "live_computer": live_computer, "host_computer": host_computer, "effort": effort }),
+        &json!({ "prompt": prompt, "allowances": allowances, "live_computer": live_computer, "host_computer": host_computer, "effort": effort, "look": look }),
     )
     .map_err(|_| "Could not encode the prompt.")?;
     response.push(b'\n');

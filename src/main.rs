@@ -1188,6 +1188,7 @@ async fn run(cli: Cli) -> Result<()> {
         if prompt.text.trim().is_empty() {
             bail!("empty prompt");
         }
+        tools::look_seen(&prompt.look);
         prompt.apply_allowances(&mut agent.policy);
         if let Some(effort) = prompt.effort() {
             provider::set_effort(effort);

@@ -54,7 +54,7 @@ pub use fs::line_delta;
 #[cfg(target_os = "linux")]
 pub use jobs::pass_main;
 pub use jobs::{Jobs, Service};
-pub use look::Appearance;
+pub use look::{Appearance, seen as look_seen};
 pub use meta::{FOCUS_BUDGET, render_plan};
 pub(crate) use outline::pattern as outline_pattern;
 pub use patch::{apply_update_text, patch_paths, patch_text};

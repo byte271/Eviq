@@ -9,15 +9,15 @@ use serde_json::{Map, Value, json};
 use super::{Ctx, Effect, Outcome, Tool, spec};
 use crate::message::ToolSpec;
 
-/// Every setting and the values it takes. The app holds the same table.
+/// Every setting and the values it takes, the shipped one first. The app holds the same table.
 const OPTIONS: &[(&str, &[&str])] = &[
     ("theme", &["mono", "ember", "graphite", "paper", "forest", "violet"]),
-    ("scheme", &["system", "dark", "light"]),
+    ("scheme", &["dark", "system", "light"]),
     ("composer", &["soft", "pill", "boxed", "line", "glass"]),
-    ("corners", &["sharp", "soft", "round"]),
-    ("density", &["compact", "cozy", "roomy"]),
-    ("text", &["small", "medium", "large"]),
-    ("width", &["narrow", "normal", "wide"]),
+    ("corners", &["soft", "sharp", "round"]),
+    ("density", &["cozy", "compact", "roomy"]),
+    ("text", &["medium", "small", "large"]),
+    ("width", &["normal", "narrow", "wide"]),
     ("bubbles", &["pill", "square", "plain"]),
     ("mascot", &["on", "off"]),
     ("motion", &["full", "calm", "off"]),
@@ -62,8 +62,10 @@ impl Tool for Appearance {
         properties.insert("reset".into(), json!({"type": "boolean", "description": "Back to how Eviq ships"}));
         spec(
             "appearance",
-            "Change how the Eviq app itself looks when the user asks (\"I don't like this input box\", \"bigger text\", \
-             \"make it less round\"). Pass only the settings to change. It applies at once and the user gets Undo. \
+            "Change how the Eviq app itself looks. The user is typing to you inside Eviq, so \"this input box\", \
+             \"the text\", \"the corners\", \"this window\" mean Eviq's own screen unless they name something in \
+             the project: call this, do not look in the project. Asked to change something without saying how, pick \
+             a different value. Pass only the settings to change. It applies at once and the user gets Undo. \
              composer is the message box: soft (default), pill, boxed, line (underline only), glass. \
              This restyles Eviq, not the user's project; never edit Eviq's files for such a request.",
             json!({"type": "object", "properties": properties}),
@@ -82,12 +84,72 @@ impl Tool for Appearance {
     fn run<'a>(&'a self, input: Value, _: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let changes = checked(&input)?;
-            let said =
-                changes.iter().map(|(key, value)| format!("{key}: {}", value.as_str().unwrap_or("yes"))).collect::<Vec<_>>().join(", ");
+            let said = apply(&changes)?;
             crate::desktop::emit(&json!({ "type": "look", "changes": changes }));
-            Ok(Outcome::ok(format!("Applied ({said}). The user sees it now and can undo it."), format!("look: {said}")))
+            Ok(Outcome::ok(
+                format!("Applied ({said}). The user sees it now and can undo it. Do not change it again."),
+                format!("look: {said}"),
+            ))
         })
     }
+}
+
+/// What the app looks like now, as it told us with the prompt and as changed since.
+static NOW: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Takes the app's word for its current look. Anything it does not name is as shipped.
+pub fn seen(look: &std::collections::BTreeMap<String, String>) {
+    let mut now = NOW.lock().unwrap();
+    now.clear();
+    now.extend(
+        look.iter()
+            .filter(|(key, value)| value.len() <= 16 && (*key == "accent" || OPTIONS.iter().any(|(name, _)| name == key)))
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+}
+
+fn current(now: &std::collections::BTreeMap<String, String>, key: &str) -> String {
+    let shipped = OPTIONS.iter().find(|(name, _)| *name == key).map_or("default", |(_, values)| values[0]);
+    now.get(key).cloned().unwrap_or_else(|| shipped.to_string())
+}
+
+/// Records the change and words it as "setting: before to after". A call that would leave the
+/// app exactly as it is fails with what else there is, so the model does not report a change
+/// the user cannot see.
+fn apply(changes: &Map<String, Value>) -> Result<String> {
+    let mut now = NOW.lock().unwrap();
+    if changes.get("reset") == Some(&Value::Bool(true)) {
+        now.clear();
+    }
+    let mut said = Vec::new();
+    for (key, value) in changes {
+        let Some(value) = value.as_str() else {
+            said.push("everything back to how Eviq ships".to_string());
+            continue;
+        };
+        let before = current(&now, key);
+        if before != value {
+            said.push(format!("{key}: {before} to {value}"));
+        }
+    }
+    if said.is_empty() {
+        let other = changes
+            .keys()
+            .filter_map(|key| {
+                let (_, values) = OPTIONS.iter().find(|(name, _)| name == key)?;
+                let rest: Vec<&str> = values.iter().copied().filter(|value| *value != current(&now, key)).collect();
+                Some(format!("{key} is already {}; the others are {}", current(&now, key), rest.join(", ")))
+            })
+            .collect::<Vec<_>>()
+            .join(". ");
+        anyhow::bail!("Nothing would change. {other}. Pick one of those.");
+    }
+    for (key, value) in changes {
+        if let Some(value) = value.as_str() {
+            now.insert(key.clone(), value.to_string());
+        }
+    }
+    Ok(said.join(", "))
 }
 
 #[cfg(test)]
@@ -110,6 +172,17 @@ mod tests {
         ] {
             assert!(checked(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_change_to_what_is_already_there_is_refused_with_the_alternatives() {
+        seen(&[("composer".to_string(), "pill".to_string())].into());
+        let same = apply(&checked(&json!({"composer": "pill"})).unwrap()).unwrap_err().to_string();
+        assert!(same.contains("already pill") && same.contains("boxed") && !same.contains("pill, "), "{same}");
+        let said = apply(&checked(&json!({"composer": "boxed", "corners": "soft"})).unwrap()).unwrap();
+        assert_eq!(said, "composer: pill to boxed");
+        seen(&Default::default());
+        assert!(apply(&checked(&json!({"composer": "soft"})).unwrap()).is_err());
     }
 
     #[test]

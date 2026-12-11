@@ -16,7 +16,7 @@ import { WorkGroup, type Work } from "./work";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
-import { Appearance, applyTheme, changeLook, restoreLook, type Snapshot } from "./theme";
+import { Appearance, applyTheme, changeLook, currentLook, restoreLook, type Snapshot } from "./theme";
 import "./look.css";
 import "./style.css";
 import "./polish.css";
@@ -651,7 +651,7 @@ function App() {
     });
     pinned = true;
     follow(true);
-    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem(), mode: mode(), effort: effort() || null }); }
+    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem(), mode: mode(), effort: effort() || null, look: currentLook() }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
   }
 
@@ -820,7 +820,7 @@ function App() {
                 ]} />
               </Show>
               <Show when={services().some(item => item.ports.length > 0)}>
-                <button type="button" class="quiet head-action port-chip" title="Still running. Click to see it or stop it." onClick={() => { setRunningShut(false); openTab("running"); }}><i class="live-dot" aria-hidden="true" />{services().flatMap(item => item.ports).join(", ")}</button>
+                <button type="button" class="quiet head-action port-chip" title="Still running. Click to see it or stop it." onClick={() => { setRunningShut(false); openTab("running"); }}>Port {services().flatMap(item => item.ports).join(", ")}</button>
               </Show>
               <Show when={!home()}>
                 <Peek label="Tasks" icon="list" badge={tasks().length ? `${tasks().filter(task => task.status === "done").length}/${tasks().length}` : undefined}>
@@ -991,7 +991,7 @@ function App() {
                 <div class="tab-body running" role="tabpanel" aria-label="Running">
                   <For each={services()}>{item =>
                     <article class="service">
-                      <header><i class="live-dot" aria-hidden="true" /><b>{item.ports.length ? `Port ${item.ports.join(", ")}` : "No port yet"}</b><Elapsed since={item.started} /></header>
+                      <header><b>{item.ports.length ? `Port ${item.ports.join(", ")}` : "No port yet"}</b><Elapsed since={item.started} /></header>
                       <code title={item.command}>{item.command}</code>
                       <small>{!item.keep ? "Ends when Eviq finishes this task." : item.ports.length && !item.reachable ? "Kept running inside the sandbox. Your browser cannot reach it from outside." : "Kept running in the background until you stop it."}</small>
                       <div class="service-actions">
