@@ -10,7 +10,7 @@ import { Menu } from "./menu";
 import HostAccess from "./host";
 import { ContextMenu, menuAt, selection } from "./context";
 import Page from "./page";
-import { Icon } from "./icons";
+import { Icon, type IconName } from "./icons";
 import type { Step } from "./step";
 import { WorkGroup, type Work } from "./work";
 import { Select } from "./select";
@@ -81,7 +81,9 @@ function savePreference(key: string, value: unknown) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage can be disabled */ }
 }
 
-function ReportError(props: { retry: () => void }) {
+function ReportError(props: { retry: () => void; cause?: unknown }) {
+  const detail = () => { const e = props.cause; return e instanceof Error ? (e.stack?.includes(e.message) ? e.stack : `${e.message}
+${e.stack ?? ""}`) : String(e ?? ""); };
   const [preview, setPreview] = createSignal(false);
   const [version, setVersion] = createSignal(true);
   const [platform, setPlatform] = createSignal(true);
@@ -97,6 +99,7 @@ function ReportError(props: { retry: () => void }) {
       <button class="primary" onClick={props.retry}>Try again <span>↻</span></button>
       <button onClick={() => setPreview(true)}>Report on GitHub <span>↗</span></button>
     </div>
+    <Show when={detail()}><details class="error-detail"><summary>What went wrong</summary><pre>{detail()}</pre><small>Shown only here; it is not part of a report.</small></details></Show>
     <Show when={preview()}>
       <div class="report-inline">
         <section class="modal" aria-labelledby="report-title">
@@ -848,8 +851,8 @@ function App() {
                 { label: "MCP servers", hint: "Connect tools", icon: "plug", disabled: busy(), run: () => setPage("mcp") },
                 { label: "Work in my apps", hint: "Let Eviq use one open app", icon: "screen", disabled: busy() || !session(), run: () => setPage("apps") },
               ]} />
-              <Show when={home()} fallback={<button class="quiet head-action" title="Save this chat as an encrypted .eviq file" disabled={busy() || !session()} onClick={() => setPage("export")}><Icon name="export" />Export chat</button>}>
-                <button class="quiet head-action" title="Open a chat from a .eviq file" disabled={busy()} onClick={() => setPage("import")}><Icon name="import" />Import chat</button>
+              <Show when={home()} fallback={<button class="quiet head-action" aria-label="Export chat" title="Save this chat as an encrypted .eviq file" disabled={busy() || !session()} onClick={() => setPage("export")}><Icon name="export" /><span>Export chat</span></button>}>
+                <button class="quiet head-action" aria-label="Import chat" title="Open a chat from a .eviq file" disabled={busy()} onClick={() => setPage("import")}><Icon name="import" /><span>Import chat</span></button>
               </Show>
               <Show when={hostScope()} keyed>{scope => <HostAccess project={scope.project} session={scope.id} busy={busy()} open={page() === "apps"} show={open => open ? setPage("apps") : closePage()} mount={pages} />}</Show>
             </nav>
@@ -936,8 +939,8 @@ function App() {
                 <Show when={connected()} fallback={<button type="button" class="quiet model-control" title="Connect a model" disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">Connect model</span><Icon name="chevron" /></button>}>
                   <div class="model-menu"><Menu label="Model" up={!home()} disabled={busy()} items={[
                     { label: model(), hint: `Thinking: ${depthName()}`, icon: "spark", sub: [
-                      { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => pickEffort("") },
-                      ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => pickEffort(item.value) })),
+                      { label: "Default", hint: "Whatever the model normally uses", icon: "depth0", current: effort() === "", run: () => pickEffort("") },
+                      ...efforts.map((item, at) => ({ label: item.label, hint: item.hint, icon: `depth${at + 1}` as IconName, current: effort() === item.value, run: () => pickEffort(item.value) })),
                     ] },
                     { label: "Change model", hint: "Another model or provider", icon: "plug", run: () => setScreen("provider") },
                   ]}><span class="model-name">{model()}</span><Show when={effort()}><span class="model-depth">{depthName()}</span></Show><Icon name="chevron" /></Menu></div>
@@ -1060,4 +1063,4 @@ function diffLines(before: string, after: string) {
 }
 
 applyTheme();
-render(() => <><TitleBar /><ErrorBoundary fallback={(_, reset) => <ReportError retry={reset} />}><App /></ErrorBoundary><ContextMenu /></>, document.getElementById("root")!);
+render(() => <><TitleBar /><ErrorBoundary fallback={(cause, reset) => <ReportError retry={reset} cause={cause} />}><App /></ErrorBoundary><ContextMenu /></>, document.getElementById("root")!);

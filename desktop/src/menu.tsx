@@ -35,7 +35,7 @@ export function Menu(props: { label: string; icon?: IconName; items: MenuItem[];
       <For each={props.items}>{(item, index) => {
         const row = (entry: MenuItem, parent: boolean) => <button type="button" role={entry.current === undefined ? "menuitem" : "menuitemradio"} aria-checked={entry.current} aria-haspopup={parent ? "menu" : undefined} aria-expanded={parent ? branch() === index() : undefined} classList={{ danger: !!entry.danger }} disabled={entry.disabled}
           onClick={() => { if (parent) { setBranch(value => value === index() ? -1 : index()); return; } later(false, 0); setBranch(-1); entry.run?.(); }}>
-          <span>{entry.label}<small>{entry.hint}</small></span><Icon name={parent ? "caret" : entry.current ? "check" : entry.icon} />
+          <span>{entry.label}<small>{entry.hint}</small></span><Icon name={parent ? "caret" : entry.current && !entry.icon.startsWith("depth") ? "check" : entry.icon} />
         </button>;
         return item.sub
           ? <div class="menu-sub" classList={{ open: branch() === index() }} data-index={index()} onPointerEnter={e => { if (e.pointerType === "mouse") setBranch(index()); }} onPointerLeave={e => { if (e.pointerType === "mouse") setBranch(-1); }}>
