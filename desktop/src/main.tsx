@@ -1,12 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
-import { ErrorBoundary, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { ErrorBoundary, For, Show, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import "./style.css";
+import "./polish.css";
+
+const Markdown = lazy(() => import("./markdown"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
@@ -48,14 +48,6 @@ function PlusIcon() {
   </svg>;
 }
 
-function Markdown(props: { text: string }) {
-  const html = createMemo(() => DOMPurify.sanitize(marked.parse(props.text, { async: false }), {
-    FORBID_TAGS: ["a", "img", "form", "input", "button", "iframe", "style", "video", "audio"],
-    FORBID_ATTR: ["style"],
-  }));
-  return <div class="markdown" innerHTML={html()} />;
-}
-
 function ReportError(props: { retry: () => void }) {
   const [preview, setPreview] = createSignal(false);
   const [version, setVersion] = createSignal(true);
@@ -65,7 +57,7 @@ function ReportError(props: { retry: () => void }) {
   return <main class="setup error-screen">
     <Logo />
     <span class="eyebrow">SOMETHING WENT OFF TRACK</span>
-    <span class="kaomoji" aria-label="Sad face">(；′⌒`)</span>
+    <span class="kaomoji" aria-hidden="true">(; _ ;)</span>
     <h1>Oops! Something broke</h1>
     <p>It's not your fault. Your saved sessions are still on disk.</p>
     <div class="actions">
@@ -120,6 +112,7 @@ function App() {
   const [contextLimit, setContextLimit] = createSignal(0);
   const [draft, setDraft] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  const [done, setDone] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const [issue, setIssue] = createSignal("");
   let timeline: HTMLDivElement | undefined;
@@ -138,7 +131,7 @@ function App() {
 
   function clearTurn() {
     setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0);
-    setApproval(undefined); setContext(0); setContextLimit(0); setIssue("");
+    setApproval(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
   }
 
   function pickProject(target: string) {
@@ -156,6 +149,7 @@ function App() {
 
   async function browse() {
     try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
       const path = await open({ directory: true, multiple: false, title: "Open a project" });
       if (typeof path === "string") pickProject(path);
     } catch (err) { setIssue(String(err)); }
@@ -207,10 +201,11 @@ function App() {
         setApproval(event);
         requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
         break;
-      case "error": setFailed(true); // fall through
+      case "error":
       case "done":
       case "cancelled":
-        setBusy(false); setReply(""); setApproval(undefined); void listSessions(project()); break;
+        if (event.type === "error") setFailed(true);
+        setDone(event.type === "done"); setBusy(false); setReply(""); setApproval(undefined); void listSessions(project()); break;
     }
   }
 
@@ -221,8 +216,14 @@ function App() {
       if (live) detach = unlisten;
       else unlisten();
     }).catch(() => setFailed(true));
-    onCleanup(() => { live = false; detach?.(); });
-    void listSessions(project());
+    const initialProject = project();
+    let nextFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      nextFrame = requestAnimationFrame(() => {
+        if (initialProject && initialProject === project() && !busy()) void listSessions(initialProject);
+      });
+    });
+    onCleanup(() => { live = false; detach?.(); cancelAnimationFrame(firstFrame); cancelAnimationFrame(nextFrame); });
   });
 
   function finishSetup() {
@@ -250,7 +251,7 @@ function App() {
     if (!project()) { await browse(); return; }
     if (!connected()) { setScreen("provider"); return; }
     const prompt = draft().trim();
-    setDraft(""); setBusy(true); setIssue(""); setReply("");
+    setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false);
     setMessages(old => [...old, { role: "user", text: prompt }]);
     try { await invoke("send_prompt", { project: project(), session: session(), prompt }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
@@ -269,12 +270,12 @@ function App() {
     <Show when={screen() === "welcome"}>
       <main class="setup welcome">
         <Logo />
-        <div class="welcome-art" aria-hidden="true"><span>✳</span></div>
+        <div class="welcome-art" aria-hidden="true"><svg viewBox="0 0 80 80"><path d="M40 5v70M5 40h70M15 15l50 50m0-50L15 65" stroke="currentColor" stroke-width="6" stroke-linecap="round" /></svg></div>
         <span class="eyebrow">A LOCAL WORKSPACE FOR GOOD WORK</span>
         <h1>Welcome to Eviq</h1>
         <p>A coding agent that keeps your work in view and leaves the decisions that matter to you.</p>
         <button class="primary" onClick={() => setScreen("agents")}>Get started <span>→</span></button>
-        <small>Nothing runs until you ask. (•‿•)</small>
+        <small>Nothing runs until you ask. (^_^)</small>
       </main>
     </Show>
     <Show when={screen() === "agents"}>
@@ -289,7 +290,7 @@ function App() {
           <For each={agents}>{(agent, index) => <button classList={{ choice: true, surprise: agent === "Surprise me" }} data-order={index()} onClick={() => {
             const selected = agent === "Surprise me" ? agents[Math.floor(Math.random() * (agents.length - 2))] : agent;
             setChoice(selected); savePreference("eviq.agent", selected); setScreen("provider");
-          }}><span>{agent}</span><span aria-hidden="true">{agent === "Surprise me" ? "✦" : "↘"}</span></button>}</For>
+          }}><span>{agent}</span><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d={agent === "Surprise me" ? "M8 1v14M1 8h14M3 3l10 10m0-10L3 13" : "m4 4 8 8m0-7v7H5"} fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg></button>}</For>
         </div>
         <button class="quiet" onClick={() => setScreen("welcome")}>← Back</button>
       </main>
@@ -341,7 +342,7 @@ function App() {
             <span class="context" title={`${context()} tokens in active context`}>Context <b>{contextLimit() ? `${contextPercent()}%` : "—"}</b></span>
           </div>
           <div class="timeline" ref={timeline}>
-            <Show when={messages().length > 0} fallback={<div class="empty"><span class="spark">✳</span><h2>Make something good.</h2><p>{project() ? "Ask a question or describe what you want to build." : "Open a project and give the agent a starting point."}</p>
+            <Show when={messages().length > 0} fallback={<div class="empty"><span class="reaction" aria-hidden="true">(^_^)/</span><h2>Make something good.</h2><p>{project() ? "Ask a question or describe what you want to build." : "Open a project and give the agent a starting point."}</p>
               <Show when={!project()}><button onClick={() => void browse()}>Open a project <span>↗</span></button></Show></div>}>
               <For each={messages()}>{message => <article class={`message ${message.role}`}><span class="eyebrow">{message.role === "user" ? "YOU" : "EVIQ"}</span><Markdown text={message.text} /></article>}</For>
               <Show when={reply()}><article class="message assistant"><span class="eyebrow">EVIQ</span><Markdown text={reply()} /></article></Show>
@@ -354,7 +355,7 @@ function App() {
             <textarea aria-label="Message for Eviq" placeholder="What should we work on?" rows={2} value={draft()} onInput={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
               if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !busy()) { e.preventDefault(); void send(); }
             }} />
-            <div class="compose-actions"><span>{busy() ? "Working…" : "Enter to send · Shift + Enter for a new line"}</span>
+            <div class="compose-actions"><span role="status">{busy() ? "Working… (._.)" : done() ? "Turn finished. (^_^)" : "Enter to send · Shift + Enter for a new line"}</span>
               <Show when={busy()} fallback={<button class="primary" type="submit" disabled={!draft().trim()}>Send <span>↑</span></button>}>
                 <button type="button" onClick={() => void invoke("stop")}>Stop <span>■</span></button>
               </Show>
