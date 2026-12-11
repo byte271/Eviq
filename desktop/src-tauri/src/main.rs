@@ -177,9 +177,7 @@ async fn connect(state: State<'_, Desktop>, mut connection: Connection, remember
             connection.key = match connection.provider {
                 // A custom server may need no key at all.
                 // It is kept with the address it was saved for, and is never sent to another.
-                Provider::Custom => saved
-                    .and_then(|saved| saved.split_once('\n').filter(|(base, _)| *base == connection.address()).map(|(_, key)| key.to_owned()))
-                    .unwrap_or_default(),
+                Provider::Custom => custom_key(saved.as_deref().unwrap_or_default(), connection.address()).unwrap_or_default().to_owned(),
                 _ => saved.ok_or("Enter an API key; no key is saved for this provider.")?,
             };
         }
@@ -210,7 +208,10 @@ async fn connect(state: State<'_, Desktop>, mut connection: Connection, remember
     }
     if let Some(provider) = hosted.filter(|_| remember && !connection.key.is_empty()) {
         let kept = match connection.provider {
-            Provider::Custom => format!("{}\n{}", connection.address(), connection.key),
+            Provider::Custom => {
+                let saved = credentials::load(provider).await?.unwrap_or_default();
+                format!("{}{} {}\n", without_custom_key(&saved, connection.address()), connection.address(), connection.key)
+            }
             _ => connection.key.clone(),
         };
         credentials::save(provider, kept, migrate).await?;
@@ -224,17 +225,37 @@ async fn connect(state: State<'_, Desktop>, mut connection: Connection, remember
     Ok(())
 }
 
+/// Custom keys are kept together, one `address key` line each, so a key is only ever sent to its own address.
+fn custom_key<'a>(saved: &'a str, address: &str) -> Option<&'a str> {
+    saved.lines().filter_map(|line| line.split_once(' ')).find(|(base, _)| *base == address).map(|(_, key)| key)
+}
+
+fn without_custom_key(saved: &str, address: &str) -> String {
+    saved.lines().filter(|line| line.split_once(' ').is_some_and(|(base, _)| base != address)).map(|line| format!("{line}\n")).collect()
+}
+
 #[tauri::command]
 async fn legacy_key_available(provider: Provider) -> Result<bool, String> {
     credentials::legacy(provider.credential_name()?, "status", None).await
 }
 
 #[tauri::command]
-async fn forget_key(state: State<'_, Desktop>, provider: Provider) -> Result<(), String> {
+async fn forget_key(state: State<'_, Desktop>, provider: Provider, base: Option<String>) -> Result<(), String> {
     let mut active = state.connection.lock().await;
     let name = provider.credential_name()?;
-    credentials::forget(name).await?;
-    if active.as_ref().and_then(|c| c.provider.credential_name().ok()) == Some(name) {
+    let address = base.as_deref().unwrap_or_default().trim().trim_end_matches('/');
+    let rest = match provider {
+        Provider::Custom => without_custom_key(&credentials::load(name).await?.unwrap_or_default(), address),
+        _ => String::new(),
+    };
+    if rest.is_empty() {
+        credentials::forget(name).await?;
+    } else {
+        credentials::save(name, rest, false).await?;
+    }
+    if active.as_ref().is_some_and(|c| {
+        c.provider.credential_name().ok() == Some(name) && (!matches!(provider, Provider::Custom) || c.address() == address)
+    }) {
         *active = None;
     }
     Ok(())
@@ -863,5 +884,39 @@ mod tests {
         assert!(!software_x11_renderer("remote:0", false, devices, devices));
         assert!(!software_x11_renderer(":0", true, devices, devices));
         assert!(!software_x11_renderer(":0", false, devices, devices));
+    }
+}
+
+#[cfg(test)]
+mod custom_provider {
+    use super::*;
+
+    fn at(base: &str) -> Result<reqwest::Url, String> {
+        Connection { provider: Provider::Custom, model: "m".into(), key: String::new(), base: base.into() }.endpoint()
+    }
+
+    #[test]
+    fn plain_http_reaches_only_this_computer_or_a_private_network() {
+        assert!(at("https://openrouter.ai/api/v1").is_ok());
+        assert!(at("http://127.0.0.1:1234/v1").is_ok());
+        assert!(at("http://localhost:8080/v1").is_ok());
+        assert!(at("http://192.168.1.20:8000/v1").is_ok());
+        assert!(at("http://[::1]:8080/v1").is_ok());
+        assert!(at("http://example.com/v1").is_err());
+        assert!(at("http://8.8.8.8/v1").is_err());
+        assert!(at("https://user:secret@example.com/v1").is_err());
+        assert!(at("https://example.com/v1?key=1").is_err());
+        assert!(at("ftp://example.com/v1").is_err());
+        assert!(at("").is_err());
+    }
+
+    #[test]
+    fn a_saved_key_belongs_to_one_address() {
+        let saved = "https://a.example/v1 key-a\nhttps://b.example/v1 key-b\n";
+        assert_eq!(custom_key(saved, "https://a.example/v1"), Some("key-a"));
+        assert_eq!(custom_key(saved, "https://a.example"), None);
+        assert_eq!(custom_key(saved, "https://c.example/v1"), None);
+        assert_eq!(without_custom_key(saved, "https://a.example/v1"), "https://b.example/v1 key-b\n");
+        assert_eq!(without_custom_key(saved, "https://c.example/v1"), saved);
     }
 }

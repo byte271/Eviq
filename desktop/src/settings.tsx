@@ -31,3 +31,9 @@ export function Setting(props: { name: string; hint?: string; children: JSX.Elem
     <div class="setting-control">{props.children}</div>
   </div>;
 }
+
+export function Toggle(props: { label: string; on: boolean; set: (on: boolean) => void; disabled?: boolean }) {
+  return <button type="button" role="switch" class="toggle" aria-label={props.label} aria-checked={props.on} disabled={props.disabled} onClick={() => props.set(!props.on)}>
+    <i aria-hidden="true" /><span aria-hidden="true">{props.on ? "On" : "Off"}</span>
+  </button>;
+}

@@ -10,7 +10,8 @@ import { Menu } from "./menu";
 import HostAccess from "./host";
 import { ContextMenu, menuAt, selection } from "./context";
 import Page from "./page";
-import Settings, { Setting } from "./settings";
+import Settings, { Setting, Toggle } from "./settings";
+import { attention, chime } from "./notify";
 import { Icon, type IconName } from "./icons";
 import type { Step } from "./step";
 import { WorkGroup, type Work } from "./work";
@@ -37,6 +38,11 @@ const CaptchaLive = lazy(() => import("./captcha"));
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai" | "custom";
+/** A model and how to reach it. Never holds a key: those stay in the OS keychain. */
+type Profile = { provider: Provider; model: string; base: string };
+const same = (a: Profile, b: Profile) => a.provider === b.provider && a.model === b.model && a.base === b.base;
+const providerNames: Record<Provider, string> = { local: "Local (Ollama)", anthropic: "Anthropic", openai: "OpenAI", custom: "Custom" };
+const where = (profile: Profile) => profile.provider === "custom" ? profile.base.replace(/^https?:\/\//, "") : providerNames[profile.provider];
 /** Services that speak the OpenAI chat API, offered as suggestions for a custom address. */
 const endpoints = ["https://openrouter.ai/api/v1", "https://api.deepseek.com/v1", "https://api.groq.com/openai/v1", "https://api.mistral.ai/v1", "https://api.x.ai/v1", "https://api.together.xyz/v1", "https://api.fireworks.ai/inference/v1", "https://api.cerebras.ai/v1", "https://generativelanguage.googleapis.com/v1beta/openai", "https://api.moonshot.ai/v1", "https://integrate.api.nvidia.com/v1", "https://router.huggingface.co/v1", "http://127.0.0.1:1234/v1", "http://127.0.0.1:8080/v1"];
 /** A saved session as the core returns it: prompts, replies, and the tool calls between them. */
@@ -155,6 +161,13 @@ function App() {
   const [provider, setProvider] = createSignal<Provider>(readPreference("eviq.provider", "local"));
   const [model, setModel] = createSignal(readPreference("eviq.model", "qwen3-coder"));
   const [base, setBase] = createSignal(readPreference("eviq.base", ""));
+  const [active, setActive] = createSignal<Profile>({ provider: provider(), model: model(), base: base() });
+  // A connection made before connections were listed is still the first one in the list.
+  const [profiles, setProfiles] = createSignal<Profile[]>(readPreference("eviq.profiles", readPreference("eviq.connected", false) ? [active()] : []));
+  const [sound, setSound] = createSignal(readPreference("eviq.sound", false));
+  const [flash, setFlash] = createSignal(readPreference("eviq.flash", true));
+  /** Tells someone who has looked away that a turn ended or is waiting on them. */
+  const nudge = (done: boolean) => { if (sound()) chime(done); if (flash()) attention(); };
   const [key, setKey] = createSignal("");
   const [rememberKey, setRememberKey] = createSignal(false);
   const [legacyKey, setLegacyKey] = createSignal(false);
@@ -514,12 +527,14 @@ function App() {
       }
       case "approval":
         setApproval(event);
+        nudge(false);
         follow(true);
         break;
       case "error":
       case "done":
       case "cancelled":
         if (event.type === "error") setFailed(true);
+        if (event.type !== "cancelled" && !quiet) nudge(event.type === "done");
         setTeamLog(old => old.map(item => item.pending ? { ...item, pending: false, lost: true } : item));
         setPlanned(event.type === "done" && !quiet && mode() === "plan");
         setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project());
@@ -603,10 +618,14 @@ function App() {
         remember: rememberKey(),
         migrate: migrateKey(),
       });
+      const now: Profile = { provider: provider(), model: model().trim(), base: provider() === "custom" ? base().trim().replace(/\/+$/, "") : "" };
       setConnected(true);
-      savePreference("eviq.provider", provider());
-      savePreference("eviq.model", model().trim());
-      savePreference("eviq.base", base().trim());
+      setActive(now);
+      setProfiles(list => [now, ...list.filter(item => !same(item, now))].slice(0, 12));
+      savePreference("eviq.profiles", profiles());
+      savePreference("eviq.provider", now.provider);
+      savePreference("eviq.model", now.model);
+      savePreference("eviq.base", now.base);
       savePreference("eviq.connected", true);
       setKey("");
       finishSetup();
@@ -614,14 +633,32 @@ function App() {
     finally { setTesting(false); }
   }
 
+  /** Switches to a saved connection, using the key the keychain holds for it. */
+  async function useProfile(profile: Profile) {
+    if (testing() || busy()) return;
+    setProvider(profile.provider);
+    setModel(profile.model);
+    setBase(profile.base);
+    setKey("");
+    setRememberKey(false);
+    setMigrateKey(false);
+    await connect();
+    if (providerIssue()) openSettings("model");
+  }
+
+  function dropProfile(profile: Profile) {
+    setProfiles(list => list.filter(item => !same(item, profile)));
+    savePreference("eviq.profiles", profiles());
+  }
+
   async function forgetKey() {
     if (testing()) return;
     setTesting(true);
     setProviderIssue("");
     try {
-      await invoke("forget_key", { provider: provider() });
+      await invoke("forget_key", { provider: provider(), base: base() });
       setKey("");
-      if (provider() === readPreference("eviq.provider", "local")) { setConnected(false); savePreference("eviq.connected", false); }
+      if (provider() === active().provider && (provider() !== "custom" || base().trim().replace(/\/+$/, "") === active().base)) { setConnected(false); savePreference("eviq.connected", false); }
     } catch (err) { setProviderIssue(String(err)); }
     finally { setTesting(false); }
   }
@@ -810,12 +847,25 @@ function App() {
               <Match when={page() === "appearance"}><Appearance close={closePage} /></Match>
               <Match when={page() === "settings"}><Settings at={settingsAt()} pick={setSettingsAt} close={closePage} sections={[
                 { id: "model", label: "Model", icon: "plug", body: () => <div class="provider settings-model">
-                  <p classList={{ "settings-state": true, on: connected() }}><i />{connected() ? `Connected to ${readPreference("eviq.model", model())} · ${({ local: "Local (Ollama)", anthropic: "Anthropic", openai: "OpenAI", custom: readPreference("eviq.base", "Custom") } as Record<Provider, string>)[readPreference<Provider>("eviq.provider", "local")]}` : "No model connected"}</p>
+<p classList={{ "settings-state": true, on: connected() }}><i />{connected() ? `Connected to ${active().model} · ${where(active())}` : "No model connected"}</p>
                   <form onSubmit={e => { e.preventDefault(); void connect(); }}>
                     {providerFields()}
                     <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
                     <div class="actions"><button type="submit" class="primary" disabled={testing() || busy()}>{testing() ? "Testing…" : "Test & connect"}</button></div>
                   </form>
+                  <Show when={profiles().length > 1 || profiles().some(item => !connected() || !same(item, active()))}>
+                    <h3>Saved connections</h3>
+                    <ul class="profiles"><For each={profiles()}>{item => {
+                      const current = () => connected() && same(item, active());
+                      return <li classList={{ current: current() }}>
+                        <div><b>{item.model}</b><small>{where(item)}</small></div>
+                        <Show when={!current()} fallback={<span class="dim">In use</span>}>
+                          <button type="button" disabled={testing() || busy()} onClick={() => void useProfile(item)}>Use</button>
+                          <button type="button" class="quiet" title="Remove from this list. A saved key stays in the keychain until you forget it." disabled={testing()} onClick={() => dropProfile(item)}>Remove</button>
+                        </Show>
+                      </li>;
+                    }}</For></ul>
+                  </Show>
                 </div> },
                 { id: "behaviour", label: "Behaviour", icon: "shield", body: () => <>
                   <Setting name="Permission mode" hint={modes.find(item => item.value === mode())?.hint}>
@@ -826,6 +876,14 @@ function App() {
                   </Setting>
                   <Setting name="Shortcuts and commands" hint="Keys and slash commands follow the agent you already know.">
                     <Select<string> label="Shortcuts and commands" value={choice() || "None of these"} options={agents.filter(agent => agent !== "Surprise me").map(agent => ({ value: agent, label: agent === "None of these" ? "Eviq defaults" : agent }))} onChange={picked => { setChoice(picked); savePreference("eviq.agent", picked); }} />
+                  </Setting>
+                </> },
+                { id: "notifications", label: "Notifications", icon: "bell", body: () => <>
+                  <Setting name="Play a sound" hint="A short chime when a task finishes or Eviq needs your approval.">
+                    <Toggle label="Play a sound" on={sound()} set={on => { setSound(on); savePreference("eviq.sound", on); if (on) chime(true); }} />
+                  </Setting>
+                  <Setting name="Flash the taskbar" hint="Draws attention to Eviq's window when it finishes or waits on you while you are in another app.">
+                    <Toggle label="Flash the taskbar" on={flash()} set={on => { setFlash(on); savePreference("eviq.flash", on); }} />
                   </Setting>
                 </> },
                 { id: "appearance", label: "Appearance", icon: "spark", body: () => <Appearance close={closePage} /> },
@@ -996,11 +1054,12 @@ function App() {
                 ]} />
                 <Show when={connected()} fallback={<button type="button" class="quiet model-control" title="Connect a model" disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">Connect model</span><Icon name="chevron" /></button>}>
                   <div class="model-menu"><Menu label="Model" up={!home()} disabled={busy()} items={[
-                    { label: model(), hint: `Thinking: ${depthName()}`, icon: "spark", sub: [
+                    { label: active().model, hint: `Thinking: ${depthName()}`, icon: "spark", sub: [
                       { label: "Default", hint: "Whatever the model normally uses", icon: "depth0", current: effort() === "", run: () => pickEffort("") },
                       ...efforts.map((item, at) => ({ label: item.label, hint: item.hint, icon: `depth${at + 1}` as IconName, current: effort() === item.value, run: () => pickEffort(item.value) })),
                     ] },
-                    { label: "Change model", hint: "Another model or provider", icon: "plug", run: () => openSettings("model") },
+                    ...profiles().filter(item => !same(item, active())).slice(0, 5).map(item => ({ label: item.model, hint: where(item), icon: "plug" as IconName, run: () => void useProfile(item) })),
+                    { label: "Add or change model", hint: "Providers, addresses and keys", icon: "sliders", run: () => openSettings("model") },
                   ]}><span class="model-name">{model()}</span><Show when={effort()}><span class="model-depth">{depthName()}</span></Show><Icon name="chevron" /></Menu></div>
                 </Show>
                 <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPage("team") : setScreen("provider")}><Icon name="team" /></button>
