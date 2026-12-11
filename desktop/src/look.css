@@ -16,9 +16,6 @@
 :root[data-corners="sharp"] :is(.composer, .message.user, .panel, .side-panel, .menu-pop, .card, .service, .bubble, button, input, select, textarea) { border-radius: 4px; }
 :root[data-corners="round"] { --radius: 16px; --r-xs: 12px; --r-sm: 16px; --r-md: 20px; --r-lg: 26px; --r-xl: 30px; --r-2xl: 38px; }
 
-:root[data-text="small"] { font-size: 14.5px; }
-:root[data-text="large"] { font-size: 18px; }
-
 :root[data-density="compact"] .thread { gap: 8px; }
 :root[data-density="compact"] :is(.session-row, .nav-row, .row) { padding-block: 3px; }
 :root[data-density="compact"] .message { line-height: 1.42; }

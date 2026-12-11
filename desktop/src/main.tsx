@@ -16,7 +16,7 @@ import { WorkGroup, type Work } from "./work";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
-import { Appearance, applyTheme, changeLook, currentLook, restoreLook, type Snapshot } from "./theme";
+import { Appearance, applyTheme, changeLook, currentLook, restoreLook, zoomBy, type Snapshot } from "./theme";
 import "./look.css";
 import "./style.css";
 import "./polish.css";
@@ -515,6 +515,8 @@ function App() {
   onMount(() => {
     const keys = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b" && screen() === "workspace") { e.preventDefault(); fold(); }
+      const step = (e.ctrlKey || e.metaKey) && !e.altKey ? ({ "=": 1, "+": 1, "-": -1, "_": -1, "0": 0 } as const)[e.key] : undefined;
+      if (step !== undefined) { e.preventDefault(); zoomBy(step); }
     };
     window.addEventListener("keydown", keys);
     onCleanup(() => window.removeEventListener("keydown", keys));

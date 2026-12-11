@@ -1,4 +1,5 @@
 import { For, createSignal } from "solid-js";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Page from "./page";
 
 const themes = ["mono", "ember", "graphite", "paper", "forest", "violet"] as const;
@@ -62,6 +63,23 @@ export function changeLook(changes: Record<string, unknown>): Snapshot {
 export function restoreLook(to: Snapshot) { setTheme(to.theme); setScheme(to.scheme); setLook(to.look); save(); }
 const system = window.matchMedia("(prefers-color-scheme: light)");
 
+/** One scale for the whole window. Text size and zoom both go through it, so type, spacing and icons always grow together. */
+const zooms = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+const textScale: Record<string, number> = { small: 0.9, medium: 1, large: 1.2 };
+const readZoom = () => { try { const value = Number(localStorage.getItem("eviq.zoom")); return zooms.includes(value) ? value : 1; } catch { return 1; } };
+const [zoom, setZoom] = createSignal(readZoom());
+function applyZoom() {
+  try { void getCurrentWebview().setZoom(zoom() * (textScale[look().text ?? "medium"] ?? 1)).catch(() => {}); } catch { /* no native window, as in a browser preview */ }
+}
+/** Steps the zoom in (1), out (-1), or back to 100% (0). */
+export function zoomBy(step: -1 | 0 | 1) {
+  const at = zooms.indexOf(zoom());
+  const next = step === 0 ? 1 : zooms[Math.max(0, Math.min(zooms.length - 1, at + step))];
+  setZoom(next);
+  try { localStorage.setItem("eviq.zoom", String(next)); } catch { /* storage can be disabled */ }
+  applyZoom();
+}
+
 /** Puts the chosen theme on the document. Called once at start and after every change. */
 export function applyTheme() {
   const root = document.documentElement;
@@ -74,6 +92,7 @@ export function applyTheme() {
   const accent = look().accent;
   if (accent) root.style.setProperty("--accent-custom", accent); else root.style.removeProperty("--accent-custom");
   root.toggleAttribute("data-accent", !!accent);
+  applyZoom();
 }
 system.addEventListener("change", applyTheme);
 
@@ -93,6 +112,12 @@ export function Appearance(props: { close: () => void }) {
         <button type="button" class="theme-card" aria-pressed={theme() === name} onClick={() => { setTheme(name); keep("eviq.theme", name); }}>
           <i data-theme={name} data-scheme={shown()} aria-hidden="true"><b /><b /><u /></i>{title(name)}
         </button>}</For>
+    </div>
+    <h3>Zoom</h3>
+    <div class="segmented zoom" role="group" aria-label="Zoom">
+      <button type="button" aria-label="Zoom out" title="Ctrl −" disabled={zoom() === zooms[0]} onClick={() => zoomBy(-1)}>−</button>
+      <button type="button" aria-label="Reset zoom" title="Ctrl 0" onClick={() => zoomBy(0)}>{Math.round(zoom() * 100)}%</button>
+      <button type="button" aria-label="Zoom in" title="Ctrl +" disabled={zoom() === zooms.at(-1)} onClick={() => zoomBy(1)}>+</button>
     </div>
     <h3>Your changes</h3>
     <p class="look-note">{customized() ? `Changed by asking Eviq: ${Object.entries(look()).map(([key, value]) => `${key} ${value}`).join(", ")}.` : "Ask Eviq in a chat to change how it looks, for example \"make the input box square\" or \"bigger text\"."}</p>

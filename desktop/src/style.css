@@ -187,4 +187,5 @@ body { transition: background-color var(--normal) var(--ease), color var(--norma
 .segmented { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--raised); }
 .segmented button { margin: 0; padding: 6px 14px; border: 0; border-radius: 999px; background: none; box-shadow: none; color: var(--muted); font-weight: 540; }
 .segmented button[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+.segmented.zoom button:nth-child(2) { min-width: 4.4em; font-variant-numeric: tabular-nums; }
 .appearance h3 { margin: 22px 0 10px; font-size: .8rem; color: var(--dim); font-weight: 560; }
