@@ -798,6 +798,31 @@ fn branch(root: &Path) -> Option<String> {
 }
 
 #[tauri::command]
+fn project_entries(project: String, folder: String) -> Result<Vec<Value>, String> {
+    let root = project_root(&project)?;
+    let path = Path::new(&folder);
+    if path.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err("Choose a folder inside the project.".into());
+    }
+    let directory = root.join(path).canonicalize().map_err(|_| "Could not open this folder.")?;
+    if !directory.starts_with(&root) {
+        return Err("Choose a folder inside the project.".into());
+    }
+    let mut entries = Vec::new();
+    for entry in directory.read_dir().map_err(|_| "Could not list this folder.")?.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(title) = entry.file_name().into_string() else { continue };
+        if (!kind.is_dir() && !kind.is_file()) || title == ".git" || title.contains(['\r', '\n']) {
+            continue;
+        }
+        let value = if folder.is_empty() { title.clone() } else { format!("{folder}/{title}") };
+        entries.push(json!({ "title": title, "value": value, "detail": if kind.is_dir() { "Folder" } else { "File" } }));
+        if entries.len() == 1000 { break; }
+    }
+    Ok(entries)
+}
+
+#[tauri::command]
 async fn project_info(project: String) -> Result<Value, String> {
     let root = project_root(&project)?;
     Ok(serde_json::json!({ "branch": branch(&root), "isolated": cfg!(target_os = "linux") }))
@@ -882,6 +907,7 @@ fn main() {
             session_data,
             ensemble_scan,
             project_info,
+            project_entries,
             network_data,
             mcp_data,
             skill_data,

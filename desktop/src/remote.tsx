@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { Group, Setting } from "./settings";
+import { boundedRows, type PhoneRow } from "./phone-tools";
 
 type Invitation = { id: string; host: string; code: string; pixels: boolean[] };
 type Action = { type: string; scope: string; text?: string; id: string };
@@ -9,7 +10,7 @@ type Event = { type: string; check: string; request: string; command: Action };
 type Source = {
   project: () => string;
   snapshot: () => object;
-  perform: (cmd: Action) => Promise<void>;
+  perform: (cmd: Action) => Promise<void | PhoneRow[]>;
 };
 
 export function createRemote(source: Source) {
@@ -18,12 +19,13 @@ export function createRemote(source: Source) {
   const [confirm, setConfirm] = createSignal<Event>();
   const [error, setError] = createSignal("");
   const [starting, setStarting] = createSignal(false);
-  const [ack, setAck] = createSignal({ id: "", error: "" });
+  const [ack, setAck] = createSignal<{ id: string; error: string; rows?: PhoneRow[] }>({ id: "", error: "" });
   let root = "";
   let pending = false;
 
   async function revoke() {
     setLink(undefined);
+    setAck({ id: "", error: "" });
     setConfirm(undefined);
     setStatus("");
     await invoke("unpair");
@@ -56,10 +58,11 @@ export function createRemote(source: Source) {
           if (pending || root !== source.project() || typeof cmd?.id !== "string" || cmd.id === ack().id) return;
           pending = true;
           try {
-            await source.perform(cmd);
-            setAck({ id: cmd.id, error: "" });
+            const rows = await source.perform(cmd);
+            if (payload.id === link()?.id && root === source.project())
+              setAck({ id: cmd.id, error: "", rows: rows ? boundedRows(rows) : undefined });
           } catch (err) {
-            setAck({ id: cmd.id, error: String(err) });
+            if (payload.id === link()?.id) setAck({ id: cmd.id, error: String(err).slice(0, 600) });
           } finally { pending = false; }
         }
       }
@@ -78,7 +81,9 @@ export function createRemote(source: Source) {
     const receipt = ack();
     sendLatest = () => {
       if (link()?.id !== id) return;
-      const snapshot = JSON.stringify({ ...state, type: "state", ack: receipt });
+      // Truncation may cut between UTF-16 surrogate halves. Swift requires valid scalar pairs.
+      const snapshot = JSON.stringify({ ...state, type: "state", ack: receipt },
+        (_, value) => typeof value === "string" ? value.replace(/[\uD800-\uDFFF]/gu, "�") : value);
       void invoke("publish", { id, snapshot }).catch(err => setError(String(err)));
     };
     if (timer === undefined) timer = window.setTimeout(() => { timer = undefined; sendLatest(); }, 65);
@@ -112,7 +117,7 @@ export function createRemote(source: Source) {
             </Setting>
             <Show when={status() === "Waiting for iPhone"}>
               <Show when={confirm()} fallback={
-                <Setting name="Scan with Eviq or enter this code" hint="Expires in three minutes. A paired phone can read chats, start tasks and approve actions.">
+                <Setting name="Scan with Eviq or enter this code" hint="Expires in three minutes. Your phone can manage this project, restore files, approve actions, use saved models and change agent settings.">
                   <div style={{"text-align":"center"}}>
                     <canvas aria-label="Pairing QR code" ref={canvas => {
                       const n = Math.sqrt(invite.pixels.length);
