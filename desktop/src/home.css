@@ -181,6 +181,17 @@ button.link:hover:not(:disabled) { background: none; color: var(--accent); }
 .menu.up .menu-pop { top: auto; bottom: calc(100% + 8px); transform-origin: 16px calc(100% + 8px); }
 .menu.up .menu-pop::before { inset: 100% 0 -10px 0; }
 .menu-pop button[aria-checked="true"] .icon { color: var(--accent); }
+.menu-sub { position: relative; }
+.menu-sub > .menu-pop { top: 50%; bottom: auto; left: calc(100% + 10px); min-width: 210px; translate: 0 -50%; transform-origin: -10px 50%; }
+.menu-sub > .menu-pop::before { inset: 0 100% 0 -12px; }
+.menu.up .menu-sub > .menu-pop { top: auto; bottom: -7px; translate: none; transform-origin: -10px calc(100% - 20px); }
+.menu.up .menu-sub > .menu-pop::before { inset: 0 100% 0 -12px; }
+.menu.open .menu-sub:not(.open) > .menu-pop { opacity: 0; scale: .6; pointer-events: none; transition: opacity 140ms var(--ease), scale 180ms var(--ease); }
+.menu-sub.open > button { background: color-mix(in srgb, var(--ink) 7.8%, transparent); }
+.model-menu { min-width: 0; max-width: 46%; }
+.model-menu .menu-trigger { max-width: 100%; gap: 4px; padding: 0 8px 0 10px; }
+.model-menu .model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-menu .model-depth { flex: none; color: var(--dim); font-weight: 450; }
 .menu-pop button.danger { color: #ff8f7a; }
 .compose-actions .menu-trigger { height: 28px; color: var(--muted); }
 .compose-actions .menu-trigger .icon { color: var(--dim); }

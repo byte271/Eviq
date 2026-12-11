@@ -237,6 +237,8 @@ function App() {
   const [planned, setPlanned] = createSignal(false);
   const togglePlan = () => { if (mode() === "plan") pickMode(beforePlan); else { beforePlan = mode() === "full" ? "ask" : mode(); pickMode("plan"); } };
   const runPlan = () => { pickMode(beforePlan); setPlanned(false); setDraft("Carry out the plan above."); void send(); };
+  const pickEffort = (value: Effort | "") => { setEffort(value); savePreference("eviq.effort", value); };
+  const depthName = () => efforts.find(item => item.value === effort())?.label ?? "Default";
   const pickMode = (value: Mode) => { setMode(value); savePreference("eviq.mode", value); };
   const [folded, setFolded] = createSignal(readPreference("eviq.sidebar.folded", false));
   const fold = () => { setFolded(value => !value); savePreference("eviq.sidebar.folded", folded()); };
@@ -931,14 +933,18 @@ function App() {
                   { label: "Sub-session", hint: "Continue in a copy listed under this one", icon: "branch", disabled: busy() || !session(), run: () => void run("/sub") },
                   { label: "Plan mode", hint: "Reads and proposes, changes nothing", icon: "pencil", current: mode() === "plan", disabled: busy(), run: togglePlan },
                 ]} />
-                <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
+                <Show when={connected()} fallback={<button type="button" class="quiet model-control" title="Connect a model" disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">Connect model</span><Icon name="chevron" /></button>}>
+                  <div class="model-menu"><Menu label="Model" up={!home()} disabled={busy()} items={[
+                    { label: model(), hint: `Thinking: ${depthName()}`, icon: "spark", sub: [
+                      { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => pickEffort("") },
+                      ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => pickEffort(item.value) })),
+                    ] },
+                    { label: "Change model", hint: "Another model or provider", icon: "plug", run: () => setScreen("provider") },
+                  ]}><span class="model-name">{model()}</span><Show when={effort()}><span class="model-depth">{depthName()}</span></Show><Icon name="chevron" /></Menu></div>
+                </Show>
                 <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPage("team") : setScreen("provider")}><Icon name="team" /></button>
                 <Show when={mode() === "plan"}><button type="button" class="quiet plan-toggle on" title="Plan mode is on: Eviq reads and proposes, and changes nothing. Click to turn off (Shift+Tab)" disabled={busy()} onClick={togglePlan}><Icon name="check" />Plan</button></Show>
-                <Menu label="Thinking depth" icon="spark" up={!home()} disabled={busy()} title="How hard the model thinks before it answers" items={[
-                  { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => { setEffort(""); savePreference("eviq.effort", ""); } },
-                  ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => { setEffort(item.value); savePreference("eviq.effort", item.value); } })),
-                ]}>{efforts.find(item => item.value === effort())?.label ?? "Default"}</Menu>
-                <Menu label="Permissions" icon={mode() === "full" ? "lock" : "shield"} up={!home()} disabled={busy()} title="What Eviq may do without asking" items={modes.map(item => ({
+                <Menu label="Mode" icon={mode() === "full" ? "lock" : "shield"} up={!home()} disabled={busy()} title="Mode: what Eviq may do without asking" items={modes.map(item => ({
                   label: item.label, hint: item.hint, icon: item.value === "full" ? "lock" as const : "shield" as const, current: mode() === item.value, danger: item.value === "full",
                   run: () => item.value === "full" && mode() !== "full" ? setConfirmFull(true) : pickMode(item.value),
                 }))}><span classList={{ "mode-name": true, full: mode() === "full" }}>{modes.find(item => item.value === mode())!.label}</span></Menu>

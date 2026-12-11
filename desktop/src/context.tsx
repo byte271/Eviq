@@ -82,7 +82,7 @@ export function ContextMenu() {
       setPlace({ left: menu.x + box.width > innerWidth - 8 ? Math.max(8, menu.x - box.width) : menu.x, top: menu.y + box.height > innerHeight - 8 ? Math.max(8, menu.y - box.height) : menu.y });
       el.classList.add("shown");
     }); }}>
-    <For each={menu.items}>{item => <button type="button" role="menuitem" classList={{ danger: !!item.danger }} disabled={item.disabled} onClick={() => { close(); item.run(); }}>
+    <For each={menu.items}>{item => <button type="button" role="menuitem" classList={{ danger: !!item.danger }} disabled={item.disabled} onClick={() => { close(); item.run?.(); }}>
       <span>{item.label}<Show when={item.hint}><small>{item.hint}</small></Show></span><Icon name={item.icon} />
     </button>}</For>
   </div>}</Show>;
