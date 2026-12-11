@@ -106,6 +106,10 @@ pub enum Record {
     Name {
         name: String,
     },
+    /// The session this one was opened under as a sub-session.
+    Parent {
+        id: String,
+    },
     /// Conversation brought in from another app; `hash` is the BLAKE3 of the source log.
     Import {
         app: String,
@@ -139,6 +143,8 @@ pub struct Session {
     pub notes: Vec<Note>,
     pub imported: Option<String>,
     pub name: Option<String>,
+    /// The session this one was opened under, when it is a sub-session.
+    pub parent: Option<String>,
     pub fold: usize,
     pub drop: usize,
     /// Conversation length at the last fold or drop. Reasoning blocks produced before it belong
@@ -434,6 +440,7 @@ impl Session {
             Record::Usage { u } => self.usage.add(u),
             Record::Action { action } => self.actions.push(action),
             Record::Name { name } => self.name = Some(name),
+            Record::Parent { id } => self.parent = Some(id),
             Record::Import { hash, .. } => self.imported = Some(hash),
         }
     }
@@ -489,6 +496,14 @@ impl Session {
             .map(|m| line(&m.text()))
             .unwrap_or_else(|| "(no agent reply)".into());
         format!("first: {first}\n  last: {last}\n  {} messages", self.messages.len())
+    }
+
+    /// A sub-session: a copy of this conversation that is listed under it. Work there never
+    /// reaches this session's record.
+    pub fn branch(&self, root: &Path) -> Result<Self> {
+        let mut s = self.fork(root, self.messages.len())?;
+        s.record(Record::Parent { id: self.id.clone() })?;
+        Ok(s)
     }
 
     /// A new session beside this one holding its first `upto` messages and the state that goes
@@ -585,6 +600,10 @@ mod tests {
         let mut f = s.fork(Path::new("/w"), 1).unwrap();
         f.record(Record::Name { name: "retry".into() }).unwrap();
         assert_ne!(f.id, s.id, "a fork in the same second still gets its own log");
+        let sub = s.branch(dir.path()).unwrap();
+        assert_eq!(Session::open(&dir.path().join(format!("{}.jsonl", sub.id))).unwrap().parent.as_deref(), Some(s.id.as_str()));
+        assert_eq!(s.parent, None);
+        std::fs::remove_file(dir.path().join(format!("{}.jsonl", sub.id))).unwrap();
         assert_eq!(list(dir.path()).len(), 2);
         let f = Session::open(&dir.path().join(format!("{}.jsonl", f.id))).unwrap();
         assert_eq!((f.messages.len(), f.checkpoints.len(), f.title().as_str()), (1, 1, "retry"));

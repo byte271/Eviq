@@ -1226,6 +1226,15 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             (_, text) if desktop::command(&mut agent, text) => {}
+            (_, text) if text.starts_with("/btw ") => {
+                // A side question: answered from the conversation, recorded nowhere in it.
+                desktop::emit(&serde_json::json!({ "type": "aside", "on": true }));
+                let result = agent.aside(text["/btw ".len()..].trim(), &mut host).await;
+                desktop::emit(&serde_json::json!({ "type": "aside", "on": false }));
+                if let Err(why) = result {
+                    agent::Host::event(&mut host, agent::Event::Notice { text: format!("{why:#}") });
+                }
+            }
             (_, text) if text.starts_with("/team ") => {
                 if let Err(why) = desktop::team(&mut agent, &mut host, &text["/team ".len()..]).await {
                     agent::Host::event(&mut host, agent::Event::Notice { text: format!("{why:#}") });

@@ -202,3 +202,57 @@ fn desktop_team_member_shows_its_session_and_reads_a_note_sent_to_it() {
     assert_eq!(lost["notes"], serde_json::json!([{"member": 99, "text": "Nobody reads this."}]));
     assert!(dir.path().join("workspace/team.txt").exists());
 }
+
+#[test]
+fn desktop_sub_session_is_listed_under_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = serde_json::json!([[{"type":"text","text":"Hello."}]]);
+    let id = session_id(&frame(dir.path(), Some(script), "ask", None, "Say hello."));
+    let sub = session_id(&frame(dir.path(), None, "ask", Some(&id), "/sub"));
+    assert_ne!(sub, id);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_eviq"))
+        .args(["--dir"])
+        .arg(dir.path().join("workspace"))
+        .arg("desktop-session")
+        .env("EVIQ_CONFIG_DIR", dir.path().join("config"))
+        .env("EVIQ_DATA_DIR", dir.path().join("data"))
+        .output()
+        .unwrap();
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let parent_of = |id: &str| list.iter().find(|item| item["id"] == id).expect("listed")["parent"].clone();
+    assert_eq!(parent_of(&sub), id.as_str());
+    assert!(parent_of(&id).is_null());
+}
+
+#[test]
+fn desktop_side_question_is_answered_and_left_out_of_the_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = serde_json::json!([[{"type":"text","text":"Hello."}]]);
+    let id = session_id(&frame(dir.path(), Some(script), "ask", None, "Say hello."));
+    let log = || {
+        let sessions = walk(&dir.path().join("data"));
+        fs::read_to_string(sessions.iter().find(|path| path.to_string_lossy().contains(&id)).expect("session log")).unwrap()
+    };
+    let before = log().matches("\"t\":\"msg\"").count();
+
+    let script = serde_json::json!([[{"type":"text","text":"A greeting."}]]);
+    let events = frame(dir.path(), Some(script), "ask", Some(&id), "/btw What was that?");
+    let kinds = events.iter().filter_map(|event| event["type"].as_str()).collect::<Vec<_>>();
+    let on = events.iter().position(|event| event["type"] == "aside" && event["on"] == true).expect("aside opens");
+    let off = events.iter().position(|event| event["type"] == "aside" && event["on"] == false).expect("aside closes");
+    let said =
+        events[on..off].iter().filter(|event| event["type"] == "text").filter_map(|event| event["text"].as_str()).collect::<String>();
+    assert_eq!(said, "A greeting.", "{kinds:?}");
+    assert_eq!(log().matches("\"t\":\"msg\"").count(), before, "a side question adds no message");
+    assert!(!log().contains("What was that?"));
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|entry| if entry.path().is_dir() { walk(&entry.path()) } else { vec![entry.path()] })
+        .collect()
+}

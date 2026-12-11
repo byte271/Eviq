@@ -301,6 +301,13 @@ fn run_command(agent: &mut crate::agent::Agent, text: &str) -> Result<bool> {
             notice("Continuing in a new session. The original is unchanged, and files were not touched.".into());
             reload(prompt);
         }
+        "sub" => {
+            let sub = agent.session.branch(agent.root())?;
+            agent.switch_session(sub);
+            emit(&json!({ "type": "session", "id": agent.session.id, "context_limit": agent.settings.context }));
+            notice("Opened a sub-session. What happens here stays out of the session it came from.".into());
+            reload(None);
+        }
         "name" => {
             let name = args.join(" ");
             if name.is_empty() {
@@ -502,7 +509,7 @@ pub(crate) fn sessions(dir: &Path, id: Option<&str>, export: Option<&Path>) -> R
         let sessions = crate::session::list(dir)
             .into_iter()
             .filter_map(|path| Session::read(&path).ok())
-            .map(|s| json!({ "id": s.id, "title": s.title().lines().next().unwrap_or_default() }))
+            .map(|s| json!({ "id": s.id, "title": s.title().lines().next().unwrap_or_default(), "parent": s.parent }))
             .collect::<Vec<_>>();
         emit(&sessions);
     }
