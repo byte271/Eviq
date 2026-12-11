@@ -17,6 +17,7 @@ const McpPanel = lazy(() => import("./mcp"));
 const Timeline = lazy(() => import("./timeline"));
 const Transfer = lazy(() => import("./transfer"));
 const LivePanel = lazy(() => import("./live"));
+const CaptchaLive = lazy(() => import("./captcha"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
@@ -36,6 +37,9 @@ type AgentEvent =
   | { type: "notice"; text: string }
   | { type: "usage"; usage: { input: number; cache_read: number; cache_write: number } }
   | { type: "action"; action: Action }
+  | ({ type: "captcha_start" } & import("./captcha").Captcha)
+  | { type: "captcha_frame"; png: string }
+  | { type: "captcha_end" }
   | ({ type: "approval" } & Approval)
   | { type: "done" | "error" | "cancelled" };
 
@@ -138,6 +142,7 @@ function App() {
   const [diffs, setDiffs] = createSignal<Diff[]>([]);
   const [selectedDiff, setSelectedDiff] = createSignal(0);
   const [approval, setApproval] = createSignal<Approval>();
+  const [captcha, setCaptcha] = createSignal<import("./captcha").Captcha>();
   const [context, setContext] = createSignal(0);
   const [contextLimit, setContextLimit] = createSignal(0);
   const [draft, setDraft] = createSignal("");
@@ -218,6 +223,9 @@ function App() {
       case "session": setSession(event.id); setContextLimit(event.context_limit); break;
       case "context": setContext(event.tokens); break;
       case "notice": setNotice(event.text); break;
+      case "captcha_start": setShowLive(false); setCaptcha(event); break;
+      case "captcha_frame": setCaptcha(old => old && { ...old, png: event.png }); break;
+      case "captcha_end": setCaptcha(undefined); break;
       case "action": setActivity(actions => [...actions, event.action]); break;
       case "usage": {
         const { input, cache_read, cache_write } = event.usage;
@@ -254,7 +262,7 @@ function App() {
       case "done":
       case "cancelled":
         if (event.type === "error") setFailed(true);
-        setDone(event.type === "done"); setBusy(false); setReply(""); setApproval(undefined); void listSessions(project()); break;
+        setDone(event.type === "done"); setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project()); break;
     }
   }
 
@@ -418,7 +426,7 @@ function App() {
           <nav class="workspace-nav" aria-label="Workspace tools">
             <button class="quiet" onClick={() => setNetwork(true)}>Network</button>
             <button class="quiet" onClick={() => setShowTimeline(true)}>Timeline</button>
-            <button class="quiet" disabled={!session()} aria-expanded={showLive()} onClick={() => setShowLive(open => !open)}>Live desktop</button>
+            <button class="quiet" disabled={!session() || !!captcha()} aria-expanded={showLive()} onClick={() => setShowLive(open => !open)}>Live desktop</button>
             <button class="quiet" disabled={busy()} onClick={() => setMcp(true)}>MCP</button>
             <Show when={hostScope()} keyed>{scope => <HostAccess project={scope.project} session={scope.id} busy={busy()} />}</Show>
           </nav>
@@ -430,6 +438,7 @@ function App() {
         <Show when={liveScope()} keyed>{scope =>
           <LivePanel project={scope.project} session={scope.id} busy={busy()} close={() => setShowLive(false)} />
         }</Show>
+        <Show when={captcha()}>{challenge => <CaptchaLive challenge={challenge()} />}</Show>
         <Show when={transfer()} keyed>{mode => <Transfer mode={mode} project={project()} session={session()} close={() => setTransfer(undefined)}
           restored={(target, id) => {
             setTransfer(undefined);

@@ -59,6 +59,13 @@ impl Policy {
         if matches!(tool, "computer" | "host_computer") {
             return if self.mode == Mode::Plan { Verdict::Deny("Plan mode does not allow computer control.".into()) } else { Verdict::Ask };
         }
+        if tool == "browser" && !input["fallback_url"].is_null() {
+            return if self.mode == Mode::Plan {
+                Verdict::Deny("Plan mode does not allow browser navigation.".into())
+            } else {
+                Verdict::Ask
+            };
+        }
         if tool == "shell" && shell_risk(input).is_some() {
             return if self.mode == Mode::Plan {
                 Verdict::Deny("Plan mode is read-only. This command can make destructive changes.".into())
@@ -158,7 +165,7 @@ impl Policy {
                 self.commands.extend(rules.iter().cloned());
                 Some(rules.join(" + "))
             }
-            Effect::Exec if tool == "browser" && input["action"] == "login" => None,
+            Effect::Exec if tool == "browser" && (input["action"] == "login" || !input["fallback_url"].is_null()) => None,
             Effect::Write | Effect::Exec => {
                 let rule = rule(tool, input);
                 self.tools.insert(rule.clone());
@@ -353,6 +360,17 @@ pub fn prefix(cmd: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn browser_fallback_requires_approval_each_time() {
+        let input = json!({"action":"open", "url":"https://one.example", "fallback_url":"https://two.example"});
+        for mode in [Mode::Ask, Mode::Go, Mode::Full] {
+            let mut policy = Policy::new(mode, []);
+            assert_eq!(policy.check("browser", Effect::Exec, &input), Verdict::Ask);
+            assert_eq!(policy.remember("browser", Effect::Exec, &input), None);
+        }
+        assert!(matches!(Policy::new(Mode::Plan, []).check("browser", Effect::Exec, &input), Verdict::Deny(_)));
+    }
 
     #[test]
     fn modes() {

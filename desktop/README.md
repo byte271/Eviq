@@ -20,3 +20,11 @@ npm run tauri -- build
 ```
 
 The Debian package is written to `src-tauri/target/release/bundle/deb/`.
+
+## Browser verification
+
+On Linux and macOS, when the browser recognizes a human-verification page, the
+turn pauses and the Live browser panel opens for manual input. The agent does
+not solve the challenge or see the Live frames. Set `captcha_timeout_secs` in
+your Eviq user config (1–900 seconds; default 120). At timeout, Eviq uses the
+alternative source only if it was included in the approved browser action.

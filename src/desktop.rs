@@ -29,6 +29,15 @@ pub(crate) fn emit(event: &impl serde::Serialize) {
 }
 
 pub(crate) fn read_frame(limit: usize) -> Result<Value> {
+    loop {
+        let frame = read_input_frame(limit)?;
+        if frame["type"] != "captcha_input" {
+            return Ok(frame);
+        }
+    }
+}
+
+pub(crate) fn read_input_frame(limit: usize) -> Result<Value> {
     let mut stdin = std::io::stdin().lock();
     let mut frame = Vec::new();
     loop {

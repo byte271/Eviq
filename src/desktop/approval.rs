@@ -90,13 +90,16 @@ pub(super) fn card(
         (_, Effect::Read, _) => ("Low", "Inspects data without changing files."),
     };
     let network = if let Some(url) = input["url"].as_str() {
-        url
+        match input["fallback_url"].as_str().filter(|_| tool == "browser") {
+            Some(fallback) => format!("{url} (alternative after verification timeout: {fallback})"),
+            None => url.into(),
+        }
     } else if input["network"] == true {
-        "Additional network access requested"
+        "Additional network access requested".into()
     } else if tool == "browser" {
-        "The application may initiate connections"
+        "The application may initiate connections".into()
     } else {
-        "No additional network access requested"
+        "No additional network access requested".into()
     };
     json!({
         "type": "approval", "id": id, "title": format!("Review {tool}"), "command": command, "description": description,

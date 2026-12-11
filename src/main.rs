@@ -1136,6 +1136,10 @@ async fn run(cli: Cli) -> Result<()> {
             bail!("empty prompt");
         }
         prompt.apply_allowances(&mut agent.policy);
+        #[cfg(unix)]
+        if agent.tools.remove("browser") {
+            agent.tools.add(tools::DesktopBrowser::desktop(cfg.captcha_timeout_secs.unwrap_or(120)));
+        }
         #[cfg(target_os = "linux")]
         if prompt.live_computer {
             agent.tools.remove("computer");

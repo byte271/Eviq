@@ -22,6 +22,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+pub(crate) mod captcha;
+
 /// Where the browser keeps its profile, and Chrome for Testing when Eviq installed it.
 pub fn home() -> Result<PathBuf> {
     Ok(crate::config::data_dir()?.join("browser"))
@@ -775,6 +778,14 @@ mod tests {
             b.click_accessible("Go", "button")?;
             let (_, _, after) = b.snapshot()?;
             assert!(after.contains("Welcome") && !after.contains("button: Go"), "{after}");
+            #[cfg(unix)]
+            {
+                assert!(!captcha::detected(b)?);
+                b.eval("document.body.innerHTML = '<div id=captcha-challenge>Verify you are human</div>'")?;
+                assert!(captcha::detected(b)?);
+                b.eval("document.querySelector('#captcha-challenge').remove()")?;
+                assert!(!captcha::detected(b)?);
+            }
             Ok(())
         })
         .unwrap();

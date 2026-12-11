@@ -44,6 +44,7 @@ impl Provider {
 struct Turn {
     stdin: ChildStdin,
     cancel: Option<oneshot::Sender<()>>,
+    captcha: Option<u64>,
     #[cfg(target_os = "linux")]
     live_scope: Option<(PathBuf, String)>,
 }
@@ -426,6 +427,7 @@ async fn send_prompt(
     *turn = Some(Turn {
         stdin,
         cancel: Some(cancel),
+        captcha: None,
         #[cfg(target_os = "linux")]
         live_scope,
     });
@@ -442,6 +444,30 @@ async fn send_prompt(
                     Ok(Some(line)) => {
                         if let Ok(event) = serde_json::from_str::<Value>(&line) {
                             match event["type"].as_str() {
+                                Some(kind @ ("captcha_start" | "captcha_end")) => {
+                                    let active = kind == "captcha_start";
+                                    if let Some(turn) = app.state::<Desktop>().turn.lock().await.as_mut() {
+                                        turn.captcha = if active { event["id"].as_u64() } else { None };
+                                    }
+                                    if active {
+                                        if let Some(window) = app.get_webview_window("main") {
+                                            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+                                        }
+                                        #[cfg(target_os = "linux")]
+                                        tauri::async_runtime::spawn(async {
+                                            let _ = Command::new("/usr/bin/gdbus")
+                                                .args(["call", "--session", "--timeout", "3", "--dest", "org.freedesktop.Notifications",
+                                                    "--object-path", "/org/freedesktop/Notifications", "--method",
+                                                    "org.freedesktop.Notifications.Notify", "Eviq", "0", "", "Eviq",
+                                                    "Browser paused for human verification. Open Eviq Live to continue.", "[]", "{}", "8000"])
+                                                .stdout(Stdio::null())
+                                                .stderr(Stdio::null())
+                                                .status()
+                                                .await;
+                                        });
+                                    }
+                                    let _ = app.emit("agent", event);
+                                }
                                 Some("session_allowance") => {
                                     if let Some(id) = &current_session {
                                         app.state::<Desktop>().allowances.lock().await.entry((root.clone(), String::clone(id))).or_default().add(&event);
@@ -494,6 +520,22 @@ async fn respond(state: State<'_, Desktop>, decision: Value) -> Result<(), Strin
     line.push(b'\n');
     let mut turn = state.turn.lock().await;
     let turn = turn.as_mut().ok_or("No agent turn is active.")?;
+    if turn.captcha.is_some() {
+        return Err("Use the Live browser panel to continue human verification.".into());
+    }
+    turn.stdin.write_all(&line).await.map_err(|_| "The Eviq core stopped listening.".into())
+}
+
+#[tauri::command]
+async fn captcha_input(state: State<'_, Desktop>, id: u64, control: Value) -> Result<(), String> {
+    let mut line =
+        serde_json::to_vec(&json!({"type": "captcha_input", "id": id, "control": control})).map_err(|_| "Invalid browser input.")?;
+    if line.len() >= 2_048 {
+        return Err("Browser input is too long.".into());
+    }
+    line.push(b'\n');
+    let mut slot = state.turn.lock().await;
+    let turn = slot.as_mut().filter(|turn| turn.captcha == Some(id)).ok_or("This browser challenge is no longer active.")?;
     turn.stdin.write_all(&line).await.map_err(|_| "The Eviq core stopped listening.".into())
 }
 
@@ -579,6 +621,7 @@ fn main() {
             mcp_data,
             workspace_transfer,
             send_prompt,
+            captcha_input,
             respond,
             stop,
             report_issue

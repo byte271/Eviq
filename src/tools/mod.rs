@@ -1,6 +1,8 @@
 //! Tools the model can call. Each declares its effect so policy can be decided before it runs.
 
 mod browser;
+#[cfg(unix)]
+pub(crate) use browser::Browser as DesktopBrowser;
 #[cfg(target_os = "linux")]
 #[path = "computer_linux.rs"]
 pub mod computer;
@@ -393,7 +395,7 @@ impl Toolbox {
                 Arc::new(shell::Shell),
                 Arc::new(jobs::JobsTool),
                 Arc::new(web::Fetch),
-                Arc::new(browser::Browser),
+                Arc::new(browser::Browser::default()),
                 Arc::new(meta::Plan),
                 Arc::new(meta::NoteTool),
                 Arc::new(meta::Focus),

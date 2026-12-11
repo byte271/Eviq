@@ -24,6 +24,8 @@ pub struct Config {
     #[serde(default)]
     pub tool_env_allow: Vec<String>,
     pub mode: Option<Mode>,
+    /// Seconds to wait for manual browser verification in the desktop Live view (1–900).
+    pub captcha_timeout_secs: Option<u64>,
     /// Extra system instructions, inline or `@path`. Appended to Eviq's prompt, or replaces it
     /// when `system_prompt_replace = true`.
     pub system_prompt: Option<String>,
