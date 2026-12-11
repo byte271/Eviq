@@ -145,5 +145,3 @@ Windows has no filesystem sandbox yet. Browser and desktop control run as you, o
 [Tutorial](docs/TUTORIAL.md) · [Alpha notes](docs/RELEASE-v0.1.0.md) · [Design](DESIGN.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 Apache-2.0. [LICENSE](LICENSE) · [NOTICE](NOTICE)
-
-**Eviq by Eusophic**

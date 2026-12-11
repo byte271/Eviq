@@ -9,7 +9,7 @@ One line each, in any order: `- Name (optional link): what you helped with`.
 
 ## Maintainers
 
-- Eusophic
+- byte271
 
 ## Contributors
 
