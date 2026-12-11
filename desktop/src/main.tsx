@@ -159,6 +159,11 @@ function App() {
   const sessionTitle = () => sessions().find(item => item.id === session())?.title
     || messages().find(message => message.role === "user")?.text.split("\n")[0]
     || (project() ? name(project()) : "Your workspace");
+  const [effort, setEffort] = createSignal<Effort | "">(readPreference("eviq.effort", ""));
+  // Full access is never restored on launch: it has to be chosen again each time the app starts.
+  const [mode, setMode] = createSignal<Mode>((saved => saved === "full" || !modes.some(item => item.value === saved) ? "ask" : saved)(readPreference<Mode>("eviq.mode", "ask")));
+  const [confirmFull, setConfirmFull] = createSignal(false);
+  const pickMode = (value: Mode) => { setMode(value); savePreference("eviq.mode", value); };
   const [folded, setFolded] = createSignal(readPreference("eviq.sidebar.folded", false));
   const fold = () => { setFolded(value => !value); savePreference("eviq.sidebar.folded", folded()); };
   const kitchen = () => !busy() && !done() ? undefined : kitchenState({
@@ -432,7 +437,7 @@ function App() {
     });
     pinned = true;
     follow(true);
-    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem() }); }
+    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem(), mode: mode(), effort: effort() || null }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
   }
 
@@ -590,6 +595,14 @@ function App() {
               <div class="compose-actions">
                 <button type="button" class="icon-button" aria-label="Attach files from this project" title="Attach files from this project" disabled={!project()} onClick={() => void attach()}><Icon name="plus" /></button>
                 <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
+                <Menu label="Thinking depth" icon="spark" up={!home()} disabled={busy()} title="How hard the model thinks before it answers" items={[
+                  { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => { setEffort(""); savePreference("eviq.effort", ""); } },
+                  ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => { setEffort(item.value); savePreference("eviq.effort", item.value); } })),
+                ]}>{efforts.find(item => item.value === effort())?.label ?? "Default"}</Menu>
+                <Menu label="Permissions" icon={mode() === "full" ? "lock" : "shield"} up={!home()} disabled={busy()} title="What Eviq may do without asking" items={modes.map(item => ({
+                  label: item.label, hint: item.hint, icon: item.value === "full" ? "lock" as const : "shield" as const, current: mode() === item.value, danger: item.value === "full",
+                  run: () => item.value === "full" && mode() !== "full" ? setConfirmFull(true) : pickMode(item.value),
+                }))}><span classList={{ "mode-name": true, full: mode() === "full" }}>{modes.find(item => item.value === mode())!.label}</span></Menu>
                 <span class="compose-hint" role="status">{notice() || (busy() ? "" : `${ecosystem() === "claude-code" ? "Alt + Enter" : ecosystem() === "codex" ? "Ctrl + J" : "Shift + Enter"} for a new line`)}</span>
                 <Show when={busy()} fallback={<button class="send" classList={{ sent: sentPulse() }} type="submit" aria-label="Send" disabled={!draft().trim()} onAnimationEnd={() => setSentPulse(false)}><Icon name="send" /></button>}>
                   <button class="send stop" type="button" aria-label="Stop" onClick={() => void invoke("stop")}><Icon name="stop" /></button>
@@ -599,13 +612,26 @@ function App() {
             <Show when={project()} fallback={<div class="meta"><button class="quiet" onClick={() => void browse()}><Icon name="folder" />Open a project</button></div>}>
               <div class="meta">
                 <span title="Project"><Icon name="folder" />{name(project())}</span>
-                <span title={info().isolated ? "Agent tools run in an isolated environment" : "Agent tools run on this computer"}><Icon name="shield" />{info().isolated ? "Isolated" : "Local"}</span>
+                <span classList={{ exposed: mode() === "full" }} title={mode() === "full" ? "Full access: commands run outside the sandbox" : info().isolated ? "Agent tools run in an isolated environment" : "Agent tools run on this computer"}><Icon name={mode() === "full" ? "lock" : "shield"} />{mode() === "full" ? "Not sandboxed" : info().isolated ? "Isolated" : "Local"}</span>
                 <Show when={info().branch}><span title="Git branch"><Icon name="branch" />{info().branch}</span></Show>
                 <span class="meta-path" title={project()}>{project()}</span>
               </div>
             </Show>
           </div>
         </section>
+        <Show when={confirmFull()}>
+          <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setConfirmFull(false); }}>
+            <section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="full-title" aria-describedby="full-text">
+              <h2 id="full-title">Turn on full access?</h2>
+              <p id="full-text">Eviq will run commands outside the sandbox and stop asking before it edits files, runs commands or uses the network. It can change anything your account can. Use this only in a disposable environment.</p>
+              <p class="dim">This lasts until you pick another mode or quit Eviq.</p>
+              <div class="modal-actions">
+                <button ref={el => queueMicrotask(() => el.focus())} onClick={() => setConfirmFull(false)}>Keep asking</button>
+                <button class="danger" onClick={() => { pickMode("full"); setConfirmFull(false); }}>Turn on full access</button>
+              </div>
+            </section>
+          </div>
+        </Show>
         <Show when={diffs().length > 0}>
           <aside class="review">
             <div class="pane-heading"><span>DIFF REVIEW</span><span class="count">{diffs().length}</span></div>
@@ -617,6 +643,24 @@ function App() {
     </Show>
   </Show>;
 }
+
+type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+type Mode = "plan" | "ask" | "guarded" | "go" | "auto" | "full";
+const efforts: { value: Effort; label: string; hint: string }[] = [
+  { value: "low", label: "Low", hint: "Fastest, fewest tokens" },
+  { value: "medium", label: "Medium", hint: "Balanced" },
+  { value: "high", label: "High", hint: "Careful reasoning" },
+  { value: "xhigh", label: "Extra high", hint: "Long, hard problems" },
+  { value: "max", label: "Max", hint: "As deep as the model allows" },
+];
+const modes: { value: Mode; label: string; hint: string }[] = [
+  { value: "plan", label: "Plan", hint: "Read only. Proposes, changes nothing" },
+  { value: "ask", label: "Ask", hint: "Asks before every edit and command" },
+  { value: "guarded", label: "Guarded", hint: "Edits freely, asks before commands" },
+  { value: "auto", label: "Auto", hint: "Asks only for installs and network" },
+  { value: "go", label: "Go", hint: "Sandboxed; asks for deletes, pushes, network" },
+  { value: "full", label: "Full access", hint: "No sandbox, no questions" },
+];
 
 function diffLines(before: string, after: string) {
   const a = before.split("\n"), b = after.split("\n");

@@ -362,6 +362,8 @@ async fn send_prompt(
     session: Option<String>,
     prompt: String,
     ecosystem: Option<String>,
+    mode: Option<String>,
+    effort: Option<String>,
 ) -> Result<(), String> {
     let state = app.state::<Desktop>();
     let mut turn = state.turn.lock().await;
@@ -380,6 +382,15 @@ async fn send_prompt(
             return Err("Unknown ecosystem profile.".into());
         }
         command.arg("--ecosystem").arg(ecosystem);
+    }
+    if let Some(mode) = &mode {
+        if !matches!(mode.as_str(), "plan" | "ask" | "guarded" | "go" | "auto" | "full") {
+            return Err("Unknown permission mode.".into());
+        }
+        command.arg("--mode").arg(mode);
+    }
+    if effort.as_deref().is_some_and(|effort| !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")) {
+        return Err("Unknown thinking depth.".into());
     }
     if let Some(id) = &session {
         if !valid_session_id(id) {
@@ -409,6 +420,10 @@ async fn send_prompt(
     #[cfg(not(target_os = "linux"))]
     let host_computer = false;
     connection.apply(&mut command);
+    command.env_remove("EVIQ_EFFORT");
+    if let Some(effort) = &effort {
+        command.env("EVIQ_EFFORT", effort);
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -417,7 +432,7 @@ async fn send_prompt(
         .map_err(|_| "Could not start the bundled Eviq core.")?;
     let mut stdin = child.stdin.take().ok_or("Could not connect to the Eviq core input.")?;
     let mut response = serde_json::to_vec(
-        &json!({ "prompt": prompt, "allowances": allowances, "live_computer": live_computer, "host_computer":host_computer }),
+        &json!({ "prompt": prompt, "allowances": allowances, "live_computer": live_computer, "host_computer": host_computer, "effort": effort }),
     )
     .map_err(|_| "Could not encode the prompt.")?;
     response.push(b'\n');

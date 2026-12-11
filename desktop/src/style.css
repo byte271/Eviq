@@ -100,7 +100,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .actions { display: flex; justify-content: end; align-items: center; gap: 8px; flex-wrap: wrap; }
 .warning, .setup .warning { color: var(--remove); font-size: .85rem; text-align: left; }
 .kaomoji { font: 2.15rem var(--mono); color: var(--accent); }
-.scrim { position: fixed; inset: 0; display: grid; place-items: center; padding: 20px; background: #000b; z-index: 2; }
+.scrim { position: fixed; inset: 0; display: grid; place-items: center; padding: 20px; background: #000b; z-index: 30; }
 .modal { box-shadow: var(--shadow-3); }
 .modal p { text-align: left; }
 .check { display: flex; align-items: center; gap: 9px; font-size: .88rem; }

@@ -175,3 +175,16 @@ button.link:hover:not(:disabled) { background: none; color: var(--accent); }
 .menu-pop button:hover:not(:disabled), .menu-pop button:focus-visible { background: #ffffff14; border-color: transparent; outline: none; }
 .menu-pop button:active:not(:disabled) { transform: scale(.98); }
 .menu-pop button:disabled { opacity: .4; }
+
+.menu.up .menu-pop { top: auto; bottom: calc(100% + 8px); transform-origin: 16px calc(100% + 8px); }
+.menu.up .menu-pop::before { inset: 100% 0 -10px 0; }
+.menu-pop button[aria-checked="true"] .icon { color: var(--accent); }
+.menu-pop button.danger { color: #ff8f7a; }
+.compose-actions .menu-trigger { height: 28px; color: var(--muted); }
+.compose-actions .menu-trigger .icon { color: var(--dim); }
+.mode-name.full { color: #ff8f7a; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+button.danger { border-color: #7a2f25; background: #3a1712; color: #ffb4a6; }
+button.danger:hover { background: #4a1c15; }
+.menu-pop button small { white-space: nowrap; }
+.meta .exposed, .meta .exposed .icon { color: #ff8f7a; }
