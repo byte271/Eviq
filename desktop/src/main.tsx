@@ -1,6 +1,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { createRemote } from "./remote";
+import { inspectPhonePage, modelsFor, type PhoneRow } from "./phone-tools";
 import { listen } from "@tauri-apps/api/event";
 import { ErrorBoundary, For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { Portal, render } from "solid-js/web";
@@ -409,6 +410,7 @@ function App() {
   }
 
   function clearTurn() {
+    setCheckpoints(undefined);
     glide(() => {
       setSession(undefined); setMessages([]); setReply(""); setAside(undefined); setSteps([]); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
       setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
@@ -496,7 +498,10 @@ function App() {
       case "context": setContext(event.tokens); break;
       case "notice": setNotice(event.text); break;
       case "reload": reload = event; break;
-      case "checkpoints": setCheckpoints(event.items); setPage("checkpoints"); break;
+      case "checkpoints":
+        setCheckpoints(event.items);
+        if (!phoneCheckpoints) setPage("checkpoints");
+        break;
       case "team_plan": setTeamPlan(event); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); follow(); break;
       case "undelivered":
         if (!draft()) { setDraft(event.notes.map(note => note.text).join("\n")); fit(); }
@@ -569,6 +574,7 @@ function App() {
       case "error":
       case "done":
       case "cancelled":
+        phoneCheckpoints = false;
         if (event.type === "error") setFailed(true);
         if (event.type !== "cancelled" && !quiet) nudge(event.type === "done" ? "done" : "error");
         setTeamLog(old => old.map(item => item.pending ? { ...item, pending: false, lost: true } : item));
@@ -872,8 +878,16 @@ function App() {
 
   // Invalidate delayed actions on every turn, approval or session transition.
   let phoneRevision = 0;
+  let phoneCheckpoints = false;
+  const phoneProfiles = createMemo(() => [...profiles(), ...menuModels().filter(one => !profiles().some(item => same(item, one)))].slice(0, 40));
+  const phoneAgents = createMemo(() => (found() ?? []).filter(item => item.status === "ready").map(item => ({
+    id: item.id, name: item.name, enabled: !!picks()[item.id]?.on, model: picks()[item.id]?.model ?? "",
+    models: item.models.slice(0, 100).filter(model => model.length < 160),
+  })));
+  const phoneModes = modes.filter(item => item.value !== "full");
   const phoneScope = createMemo(() => {
     project(); session(); busy(); approval(); mode(); model(); connected(); failed();
+    effort(); phoneProfiles(); queue(); checkpoints(); ensembleOn(); phoneAgents(); testing(); active();
     return String(++phoneRevision);
   });
   const remote = createRemote({
@@ -891,7 +905,21 @@ function App() {
       return {
         scope: phoneScope(), project: name(project()), session: session() ?? "", title: sessionTitle().slice(0, 160),
         sessions: sessions().slice(0, 100).map(s => ({ id: s.id, title: (s.title || s.id).slice(0, 120) })),
-        model: model(), mode: mode(), busy: busy(), chat, reply: reply().slice(-48000),
+        model: active().model, mode: mode(), busy: busy(), chat, reply: reply().slice(-48000),
+        controls: {
+          branch: info().branch ?? "", context: context(), limit: contextLimit(), notice: notice().slice(0, 600),
+          profiles: phoneProfiles().map((item, index) => ({
+            title: item.model.slice(0, 160), detail: item.provider === "custom" ? "Custom" : providerNames[item.provider],
+            value: String(index), selected: same(item, active()),
+          })),
+          modes: phoneModes, efforts, effort: effort(), ensemble: ensembleOn(), agents: phoneAgents(),
+          queue: queue().slice(0, 30).map(item => item.slice(0, 500)),
+          members: teamMembers().slice(0, 20).map(item => ({ ...item, detail: item.detail.slice(0, 500) })),
+          tasks: tasks().slice(0, 60).map(item => ({ ...item, text: item.text.slice(0, 300) })),
+          changes: diffs().slice(-60).map(item => item.path.slice(-300)),
+          checkpoints: checkpoints()?.map(item => ({ ...item, label: item.label.slice(0, 160) })),
+          aside: aside()?.answer.slice(-12000) ?? "", planned: planned(),
+        },
         steps: steps().slice(-24).map(s => ({ title: s.title.slice(0, 240), done: s.content !== undefined, error: !!s.error })),
         approval: approvalFits ? card : null,
         issue: failed() ? "Check Eviq on your computer." : !connected() ? "Connect a model on your computer." :
@@ -903,8 +931,39 @@ function App() {
       if (cmd.scope !== phoneScope() || failed()) throw "The conversation changed. Try again.";
       if (cmd.type === "stop" && busy()) return invoke<void>("stop");
       if (approval() && (cmd.type === "deny" || cmd.type === "once")) return decide(cmd.type);
+      if (approval()?.remember && cmd.type === "session") return decide("session");
       const text = typeof cmd.text === "string" ? cmd.text.trim() : "";
+      if (cmd.type === "inspect") {
+        if (text === "changes") return diffs().slice(-60).reverse().map(item => ({
+          title: item.path, body: diffLines(item.before, item.after).join("\n"),
+        }));
+        return inspectPhonePage(text, project(), session(), steps(), activity(), teamLog());
+      }
+      if (cmd.type === "files") {
+        return invoke<PhoneRow[]>("project_entries", { project: project(), folder: cmd.text ?? "" });
+      }
+      if (cmd.type === "first" || cmd.type === "remove") {
+        const index = Number(text);
+        if (!Number.isInteger(index) || !queue()[index]) throw "The queue changed.";
+        const next = queue().slice();
+        const [item] = next.splice(index, 1);
+        if (cmd.type === "first") next.unshift(item);
+        setQueue(next);
+        return;
+      }
+      if (testing() || connecting() || screen() !== "workspace") throw "Finish connecting on your computer.";
       if (busy()) {
+        if (cmd.type === "later" && text && !text.startsWith("/") && mode() !== "full" && queue().length < 30) {
+          setQueue(old => [...old, text]);
+          return;
+        }
+        if (cmd.type.startsWith("member:") && text && !approval() && new TextEncoder().encode(text).length <= 12000) {
+          const member = teamMembers().find(item => "member:" + item.id === cmd.type && item.state === "working");
+          if (!member) throw "This agent has finished.";
+          await invoke("steer", { member: member.id, text });
+          setTeamLog(old => [...old, { id: member.id, kind: "user", text, pending: true }]);
+          return;
+        }
         if (cmd.type !== "steer" || !text || approval() || new TextEncoder().encode(text).length > 12000)
           throw "Wait for the current step to finish.";
         await invoke("steer", { member: null, text });
@@ -914,9 +973,76 @@ function App() {
       }
       if (cmd.type === "new") return clearTurn();
       if (cmd.type === "open" && sessions().some(s => s.id === text)) return loadSession(text);
-      if (cmd.type !== "send" || !text || text.startsWith("/")) throw "Send a message without a slash command.";
+      if (cmd.type === "mode") {
+        const option = phoneModes.find(item => item.value === text);
+        if (!option) throw "Choose a supported mode.";
+        pickMode(option.value);
+        return;
+      }
+      if (cmd.type === "effort") {
+        const option = efforts.find(item => item.value === text);
+        if (!option && text) throw "Choose a supported thinking depth.";
+        pickEffort(option?.value ?? "");
+        return;
+      }
+      if (cmd.type === "model" || cmd.type === "catalogue") {
+        const [index, ...parts] = text.split("\n");
+        const profile = phoneProfiles()[Number(index)];
+        if (!profile) throw "Choose a saved connection.";
+        if (cmd.type === "catalogue") return modelsFor(profile);
+        const model = parts.join("\n") || profile.model;
+        if (model !== profile.model && !(await modelsFor(profile)).some(item => item.value === model))
+          throw "Choose a listed model.";
+        if (cmd.scope !== phoneScope()) throw "The conversation changed.";
+        await useProfile({ ...profile, model });
+        if (providerIssue()) throw "Connection failed. Check the saved provider on your computer.";
+        return;
+      }
+      if (cmd.type === "scan") {
+        await scanAgents();
+        if (scanIssue()) throw "Could not scan agents.";
+        return;
+      }
+      if (cmd.type === "ensemble" && ["on", "off"].includes(text)) {
+        setEnsembleOn(text === "on");
+        savePreference("eviq.ensemble", ensembleOn());
+        return;
+      }
+      if (cmd.type === "agent") {
+        const [id, setting, model] = text.split("\n");
+        const agent = phoneAgents().find(item => item.id === id);
+        if (!agent) throw "Scan for agents again.";
+        if (setting === "model" && (!model || agent.models.includes(model))) pickAgent(id, { model: model ?? "" });
+        else if (setting === "on" || setting === "off") pickAgent(id, { on: setting === "on" });
+        else throw "Invalid agent setting.";
+        return;
+      }
+      if (cmd.type === "sessionCommand" && session()) {
+        if (["usage", "export", "sub", "fork", "undo", "checkpoints"].includes(text) || /^name [^\r\n]{1,160}$/.test(text)) {
+          phoneCheckpoints = text === "checkpoints";
+          if (phoneCheckpoints) setCheckpoints(undefined);
+          await run("/" + text);
+          if (issue()) { phoneCheckpoints = false; throw issue(); }
+          return;
+        }
+        const match = /^(rewind|fork) (\d+)( code)?$/.exec(text);
+        if (!match || !checkpoints()?.some(item => item.n === Number(match[2]))) throw "Refresh checkpoints first.";
+        setCheckpoints(undefined);
+        return run("/" + text);
+      }
       if (!connected()) throw "Connect a model on your computer.";
       if (mode() === "full") throw "Switch off Full access on your computer first.";
+      if (cmd.type === "aside" && session() && text) {
+        setAside({ quote: "", question: text, answer: "", asked: false, live: false });
+        return askAside();
+      }
+      if (cmd.type === "team" && mode() !== "plan" && /^(fix|implement|test|docs) \S/.test(text))
+        return send("/team " + text);
+      if (cmd.type === "carry" && planned() && mode() === "plan") {
+        pickMode(beforePlan);
+        return send("Carry out the plan above.");
+      }
+      if (cmd.type !== "send" || !text || text.startsWith("/")) throw "Use the tools menu for commands.";
       await send(text);
       if (issue()) throw issue();
     },
