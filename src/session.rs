@@ -4,6 +4,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -270,9 +272,13 @@ impl Session {
         fs::create_dir_all(dir)?;
         let created = now();
         let base = format!("{}-{:04x}", timestamp(created).replace(['-', ':'], "").replace(' ', "-"), std::process::id() & 0xffff);
+        let mut options = OpenOptions::new();
+        options.create_new(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
         let (id, file) = (1..)
             .map(|k| if k == 1 { base.clone() } else { format!("{base}-{k}") })
-            .find_map(|id| match OpenOptions::new().create_new(true).append(true).open(dir.join(format!("{id}.jsonl"))) {
+            .find_map(|id| match options.open(dir.join(format!("{id}.jsonl"))) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
                 r => Some(r.map(|f| (id, f))),
             })
@@ -479,6 +485,18 @@ pub fn latest_closed(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn new_session_logs_have_no_group_or_other_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::create(dir.path(), dir.path()).unwrap();
+        let path = session.path().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(Session::open(&path).unwrap().id, session.id);
+    }
 
     #[test]
     fn replay_reproduces_state() {
