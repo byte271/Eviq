@@ -12,7 +12,10 @@ targets:
   Eviq:
     type: application
     platform: iOS
-    sources: [Eviq]
+    sources: [Eviq, Shared]
+    dependencies:
+      - target: EviqLive
+        embed: true
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.eviq.remote
       TARGETED_DEVICE_FAMILY: "1"
@@ -22,11 +25,30 @@ targets:
       properties:
         CFBundleDisplayName: Eviq
         CFBundleDevelopmentRegion: en
+        NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.eviq.remote.task
+            CFBundleURLSchemes: [eviq]
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         CADisableMinimumFrameDurationOnPhone: true
         NSCameraUsageDescription: Scan your Eviq pairing code to connect to your computer.
         NSLocalNetworkUsageDescription: Connect to the computer you choose to control Eviq.
+  EviqLive:
+    type: app-extension
+    platform: iOS
+    sources: [EviqLive, Shared]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.eviq.remote.live
+      TARGETED_DEVICE_FAMILY: "1"
+      APPLICATION_EXTENSION_API_ONLY: YES
+      SKIP_INSTALL: YES
+    info:
+      path: EviqLive/Info.plist
+      properties:
+        CFBundleDisplayName: Eviq
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
   EviqTests:
     type: bundle.unit-test
     platform: iOS

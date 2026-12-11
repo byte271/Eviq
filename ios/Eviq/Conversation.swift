@@ -35,6 +35,12 @@ struct Conversation: View {
         .buttonStyle(Press())
         .sensoryFeedback(.selection, trigger: panel)
         .sheet(isPresented: $panel) { Sessions(remote: remote) }
+        .onOpenURL { url in
+            guard url == RunAttributes.url else { return }
+            panel = false
+            typing = false
+            end()
+        }
         .onChange(of: state?.approval != nil) { _, active in
             if active { panel = false; typing = false; end() }
         }

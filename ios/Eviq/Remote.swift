@@ -18,9 +18,19 @@ final class Remote {
     private var retry = 0
     private var active = true
     private var acceptedAt: Date?
+    private let activity = RunActivity()
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
 
     func resume() {
         active = true
+        endBackgroundTask()
+        if online, let workspace { activity.sync(workspace) }
         guard channel == nil, let credentials = pair ?? Pairing.saved() else { return }
         pair = credentials
         screen = .chat
@@ -29,11 +39,23 @@ final class Remote {
 
     func suspend() {
         active = false
+        if online && workspace?.busy == true {
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Finish Eviq update") { [weak self] in
+                self?.pauseLink()
+            }
+            if backgroundTask != .invalid { return }
+        }
+        pauseLink()
+    }
+
+    private func pauseLink() {
+        activity.update(.offline)
         disconnect()
         if pair == nil && screen == .verifying { screen = .pair }
     }
 
     func forget() {
+        activity.end()
         disconnect()
         Pairing.forget()
         pair = nil
@@ -45,6 +67,7 @@ final class Remote {
     }
 
     func disconnect() {
+        endBackgroundTask()
         generation = UUID()
         channel?.cancel()
         channel = nil
@@ -102,6 +125,11 @@ final class Remote {
             workspace = value
             online = true
             waiting = false
+            activity.sync(value)
+            if !active && !value.busy {
+                disconnect()
+                return
+            }
             if screen == .success, let time = acceptedAt {
                 acceptedAt = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + max(0, 1.32 + time.timeIntervalSinceNow)) { [weak self] in
@@ -110,6 +138,7 @@ final class Remote {
                 }
             }
         case .closed(let message):
+            activity.update(.offline)
             disconnect()
             if pair == nil {
                 withAnimation(.settle) { screen = .pair }

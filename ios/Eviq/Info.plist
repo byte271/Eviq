@@ -20,12 +20,25 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.eviq.remote.task</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>eviq</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan your Eviq pairing code to connect to your computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to the computer you choose to control Eviq.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
