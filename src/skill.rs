@@ -153,6 +153,8 @@ const BUILTIN: &[(&str, &[(&str, &str)])] = &[
     skill!("version-control": "SKILL.md"),
     skill!("optimizing": "SKILL.md"),
     skill!("frontend": "SKILL.md"),
+    skill!("eviq-design": "SKILL.md"),
+    skill!("documents": "SKILL.md"),
     skill!("releasing": "SKILL.md"),
     skill!("upgrading": "SKILL.md"),
     skill!("writing-skills": "SKILL.md"),
@@ -1036,6 +1038,19 @@ mod tests {
         assert!(guide.content.contains("ffmpeg"));
         let missing = tool.run(json!({"name": "toolkit", "file": "../secrets"}), &cx).await.unwrap_err().to_string();
         assert!(missing.contains("has no file"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn design_and_document_guides_are_discoverable_and_embedded() {
+        let skills = with_builtin(Vec::new());
+        let prompt = prompt_section(&skills);
+        let tool = SkillTool(skills);
+        let cx = crate::tools::test_ctx(Path::new("/"));
+        for (name, content) in [("eviq-design", "Screenshot self-review"), ("documents", "Microsoft Graph")] {
+            assert!(prompt.contains(&format!("- {name}:")));
+            let guide = tool.run(json!({"name": name}), &cx).await.unwrap();
+            assert!(guide.content.contains(content));
+        }
     }
 
     #[test]
