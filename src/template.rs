@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub(crate) const PROJECT_DIRS: [&str; 2] = [".eviq/commands", ".claude/commands"];
+
 #[derive(Clone, Debug)]
 pub struct Template {
     pub name: String,
@@ -52,7 +54,7 @@ pub fn available(root: &Path, config: Option<&Path>, trusted: bool, reserved: &[
         load(&c.join("commands"), &mut out, reserved);
     }
     if trusted {
-        for d in [".eviq/commands", ".claude/commands"] {
+        for d in PROJECT_DIRS {
             load(&root.join(d), &mut out, reserved);
         }
     }

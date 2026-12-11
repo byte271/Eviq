@@ -163,7 +163,7 @@ enum Command {
         #[command(subcommand)]
         action: Option<TaskAction>,
     },
-    /// Trust a workspace to load its project skills and roles (.eviq/agents, .eviq/skills, ...).
+    /// Trust a workspace to load its project skills, roles and slash commands.
     Trust {
         #[command(subcommand)]
         action: Option<TrustAction>,

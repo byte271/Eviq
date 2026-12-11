@@ -1,4 +1,4 @@
-//! Workspaces the user trusts to extend Eviq. Project skills and roles are instructions for the
+//! Workspaces the user trusts to extend Eviq. Project skills, roles and commands are instructions for the
 //! model, so a cloned repository could use them to steer it; they load only from workspaces listed
 //! in `trust.toml` in the user's config directory. Project instruction files (`AGENTS.md` and
 //! friends) are read everywhere, as in other agents.
@@ -58,7 +58,7 @@ pub fn remove(root: &Path) -> Result<bool> {
     save(&t).map(|()| true)
 }
 
-/// The project directories in `root` that hold skills or roles, which load only with trust.
+/// The project directories in `root` that hold skills, roles or commands, which load only with trust.
 pub fn extensions(root: &Path) -> Vec<&'static str> {
     let has = |dir: &Path, f: &dyn Fn(&Path) -> bool| std::fs::read_dir(dir).is_ok_and(|mut e| e.any(|e| e.is_ok_and(|e| f(&e.path()))));
     let mut out: Vec<&'static str> =
@@ -66,10 +66,15 @@ pub fn extensions(root: &Path) -> Vec<&'static str> {
     if has(&root.join(crate::role::PROJECT_DIR), &|p| p.extension().is_some_and(|x| x == "md")) {
         out.push(crate::role::PROJECT_DIR);
     }
+    out.extend(
+        crate::template::PROJECT_DIRS
+            .into_iter()
+            .filter(|d| has(&root.join(d), &|p| p.extension().is_some_and(|x| x == "md") && p.is_file())),
+    );
     out
 }
 
-/// Whether to load `root`'s project skills and roles. Asks once on a terminal when the workspace
+/// Whether to load `root`'s project extensions. Asks once on a terminal when the workspace
 /// has some and is not trusted yet; elsewhere it says how to trust it.
 pub fn decide(root: &Path, interactive: bool) -> bool {
     let found = extensions(root);
@@ -79,7 +84,7 @@ pub fn decide(root: &Path, interactive: bool) -> bool {
     let what = found.join(", ");
     if interactive && std::io::stdin().is_terminal() {
         eprint!(
-            "This workspace provides skills or roles ({what}): instructions the model would follow.\nTrust {} and load them? [y/N] ",
+            "This workspace provides project extensions ({what}): instructions the model would follow.\nTrust {} and load them? [y/N] ",
             root.display()
         );
         let _ = std::io::stderr().flush();
@@ -95,13 +100,27 @@ pub fn decide(root: &Path, interactive: bool) -> bool {
             };
         }
     }
-    eprintln!("note: project skills and roles in {what} were not loaded; `eviq trust add` loads them in this workspace");
+    eprintln!("note: project extensions in {what} were not loaded; `eviq trust add` loads them in this workspace");
     false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workspace_with_only_commands_still_needs_trust() {
+        for project_dir in crate::template::PROJECT_DIRS {
+            let dir = tempfile::tempdir().unwrap();
+            let commands = dir.path().join(project_dir);
+            std::fs::create_dir_all(&commands).unwrap();
+            std::fs::write(commands.join("fixture.md"), "Explain the selected file.").unwrap();
+            assert_eq!(extensions(dir.path()), [project_dir]);
+            let trusted = decide(dir.path(), false);
+            assert!(!trusted);
+            assert!(crate::template::available(dir.path(), None, trusted, &[]).is_empty());
+        }
+    }
 
     #[test]
     fn finds_project_extensions() {
