@@ -18,6 +18,8 @@ type Approval = { id: number; title: string; description: string; command: strin
 type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
   | { type: "text"; text: string }
+  | { type: "response_start" }
+  | { type: "response_final"; text: string | null }
   | { type: "call"; id: string; tool: string; title: string }
   | { type: "result"; id: string; outcome: { content: string; summary: string; error: boolean; diff?: Diff } }
   | { type: "context"; tokens: number }
@@ -103,6 +105,7 @@ function App() {
   const [sessions, setSessions] = createSignal<Session[]>([]);
   const [session, setSession] = createSignal<string>();
   const [messages, setMessages] = createSignal<Message[]>([]);
+  const [reply, setReply] = createSignal("");
   const [steps, setSteps] = createSignal<Step[]>([]);
   const [diffs, setDiffs] = createSignal<Diff[]>([]);
   const [selectedDiff, setSelectedDiff] = createSignal(0);
@@ -114,7 +117,6 @@ function App() {
   const [failed, setFailed] = createSignal(false);
   const [issue, setIssue] = createSignal("");
   let timeline: HTMLDivElement | undefined;
-  let newReply = false;
 
   const name = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
   const contextPercent = () => contextLimit() ? Math.min(100, Math.round(context() * 100 / contextLimit())) : 0;
@@ -129,7 +131,7 @@ function App() {
   }
 
   function clearTurn() {
-    setSession(undefined); setMessages([]); setSteps([]); setDiffs([]); setSelectedDiff(0);
+    setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0);
     setApproval(undefined); setContext(0); setContextLimit(0); setIssue("");
   }
 
@@ -160,7 +162,7 @@ function App() {
     setSession(id);
     try {
       const history = await invoke<Message[]>("session_data", { project: target, session: id });
-      if (target === project() && id === session()) setMessages(history);
+      if (target === project() && id === session() && !busy()) setMessages(history);
     } catch (err) { setIssue(String(err)); }
   }
 
@@ -173,13 +175,17 @@ function App() {
         if (input + cache_read + cache_write > 0) setContext(input + cache_read + cache_write);
         break;
       }
-      case "text":
-        if (newReply) {
-          setMessages(old => [...old, { role: "assistant", text: event.text }]);
-          newReply = false;
-        } else {
-          setMessages(old => old.map((entry, index) => index === old.length - 1 ? { ...entry, text: entry.text + event.text } : entry));
+      case "response_start": setReply(""); break;
+      case "response_final":
+        setReply("");
+        if (event.text) {
+          const text = event.text;
+          setMessages(old => [...old, { role: "assistant", text }]);
         }
+        requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
+        break;
+      case "text":
+        setReply(old => old + event.text);
         requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
         break;
       case "call":
@@ -198,7 +204,7 @@ function App() {
       case "error": setFailed(true); // fall through
       case "done":
       case "cancelled":
-        setBusy(false); setApproval(undefined); void listSessions(project()); break;
+        setBusy(false); setReply(""); setApproval(undefined); void listSessions(project()); break;
     }
   }
 
@@ -238,7 +244,7 @@ function App() {
     if (!project()) { await browse(); return; }
     if (!connected()) { setScreen("provider"); return; }
     const prompt = draft().trim();
-    setDraft(""); setBusy(true); setIssue(""); newReply = true;
+    setDraft(""); setBusy(true); setIssue(""); setReply("");
     setMessages(old => [...old, { role: "user", text: prompt }]);
     try { await invoke("send_prompt", { project: project(), session: session(), prompt }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
@@ -332,6 +338,7 @@ function App() {
             <Show when={messages().length > 0} fallback={<div class="empty"><span class="spark">✳</span><h2>Make something good.</h2><p>{project() ? "Ask a question or describe what you want to build." : "Open a project and give the agent a starting point."}</p>
               <Show when={!project()}><button onClick={() => void browse()}>Open a project <span>↗</span></button></Show></div>}>
               <For each={messages()}>{message => <article class={`message ${message.role}`}><span class="eyebrow">{message.role === "user" ? "YOU" : "EVIQ"}</span><Markdown text={message.text} /></article>}</For>
+              <Show when={reply()}><article class="message assistant"><span class="eyebrow">EVIQ</span><Markdown text={reply()} /></article></Show>
               <For each={steps()}>{step => <details class="step"><summary><span>{step.error ? "!" : "○"} {step.tool}</span>{step.title}</summary><pre>{step.content ?? "Running…"}</pre></details>}</For>
             </Show>
             <Show when={approval()}>{card => <article class="approval">

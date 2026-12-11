@@ -1031,7 +1031,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context);
         agent.arm();
-        return agent.prompt(&prompt, &mut host).await;
+        let start = agent.session.messages.len();
+        agent.prompt(&prompt, &mut host).await?;
+        host.finish(agent.session.messages.get(start..).unwrap_or_default());
+        return Ok(());
     }
     if cli.print {
         let prompt = match cli.prompt {

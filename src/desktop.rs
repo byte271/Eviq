@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use crate::agent::{Approval, Event, Host};
+use crate::message::{Block, Message, Role};
 use crate::provider::{Anthropic, Auth, OpenAi, Provider, Responses};
 use crate::session::Session;
 
@@ -104,6 +105,12 @@ impl DesktopHost {
         Self { next_id: 0 }
     }
 
+    pub(crate) fn finish(&self, messages: &[Message]) {
+        let history = chat_history(messages);
+        let text = history.last().filter(|entry| entry["role"] == "assistant").and_then(|entry| entry["text"].as_str());
+        emit(&json!({ "type": "response_final", "text": text }));
+    }
+
     fn review(&mut self, tool: &str, title: &str, input: &Value, risk: Option<&str>) -> bool {
         self.next_id += 1;
         emit(&approval_card(self.next_id, tool, title, input, risk));
@@ -114,6 +121,10 @@ impl DesktopHost {
 impl Host for DesktopHost {
     fn event(&mut self, event: Event) {
         emit(&event);
+    }
+
+    fn begin_response(&mut self) {
+        emit(&json!({ "type": "response_start" }));
     }
 
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
@@ -131,19 +142,43 @@ impl Host for DesktopHost {
     }
 }
 
+fn chat_history(messages: &[Message]) -> Vec<Value> {
+    let mut history = Vec::new();
+    let mut reply = None;
+    for message in messages {
+        if message.is_user_direction() {
+            history.extend(reply.take());
+            let text = message
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Text { text } => Some(text),
+                    _ => None,
+                })
+                .next()
+                .map_or("", |text| {
+                    let text = text.strip_prefix("[Eviq] The user added while you worked: ").unwrap_or(text);
+                    text.split("\n\n[Eviq] ").next().unwrap_or(text)
+                });
+            if !text.trim().is_empty() {
+                history.push(json!({ "role": Role::User, "text": text }));
+            }
+        } else if message.role == Role::Assistant && message.tool_uses().next().is_none() {
+            let text = message.text();
+            if !text.trim().is_empty() {
+                reply = Some(json!({ "role": Role::Assistant, "text": text }));
+            }
+        }
+    }
+    history.extend(reply);
+    history
+}
+
 pub(crate) fn sessions(dir: &Path, id: Option<&str>) -> Result<()> {
     if let Some(id) = id {
         ensure!(!id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'), "invalid session ID");
         let s = Session::read(&dir.join(format!("{id}.jsonl")))?;
-        let history = s
-            .messages
-            .iter()
-            .filter_map(|m| {
-                let text = m.text();
-                (!text.trim().is_empty()).then(|| json!({ "role": m.role, "text": text }))
-            })
-            .collect::<Vec<_>>();
-        emit(&history);
+        emit(&chat_history(&s.messages));
     } else {
         let sessions = crate::session::list(dir)
             .into_iter()
@@ -158,6 +193,32 @@ pub(crate) fn sessions(dir: &Path, id: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_shows_only_the_latest_reply_to_each_user_message() {
+        let assistant = |text: &str| Message { role: Role::Assistant, blocks: vec![Block::Text { text: text.into() }] };
+        let mut prompt = Message::user_text("Change a file.\n\n[Eviq] Workspace context");
+        prompt.blocks.push(Block::Text { text: "[Eviq] Task reminder".into() });
+        let history = chat_history(&[
+            prompt,
+            assistant("## Ready for review"),
+            Message::user_text("[Eviq] Run the project check."),
+            assistant("## Ready for review"),
+            Message::user_text("[Eviq] Fix the reviewer feedback."),
+            assistant("## Verified"),
+            Message::user_text("Thanks"),
+            assistant("You're welcome."),
+        ]);
+        assert_eq!(
+            history,
+            vec![
+                json!({"role": "user", "text": "Change a file."}),
+                json!({"role": "assistant", "text": "## Verified"}),
+                json!({"role": "user", "text": "Thanks"}),
+                json!({"role": "assistant", "text": "You're welcome."}),
+            ],
+        );
+    }
 
     #[test]
     fn approval_discloses_command_batch_and_scope() {

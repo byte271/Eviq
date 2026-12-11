@@ -105,6 +105,7 @@ pub enum Approval {
 
 pub trait Host: Send {
     fn event(&mut self, e: Event);
+    fn begin_response(&mut self) {}
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval;
     fn confirm_shell_risk(&mut self, _input: &Value, _risk: &str) -> std::result::Result<(), String> {
         Err("This command needs explicit interactive approval.".into())
@@ -947,6 +948,7 @@ impl Agent {
             let max_oracle_rounds = if implementation_files > 1 { 4 } else { 2 };
             let mut oracle_call = None;
             let mut oracle_samples = 1;
+            host.begin_response();
             if completion_only && self.settings.small_model {
                 host.event(Event::Text { text: "Fixed the implementation; the project check passes.".into() });
             }
