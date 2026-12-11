@@ -12,6 +12,7 @@ mod child_env;
 mod claim;
 mod config;
 mod context;
+mod desktop;
 mod diff;
 mod doctor;
 mod hook;
@@ -80,6 +81,8 @@ struct Cli {
     /// With --print, emit NDJSON events instead of text.
     #[arg(long, requires = "print")]
     json: bool,
+    #[arg(long, hide = true, requires = "print", conflicts_with_all = ["json", "race", "max", "prompt", "no_sandbox"])]
+    desktop_json: bool,
     /// Continue the most recent session in this workspace.
     #[arg(short = 'c', long = "continue")]
     resume_last: bool,
@@ -116,6 +119,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    DesktopSession { id: Option<String> },
     /// List or delete this workspace's sessions.
     #[command(alias = "sessions")]
     Session {
@@ -432,6 +437,9 @@ async fn run(cli: Cli) -> Result<()> {
     // workspace configuration.
     let data = std::env::var_os("EVIQ_PROJECT_DIR").map(PathBuf::from).map_or_else(|| project_dir(&root), Ok)?;
     let sessions = data.join("sessions");
+    if let Some(Command::DesktopSession { id }) = &cli.command {
+        return desktop::sessions(&sessions, id.as_deref());
+    }
     if let Some(Command::Export { file, code, redact }) = &cli.command {
         let path = session::latest_closed(&sessions).context("no closed session to export")?;
         return transfer::export_package(file, &root, &data, &path, *code, *redact);
@@ -857,15 +865,15 @@ async fn run(cli: Cli) -> Result<()> {
         setup::run().await?;
         cfg = Config::load()?;
     }
-    let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
+    let mode = if cli.desktop_json { Mode::Ask } else { cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded) };
     sandbox::full_access(mode == Mode::Full);
-    let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true);
+    let enabled = cli.desktop_json || (!cli.no_sandbox && cfg.sandbox.unwrap_or(true));
     let protect = enabled && sandbox::can_protect();
     if enabled && !protect {
         eprintln!("{} this system cannot protect workspace metadata; sandboxed commands will not run", ui::paint("33", "warning:"));
     }
     sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
-    let mut provider = cfg.provider(cli.script.as_deref())?;
+    let mut provider = if cli.desktop_json && cli.script.is_none() { desktop::provider()? } else { cfg.provider(cli.script.as_deref())? };
     if let Some(m) = &cli.model {
         provider.set_model(m);
     }
@@ -987,7 +995,7 @@ async fn run(cli: Cli) -> Result<()> {
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
     agent.no_sandbox = cli.no_sandbox;
     agent.ctx.project = Some(data.clone());
-    if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !m.is_empty() && runtime.scout_allowed) {
+    if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !cli.desktop_json && !m.is_empty() && runtime.scout_allowed) {
         let mut p = cfg.provider(cli.script.as_deref())?;
         p.set_model(model);
         agent.scout = Some(Arc::new(p));
@@ -1016,6 +1024,15 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
 
+    if cli.desktop_json {
+        let prompt = desktop::read_prompt()?;
+        if prompt.trim().is_empty() {
+            bail!("empty prompt");
+        }
+        let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context);
+        agent.arm();
+        return agent.prompt(&prompt, &mut host).await;
+    }
     if cli.print {
         let prompt = match cli.prompt {
             Some(p) => p,

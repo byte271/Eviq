@@ -1,0 +1,381 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import DOMPurify from "dompurify";
+import { marked } from "marked";
+import { ErrorBoundary, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { render } from "solid-js/web";
+import "./style.css";
+
+const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
+type Screen = "welcome" | "agents" | "provider" | "workspace";
+type Provider = "local" | "anthropic" | "openai";
+type Session = { id: string; title: string };
+type Message = { role: "user" | "assistant"; text: string };
+type Diff = { path: string; before: string; after: string };
+type Step = { id: string; tool: string; title: string; content?: string; summary?: string; error?: boolean };
+type Approval = { id: number; title: string; description: string; command: string; reason: string; risk: string; files: string[]; network: string };
+type AgentEvent =
+  | { type: "session"; id: string; context_limit: number }
+  | { type: "text"; text: string }
+  | { type: "call"; id: string; tool: string; title: string }
+  | { type: "result"; id: string; outcome: { content: string; summary: string; error: boolean; diff?: Diff } }
+  | { type: "context"; tokens: number }
+  | { type: "usage"; usage: { input: number; cache_read: number; cache_write: number } }
+  | ({ type: "approval" } & Approval)
+  | { type: "done" | "error" | "cancelled" };
+
+function readPreference<T,>(key: string, fallback: T): T {
+  try { return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback; } catch { return fallback; }
+}
+
+function savePreference(key: string, value: unknown) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage can be disabled */ }
+}
+
+function Logo(props: { small?: boolean }) {
+  return <span class={`brand ${props.small ? "small" : ""}`}>
+    <svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M9 9h18v4H13v3h11v4H13v3h14v4H9z" fill="currentColor" /><path d="M27 7v4h4V7zm0 18v4h4v-4z" fill="currentColor" /></svg>
+    <span>Eviq</span>
+  </span>;
+}
+
+function Markdown(props: { text: string }) {
+  const html = createMemo(() => DOMPurify.sanitize(marked.parse(props.text, { async: false }), {
+    FORBID_TAGS: ["a", "img", "form", "input", "button", "iframe", "style", "video", "audio"],
+    FORBID_ATTR: ["style"],
+  }));
+  return <div class="markdown" innerHTML={html()} />;
+}
+
+function ReportError(props: { retry: () => void }) {
+  const [preview, setPreview] = createSignal(false);
+  const [version, setVersion] = createSignal(true);
+  const [platform, setPlatform] = createSignal(true);
+  const [error, setError] = createSignal(true);
+  const [problem, setProblem] = createSignal("");
+  return <main class="setup error-screen">
+    <Logo />
+    <span class="eyebrow">SOMETHING WENT OFF TRACK</span>
+    <span class="kaomoji" aria-label="Sad face">(；′⌒`)</span>
+    <h1>Oops! Something broke</h1>
+    <p>It's not your fault. Your saved sessions are still on disk.</p>
+    <div class="actions">
+      <button class="primary" onClick={props.retry}>Try again <span>↻</span></button>
+      <button onClick={() => setPreview(true)}>Report on GitHub <span>↗</span></button>
+    </div>
+    <Show when={preview()}>
+      <div class="scrim">
+        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="report-title">
+          <span class="eyebrow">DISCLOSURE PREVIEW</span>
+          <h2 id="report-title">What we'll send</h2>
+          <p>GitHub opens with a draft. You decide whether to submit it.</p>
+          <label class="check"><input type="checkbox" checked={version()} onChange={e => setVersion(e.currentTarget.checked)} /> Desktop version</label>
+          <label class="check"><input type="checkbox" checked={platform()} onChange={e => setPlatform(e.currentTarget.checked)} /> Operating system and CPU architecture</label>
+          <label class="check"><input type="checkbox" checked={error()} onChange={e => setError(e.currentTarget.checked)} /> Generic desktop error category</label>
+          <p class="hint">No conversation, code, paths, logs or credentials are included.</p>
+          <Show when={problem()}><p class="warning" role="alert">{problem()}</p></Show>
+          <div class="actions">
+            <button onClick={() => setPreview(false)}>Cancel</button>
+            <button class="primary" onClick={() => {
+              void invoke("report_issue", { version: version(), platform: platform(), error: error() }).then(
+                () => setPreview(false), (err: unknown) => setProblem(String(err)),
+              );
+            }}>Open draft <span>↗</span></button>
+          </div>
+        </section>
+      </div>
+    </Show>
+  </main>;
+}
+
+function App() {
+  const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
+  const [choice, setChoice] = createSignal(readPreference("eviq.agent", ""));
+  const [provider, setProvider] = createSignal<Provider>(readPreference("eviq.provider", "local"));
+  const [model, setModel] = createSignal(readPreference("eviq.model", "qwen3-coder"));
+  const [key, setKey] = createSignal("");
+  const [connected, setConnected] = createSignal(false);
+  const [testing, setTesting] = createSignal(false);
+  const [providerIssue, setProviderIssue] = createSignal("");
+  const [projects, setProjects] = createSignal<string[]>(readPreference("eviq.projects", []));
+  const [project, setProject] = createSignal(projects()[0] ?? "");
+  const [sessions, setSessions] = createSignal<Session[]>([]);
+  const [session, setSession] = createSignal<string>();
+  const [messages, setMessages] = createSignal<Message[]>([]);
+  const [steps, setSteps] = createSignal<Step[]>([]);
+  const [diffs, setDiffs] = createSignal<Diff[]>([]);
+  const [selectedDiff, setSelectedDiff] = createSignal(0);
+  const [approval, setApproval] = createSignal<Approval>();
+  const [context, setContext] = createSignal(0);
+  const [contextLimit, setContextLimit] = createSignal(0);
+  const [draft, setDraft] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [failed, setFailed] = createSignal(false);
+  const [issue, setIssue] = createSignal("");
+  let timeline: HTMLDivElement | undefined;
+  let newReply = false;
+
+  const name = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+  const contextPercent = () => contextLimit() ? Math.min(100, Math.round(context() * 100 / contextLimit())) : 0;
+  const activeDiff = () => diffs()[selectedDiff()];
+
+  async function listSessions(target: string) {
+    if (!target) return;
+    try {
+      const list = await invoke<Session[]>("session_data", { project: target });
+      if (target === project()) setSessions(list);
+    } catch (err) { setIssue(String(err)); }
+  }
+
+  function clearTurn() {
+    setSession(undefined); setMessages([]); setSteps([]); setDiffs([]); setSelectedDiff(0);
+    setApproval(undefined); setContext(0); setContextLimit(0); setIssue("");
+  }
+
+  function pickProject(target: string) {
+    if (busy()) return;
+    clearTurn();
+    setSessions([]);
+    setProject(target);
+    setProjects(paths => {
+      const ordered = [target, ...paths.filter(path => path !== target)].slice(0, 20);
+      savePreference("eviq.projects", ordered);
+      return ordered;
+    });
+    void listSessions(target);
+  }
+
+  async function browse() {
+    try {
+      const path = await open({ directory: true, multiple: false, title: "Open a project" });
+      if (typeof path === "string") pickProject(path);
+    } catch (err) { setIssue(String(err)); }
+  }
+
+  async function loadSession(id: string) {
+    if (busy()) return;
+    const target = project();
+    clearTurn();
+    setSession(id);
+    try {
+      const history = await invoke<Message[]>("session_data", { project: target, session: id });
+      if (target === project() && id === session()) setMessages(history);
+    } catch (err) { setIssue(String(err)); }
+  }
+
+  function agentEvent(event: AgentEvent) {
+    switch (event.type) {
+      case "session": setSession(event.id); setContextLimit(event.context_limit); break;
+      case "context": setContext(event.tokens); break;
+      case "usage": {
+        const { input, cache_read, cache_write } = event.usage;
+        if (input + cache_read + cache_write > 0) setContext(input + cache_read + cache_write);
+        break;
+      }
+      case "text":
+        if (newReply) {
+          setMessages(old => [...old, { role: "assistant", text: event.text }]);
+          newReply = false;
+        } else {
+          setMessages(old => old.map((entry, index) => index === old.length - 1 ? { ...entry, text: entry.text + event.text } : entry));
+        }
+        requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
+        break;
+      case "call":
+        setSteps(old => [...old, { id: event.id, tool: event.tool, title: event.title }]);
+        break;
+      case "result": {
+        setSteps(old => old.map(step => step.id === event.id ? { ...step, ...event.outcome } : step));
+        const change = event.outcome.diff;
+        if (change) setDiffs(old => [...old.filter(item => item.path !== change.path), change]);
+        break;
+      }
+      case "approval":
+        setApproval(event);
+        requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
+        break;
+      case "error": setFailed(true); // fall through
+      case "done":
+      case "cancelled":
+        setBusy(false); setApproval(undefined); void listSessions(project()); break;
+    }
+  }
+
+  onMount(() => {
+    let live = true;
+    let detach: (() => void) | undefined;
+    void listen<AgentEvent>("agent", event => agentEvent(event.payload)).then(unlisten => {
+      if (live) detach = unlisten;
+      else unlisten();
+    }).catch(() => setFailed(true));
+    onCleanup(() => { live = false; detach?.(); });
+    void listSessions(project());
+  });
+
+  function finishSetup() {
+    savePreference("eviq.onboarded", true);
+    setScreen("workspace");
+  }
+
+  async function connect() {
+    if (testing()) return;
+    setTesting(true);
+    setProviderIssue("");
+    try {
+      await invoke("connect", { connection: { provider: provider(), model: model().trim(), key: key() } });
+      setConnected(true);
+      savePreference("eviq.provider", provider());
+      savePreference("eviq.model", model().trim());
+      setKey("");
+      finishSetup();
+    } catch (err) { setProviderIssue(String(err)); }
+    finally { setTesting(false); }
+  }
+
+  async function send() {
+    if (busy() || !draft().trim()) return;
+    if (!project()) { await browse(); return; }
+    if (!connected()) { setScreen("provider"); return; }
+    const prompt = draft().trim();
+    setDraft(""); setBusy(true); setIssue(""); newReply = true;
+    setMessages(old => [...old, { role: "user", text: prompt }]);
+    try { await invoke("send_prompt", { project: project(), session: session(), prompt }); }
+    catch (err) { setBusy(false); setIssue(String(err)); }
+  }
+
+  async function decide(allow: boolean) {
+    const id = approval()?.id;
+    if (id === undefined) return;
+    try {
+      await invoke("respond", { decision: { id, allow } });
+      if (approval()?.id === id) setApproval(undefined);
+    } catch (err) { setIssue(String(err)); }
+  }
+
+  return <Show when={!failed()} fallback={<ReportError retry={() => { setFailed(false); setIssue(""); }} />}>
+    <Show when={screen() === "welcome"}>
+      <main class="setup welcome">
+        <Logo />
+        <div class="welcome-art" aria-hidden="true"><span>✳</span></div>
+        <span class="eyebrow">A LOCAL WORKSPACE FOR GOOD WORK</span>
+        <h1>Welcome to Eviq</h1>
+        <p>A coding agent that keeps your work in view and leaves the decisions that matter to you.</p>
+        <button class="primary" onClick={() => setScreen("agents")}>Get started <span>→</span></button>
+        <small>Nothing runs until you ask. (•‿•)</small>
+      </main>
+    </Show>
+    <Show when={screen() === "agents"}>
+      <main class="setup chooser">
+        <Logo />
+        <div class="setup-heading">
+          <span class="eyebrow">01 / YOUR WORKFLOW</span>
+          <h1>Which agent do you use most?</h1>
+          <p>Start with what feels familiar. We'll remember your choice on this computer.</p>
+        </div>
+        <div class="choices" aria-label="Choose an agent">
+          <For each={agents}>{(agent, index) => <button classList={{ choice: true, surprise: agent === "Surprise me" }} data-order={index()} onClick={() => {
+            const selected = agent === "Surprise me" ? agents[Math.floor(Math.random() * (agents.length - 2))] : agent;
+            setChoice(selected); savePreference("eviq.agent", selected); setScreen("provider");
+          }}><span>{agent}</span><span aria-hidden="true">{agent === "Surprise me" ? "✦" : "↘"}</span></button>}</For>
+        </div>
+        <button class="quiet" onClick={() => setScreen("welcome")}>← Back</button>
+      </main>
+    </Show>
+    <Show when={screen() === "provider"}>
+      <main class="setup provider">
+        <Logo />
+        <div class="setup-heading">
+          <span class="eyebrow">02 / YOUR MODEL</span>
+          <h1>Connect a model</h1>
+          <p>Use a local model or connect directly to your provider.</p>
+        </div>
+        <form onSubmit={e => { e.preventDefault(); void connect(); }}>
+          <label>Provider<select value={provider()} onChange={e => {
+            const selected = e.currentTarget.value as Provider;
+            setProvider(selected); setKey(""); setProviderIssue("");
+            setModel(selected === "local" ? "qwen3-coder" : selected === "anthropic" ? "claude-sonnet-4-6" : "gpt-5");
+          }}><option value="local">Local · Ollama</option><option value="anthropic">Anthropic</option><option value="openai">OpenAI</option></select></label>
+          <label>Model<input required value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
+          <Show when={provider() !== "local"} fallback={<p class="hint">Tests the local model service at 127.0.0.1:11434.</p>}>
+            <label>API key<input type="password" required value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
+            <p class="hint">Used for this app session. The key isn't written to disk or included in reports.</p>
+          </Show>
+          <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
+          <div class="actions">
+            <button type="button" onClick={finishSetup}>Set up later</button>
+            <button type="submit" class="primary" disabled={testing()}>{testing() ? "Testing…" : "Test & connect"} <span>→</span></button>
+          </div>
+        </form>
+      </main>
+    </Show>
+    <Show when={screen() === "workspace"}>
+      <main class="workspace">
+        <header class="top"><Logo small /><span class="top-label">WORKSPACE</span>
+          <button class="quiet" disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
+        </header>
+        <aside class="side">
+          <div class="pane-heading"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}>＋</button></div>
+          <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path =>
+            <button classList={{ row: true, current: path === project() }} title={path} disabled={busy()} onClick={() => pickProject(path)}>{name(path)}</button>
+          }</For>
+          <div class="pane-heading session-header"><span>SESSIONS</span><button aria-label="New session" disabled={busy() || !project()} onClick={clearTurn}>＋</button></div>
+          <For each={sessions()} fallback={<p class="hint">No saved sessions here yet.</p>}>{item => <button classList={{ row: true, current: item.id === session() }} disabled={busy()} onClick={() => void loadSession(item.id)}>{item.title || item.id}</button>}</For>
+          <span class="sidebar-foot">{choice() && choice() !== "None of these" ? `Familiar with ${choice()}` : "Your work stays in view."}</span>
+        </aside>
+        <section class="chat">
+          <div class="chat-head">
+            <h2>{project() ? name(project()) : "Your workspace"}</h2>
+            <span class="context" title={`${context()} tokens in active context`}>Context <b>{contextLimit() ? `${contextPercent()}%` : "—"}</b></span>
+          </div>
+          <div class="timeline" ref={timeline}>
+            <Show when={messages().length > 0} fallback={<div class="empty"><span class="spark">✳</span><h2>Make something good.</h2><p>{project() ? "Ask a question or describe what you want to build." : "Open a project and give the agent a starting point."}</p>
+              <Show when={!project()}><button onClick={() => void browse()}>Open a project <span>↗</span></button></Show></div>}>
+              <For each={messages()}>{message => <article class={`message ${message.role}`}><span class="eyebrow">{message.role === "user" ? "YOU" : "EVIQ"}</span><Markdown text={message.text} /></article>}</For>
+              <For each={steps()}>{step => <details class="step"><summary><span>{step.error ? "!" : "○"} {step.tool}</span>{step.title}</summary><pre>{step.content ?? "Running…"}</pre></details>}</For>
+            </Show>
+            <Show when={approval()}>{card => <article class="approval">
+              <span class="eyebrow">APPROVAL REQUIRED</span><h3>{card().title}</h3>
+              <Show when={card().command}><pre>{card().command}</pre></Show>
+              <dl><dt>Description</dt><dd>{card().description}</dd><dt>Reason</dt><dd>{card().reason}</dd><dt>Risk</dt><dd>{card().risk}</dd><dt>Files</dt><dd>{card().files.join(", ") || "Not specified"}</dd><dt>Network</dt><dd>{card().network}</dd></dl>
+              <div class="actions"><button onClick={() => void decide(false)}>Deny</button><button class="primary" onClick={() => void decide(true)}>Allow once</button></div>
+            </article>}</Show>
+          </div>
+          <Show when={issue()}><p class="warning chat-warning" role="alert">{issue()}</p></Show>
+          <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
+            <textarea aria-label="Message for Eviq" placeholder="What should we work on?" rows={2} value={draft()} onInput={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
+              if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !busy()) { e.preventDefault(); void send(); }
+            }} />
+            <div class="compose-actions"><span>{busy() ? "Working…" : "Enter to send · Shift + Enter for a new line"}</span>
+              <Show when={busy()} fallback={<button class="primary" type="submit" disabled={!draft().trim()}>Send <span>↑</span></button>}>
+                <button type="button" onClick={() => void invoke("stop")}>Stop <span>■</span></button>
+              </Show>
+            </div>
+          </form>
+        </section>
+        <aside class="review">
+          <div class="pane-heading"><span>DIFF REVIEW</span><span class="count">{diffs().length}</span></div>
+          <Show when={diffs().length > 0} fallback={<div class="review-empty"><span>±</span><p>File changes will appear here.</p></div>}>
+            <For each={diffs()}>{(diff, index) => <button classList={{ row: true, current: index() === selectedDiff() }} onClick={() => setSelectedDiff(index())}>{diff.path}</button>}</For>
+            <Show when={activeDiff()}>{diff => <pre class="diff"><For each={diffLines(diff().before, diff().after)}>{line => <span class={line[0] === "+" ? "added" : line[0] === "-" ? "removed" : ""}>{line}{"\n"}</span>}</For></pre>}</Show>
+          </Show>
+        </aside>
+      </main>
+    </Show>
+  </Show>;
+}
+
+function diffLines(before: string, after: string) {
+  const a = before.split("\n"), b = after.split("\n");
+  let first = 0, last = 0;
+  while (first < a.length && first < b.length && a[first] === b[first]) first++;
+  while (last < a.length - first && last < b.length - first && a[a.length - last - 1] === b[b.length - last - 1]) last++;
+  return [
+    ...a.slice(Math.max(0, first - 3), first).map(line => `  ${line}`),
+    ...a.slice(first, a.length - last).map(line => `- ${line}`),
+    ...b.slice(first, b.length - last).map(line => `+ ${line}`),
+    ...b.slice(b.length - last, b.length - last + 3).map(line => `  ${line}`),
+  ].slice(0, 1000);
+}
+
+render(() => <ErrorBoundary fallback={(_, reset) => <ReportError retry={reset} />}><App /></ErrorBoundary>, document.getElementById("root")!);

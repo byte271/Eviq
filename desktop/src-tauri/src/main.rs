@@ -1,0 +1,242 @@
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{Mutex, oneshot};
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Provider {
+    Local,
+    Anthropic,
+    Openai,
+}
+
+#[derive(Clone, Deserialize)]
+struct Connection {
+    provider: Provider,
+    model: String,
+    key: String,
+}
+
+struct Turn {
+    stdin: ChildStdin,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct Desktop {
+    connection: Mutex<Option<Connection>>,
+    turn: Mutex<Option<Turn>>,
+}
+
+impl Connection {
+    fn validate(&self) -> Result<(), String> {
+        if self.model.is_empty() || self.model.len() > 200 || self.model.chars().any(char::is_whitespace) {
+            return Err("Enter a model identifier without spaces.".into());
+        }
+        let prefix = match self.provider {
+            Provider::Local => return Ok(()),
+            Provider::Anthropic => "sk-ant-",
+            Provider::Openai => "sk-",
+        };
+        if !self.key.starts_with(prefix)
+            || self.key.len() <= prefix.len() + 12
+            || self.key.len() > 512
+            || self.key.chars().any(char::is_whitespace)
+        {
+            return Err(format!("This provider expects a key starting with {prefix}."));
+        }
+        Ok(())
+    }
+
+    fn apply(&self, command: &mut Command) {
+        for name in ["EVIQ_BASE_URL", "EVIQ_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+            command.env_remove(name);
+        }
+        command.env("EVIQ_MODEL", &self.model);
+        match self.provider {
+            Provider::Local => command.env("EVIQ_DESKTOP_PROVIDER", "local"),
+            Provider::Anthropic => command.env("EVIQ_DESKTOP_PROVIDER", "anthropic").env("EVIQ_API_KEY", &self.key),
+            Provider::Openai => command.env("EVIQ_DESKTOP_PROVIDER", "openai").env("EVIQ_API_KEY", &self.key),
+        };
+    }
+}
+
+#[tauri::command]
+async fn connect(state: State<'_, Desktop>, connection: Connection) -> Result<(), String> {
+    connection.validate()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| "Could not start the connection test.")?;
+    let request = match connection.provider {
+        Provider::Local => client.get("http://127.0.0.1:11434/v1/models"),
+        Provider::Anthropic => {
+            client.get("https://api.anthropic.com/v1/models").header("x-api-key", &connection.key).header("anthropic-version", "2023-06-01")
+        }
+        Provider::Openai => client.get("https://api.openai.com/v1/models").bearer_auth(&connection.key),
+    };
+    let response = request.send().await.map_err(|_| "Could not connect to the provider.")?;
+    if !response.status().is_success() {
+        return Err(format!("The provider declined the connection (HTTP {}).", response.status().as_u16()));
+    }
+    *state.connection.lock().await = Some(connection);
+    Ok(())
+}
+
+fn core(root: &str) -> Result<Command, String> {
+    let root = PathBuf::from(root).canonicalize().map_err(|_| "Could not open the project directory.")?;
+    if !root.is_dir() {
+        return Err("Select a directory for the project.".into());
+    }
+    let mut bin = std::env::current_exe().map_err(|_| "Could not locate the desktop executable.")?;
+    bin.set_file_name(if cfg!(windows) { "eviq-core.exe" } else { "eviq-core" });
+    let mut command = Command::new(bin);
+    command.arg("--dir").arg(root).env("NO_COLOR", "1").kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // Kill the sidecar if this process exits even without unwinding. Eviq's
+        // reaper in turn terminates the groups started during the agent turn.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::Error::other("desktop already exited"));
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(command)
+}
+
+#[tauri::command]
+async fn session_data(project: String, session: Option<String>) -> Result<Value, String> {
+    let mut command = core(&project)?;
+    command.arg("desktop-session");
+    if let Some(id) = session {
+        command.arg(id);
+    }
+    let output = command.output().await.map_err(|_| "Could not start the bundled Eviq core.")?;
+    if !output.status.success() {
+        return Err("Could not read the workspace session.".into());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the session response.".into())
+}
+
+#[tauri::command]
+async fn send_prompt(app: AppHandle, project: String, session: Option<String>, prompt: String) -> Result<(), String> {
+    let state = app.state::<Desktop>();
+    let mut turn = state.turn.lock().await;
+    if turn.is_some() {
+        return Err("Wait for the current turn to finish.".into());
+    }
+    let connection = state.connection.lock().await.clone().ok_or("Connect a model before sending a message.")?;
+    if prompt.trim().is_empty() || prompt.len() > 262_144 {
+        return Err("Enter a message no longer than 256 KiB.".into());
+    }
+    let mut command = core(&project)?;
+    command.args(["--print", "--desktop-json"]);
+    if let Some(id) = session {
+        if id.is_empty() || id.len() > 80 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err("Invalid session ID.".into());
+        }
+        command.arg("--resume").arg(id);
+    }
+    connection.apply(&mut command);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start the bundled Eviq core.")?;
+    let mut stdin = child.stdin.take().ok_or("Could not connect to the Eviq core input.")?;
+    let mut response = serde_json::to_vec(&json!({ "prompt": prompt })).map_err(|_| "Could not encode the prompt.")?;
+    response.push(b'\n');
+    stdin.write_all(&response).await.map_err(|_| "The Eviq core closed before receiving the prompt.")?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or("Could not read the Eviq core output.")?).lines();
+    let (cancel, mut cancelled) = oneshot::channel();
+    *turn = Some(Turn { stdin, cancel: Some(cancel) });
+    drop(turn);
+    tauri::async_runtime::spawn(async move {
+        let finished = loop {
+            tokio::select! {
+                _ = &mut cancelled => {
+                    let _ = child.kill().await;
+                    break "cancelled";
+                }
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => {
+                        if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                            let _ = app.emit("agent", event);
+                        }
+                    }
+                    _ => break if child.wait().await.is_ok_and(|s| s.success()) { "done" } else { "error" }
+                }
+            }
+        };
+        app.state::<Desktop>().turn.lock().await.take();
+        let _ = app.emit("agent", json!({ "type": finished }));
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn respond(state: State<'_, Desktop>, decision: Value) -> Result<(), String> {
+    let mut line = serde_json::to_vec(&decision).map_err(|_| "Invalid response.")?;
+    if line.len() > 32_768 {
+        return Err("Response is too long.".into());
+    }
+    line.push(b'\n');
+    let mut turn = state.turn.lock().await;
+    let turn = turn.as_mut().ok_or("No agent turn is active.")?;
+    turn.stdin.write_all(&line).await.map_err(|_| "The Eviq core stopped listening.".into())
+}
+
+#[tauri::command]
+async fn stop(state: State<'_, Desktop>) -> Result<(), String> {
+    let mut turn = state.turn.lock().await;
+    if let Some(cancel) = turn.as_mut().and_then(|turn| turn.cancel.take()) {
+        let _ = cancel.send(());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn report_issue(app: AppHandle, version: bool, platform: bool, error: bool) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let mut fields = vec!["What happened?\n\nSteps to reproduce:\n1. ".to_string()];
+    if version {
+        fields.push(format!("Desktop version: {}", env!("CARGO_PKG_VERSION")));
+    }
+    if platform {
+        fields.push(format!("Platform: {} ({})", std::env::consts::OS, std::env::consts::ARCH));
+    }
+    if error {
+        fields.push("Error category: Desktop could not complete the operation".into());
+    }
+    let mut url = reqwest::Url::parse("https://github.com/byte271/Eviq/issues/new").expect("constant issue URL");
+    url.query_pairs_mut().append_pair("title", "Desktop error").append_pair("body", &fields.join("\n\n"));
+    app.opener().open_url(url.as_str(), None::<&str>).map_err(|_| "Could not open GitHub.".into())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .manage(Desktop::default())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![connect, session_data, send_prompt, respond, stop, report_issue])
+        .run(tauri::generate_context!())
+        .expect("could not start Eviq Desktop");
+}

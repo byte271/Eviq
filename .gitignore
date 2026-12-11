@@ -1,7 +1,5 @@
 /target
 
-desktop/
-
 bench/runs/
 __pycache__/
 *.pyc

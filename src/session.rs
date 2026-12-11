@@ -306,6 +306,17 @@ impl Session {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        let mut s = Self::read(path)?;
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        // After a torn final line, start the next record on a line of its own.
+        if fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+            file.write_all(b"\n")?;
+        }
+        s.file = Some(file);
+        Ok(s)
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let reader = BufReader::new(File::open(path).with_context(|| format!("opening {}", path.display()))?);
         let mut s = Self::default();
         for (i, line) in reader.lines().enumerate() {
@@ -321,12 +332,6 @@ impl Session {
         }
         s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
         s.dir = path.parent().map(Path::to_path_buf);
-        let mut file = OpenOptions::new().append(true).open(path)?;
-        // After a torn final line, start the next record on a line of its own.
-        if fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
-            file.write_all(b"\n")?;
-        }
-        s.file = Some(file);
         Ok(s)
     }
 

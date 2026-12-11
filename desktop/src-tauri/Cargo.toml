@@ -1,0 +1,20 @@
+[package]
+name = "eviq-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
