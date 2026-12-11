@@ -54,6 +54,8 @@ export function WorkGroup(props: { items: Work[]; live: boolean }) {
     onCleanup(() => clearInterval(timer));
   });
   const start = () => { const first = props.items[0]; return first ? first.kind === "thought" ? first.at : first.step.at ?? now() : now(); };
+  /** Steps of a reopened session carry no clock, so no duration is shown for them. */
+  const timed = () => { const first = props.items[0]; return first?.kind === "thought" || first?.step.at !== undefined; };
   const finish = () => { const last = props.items.at(-1); return last ? last.kind === "thought" ? last.end ?? now() : last.step.end ?? now() : now(); };
   const failed = () => props.items.filter(item => item.kind === "step" && item.step.error).length;
   const current = () => { const last = props.items.at(-1); return last?.kind === "step" && last.step.content === undefined ? last.step.title : ""; };
@@ -65,7 +67,7 @@ export function WorkGroup(props: { items: Work[]; live: boolean }) {
         <span class="work-label shimmer">{doing(props.items)}</span>
         <span class="work-now">{current()}</span>
       </Show>
-      <span class="work-time">{span((props.live ? now() : finish()) - start())}</span>
+      <Show when={props.live || timed()}><span class="work-time">{span((props.live ? now() : finish()) - start())}</span></Show>
     </button>
     <Show when={!open() && thinking()}>{thought => <Thought text={thought().text} live ms={0} />}</Show>
     <div class="work-body" id={body} inert={!open()}><div>

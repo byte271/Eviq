@@ -493,8 +493,24 @@ impl Host for DesktopHost {
 fn chat_history(messages: &[Message]) -> Vec<Value> {
     let mut history = Vec::new();
     let mut reply = None;
+    let mut steps: Vec<Value> = Vec::new();
     for message in messages {
+        for block in &message.blocks {
+            match block {
+                Block::ToolUse { id, name, input } => {
+                    steps.push(json!({ "role": "step", "id": id, "tool": name, "title": step_title(name, input) }));
+                }
+                Block::ToolResult { id, content, is_error } => {
+                    if let Some(step) = steps.iter_mut().find(|step| step["id"] == id.as_str()) {
+                        step["content"] = json!(content);
+                        step["error"] = json!(is_error);
+                    }
+                }
+                _ => {}
+            }
+        }
         if message.is_user_direction() {
+            history.append(&mut steps);
             history.extend(reply.take());
             let text = message
                 .blocks
@@ -506,7 +522,9 @@ fn chat_history(messages: &[Message]) -> Vec<Value> {
                 .next()
                 .map_or("", |text| {
                     let text = text.strip_prefix("[Eviq] The user added while you worked: ").unwrap_or(text);
-                    text.split("\n\n[Eviq] ").next().unwrap_or(text)
+                    text.split("
+
+[Eviq] ").next().unwrap_or(text)
                 });
             if !text.trim().is_empty() {
                 history.push(json!({ "role": Role::User, "text": text }));
@@ -518,8 +536,24 @@ fn chat_history(messages: &[Message]) -> Vec<Value> {
             }
         }
     }
+    history.append(&mut steps);
     history.extend(reply);
     history
+}
+
+/// What a past tool call is called when a saved session is reopened: the tool and its main argument.
+fn step_title(name: &str, input: &Value) -> String {
+    let main = ["command", "path", "pattern", "query", "url", "prompt"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .and_then(|text| text.lines().next())
+        .unwrap_or_default();
+    let main: String = main.chars().take(160).collect();
+    match (name, main.is_empty()) {
+        (_, true) => name.to_string(),
+        ("shell", false) => format!("$ {main}"),
+        _ => format!("{name} {main}"),
+    }
 }
 
 pub(crate) fn session_path(dir: &Path, id: &str) -> Result<PathBuf> {
@@ -576,6 +610,27 @@ pub(crate) fn sessions(dir: &Path, id: Option<&str>, export: Option<&Path>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_keeps_the_steps_between_a_prompt_and_its_reply() {
+        let history = chat_history(&[
+            Message::user_text("Read the readme."),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![Block::ToolUse { id: "a".into(), name: "read".into(), input: json!({ "path": "README.md" }) }],
+            },
+            Message { role: Role::User, blocks: vec![Block::ToolResult { id: "a".into(), content: "# Demo".into(), is_error: false }] },
+            Message { role: Role::Assistant, blocks: vec![Block::Text { text: "It says Demo.".into() }] },
+        ]);
+        assert_eq!(
+            history,
+            vec![
+                json!({"role": "user", "text": "Read the readme."}),
+                json!({"role": "step", "id": "a", "tool": "read", "title": "read README.md", "content": "# Demo", "error": false}),
+                json!({"role": "assistant", "text": "It says Demo."}),
+            ]
+        );
+    }
 
     #[test]
     fn replay_shows_only_the_latest_reply_to_each_user_message() {

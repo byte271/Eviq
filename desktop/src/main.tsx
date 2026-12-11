@@ -36,6 +36,10 @@ const CaptchaLive = lazy(() => import("./captcha"));
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai";
+/** A saved session as the core returns it: prompts, replies, and the tool calls between them. */
+type Saved = { role: "user" | "assistant"; text: string } | ({ role: "step" } & Step);
+const replayed = (saved: Saved[]): Message[] => saved.map(item => item.role === "step" ? { role: "step", text: item.id } : item);
+const pastSteps = (saved: Saved[]): Step[] => saved.flatMap(item => item.role === "step" ? [{ id: item.id, tool: item.tool, title: item.title, content: item.content ?? "", error: item.error }] : []);
 type Session = { id: string; title: string; parent?: string | null };
 /** Something Eviq started that is still running, such as a dev server, and the ports it listens on. */
 type Service = { holder: number; id: number; command: string; ports: number[]; keep: boolean; reachable: boolean; started: number };
@@ -383,9 +387,9 @@ function App() {
     const target = project(), id = session();
     if (!id) return;
     try {
-      const history = await invoke<{ messages: Message[]; actions: Action[] }>("session_data", { project: target, session: id });
+      const history = await invoke<{ messages: Saved[]; actions: Action[] }>("session_data", { project: target, session: id });
       if (target !== project() || id !== session() || busy()) return;
-      glide(() => { setMessages(history.messages); setActivity(history.actions); setSteps([]); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setDone(false); });
+      glide(() => { setMessages(replayed(history.messages)); setSteps(pastSteps(history.messages)); setActivity(history.actions); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setDone(false); });
       if (prompt && !draft()) { setDraft(prompt); fit(); composer?.focus(); }
     } catch (err) { setIssue(String(err)); }
   }
@@ -396,9 +400,10 @@ function App() {
     clearTurn();
     setSession(id);
     try {
-      const history = await invoke<{ messages: Message[]; actions: Action[] }>("session_data", { project: target, session: id });
+      const history = await invoke<{ messages: Saved[]; actions: Action[] }>("session_data", { project: target, session: id });
       if (target === project() && id === session() && !busy()) {
-        setMessages(history.messages);
+        setMessages(replayed(history.messages));
+        setSteps(pastSteps(history.messages));
         setActivity(history.actions);
         pinned = true;
         follow();
@@ -863,13 +868,16 @@ function App() {
               <Show when={member()}>{open => <MemberSession member={open()} log={teamLog()} back={() => setOpenMember(undefined)} />}</Show>
               <Show when={!member()}>
               <Index each={blocks()}>{(block, index) => {
-                const now = block();
-                return now.role === "work"
-                  ? <WorkGroup items={(block() as { items: Work[] }).items} live={busy() && !reply() && index === blocks().length - 1} />
-                  : <article class={`message ${now.role}`} onContextMenu={e => { if (!window.getSelection()?.toString().trim() && !(e.target as HTMLElement).closest("pre")) menuAt(e, [
-                      { label: now.role === "user" ? "Copy message" : "Copy reply", icon: "copy", run: () => void navigator.clipboard?.writeText((block() as { text: string }).text) },
-                      ...(now.role === "user" ? [{ label: "Edit and resend", icon: "pencil" as const, disabled: busy(), run: () => { setDraft((block() as { text: string }).text); fit(); composer?.focus(); } }] : []),
-                    ]); }}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /><Show when={now.role === "assistant" && closes(index)}><Copy text={() => (block() as { text: string }).text} /></Show></article>;
+                // A slot can change kind when another session is opened, so the kind is tracked and the text and items never assumed.
+                const role = createMemo(() => block().role);
+                const text = () => { const now = block(); return "text" in now ? now.text : ""; };
+                const items = () => { const now = block(); return "items" in now ? now.items : []; };
+                return <Show when={role()} keyed>{now => now === "work"
+                  ? <WorkGroup items={items()} live={busy() && !reply() && index === blocks().length - 1} />
+                  : <article class={`message ${now}`} onContextMenu={e => { if (!window.getSelection()?.toString().trim() && !(e.target as HTMLElement).closest("pre")) menuAt(e, [
+                      { label: now === "user" ? "Copy message" : "Copy reply", icon: "copy", run: () => void navigator.clipboard?.writeText(text()) },
+                      ...(now === "user" ? [{ label: "Edit and resend", icon: "pencil" as const, disabled: busy(), run: () => { setDraft(text()); fit(); composer?.focus(); } }] : []),
+                    ]); }}><span class="sr-only">{now === "user" ? "You" : "Eviq"}</span><Markdown text={text()} /><Show when={now === "assistant" && closes(index)}><Copy text={text} /></Show></article>}</Show>;
               }}</Index>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>

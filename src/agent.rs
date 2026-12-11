@@ -2019,7 +2019,7 @@ impl Agent {
                                 Approval::Deny(why) => {
                                     self.brief.lock().unwrap().record_decline(&title, &why);
                                     if why.trim().is_empty() {
-                                        Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                                        Err(Outcome::fail("The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach."))
                                     } else {
                                         Err(Outcome::fail(format!("The user declined this call: {why}")))
                                     }
@@ -2079,7 +2079,7 @@ impl Agent {
                                 Approval::Deny(why) => {
                                     self.brief.lock().unwrap().record_decline(&title, &why);
                                     if why.trim().is_empty() {
-                                        Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                                        Err(Outcome::fail("The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach."))
                                     } else {
                                         Err(Outcome::fail(format!("The user declined this call: {why}")))
                                     }
@@ -2245,7 +2245,7 @@ impl Agent {
                     Approval::Deny(why) => {
                         self.brief.lock().unwrap().record_decline(&title, &why);
                         if why.trim().is_empty() {
-                            Err(Outcome::fail("The user declined this call. Do not retry it; ask or choose another approach."))
+                            Err(Outcome::fail("The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach."))
                         } else {
                             Err(Outcome::fail(format!("The user declined this call: {why}")))
                         }

@@ -12,7 +12,7 @@ export function StepCard(props: { step: Step }) {
     <button class="step-head" type="button" aria-expanded={open()} aria-controls={body} onClick={() => setOpen(value => !value)}>
       <Icon name="caret" />
       <span class="step-tool">{props.step.tool}</span>
-      <span class="step-title">{props.step.title}</span>
+      <span class="step-title">{props.step.title.startsWith(`${props.step.tool} `) ? props.step.title.slice(props.step.tool.length + 1) : props.step.title}</span>
       <span class="step-state">{running() ? "Running" : props.step.error ? "Failed" : "Done"}</span>
     </button>
     <div class="step-body" id={body} inert={!open()}><div>

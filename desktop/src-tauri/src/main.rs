@@ -752,6 +752,15 @@ fn main() {
         .manage(Desktop::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // The window reopens where it was left, at the size it had.
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags({
+                    use tauri_plugin_window_state::StateFlags;
+                    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             connect,
             stop_service,
