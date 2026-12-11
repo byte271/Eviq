@@ -87,7 +87,7 @@ Inside a session, `/help` lists every command. `/help COMMAND` explains one.
 | `/mode` | how much it may do without asking |
 | `/model` `/think` | which model, and how hard it thinks |
 
-`guarded` is the default. Edits run. A command asks unless it only reads. `go` keeps the sandbox and runs ordinary commands. It still asks before a delete, a push, an install, or the network. `full` turns the sandbox and the prompts off. `shift+tab` cycles the modes and never lands on `full`.
+`guarded` is the default. Edits run. A command asks unless it only reads. `go` keeps the sandbox and runs ordinary commands. It still asks before a delete, a push, an install, or the network. `full` turns the sandbox off and skips ordinary prompts, but recognized high-risk shell commands still require one-time interactive confirmation. `shift+tab` cycles the modes and never lands on `full`.
 
 ## What leaves the machine
 

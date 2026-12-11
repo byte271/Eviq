@@ -137,6 +137,19 @@ impl Host for Bridge {
         self.send(ToUi::Event(e));
     }
 
+    fn confirm_shell_risk(&mut self, input: &Value, risk: &str) -> std::result::Result<(), String> {
+        let commands = crate::policy::shell_commands(input).join("\n");
+        let network = if input["network"] == true { "requested; destinations not verified" } else { "no new network grant requested" };
+        let body = format!(
+            "Command:\n{commands}\n\nRisk: High\nWhy approval is needed: {risk}\nNetwork: {network}\nAffected files and services depend on the command and environment.\nThis approval applies only to this run."
+        );
+        if self.confirm("Approve high-risk shell command?", &body) {
+            Ok(())
+        } else {
+            Err("The user did not approve the high-risk command.".into())
+        }
+    }
+
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
         let commands = crate::policy::shell_commands(input);
         let cmd = commands.first().copied();

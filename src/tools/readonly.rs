@@ -10,6 +10,10 @@ pub fn is_read_only(cmd: &str) -> bool {
     !segments.is_empty() && segments.iter().all(|s| segment_reads(s))
 }
 
+pub(crate) fn command_words(cmd: &str) -> Option<Vec<Vec<String>>> {
+    segments(cmd).map(|segments| segments.into_iter().map(|segment| segment.into_iter().map(|word| word.text).collect()).collect())
+}
+
 /// One shell word after quote removal. `dynamic` marks words whose value depends on expansion
 /// (`$VAR`, globs are fine), which can hide a flag.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,7 +144,11 @@ fn segments(cmd: &str) -> Option<Vec<Vec<Word>>> {
                 dynamic = true;
                 word.push('$');
             }
-            '#' if !in_word => break,
+            '#' if !in_word => {
+                while chars.get(i + 1).is_some_and(|&next| next != '\n') {
+                    i += 1;
+                }
+            }
             '(' | ')' | '{' | '}' if !in_word => return None,
             _ => {
                 in_word = true;

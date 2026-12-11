@@ -61,7 +61,8 @@ and tells you which step was interrupted. A message you were still typing comes 
   reports them done.
 - **shift+tab** (or `/mode`) cycles plan (read-only) → ask → guarded → go → auto. `go` keeps the
   sandbox, runs ordinary commands, and still asks before a delete, a push, an install, or the
-  network. `/mode full` turns off approvals and the sandbox; every change is still rewindable.
+  network. `/mode full` disables the sandbox and skips ordinary prompts. Recognized high-risk
+  shell commands still need confirmation, and changes outside the workspace may not be rewindable.
 
 ## 6. It checks its own work
 

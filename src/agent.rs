@@ -106,6 +106,9 @@ pub enum Approval {
 pub trait Host: Send {
     fn event(&mut self, e: Event);
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval;
+    fn confirm_shell_risk(&mut self, _input: &Value, _risk: &str) -> std::result::Result<(), String> {
+        Err("This command needs explicit interactive approval.".into())
+    }
     /// Puts questions to the user; one answer per question (empty when skipped), or `None`
     /// when nobody can answer.
     fn ask(&mut self, _questions: &[Question]) -> Option<Vec<String>> {
@@ -2063,6 +2066,15 @@ impl Agent {
                 Verdict::Allow if name == "task" => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
                 Verdict::Allow => Ok(()),
                 Verdict::Deny(why) => Err(Outcome::fail(why)),
+                Verdict::Ask
+                    if name == "shell"
+                        && let Some(risk) = crate::policy::shell_risk(input) =>
+                {
+                    host.confirm_shell_risk(input, risk).map_err(|why| {
+                        self.brief.lock().unwrap().record_decline(&title, &why);
+                        Outcome::fail(format!("{why} It was not run; do not retry it."))
+                    })
+                }
                 Verdict::Ask => match host.approve(name, &approval_title, &approval_input) {
                     Approval::Once => Ok(()),
                     Approval::Always => {
@@ -4394,6 +4406,7 @@ fn auto_parallel_shell(input: &Value) -> bool {
         && input["git_write"] != true
         && input.get("commands").is_none()
         && input.get("command").and_then(Value::as_str).is_some_and(crate::tools::is_read_only)
+        && crate::policy::shell_risk(input).is_none()
 }
 
 /// Small models often imitate the anchored file display outside a code fence. Recover only
@@ -6174,6 +6187,9 @@ pub(crate) mod tests {
                 None => Approval::Once,
             }
         }
+        fn confirm_shell_risk(&mut self, _: &Value, _: &str) -> std::result::Result<(), String> {
+            Err(self.deny.clone().unwrap_or_else(|| "This command needs explicit interactive approval.".into()))
+        }
         fn ask(&mut self, _: &[Question]) -> Option<Vec<String>> {
             self.answers.clone()
         }
@@ -6575,6 +6591,24 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(a.root().join("a.txt")).unwrap(), "one\n");
         assert_eq!(std::fs::read_to_string(outside.join("file.txt")).unwrap(), "preserve");
         assert!(!outside.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn ordinary_auto_approval_cannot_authorize_destructive_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        let protected = a.root().join("fixture");
+        std::fs::create_dir(&protected).unwrap();
+        let command = "rm -r fixture";
+        a.policy = Policy::new(Mode::Full, [command.to_owned()]);
+        let mut host = Recorder::default();
+        let calls = vec![("s".into(), "shell".into(), json!({"command": command}))];
+        a.execute(calls, None, &mut Evidence::Clear, false, None, &mut host).await.unwrap();
+        assert_eq!(host.asked, 0);
+        assert!(protected.is_dir());
+        assert!(host.events.iter().any(|e| matches!(
+            e, Event::Result { outcome, .. } if outcome.error && outcome.content.contains("explicit interactive approval")
+        )));
     }
 
     #[tokio::test]
