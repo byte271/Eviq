@@ -541,6 +541,12 @@ function App() {
     setScreen("workspace");
   }
 
+  /** Brings back the last working connection at launch. The key, if any, comes from the OS keychain; a failure just leaves the model unconnected. */
+  const restored = readPreference("eviq.connected", false)
+    ? invoke("connect", { connection: { provider: provider(), model: model().trim(), key: "" }, remember: false, migrate: false })
+      .then(() => { setConnected(true); }, () => {})
+    : Promise.resolve();
+
   async function connect() {
     if (testing()) return;
     setTesting(true);
@@ -554,6 +560,7 @@ function App() {
       setConnected(true);
       savePreference("eviq.provider", provider());
       savePreference("eviq.model", model().trim());
+      savePreference("eviq.connected", true);
       setKey("");
       finishSetup();
     } catch (err) { setProviderIssue(String(err)); }
@@ -567,7 +574,7 @@ function App() {
     try {
       await invoke("forget_key", { provider: provider() });
       setKey("");
-      if (provider() === readPreference("eviq.provider", "local")) setConnected(false);
+      if (provider() === readPreference("eviq.provider", "local")) { setConnected(false); savePreference("eviq.connected", false); }
     } catch (err) { setProviderIssue(String(err)); }
     finally { setTesting(false); }
   }
@@ -643,6 +650,7 @@ function App() {
       }
     }
     if (!project()) { await browse(); return; }
+    await restored;
     if (!connected()) { setScreen("provider"); return; }
     if (held === undefined) { liftDraft(prompt); setSentPulse(true); }
     glide(() => {
