@@ -789,12 +789,7 @@ fn shell_check(root: &Path, data: &Path, task: usize, kind: &str, command: &str)
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("EVIQ", "1");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().with_context(|| format!("could not start {kind} check `{command}`"))?;
+    let mut child = crate::reaper::spawn_blocking(&mut cmd).with_context(|| format!("could not start {kind} check `{command}`"))?;
     let pgid = child.id();
     let _tracked = crate::reaper::Tracked::new(Some(pgid));
     let started = Instant::now();
@@ -803,20 +798,14 @@ fn shell_check(root: &Path, data: &Path, task: usize, kind: &str, command: &str)
             break status.success();
         }
         if started.elapsed() > Duration::from_secs(300) {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            crate::reaper::kill(pgid as i32);
             let _ = child.kill();
             let _ = child.wait();
             break false;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pgid as i32), libc::SIGKILL);
-    }
+    crate::reaper::kill(pgid as i32);
     let output = fs::read_to_string(&path).unwrap_or_default();
     let tail = output.chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>();
     Ok((ok, tail))
@@ -1073,11 +1062,10 @@ fn capture_pre_merge_state(root: &Path, backup: &Path, rel: &str) -> Result<PreM
     if !meta.file_type().is_file() {
         bail!("{rel} is a special file and cannot be rolled back safely");
     }
-    use std::os::unix::fs::PermissionsExt;
     let name = blake3::hash(rel.as_bytes()).to_hex().to_string();
     let backup = backup.join(name);
     crate::race::copy_file(&path, &backup).with_context(|| format!("backing up {rel} before merge"))?;
-    Ok(PreMergeState::File { backup, mode: meta.permissions().mode() & 0o777 })
+    Ok(PreMergeState::File { backup, mode: crate::snapshot::portable_mode(&meta.permissions()) & 0o777 })
 }
 
 impl RollbackPlan {
@@ -1164,10 +1152,7 @@ fn physical_matches_expected(root: &Path, rel: &str, expected: ExpectedState) ->
         ExpectedState::Entry(entry) => {
             let kind = if meta.file_type().is_symlink() {
                 crate::snapshot::Kind::Link
-            } else if meta.file_type().is_file() && {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o111 != 0
-            } {
+            } else if meta.file_type().is_file() && { crate::snapshot::portable_mode(&meta.permissions()) & 0o111 != 0 } {
                 crate::snapshot::Kind::Exec
             } else if meta.file_type().is_file() {
                 crate::snapshot::Kind::File
@@ -1177,11 +1162,8 @@ fn physical_matches_expected(root: &Path, rel: &str, expected: ExpectedState) ->
             if kind != entry.kind || meta.len() != entry.size {
                 return Ok(false);
             }
-            if kind != crate::snapshot::Kind::Link {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o777 != entry.permissions() {
-                    return Ok(false);
-                }
+            if kind != crate::snapshot::Kind::Link && crate::snapshot::portable_mode(&meta.permissions()) & 0o777 != entry.permissions() {
+                return Ok(false);
             }
             let bytes = if kind == crate::snapshot::Kind::Link {
                 fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes())
@@ -1235,7 +1217,10 @@ fn rollback_one(root: &Path, rel: &str, pre: &PreMergeState) -> Result<()> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            #[cfg(unix)]
             std::os::unix::fs::symlink(target, &path)?;
+            #[cfg(windows)]
+            bail!("cannot restore Windows link {} (target {})", path.display(), target.display());
         }
         PreMergeState::Dir => {
             fs::create_dir(&path).or_else(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })?
@@ -1774,7 +1759,7 @@ pub(crate) fn run_ready_parallel(
     Ok((ran, failed))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

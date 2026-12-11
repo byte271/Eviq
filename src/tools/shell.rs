@@ -180,7 +180,7 @@ fn spawn_buffer_watch(
                     batch_stopped.store(true, Ordering::SeqCst);
                 }
                 if let Some(pgid) = pgid {
-                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    crate::reaper::kill(pgid);
                 }
                 break;
             }
@@ -224,7 +224,7 @@ async fn run_one(
     output_chars: usize,
 ) -> Result<Outcome> {
     let started = Instant::now();
-    let mut child = command(cx, cmd, grant)?.spawn()?;
+    let mut child = crate::reaper::spawn_async(&mut command(cx, cmd, grant)?)?;
     let _tracked = crate::reaper::Tracked::new(child.id());
     let pgid = child.id().map(|p| p as i32);
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -247,7 +247,7 @@ async fn run_one(
     };
     if let Some(pgid) = pgid {
         // Reap the whole group: background children would otherwise outlive the call.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        crate::reaper::kill(pgid);
     }
     let _ = child.wait().await;
     for r in readers {
@@ -695,7 +695,6 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> Result<tokio::proces
         // worker happens to run. Keeping it out of shells prevents a nested accidental `eviq` call
         // from overwriting the exact evidence for the real worker invocation.
         .env_remove("EVIQ_WORKER_RESULT")
-        .process_group(0)
         .kill_on_drop(true);
     if let Some(home) = &cx.home {
         if let Some(real) = dirs::home_dir() {

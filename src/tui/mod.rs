@@ -290,11 +290,24 @@ pub(crate) fn turn(c: Option<Cancel>) {
 /// tasks the session is closed as on a normal exit. This does not wait for the screen thread,
 /// which a vanished terminal can leave stuck.
 async fn on_stop() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else { return };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = hup.recv() => {}
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else { return };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (Ok(mut close), Ok(mut shutdown)) = (tokio::signal::windows::ctrl_close(), tokio::signal::windows::ctrl_shutdown()) else {
+            return;
+        };
+        tokio::select! {
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
     }
     SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     let busy = TURN.lock().unwrap_or_else(|e| e.into_inner()).take();

@@ -533,7 +533,6 @@ pub(crate) fn export_package(file: &Path, root: &Path, data: &Path, log: &Path, 
 }
 
 fn target_entry(root: &Path, rel: &str, old: Option<&Entry>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let path = root.join(rel);
     for parent in path.ancestors().skip(1).take_while(|p| *p != root) {
         if let Ok(meta) = fs::symlink_metadata(parent) {
@@ -543,12 +542,12 @@ fn target_entry(root: &Path, rel: &str, old: Option<&Entry>) -> Result<()> {
     if let Some(old) = old {
         let file = crate::tools::open_read_path(&path).context("diff base file does not exist or is a link")?;
         let bytes = crate::tools::read_open_file(&file, snapshot::MAX_FILE)?;
-        ensure!(
-            Digest::of(&bytes) == old.hash
-                && bytes.len() as u64 == old.size
-                && file.metadata()?.permissions().mode() & 0o777 == old.permissions(),
-            "diff base file does not match"
-        );
+        let mode = snapshot::portable_mode(&file.metadata()?.permissions());
+        #[cfg(unix)]
+        let matching_mode = mode & 0o777 == old.permissions();
+        #[cfg(windows)]
+        let matching_mode = mode & 0o200 == old.permissions() & 0o200;
+        ensure!(Digest::of(&bytes) == old.hash && bytes.len() as u64 == old.size && matching_mode, "diff base file does not match");
     } else {
         match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

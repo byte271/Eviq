@@ -17,14 +17,18 @@ mod syntax;
 pub(crate) mod web;
 
 use std::collections::{BTreeSet, HashMap};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::{
+    io,
+    os::fd::{AsRawFd, FromRawFd},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+};
 
 use anyhow::{Result, anyhow, bail};
 use futures_util::future::BoxFuture;
@@ -159,10 +163,26 @@ impl Ctx {
             bail!("{p} is outside the workspace; Eviq only writes where it can rewind");
         }
         crate::snapshot::reject_link_parents(&self.root, &path)?;
+        #[cfg(windows)]
+        for component in path.strip_prefix(&self.root)?.components() {
+            let name = component.as_os_str().to_str().ok_or_else(|| anyhow!("invalid Windows path component"))?;
+            let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+            if name.eq_ignore_ascii_case(".git")
+                || name.contains(':')
+                || name.ends_with(['.', ' '])
+                || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+                || stem.starts_with("COM") && stem[3..].chars().count() == 1
+                || stem.starts_with("LPT") && stem[3..].chars().count() == 1
+            {
+                bail!("refusing to write a reserved Windows path: {p}");
+            }
+        }
         if path.strip_prefix(&self.root)?.components().any(|c| c.as_os_str() == ".git") {
             bail!("refusing to write repository metadata: {p}");
         }
         match std::fs::symlink_metadata(&path) {
+            #[cfg(windows)]
+            Ok(m) if crate::windows_fs::is_reparse(&m) => bail!("refusing to write a Windows reparse point: {p}"),
             Ok(m) if !m.is_file() || m.len() > crate::snapshot::MAX_FILE => {
                 bail!("{p} must be a regular file within the snapshot size limit");
             }
@@ -212,6 +232,7 @@ impl Ctx {
 }
 
 /// Opens an already resolved path without following a replacement symlink in any component.
+#[cfg(unix)]
 pub(crate) fn open_read_path(path: &Path) -> io::Result<File> {
     let mut parts = path.components().peekable();
     if parts.next() != Some(Component::RootDir) {
@@ -237,6 +258,9 @@ pub(crate) fn open_read_path(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(windows)]
+pub(crate) use crate::windows_fs::open_read as open_read_path;
+
 pub(crate) fn read_open_file(file: &File, limit: u64) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > limit {
@@ -255,7 +279,7 @@ pub(crate) fn scoped_file(root: &Path, path: &Path) -> Option<PathBuf> {
     (path.starts_with(root) && path.is_file()).then_some(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod read_path_tests {
     use super::*;
 

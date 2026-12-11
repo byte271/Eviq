@@ -4,15 +4,19 @@
 //! those refs. Saved logins are filled into pages without the model ever seeing a password.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
-use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Child;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{os::fd::FromRawFd, os::unix::process::CommandExt};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,12 @@ fn profile() -> Result<PathBuf> {
 }
 
 /// The Chrome to run: `EVIQ_CHROME`, one Eviq installed, then the usual places.
+#[cfg(windows)]
+pub fn find() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
 pub fn find() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("EVIQ_CHROME").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
@@ -70,7 +80,7 @@ fn pipe() -> Result<(i32, i32)> {
     Ok((fds[0], fds[1]))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn pipe() -> Result<(i32, i32)> {
     let mut fds = [0i32; 2];
     // SAFETY: pipe fills both descriptors. macOS has no atomic close-on-exec pipe creation API;
@@ -92,6 +102,12 @@ fn pipe() -> Result<(i32, i32)> {
 }
 
 impl Cdp {
+    #[cfg(windows)]
+    fn launch(_: &Path, _: &Path) -> Result<Self> {
+        bail!("the private Chrome debugging transport is unavailable on Windows");
+    }
+
+    #[cfg(unix)]
     fn launch(exe: &Path, profile: &Path) -> Result<Self> {
         std::fs::create_dir_all(profile)?;
         let (chrome_reads, we_write) = pipe()?;
@@ -596,8 +612,11 @@ mod tests {
         assert_eq!(vault::find("github.com").unwrap().user, "alice");
         assert_eq!(vault::find("gist.github.com").unwrap().user, "alice");
         assert!(vault::find("notgithub.com").is_none());
-        let mode = std::fs::metadata(dir.path().join("logins.json")).unwrap().permissions();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(dir.path().join("logins.json")).unwrap().permissions();
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        }
         assert_eq!(vault::remove(0).unwrap().site, "github.com");
         assert_eq!(vault::list().len(), 1);
         assert!(status().contains("example.com — bob"));

@@ -1124,6 +1124,7 @@ mod tests {
 
     #[test]
     fn enable_allows_low_risk_and_records_a_denial_without_copying() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let config = tempfile::tempdir().unwrap();
         let external = tempfile::tempdir().unwrap();
@@ -1143,8 +1144,11 @@ mod tests {
         let rows = catalog_in(Path::new("/"), Some(config.path()), false, &[(Source::Claude, external.path().to_path_buf())]).unwrap();
         assert_eq!(at(&rows, "notes", Origin::Claude).visibility, Visibility::Loaded);
         assert_eq!(at(&rows, "shady", Origin::Claude).visibility, Visibility::Denied);
-        let mode = std::fs::metadata(config.path().join("external-skills.toml")).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(config.path().join("external-skills.toml")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let again = enable_source("claude", external.path(), config.path(), true, |_, _| panic!("--yes must not ask")).unwrap();
         assert_eq!(again.iter().find(|r| r.name == "shady").unwrap().decision, "allow");
         let allowed = catalog_in(Path::new("/"), Some(config.path()), false, &[(Source::Claude, external.path().to_path_buf())]).unwrap();

@@ -35,12 +35,18 @@ fn meminfo() -> Option<(u64, u64)> {
     Some((field("MemAvailable:")? / 1024, field("MemTotal:")? / 1024))
 }
 
+#[cfg(unix)]
 fn load_per_core() -> f32 {
     let mut avg = [0f64; 3];
     // SAFETY: getloadavg writes at most three doubles into the array it is given.
     let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
     if n < 1 { 0.0 } else { (avg[0] / cores * 100.0) as f32 }
+}
+
+#[cfg(windows)]
+fn load_per_core() -> f32 {
+    0.0
 }
 
 pub fn read() -> Reading {
@@ -135,11 +141,13 @@ pub fn paused() -> bool {
 /// Freezes the commands Eviq started and holds the agent before its next step.
 pub fn pause() {
     PAUSED.store(true, Ordering::SeqCst);
+    #[cfg(unix)]
     crate::reaper::signal(libc::SIGSTOP);
 }
 
 pub fn resume() {
     PAUSED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
     crate::reaper::signal(libc::SIGCONT);
     RESUMED.notify_waiters();
 }

@@ -78,7 +78,7 @@ impl Job {
 
     fn kill(&mut self) {
         if let Some(pgid) = self.pgid.take() {
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            crate::reaper::kill(pgid);
             crate::reaper::untrack(u32::try_from(pgid).ok());
         }
     }
@@ -111,7 +111,7 @@ impl Jobs {
     }
 
     pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant, stop: Option<(Regex, String)>) -> Result<usize> {
-        let mut child = command(cx, cmd, grant)?.spawn()?;
+        let mut child = crate::reaper::spawn_async(&mut command(cx, cmd, grant)?)?;
         crate::reaper::track(child.id());
         let out = Arc::new(Mutex::new(Tail::default()));
         let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
@@ -151,7 +151,7 @@ impl Jobs {
                 if matched {
                     stopped.store(true, Ordering::SeqCst);
                     if let Some(pgid) = pgid {
-                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        crate::reaper::kill(pgid);
                     }
                 }
             });

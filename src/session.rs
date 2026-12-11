@@ -151,7 +151,7 @@ fn boot_id() -> String {
     {
         fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         std::process::Command::new("sysctl")
             .args(["-n", "kern.boottime"])
@@ -159,9 +159,12 @@ fn boot_id() -> String {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default()
     }
+    #[cfg(windows)]
+    String::new()
 }
 
 /// Fields of `/proc/PID/stat` after the parenthesized command name, which may contain spaces.
+#[cfg(unix)]
 fn proc_stat(pid: u32) -> Option<Vec<String>> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     Some(stat.rsplit_once(')')?.1.split_whitespace().map(str::to_string).collect())
@@ -169,9 +172,17 @@ fn proc_stat(pid: u32) -> Option<Vec<String>> {
 
 /// Start time of a process in clock ticks since boot (Linux), or 0 where unknown.
 fn process_start(pid: u32) -> u64 {
-    proc_stat(pid).and_then(|f| f.get(19)?.parse().ok()).unwrap_or(0)
+    #[cfg(unix)]
+    {
+        proc_stat(pid).and_then(|f| f.get(19)?.parse().ok()).unwrap_or(0)
+    }
+    #[cfg(windows)]
+    {
+        crate::windows_process::live_process_start(pid).unwrap_or(0)
+    }
 }
 
+#[cfg(unix)]
 fn alive(m: &Marker) -> bool {
     if m.boot != boot_id() {
         return false;
@@ -183,6 +194,11 @@ fn alive(m: &Marker) -> bool {
     // SAFETY: signal 0 delivers nothing; it only asks whether the process exists.
     let exists = unsafe { libc::kill(m.pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     exists && (m.since == 0 || process_start(m.pid) == m.since)
+}
+
+#[cfg(windows)]
+fn alive(m: &Marker) -> bool {
+    crate::windows_process::live_process_start(m.pid).is_some_and(|start| start == m.since)
 }
 
 /// Logs in `dir` whose process stopped without closing them, newest first.

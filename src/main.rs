@@ -50,6 +50,10 @@ mod trust;
 mod tui;
 mod ui;
 mod watch;
+#[cfg(windows)]
+mod windows_fs;
+#[cfg(windows)]
+mod windows_process;
 mod workspace;
 
 use std::io::{IsTerminal, Read, Write as _};
@@ -390,6 +394,7 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "__sandbox") {
         sandbox::enter(&args[2..]);
     }
+    #[cfg(unix)]
     if args.get(1).is_some_and(|a| a == "__reaper") {
         reaper::run();
     }
@@ -577,7 +582,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let cfg = Config::load()?;
                 let mode = mode.or(cli.mode).or(cfg.mode).unwrap_or(Mode::Guarded);
                 sandbox::full_access(mode == Mode::Full);
-                let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
+                let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true);
                 let protect = enabled && sandbox::can_protect();
                 sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
                 reaper::start();
@@ -854,7 +859,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
     sandbox::full_access(mode == Mode::Full);
-    let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
+    let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true);
     let protect = enabled && sandbox::can_protect();
     if enabled && !protect {
         eprintln!("{} this system cannot protect workspace metadata; sandboxed commands will not run", ui::paint("33", "warning:"));

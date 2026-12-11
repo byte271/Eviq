@@ -137,13 +137,18 @@ fn sandbox(_: &Path) {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn sandbox(_: &Path) {
-    warn("sandbox", "no OS sandbox on this platform yet; commands run unconfined");
+    warn("sandbox", "no OS sandbox on this platform; sandboxed commands are refused");
 }
 
 /// Whether `program` is an executable on PATH.
 pub fn on_path(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path)
-        .any(|d| std::fs::metadata(d.join(program)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    #[cfg(unix)]
+    {
+        std::env::split_paths(&path).any(|d| {
+            std::fs::metadata(d.join(program)).is_ok_and(|m| m.is_file() && crate::snapshot::portable_mode(&m.permissions()) & 0o111 != 0)
+        })
+    }
+    #[cfg(windows)]
+    std::env::split_paths(&path).any(|d| [d.join(program), d.join(format!("{program}.exe"))].iter().any(|p| p.is_file()))
 }

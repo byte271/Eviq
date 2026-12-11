@@ -308,15 +308,15 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
     if cmd.is_empty() {
         bail!("usage: !COMMAND (or !!COMMAND to keep the output from the model)");
     }
-    let mut child = tokio::process::Command::new("sh")
+    let mut command = tokio::process::Command::new("sh");
+    command
         .arg("-c")
         .arg(format!("exec 2>&1\n{cmd}"))
         .current_dir(agent.root())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    let mut child = crate::reaper::spawn_async(&mut command)?;
     let cancel = arm(agent, io);
     let _tracked = crate::reaper::Tracked::new(child.id());
     io.ui.send(ToUi::Shell(ShellOut::Start { cmd: cmd.into(), private }));
@@ -335,7 +335,7 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
             () = cancel.fired() => {
                 if let Some(id) = child.id() {
                     // SAFETY: signals the process group this command was started in.
-                    unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                    crate::reaper::kill(id as i32);
                 }
                 out.push_str("(interrupted)\n");
                 break child.wait().await;
@@ -547,8 +547,8 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
     let exe = std::env::current_exe()?;
     let mut child = tokio::process::Command::new("sh");
     child.arg("-c").arg("exec 2>&1\nexec \"$@\"").arg("eviq-task-runner").arg(exe).args(task_runner_args(agent, parallel, max));
-    let mut child =
-        child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;
+    child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).kill_on_drop(true);
+    let mut child = crate::reaper::spawn_async(&mut child)?;
     let cancel = arm(agent, io);
     let _tracked = crate::reaper::Tracked::new(child.id());
     let shown = format!("eviq task run --parallel {parallel}{}", max.map_or(String::new(), |attempts| format!(" --max {attempts}")));
@@ -574,7 +574,7 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
                         critical_guard = Some(guard);
                         if let Some(id) = child.id() {
                             // SAFETY: signals the process group this runner was started in.
-                            unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                            crate::reaper::kill(id as i32);
                         }
                         finish = true;
                     }
@@ -590,7 +590,7 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
                     critical_guard = lock_free;
                     if let Some(id) = child.id() {
                         // SAFETY: signals the process group this runner was started in.
-                        unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                        crate::reaper::kill(id as i32);
                     }
                     finish = true;
                 }

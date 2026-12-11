@@ -6632,6 +6632,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn external_links_require_explicit_read_approval_and_are_not_searched() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(dir.path(), vec![]);
@@ -6680,6 +6681,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn mutation_rechecks_a_parent_changed_during_approval() {
         struct ReplaceParent {
             parent: std::path::PathBuf,
@@ -6713,6 +6715,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn patch_rejects_unsafe_move_destinations_and_delete_targets() {
         let dir = tempfile::tempdir().unwrap();
         let a = agent(dir.path(), vec![]);
@@ -7601,6 +7604,7 @@ def get(self, key):
     }
 
     #[test]
+    #[cfg(unix)]
     fn focus_rechecks_size_and_type_on_each_refresh() {
         let dir = tempfile::tempdir().unwrap();
         let a = agent(dir.path(), vec![]);

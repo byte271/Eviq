@@ -88,6 +88,14 @@ historical copies of files even after the originals are deleted. The local data 
 New session directories and snapshot object directories are owner-only on Unix, as are newly
 created logs and objects. Existing permissions are not rewritten.
 
+On Windows, newly created private storage directories use a protected, inheritable
+owner-only ACL on volumes that support persistent ACLs. Files created in pre-existing
+directories inherit those directories' permissions; review those ACLs before reusing them.
+Windows Job Objects contain Shell and task-runner process trees for termination, not filesystem
+or network isolation. There is no Windows sandbox backend: Eviq refuses sandboxed Shell
+commands and hooks instead of silently running them unconfined. Unconfined Shell commands
+require an explicit sandbox opt-out and a Bash installation.
+
 Keep credentials out of prompts and place secret files outside the workspace or exclude them
 with `.eviqignore` or `.gitignore` before starting a session. Ignore rules do not purge earlier
 copies. `eviq session rm ID` removes a session and collects snapshot objects that are no longer

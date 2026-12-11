@@ -1,11 +1,15 @@
 //! File tools: read, find, grep, edit, write.
 
+#[cfg(unix)]
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::fs as stdfs;
 use std::io::Write as _;
-use std::os::fd::IntoRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::{
+    fd::IntoRawFd,
+    unix::fs::{OpenOptionsExt, PermissionsExt},
+};
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
@@ -21,7 +25,8 @@ use crate::snapshot::{Digest, MAX_FILE, walk};
 const READ_LINES: usize = 2000;
 const LINE_CHARS: usize = 2000;
 
-fn directory_names(file: stdfs::File) -> std::io::Result<Vec<String>> {
+#[cfg(unix)]
+fn directory_names(file: stdfs::File, _: &std::path::Path) -> std::io::Result<Vec<String>> {
     struct Dir(*mut libc::DIR);
     impl Drop for Dir {
         fn drop(&mut self) {
@@ -51,6 +56,11 @@ fn directory_names(file: stdfs::File) -> std::io::Result<Vec<String>> {
         }
         names.push(format!("{}{}", name.to_string_lossy(), if is_dir { "/" } else { "" }));
     }
+}
+
+#[cfg(windows)]
+fn directory_names(_: stdfs::File, path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    crate::windows_fs::directory_names(path)
 }
 
 pub struct Read;
@@ -99,7 +109,7 @@ impl Tool for Read {
             let file = open_read_path(&path).with_context(|| format!("{rel}: cannot open read target"))?;
             let meta = file.metadata()?;
             if meta.is_dir() {
-                let mut names = directory_names(file)?;
+                let mut names = directory_names(file, &path)?;
                 names.sort();
                 let n = names.len();
                 names.truncate(500);
@@ -578,9 +588,13 @@ impl Tool for Write {
                 replace_file(&path, a.content.as_bytes())?;
                 "Rewrote"
             } else {
-                let mut f = tempfile::Builder::new()
-                    .permissions(stdfs::Permissions::from_mode(0o666))
-                    .tempfile_in(path.parent().context("missing parent directory")?)?;
+                #[cfg(unix)]
+                let mut builder = tempfile::Builder::new();
+                #[cfg(unix)]
+                builder.permissions(stdfs::Permissions::from_mode(0o666));
+                #[cfg(windows)]
+                let builder = tempfile::Builder::new();
+                let mut f = builder.tempfile_in(path.parent().context("missing parent directory")?)?;
                 f.write_all(a.content.as_bytes())?;
                 f.as_file().sync_all()?;
                 f.persist_noclobber(&path).with_context(|| format!("creating {rel}"))?;
@@ -622,6 +636,10 @@ pub(super) fn invalidate_python_cache(path: &std::path::Path) {
     if !meta.is_dir() {
         return;
     }
+    #[cfg(windows)]
+    if crate::windows_fs::is_reparse(&meta) {
+        return;
+    }
     let prefix = format!("{stem}.cpython-");
     if let Ok(entries) = stdfs::read_dir(cache) {
         for entry in entries.flatten() {
@@ -636,7 +654,7 @@ pub(super) fn invalidate_python_cache(path: &std::path::Path) {
 
 pub(super) fn read_for_write(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let file = stdfs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let file = open_read_path(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
     }
@@ -649,8 +667,14 @@ pub(super) fn read_for_write(path: &std::path::Path) -> std::io::Result<Vec<u8>>
 }
 
 fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
     let existing = stdfs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-    crate::snapshot::durable_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
+    #[cfg(windows)]
+    let existing = open_read_path(path)?;
+    let mode = crate::snapshot::portable_mode(&existing.metadata()?.permissions());
+    #[cfg(windows)]
+    drop(existing);
+    crate::snapshot::durable_write(path, bytes, Some(mode))
 }
 
 pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
@@ -668,6 +692,7 @@ mod tests {
     use crate::tools::test_ctx;
 
     #[test]
+    #[cfg(unix)]
     fn python_cache_cleanup_does_not_follow_a_symlinked_cache_dir() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();

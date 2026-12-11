@@ -341,7 +341,7 @@ impl Tool for ApplyPatch {
                 cx.recheck_write(abs)?;
                 if before.is_some() {
                     let mode = fs::symlink_metadata(abs)?.permissions();
-                    let mode = std::os::unix::fs::PermissionsExt::mode(&mode);
+                    let mode = crate::snapshot::portable_mode(&mode);
                     crate::snapshot::durable_write(abs, text.as_bytes(), Some(mode))?;
                 } else {
                     crate::snapshot::durable_write_new(abs, text.as_bytes(), Some(0o644))?;

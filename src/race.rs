@@ -44,13 +44,14 @@ impl ProtectedCopy {
                 // crash debris from an earlier process.
                 let _ = fs::remove_dir_all(&path);
             }
-            let mut dir = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt;
-                dir.mode(0o700);
-            }
-            match dir.create(&path) {
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(windows)]
+            let created = crate::windows_fs::create_new_private_dir(&path);
+            match created {
                 // The copied project may be readable inside an owner-only source directory. The
                 // copy root itself must not widen that exposure to other local users.
                 Ok(()) => return Ok(Self { path, lock_path, _lock: lock }),
@@ -1286,6 +1287,7 @@ VERDICT: approve",
     }
 
     #[test]
+    #[cfg(unix)]
     fn max_review_state_shows_permissions_hidden_by_ignore_rules() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();

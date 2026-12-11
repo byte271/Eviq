@@ -7,17 +7,23 @@
 //! writes and TCP. Both are applied in a fresh single-threaded process (`eviq __sandbox`) that then
 //! becomes bash. macOS: one Seatbelt profile (`sandbox-exec`) does both.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sandbox {
     pub enabled: bool,
     /// Network for calls that do not ask for it.
+    #[cfg_attr(windows, allow(dead_code))]
     pub network: bool,
     /// Whether protected paths can be made read-only on this machine (Linux needs mount namespaces).
+    #[cfg_attr(windows, allow(dead_code))]
     pub protect: bool,
 }
 
@@ -30,10 +36,12 @@ pub struct Grant {
 
 /// Workspace paths that commands may read but not change. Git runs hooks from `.git` outside any
 /// sandbox, and the agent directories hold instructions that later sessions follow.
+#[cfg(unix)]
 pub const PROTECTED: [&str; 4] = [".git", ".eviq", ".claude", ".agents"];
 
 /// Package download caches below the home directory. Directories holding programs that other tools
 /// run later (`~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, `~/.npm/_npx`) are deliberately absent.
+#[cfg(unix)]
 const CACHES: [&str; 20] = [
     ".cargo/registry",
     ".cargo/git",
@@ -58,6 +66,7 @@ const CACHES: [&str; 20] = [
 ];
 
 /// Lock and index files cargo keeps directly in its home.
+#[cfg(unix)]
 const CACHE_FILES: [&str; 3] = [".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache"];
 
 static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
@@ -79,9 +88,10 @@ pub fn get() -> Sandbox {
 
 /// Whether commands actually run confined right now.
 pub fn active() -> bool {
-    get().enabled && !FULL.load(std::sync::atomic::Ordering::Relaxed)
+    cfg!(any(target_os = "linux", target_os = "macos")) && get().enabled && !FULL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(unix)]
 fn canonical_root(root: &Path) -> PathBuf {
     // A sandboxed child may already be running inside `root`; a relative rule interpreted there
     // would point below itself and silently remove the write grant.
@@ -89,6 +99,7 @@ fn canonical_root(root: &Path) -> PathBuf {
 }
 
 /// Directories and files a sandboxed command may write.
+#[cfg(unix)]
 fn writable(root: &Path, extra: Option<&Path>) -> Vec<PathBuf> {
     let mut v = vec![root.to_path_buf(), std::env::temp_dir(), "/tmp".into(), "/var/tmp".into(), "/dev".into()];
     if let Some(extra) = extra {
@@ -104,23 +115,31 @@ fn writable(root: &Path, extra: Option<&Path>) -> Vec<PathBuf> {
 /// Synchronous `bash -c cmd`, wrapped in the same sandbox as [`command_with_writable`]. Orchestration is a
 /// blocking runner, so it cannot use tokio child processes.
 pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> Result<std::process::Command> {
-    let root = canonical_root(root);
-    let root = root.as_path();
-    let s = get();
-    let net = grant.network || s.network;
-    if active() {
-        #[cfg(target_os = "linux")]
-        {
-            let (exe, protect) = linux_launcher(s, grant)?;
-            let mut c = crate::child_env::command(exe);
-            c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg("").arg(cmd);
-            return Ok(c);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut c = crate::child_env::command("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, None)).args(["bash", "-c", cmd]);
-            return Ok(c);
+    #[cfg(windows)]
+    {
+        let _ = (root, grant);
+        anyhow::ensure!(!get().enabled, "no Windows sandbox backend; use --no-sandbox only for trusted commands");
+    }
+    #[cfg(unix)]
+    {
+        let root = canonical_root(root);
+        let root = root.as_path();
+        let s = get();
+        let net = grant.network || s.network;
+        if active() {
+            #[cfg(target_os = "linux")]
+            {
+                let (exe, protect) = linux_launcher(s, grant)?;
+                let mut c = crate::child_env::command(exe);
+                c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg("").arg(cmd);
+                return Ok(c);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut c = crate::child_env::command("/usr/bin/sandbox-exec");
+                c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, None)).args(["bash", "-c", cmd]);
+                return Ok(c);
+            }
         }
     }
     let mut c = crate::child_env::command("bash");
@@ -131,6 +150,8 @@ pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> Result<std::pro
 /// `bash -c cmd`, wrapped in the sandbox when it is enabled and supported, with one additional
 /// private directory the call may write.
 pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant: Grant) -> Result<tokio::process::Command> {
+    #[cfg(windows)]
+    anyhow::ensure!(!get().enabled, "no Windows sandbox backend; use --no-sandbox only for trusted commands");
     if active() {
         return confined_command_with_writable(root, extra, cmd, grant);
     }
@@ -185,6 +206,7 @@ fn linux_launcher(s: Sandbox, grant: Grant) -> Result<(PathBuf, &'static str)> {
 }
 
 /// The protected paths of `root` for one call; `.git` is left out when the call may write it.
+#[cfg(unix)]
 fn protected(root: &Path, git_write: bool) -> Vec<PathBuf> {
     PROTECTED.iter().filter(|p| !(git_write && **p == ".git")).map(|p| root.join(p)).collect()
 }

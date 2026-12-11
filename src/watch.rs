@@ -185,9 +185,8 @@ impl Watch {
         }
         let lock = match locks {
             Some(dir) => {
-                use std::os::unix::ffi::OsStrExt;
                 let _ = std::fs::create_dir_all(dir);
-                let name = format!("{}.lock", &blake3::hash(root.as_os_str().as_bytes()).to_hex()[..16]);
+                let name = format!("{}.lock", &blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex()[..16]);
                 let file = std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot take the watch lock: {e}"))?;
                 if file.try_lock().is_err() {
                     return Err("another Eviq already watches this folder".into());
@@ -375,6 +374,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn watch_does_not_read_markers_through_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
