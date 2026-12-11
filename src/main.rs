@@ -819,7 +819,7 @@ async fn run(cli: Cli) -> Result<()> {
     let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
     let protect = enabled && sandbox::can_protect();
     if enabled && !protect {
-        eprintln!("{} this system cannot make .git read-only for commands (no mount namespaces)", ui::paint("33", "warning:"));
+        eprintln!("{} this system cannot protect workspace metadata; sandboxed commands will not run", ui::paint("33", "warning:"));
     }
     sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
     let mut provider = cfg.provider(cli.script.as_deref())?;

@@ -60,8 +60,7 @@ These are trusted: you, your user account, your config directory and the model e
   secret.
 - Package caches are writable, so a command could alter cached sources that a later unsandboxed
   build uses.
-- Landlock needs Linux 5.13+, and TCP blocking needs 6.7+. UDP and Unix sockets are not covered.
-- Making `.git` read-only on Linux needs mount namespaces. Without them Eviq warns at startup.
+- On Linux, sandboxed commands require Landlock with filesystem truncation protection (Linux 6.2+) and a private mount namespace. Blocking TCP also requires Linux 6.7+. Eviq refuses to run the command if the requested restrictions cannot be enforced. UDP and Unix sockets are not covered.
 - Windows has no sandbox yet. `full` mode turns off the sandbox and every approval.
 - Built-in tools, hooks and MCP servers run as you, outside the sandbox, so configure only hooks and
   MCP servers you trust.

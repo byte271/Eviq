@@ -111,7 +111,7 @@ impl Jobs {
     }
 
     pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant, stop: Option<(Regex, String)>) -> Result<usize> {
-        let mut child = command(cx, cmd, grant).spawn()?;
+        let mut child = command(cx, cmd, grant)?.spawn()?;
         crate::reaper::track(child.id());
         let out = Arc::new(Mutex::new(Tail::default()));
         let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));

@@ -224,7 +224,7 @@ async fn run_one(
     output_chars: usize,
 ) -> Result<Outcome> {
     let started = Instant::now();
-    let mut child = command(cx, cmd, grant).spawn()?;
+    let mut child = command(cx, cmd, grant)?.spawn()?;
     let _tracked = crate::reaper::Tracked::new(child.id());
     let pgid = child.id().map(|p| p as i32);
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -677,8 +677,8 @@ fn git_subcommand(tokens: &[Tok]) -> Option<usize> {
     None
 }
 
-pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Command {
-    let mut c = crate::sandbox::command_with_writable(&cx.root, cx.home.as_deref(), cmd, grant);
+pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> Result<tokio::process::Command> {
+    let mut c = crate::sandbox::command_with_writable(&cx.root, cx.home.as_deref(), cmd, grant)?;
     c.current_dir(&cx.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -709,7 +709,7 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Comm
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("XDG_DATA_HOME", home.join(".local/share"));
     }
-    c
+    Ok(c)
 }
 
 fn short(cmd: &str) -> String {

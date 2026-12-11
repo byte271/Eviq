@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use anyhow::{Context, Result};
+
 #[derive(Clone, Copy, Debug)]
 pub struct Sandbox {
     pub enabled: bool,
@@ -101,69 +103,68 @@ fn writable(root: &Path, extra: Option<&Path>) -> Vec<PathBuf> {
 
 /// Synchronous `bash -c cmd`, wrapped in the same sandbox as [`command_with_writable`]. Orchestration is a
 /// blocking runner, so it cannot use tokio child processes.
-pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> std::process::Command {
+pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> Result<std::process::Command> {
     let root = canonical_root(root);
     let root = root.as_path();
     let s = get();
     let net = grant.network || s.network;
     if active() {
         #[cfg(target_os = "linux")]
-        if let Ok(exe) = std::env::current_exe() {
-            let protect = if !s.protect {
-                "none"
-            } else if grant.git_write {
-                "config"
-            } else {
-                "all"
-            };
+        {
+            let (exe, protect) = linux_launcher(s, grant)?;
             let mut c = std::process::Command::new(exe);
             c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg("").arg(cmd);
-            return c;
+            return Ok(c);
         }
         #[cfg(target_os = "macos")]
         {
             let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, None)).args(["bash", "-c", cmd]);
-            return c;
+            return Ok(c);
         }
     }
     let mut c = std::process::Command::new("bash");
     c.arg("-c").arg(cmd);
-    c
+    Ok(c)
 }
 
 /// `bash -c cmd`, wrapped in the sandbox when it is enabled and supported, with one additional
 /// private directory the call may write.
-pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant: Grant) -> tokio::process::Command {
+pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant: Grant) -> Result<tokio::process::Command> {
     let root = canonical_root(root);
     let root = root.as_path();
     let s = get();
     let net = grant.network || s.network;
     if active() {
         #[cfg(target_os = "linux")]
-        if let Ok(exe) = std::env::current_exe() {
-            let protect = if !s.protect {
-                "none"
-            } else if grant.git_write {
-                "config"
-            } else {
-                "all"
-            };
+        {
+            let (exe, protect) = linux_launcher(s, grant)?;
             let mut c = tokio::process::Command::new(exe);
-            let extra = extra.and_then(|p| p.canonicalize().ok()).unwrap_or_default();
+            let extra = extra
+                .map(Path::canonicalize)
+                .transpose()
+                .context("resolving the sandbox's private writable directory")?
+                .unwrap_or_default();
             c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg(extra).arg(cmd);
-            return c;
+            return Ok(c);
         }
         #[cfg(target_os = "macos")]
         {
             let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, extra)).args(["bash", "-c", cmd]);
-            return c;
+            return Ok(c);
         }
     }
     let mut c = tokio::process::Command::new("bash");
     c.arg("-c").arg(cmd);
-    c
+    Ok(c)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_launcher(s: Sandbox, grant: Grant) -> Result<(PathBuf, &'static str)> {
+    anyhow::ensure!(s.protect, "cannot protect workspace metadata in a mount namespace; refusing to run the command");
+    let exe = std::env::current_exe().context("locating the sandbox launcher")?;
+    Ok((exe, if grant.git_write { "config" } else { "all" }))
 }
 
 /// The protected paths of `root` for one call; `.git` is left out when the call may write it.
@@ -270,10 +271,9 @@ fn make_read_only(paths: &[PathBuf]) -> std::io::Result<()> {
 }
 
 /// Entry point of `eviq __sandbox ROOT NET PROTECT EXTRA CMD`: restricts this process, then becomes bash.
-/// `PROTECT` is `all`, `config` (everything but `.git`) or `none`; `EXTRA` may be empty.
+/// `PROTECT` is `all` or `config` (everything but `.git`); `EXTRA` may be empty.
 #[cfg(target_os = "linux")]
 pub fn enter(args: &[String]) -> ! {
-    use landlock::{ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, path_beneath_rules};
     use std::os::unix::process::CommandExt;
     if args.first().is_some_and(|a| a == "--probe") {
         let dir = std::env::temp_dir().join(format!("eviq-probe-{}", std::process::id()));
@@ -287,38 +287,65 @@ pub fn enter(args: &[String]) -> ! {
         eprintln!("usage: eviq __sandbox ROOT NET PROTECT EXTRA CMD");
         std::process::exit(2);
     };
-    let root = Path::new(root);
     let extra = (!extra.is_empty()).then(|| Path::new(extra.as_str()));
-    if protect != "none"
-        && let Err(e) = make_read_only(&protected(root, protect == "config"))
-    {
-        eprintln!("[eviq] could not make .git and agent configuration read-only: {e}");
-    }
-    let abi = ABI::V5;
-    let applied = (|| -> Result<RulesetStatus, landlock::RulesetError> {
-        let mut rs = Ruleset::default().handle_access(AccessFs::from_all(abi))?;
-        if net == "0" {
-            rs = rs.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
-        }
-        let status = rs
-            .create()?
-            .add_rules(path_beneath_rules(["/"], AccessFs::from_read(abi)))?
-            .add_rules(path_beneath_rules(writable(root, extra), AccessFs::from_all(abi)))?
-            .restrict_self()?;
-        Ok(status.ruleset)
-    })();
-    match applied {
-        Ok(RulesetStatus::NotEnforced) | Err(_) => eprintln!("[eviq] Landlock is unavailable on this kernel; running unsandboxed"),
-        Ok(_) => {}
+    if let Err(e) = enforce_linux(Path::new(root), net, protect, extra) {
+        eprintln!("[eviq] sandbox setup failed; refusing to run the command: {e:#}");
+        std::process::exit(126);
     }
     let err = std::process::Command::new("bash").arg("-c").arg(cmd).exec();
     eprintln!("[eviq] exec bash: {err}");
     std::process::exit(127);
 }
 
+#[cfg(target_os = "linux")]
+fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>) -> Result<()> {
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    };
+
+    anyhow::ensure!(root.is_absolute() && root.is_dir(), "sandbox root is not an absolute directory");
+    anyhow::ensure!(matches!(net, "0" | "1") && matches!(protect, "all" | "config"), "invalid sandbox capabilities");
+    make_read_only(&protected(root, protect == "config")).context("protecting workspace metadata")?;
+
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    let version = unsafe {
+        libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<libc::c_void>(), 0usize, LANDLOCK_CREATE_RULESET_VERSION)
+    };
+    let abi = if version >= ABI::V5 as libc::c_long { ABI::V5 } else { ABI::V3 };
+    let mut rules = Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_all(abi))?;
+    if net == "0" {
+        rules = rules.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
+    }
+    let mut rules = rules.create()?.add_rule(PathBeneath::new(PathFd::new("/")?, AccessFs::from_read(abi)))?;
+    for path in writable(root, extra) {
+        let fd = PathFd::new(&path).with_context(|| format!("opening sandbox writable path {}", path.display()))?;
+        let access = if path.is_dir() { AccessFs::from_all(abi) } else { AccessFs::from_file(abi) };
+        rules = rules.add_rule(PathBeneath::new(fd, access))?;
+    }
+    let status = rules.restrict_self().context("enforcing Landlock restrictions")?;
+    require_linux_enforcement(status.ruleset, status.no_new_privs)
+}
+
+#[cfg(target_os = "linux")]
+fn require_linux_enforcement(status: landlock::RulesetStatus, no_new_privs: bool) -> Result<()> {
+    anyhow::ensure!(status == landlock::RulesetStatus::FullyEnforced && no_new_privs, "Landlock restrictions are not fully enforced");
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_enforcement_cannot_launch_a_shell() {
+        use landlock::RulesetStatus::*;
+        assert!(require_linux_enforcement(NotEnforced, true).is_err());
+        assert!(require_linux_enforcement(PartiallyEnforced, true).is_err());
+        assert!(require_linux_enforcement(FullyEnforced, false).is_err());
+        assert!(require_linux_enforcement(FullyEnforced, true).is_ok());
+        let unavailable = Sandbox { enabled: true, network: false, protect: false };
+        assert!(linux_launcher(unavailable, Grant::default()).is_err());
+    }
 
     #[test]
     fn protected_paths_leave_out_git_only_when_granted() {

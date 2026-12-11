@@ -780,7 +780,7 @@ fn shell_check(root: &Path, data: &Path, task: usize, kind: &str, command: &str)
     let path = logs.join(format!("{task}-{kind}-check.log"));
     let out = open_private_worker_log(&path, false)?;
     let err = out.try_clone()?;
-    let mut cmd = crate::sandbox::command_blocking(root, command, crate::sandbox::Grant::default());
+    let mut cmd = crate::sandbox::command_blocking(root, command, crate::sandbox::Grant::default())?;
     cmd.current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
