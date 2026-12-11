@@ -152,6 +152,104 @@ pub(crate) fn provider() -> Result<Provider> {
     })
 }
 
+fn requeued(tasks: &[usize], why: &str) {
+    if !tasks.is_empty() {
+        let list = tasks.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        emit(&json!({ "type": "notice", "text": format!("Requeued task(s) {list} because {why} removed their completed changes.") }));
+    }
+}
+
+fn checkpoint_number(raw: &str, usage: &str) -> Result<usize> {
+    raw.trim_start_matches('#').parse().map_err(|_| anyhow::anyhow!("usage: {usage}"))
+}
+
+fn checkpoints(session: &Session) -> Value {
+    session.checkpoints.iter().rev().take(60).map(|c| json!({ "n": c.n, "label": c.label, "prompt": c.prompt, "time": c.time })).collect()
+}
+
+/// Session commands the desktop sends as a prompt. Returns `false` for anything that is not one,
+/// so it goes to the model like any other message.
+pub(crate) fn command(agent: &mut crate::agent::Agent, text: &str) -> bool {
+    run_command(agent, text).unwrap_or_else(|why| {
+        emit(&json!({ "type": "notice", "text": format!("{why:#}") }));
+        true
+    })
+}
+
+fn run_command(agent: &mut crate::agent::Agent, text: &str) -> Result<bool> {
+    let Some(line) = text.trim().strip_prefix('/') else { return Ok(false) };
+    if line.contains('\n') {
+        return Ok(false);
+    }
+    let mut words = line.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let args = words.collect::<Vec<_>>();
+    let notice = |text: String| emit(&json!({ "type": "notice", "text": text }));
+    let reload = |prompt: Option<String>| emit(&json!({ "type": "reload", "prompt": prompt }));
+    match name {
+        "undo" => {
+            let rewind = agent.undo()?;
+            notice("Reverted files and conversation to before the last prompt.".into());
+            requeued(&rewind.requeued_tasks, "undo");
+            reload(rewind.prompt);
+        }
+        "rewind" => {
+            let Some(n) = args.first() else {
+                emit(&json!({ "type": "checkpoints", "items": checkpoints(&agent.session) }));
+                return Ok(true);
+            };
+            let n = checkpoint_number(n, "/rewind N [code|chat]")?;
+            let (code, chat) = match args.get(1).copied() {
+                None | Some("both") => (true, true),
+                Some("code") => (true, false),
+                Some("chat") => (false, true),
+                Some(other) => anyhow::bail!("unknown rewind target `{other}`; use code, chat or both"),
+            };
+            let rewind = agent.rewind(n, code, chat)?;
+            let what = match (code, chat) {
+                (true, true) => "files and conversation",
+                (true, false) => "files",
+                _ => "conversation",
+            };
+            notice(format!("Restored {what} to checkpoint #{n}."));
+            requeued(&rewind.requeued_tasks, "rewind");
+            reload(rewind.prompt);
+        }
+        "checkpoints" => emit(&json!({ "type": "checkpoints", "items": checkpoints(&agent.session) })),
+        "fork" => {
+            let upto = match args.first() {
+                None => agent.session.messages.len(),
+                Some(n) => {
+                    let n = checkpoint_number(n, "/fork [N]")?;
+                    agent.session.checkpoints.iter().find(|c| c.n == n).ok_or_else(|| anyhow::anyhow!("no checkpoint #{n}"))?.at_msg
+                }
+            };
+            let prompt = agent.session.messages.get(upto).filter(|m| m.is_prompt()).map(Message::words);
+            let forked = agent.session.fork(agent.root(), upto)?;
+            agent.switch_session(forked);
+            emit(&json!({ "type": "session", "id": agent.session.id, "context_limit": agent.settings.context }));
+            notice("Continuing in a new session. The original is unchanged, and files were not touched.".into());
+            reload(prompt);
+        }
+        "name" => {
+            let name = args.join(" ");
+            if name.is_empty() {
+                anyhow::bail!("usage: /name NAME");
+            }
+            agent.session.record(crate::session::Record::Name { name: name.clone() })?;
+            notice(format!("Renamed this session to `{name}`."));
+        }
+        "usage" => notice(crate::ui::usage_line(&agent.session.usage)),
+        "export" if args.is_empty() => {
+            let path = agent.root().join(format!("eviq-{}.md", agent.session.id));
+            std::fs::write(&path, agent.transcript())?;
+            notice(format!("Wrote {}.", path.display()));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn session_allowance(tool: &str, effect: Effect, input: &Value) -> Option<Policy> {
     let mut policy = Policy::new(Mode::Ask, []);
     policy.remember(tool, effect, input)?;

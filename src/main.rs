@@ -1179,6 +1179,7 @@ async fn run(cli: Cli) -> Result<()> {
                     },
                 );
             }
+            (_, text) if desktop::command(&mut agent, text) => {}
             (profile, "/init") if profile != ecosystem::Ecosystem::Eviq => agent.prompt(&profile.init_prompt(), &mut host).await?,
             _ => agent.prompt(&prompt.text, &mut host).await?,
         };
