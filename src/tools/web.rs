@@ -408,12 +408,8 @@ Source type: {} ({})",
 /// Names that cannot be locally resolved fail closed: allowing a proxy to resolve them would make
 /// the destination's private/public status unverifiable.
 pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
-    client_for_inner(url).await
-}
-
-async fn client_for_inner(url: &reqwest::Url) -> Result<reqwest::Client> {
-    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none());
+    let host = url.host_str().context("fetch URL has no host")?.trim_matches(['[', ']']);
+    let mut builder = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none());
     if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         bail!("refusing to fetch {host}: it is this machine");
     }
@@ -423,20 +419,21 @@ async fn client_for_inner(url: &reqwest::Url) -> Result<reqwest::Client> {
         }
     } else {
         let port = url.port_or_known_default().unwrap_or(443);
-        match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(addrs) => {
-                let addrs: Vec<std::net::SocketAddr> = addrs.collect();
-                if let Some(bad) = addrs.iter().find(|a| !public(a.ip())) {
-                    bail!("refusing to fetch {host}: it resolves to {}, not a public address", bad.ip());
-                }
-                if let Some(first) = addrs.first() {
-                    builder = builder.resolve(&host, *first);
-                }
-            }
-            Err(local) => return Err(local).with_context(|| format!("resolving {host}")),
-        }
+        let addrs = tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolving {host}"))?;
+        builder = builder.resolve_to_addrs(host, &public_addresses(host, addrs)?);
     }
     Ok(builder.build()?)
+}
+
+fn public_addresses(host: &str, addresses: impl IntoIterator<Item = std::net::SocketAddr>) -> Result<Vec<std::net::SocketAddr>> {
+    let addresses: Vec<_> = addresses.into_iter().collect();
+    if addresses.is_empty() {
+        bail!("refusing to fetch {host}: no addresses resolved");
+    }
+    if let Some(bad) = addresses.iter().find(|a| !public(a.ip())) {
+        bail!("refusing to fetch {host}: it resolves to {}, not a public address", bad.ip());
+    }
+    Ok(addresses)
 }
 
 /// Whether `ip` is reachable on the public internet rather than this machine or its networks.
@@ -467,6 +464,16 @@ fn public(ip: std::net::IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_pins_only_nonempty_public_dns_answers() {
+        let host = "fixture.invalid";
+        let public = "93.184.216.34:443".parse().unwrap();
+        let local = "127.0.0.1:443".parse().unwrap();
+        assert_eq!(public_addresses(host, [public]).unwrap(), [public]);
+        assert!(public_addresses(host, []).unwrap_err().to_string().contains("no addresses resolved"));
+        assert!(public_addresses(host, [public, local]).unwrap_err().to_string().contains("not a public address"));
+    }
 
     #[tokio::test]
     async fn searxng_results_are_listed() {
