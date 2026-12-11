@@ -23,7 +23,19 @@ pub(super) fn card(
 ) -> Value {
     let Workspace { root, small } = workspace;
     let commands = crate::policy::shell_commands(input);
-    let command = if tool == "shell" { commands.join("\n") } else { String::new() };
+    let command = match tool {
+        "shell" => commands.join("\n"),
+        "computer" if input["action"] == "batch" => serde_json::to_string_pretty(&input["steps"]).unwrap_or_default(),
+        "computer" if input["action"] == "invoke" => {
+            format!(
+                "{} {} {:?}",
+                input["operation"].as_str().unwrap_or(""),
+                input["role"].as_str().unwrap_or(""),
+                input["name"].as_str().unwrap_or("")
+            )
+        }
+        _ => String::new(),
+    };
     let files = input["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).chain(input["path"].as_str());
     let files = files
         .map(|path| {

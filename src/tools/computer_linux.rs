@@ -132,9 +132,22 @@ impl Computer {
 
 fn request(mut input: Value, apps: &std::collections::BTreeMap<String, std::path::PathBuf>) -> Result<Value> {
     let action = str_arg(&input, "action");
-    ensure!(matches!(action, "open" | "tree" | "invoke" | "screenshot"), "unknown computer action");
+    ensure!(matches!(action, "open" | "tree" | "invoke" | "batch" | "screenshot"), "unknown computer action");
     if action == "invoke" {
         ensure!(["name", "role", "operation"].iter().all(|key| !str_arg(&input, key).is_empty()), "invoke needs name, role and operation");
+    } else if action == "batch" {
+        let steps = input["steps"].as_array().filter(|steps| (1..=8).contains(&steps.len())).context("batch needs 1–8 steps")?;
+        for step in steps {
+            ensure!(
+                ["name", "role", "operation"].iter().all(|key| !str_arg(step, key).is_empty()),
+                "each step needs name, role and operation"
+            );
+            let expected = &step["expect"];
+            ensure!(
+                ["name", "role"].iter().all(|key| !str_arg(expected, key).is_empty()) && expected["present"].is_boolean(),
+                "each step needs expect.name, expect.role and expect.present"
+            );
+        }
     }
     if action != "screenshot" {
         let app = str_arg(&input, "app");
@@ -152,11 +165,16 @@ impl Tool for Computer {
     fn spec(&self) -> crate::message::ToolSpec {
         spec(
             "computer",
-            "Control an isolated Linux desktop with no network or workspace access. Open an explicitly configured app by alias, inspect its AT-SPI tree, invoke a unique element by exact name and role without moving the pointer, or take a screenshot. Prefer files or the browser when suitable.",
+            "Control an isolated Linux desktop with no network or workspace access. Open a configured app by alias, inspect its AT-SPI tree, invoke a unique element by exact name and role without moving the pointer, or take a screenshot. Use batch for up to 8 actions in one app; each action requires a tree postcondition, and the first failure stops the batch. Prefer files or the browser when suitable.",
             json!({"type":"object","properties":{
-                "action":{"enum":["open","tree","invoke","screenshot"]},
+                "action":{"enum":["open","tree","invoke","batch","screenshot"]},
                 "app":{"type":"string"},"name":{"type":"string"},"role":{"type":"string"},
-                "operation":{"type":"string","description":"Exact accessibility action listed in the tree"}
+                "operation":{"type":"string","description":"Exact accessibility action listed in the tree"},
+                "steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
+                    "name":{"type":"string"},"role":{"type":"string"},"operation":{"type":"string"},
+                    "expect":{"type":"object","properties":{"name":{"type":"string"},"role":{"type":"string"},"present":{"type":"boolean"}},
+                    "required":["name","role","present"]}
+                },"required":["name","role","operation","expect"]}}
             },"required":["action"]}),
         )
     }
@@ -166,7 +184,14 @@ impl Tool for Computer {
     }
 
     fn title(&self, input: &Value) -> String {
-        format!("isolated computer {} {}", str_arg(input, "action"), str_arg(input, "app"))
+        let action = str_arg(input, "action");
+        let app = str_arg(input, "app");
+        let detail = match action {
+            "invoke" => format!(": {} {} {:?}", str_arg(input, "operation"), str_arg(input, "role"), str_arg(input, "name")),
+            "batch" => format!(": {}", input["steps"]),
+            _ => String::new(),
+        };
+        format!("isolated computer {action} {app}{detail}")
     }
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
@@ -226,7 +251,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 window = Gtk.Window(title="Isolated fixture")
 button = Gtk.Button(label="Before")
-button.connect("clicked", lambda control: control.set_label("After"))
+button.connect("clicked", lambda control: control.set_label("After" if control.get_label() == "Before" else "Before"))
 window.add(button)
 window.show_all()
 Gtk.main()
@@ -246,11 +271,15 @@ os.chmod("/tmp/fixture", 0o700)
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let click = json!({"action":"invoke","app":"fixture","name":"Before","role":"push button","operation":"click"});
-            let reply = session.request(&click).await.unwrap();
-            assert!(reply.get("error").is_none(), "{reply}");
+            let batch = json!({"action":"batch","app":"fixture","steps":[
+                {"name":"Before","role":"push button","operation":"click","expect":{"name":"After","role":"push button","present":true}},
+                {"name":"After","role":"push button","operation":"click","expect":{"name":"After","role":"push button","present":true}},
+                {"name":"Before","role":"push button","operation":"click","expect":{"name":"After","role":"push button","present":true}}
+            ]});
+            let reply = session.request(&batch).await.unwrap();
+            assert!(reply["error"].as_str().is_some_and(|error| error.contains("Step 2 (1 verified)")), "{reply}");
             let reply = session.request(&tree).await.unwrap();
-            assert!(reply["text"].as_str().is_some_and(|text| text.contains("After")), "{reply}");
+            assert!(reply["text"].as_str().is_some_and(|text| text.contains("Before")), "{reply}");
             let response = session.request(&json!({"action":"screenshot"})).await.unwrap();
             assert!(response["png"].as_str().is_some_and(|image| image.starts_with("iVBOR")), "{response}");
         })
