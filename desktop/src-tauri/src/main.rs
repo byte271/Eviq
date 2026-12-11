@@ -383,8 +383,11 @@ async fn session_data(project: String, session: Option<String>, export_timeline:
 async fn ensemble_scan() -> Result<Value, String> {
     let root = std::env::current_dir().map_err(|_| "Could not locate the application directory.")?;
     let mut command = core(&root)?;
-    command.arg("desktop-ensemble").stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = command.output().await.map_err(|_| "Could not start the bundled Eviq core.")?;
+    command.arg("desktop-ensemble").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(90), command.output())
+        .await
+        .map_err(|_| "Checking for agents timed out.")?
+        .map_err(|_| "Could not start the bundled Eviq core.")?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
