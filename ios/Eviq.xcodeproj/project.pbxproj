@@ -1,0 +1,422 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1ED8DF4612E702DAC56F37AF /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB16913CB82320A699212099 /* Protocol.swift */; };
+		284E91AB913B2EED998A0FAE /* RemoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 879878A0194E3BEC262D1082 /* RemoteTests.swift */; };
+		33A04DB9B2598D71E871ED69 /* EviqApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2E48FBC0F17F911CB1580C /* EviqApp.swift */; };
+		6191A4F2CCF5B9BC9331ED19 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2639FCE8E7DEB97C21BBC95F /* Assets.xcassets */; };
+		811285A38E40E0DF07A6A240 /* Remote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1644F7148CE31E228603A6A5 /* Remote.swift */; };
+		F6A9FA55A8FE70299D6E7F0E /* Conversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36ACD9F6652B0822D2C014C9 /* Conversation.swift */; };
+		F72BC7BF8562AEE6A5996C93 /* PairPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47184D96EF4DD24D7F44CD0E /* PairPage.swift */; };
+		FE82ABF395221D3377A3D5F5 /* Motion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3571D4E9B7935676C1D36B6D /* Motion.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		5CE6B5E2023824F0C38728AA /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 17EA30C20454504621A4487F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4F655B892DC95204BAC7362E;
+			remoteInfo = Eviq;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		04195C47C51D92A2D5B3A440 /* Eviq.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Eviq.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1644F7148CE31E228603A6A5 /* Remote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Remote.swift; sourceTree = "<group>"; };
+		2639FCE8E7DEB97C21BBC95F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		34443633E2B624359D25ECFE /* EviqTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = EviqTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		3571D4E9B7935676C1D36B6D /* Motion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Motion.swift; sourceTree = "<group>"; };
+		36ACD9F6652B0822D2C014C9 /* Conversation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Conversation.swift; sourceTree = "<group>"; };
+		47184D96EF4DD24D7F44CD0E /* PairPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairPage.swift; sourceTree = "<group>"; };
+		4D38AB6C675EE770EECFC932 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		879878A0194E3BEC262D1082 /* RemoteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTests.swift; sourceTree = "<group>"; };
+		BB16913CB82320A699212099 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
+		CD2E48FBC0F17F911CB1580C /* EviqApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EviqApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		365CF89B3D43CFD8212B86AC /* EviqTests */ = {
+			isa = PBXGroup;
+			children = (
+				879878A0194E3BEC262D1082 /* RemoteTests.swift */,
+			);
+			path = EviqTests;
+			sourceTree = "<group>";
+		};
+		538CE67046D51F8F475E94ED /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				04195C47C51D92A2D5B3A440 /* Eviq.app */,
+				34443633E2B624359D25ECFE /* EviqTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		76876C841F4804631B33BB74 = {
+			isa = PBXGroup;
+			children = (
+				D76D354D4046CB75A3AF3BFD /* Eviq */,
+				365CF89B3D43CFD8212B86AC /* EviqTests */,
+				538CE67046D51F8F475E94ED /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D76D354D4046CB75A3AF3BFD /* Eviq */ = {
+			isa = PBXGroup;
+			children = (
+				2639FCE8E7DEB97C21BBC95F /* Assets.xcassets */,
+				36ACD9F6652B0822D2C014C9 /* Conversation.swift */,
+				CD2E48FBC0F17F911CB1580C /* EviqApp.swift */,
+				4D38AB6C675EE770EECFC932 /* Info.plist */,
+				3571D4E9B7935676C1D36B6D /* Motion.swift */,
+				47184D96EF4DD24D7F44CD0E /* PairPage.swift */,
+				BB16913CB82320A699212099 /* Protocol.swift */,
+				1644F7148CE31E228603A6A5 /* Remote.swift */,
+			);
+			path = Eviq;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		153041E2908BDEED51086499 /* EviqTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C186488581221DE5420F3513 /* Build configuration list for PBXNativeTarget "EviqTests" */;
+			buildPhases = (
+				035B24CDF174F5EE7CE8C57F /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0BBED1A56F8B1B63B8224F90 /* PBXTargetDependency */,
+			);
+			name = EviqTests;
+			packageProductDependencies = (
+			);
+			productName = EviqTests;
+			productReference = 34443633E2B624359D25ECFE /* EviqTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		4F655B892DC95204BAC7362E /* Eviq */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 18F5F96C66D761F66EA1E8C3 /* Build configuration list for PBXNativeTarget "Eviq" */;
+			buildPhases = (
+				14347C468FA3AD2550D863FB /* Sources */,
+				586C967997D642C792463FD2 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Eviq;
+			packageProductDependencies = (
+			);
+			productName = Eviq;
+			productReference = 04195C47C51D92A2D5B3A440 /* Eviq.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		17EA30C20454504621A4487F /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+			};
+			buildConfigurationList = A5D3189ED3C9C28FB9423311 /* Build configuration list for PBXProject "Eviq" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 76876C841F4804631B33BB74;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4F655B892DC95204BAC7362E /* Eviq */,
+				153041E2908BDEED51086499 /* EviqTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		586C967997D642C792463FD2 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6191A4F2CCF5B9BC9331ED19 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		035B24CDF174F5EE7CE8C57F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				284E91AB913B2EED998A0FAE /* RemoteTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		14347C468FA3AD2550D863FB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F6A9FA55A8FE70299D6E7F0E /* Conversation.swift in Sources */,
+				33A04DB9B2598D71E871ED69 /* EviqApp.swift in Sources */,
+				FE82ABF395221D3377A3D5F5 /* Motion.swift in Sources */,
+				F72BC7BF8562AEE6A5996C93 /* PairPage.swift in Sources */,
+				1ED8DF4612E702DAC56F37AF /* Protocol.swift in Sources */,
+				811285A38E40E0DF07A6A240 /* Remote.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		0BBED1A56F8B1B63B8224F90 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4F655B892DC95204BAC7362E /* Eviq */;
+			targetProxy = 5CE6B5E2023824F0C38728AA /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		4112A5B97B11A9C92FFD0D98 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		4236D33EB1FE79919BBFF523 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Eviq/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eviq.remote;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		94D00B69E102F5822A7A2DE8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		C01E46087C9ED248405F0ED0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eviq.EviqTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Eviq.app/Eviq";
+			};
+			name = Debug;
+		};
+		F3D7E8822F82C8BFF49C8F5B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eviq.EviqTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Eviq.app/Eviq";
+			};
+			name = Release;
+		};
+		F4CA1EEDD9B2A0625006AD88 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Eviq/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eviq.remote;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		18F5F96C66D761F66EA1E8C3 /* Build configuration list for PBXNativeTarget "Eviq" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4236D33EB1FE79919BBFF523 /* Debug */,
+				F4CA1EEDD9B2A0625006AD88 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A5D3189ED3C9C28FB9423311 /* Build configuration list for PBXProject "Eviq" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4112A5B97B11A9C92FFD0D98 /* Debug */,
+				94D00B69E102F5822A7A2DE8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C186488581221DE5420F3513 /* Build configuration list for PBXNativeTarget "EviqTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C01E46087C9ED248405F0ED0 /* Debug */,
+				F3D7E8822F82C8BFF49C8F5B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 17EA30C20454504621A4487F /* Project object */;
+}
