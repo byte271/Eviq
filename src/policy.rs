@@ -57,7 +57,10 @@ impl Policy {
 
     pub fn check(&self, tool: &str, effect: Effect, input: &Value) -> Verdict {
         let cmds = shell_commands(input);
-        let granted = input["network"] == true || input["git_write"] == true;
+        // A git command that changes history needs the `.git` grant even when the model forgot
+        // `git_write`. Read-only git commands stay on the fast path.
+        let writes_git = tool == "shell" && cmds.iter().any(|command| crate::tools::writes_git(command));
+        let granted = input["network"] == true || input["git_write"] == true || writes_git;
         if self.mode == Mode::Full
             || effect == Effect::Read
             || (tool == "shell" && !granted && cmds.iter().all(|command| is_read_only(command)))
@@ -86,7 +89,7 @@ impl Policy {
         let all_allowed =
             cmds.iter().all(|command| (!granted && is_read_only(command)) || self.command_allowed(command, input["network"] == true));
         if tool == "shell"
-            && ((!all_allowed && (cmds.iter().any(|command| installs(command)) || input["git_write"] == true))
+            && ((!all_allowed && (cmds.iter().any(|command| installs(command)) || input["git_write"] == true || writes_git))
                 || (self.mode == Mode::Auto && input["network"] == true && !all_allowed))
         {
             return Verdict::Ask;
@@ -248,7 +251,9 @@ mod tests {
         assert_eq!(go.check("edit", Effect::Write, &json!({})), Verdict::Allow);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "ls src"})), Verdict::Allow);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "cargo test -q"})), Verdict::Allow);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git commit -m x"})), Verdict::Allow);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git commit -m x", "git_write": true})), Verdict::Allow);
+        assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git commit -m x"})), Verdict::Ask);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "rm -rf tmp"})), Verdict::Ask);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git push"})), Verdict::Ask);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "pip install requests"})), Verdict::Ask);

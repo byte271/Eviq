@@ -3,13 +3,21 @@
 ## Unreleased
 
 - **`go` mode.** Ordinary commands and workspace edits run inside the sandbox. Deletes, pushes,
-  installs, and network still ask. `full` remains the mode that turns the sandbox off.
+  installs, and network still ask. `full` remains the mode that turns the sandbox off. A `go`
+  parent does not hand its writing subagents a looser mode, and those subagents still cannot
+  write `.git`.
+- **Git writes.** A command that changes git history is treated as `git_write` even when the
+  model omits the flag, so the sandbox can record the commit and every mode except `go` and
+  `full` still asks.
 - **Commit messages.** `git commit` requires `-m`. API keys are masked, and lines that are a
-  session id, a machine path, or a note that the project is English-only are removed.
+  session id, a machine path, or a note that the project is English-only are removed. A `-F` file
+  is read, scrubbed, and passed as `-m`.
 - **Long sessions.** The brief restates the exact project instruction file. Dropped history keeps
-  the first and last user messages. `eviq session list` shows a resume card cut from the log.
-- **Terminal.** The tab title follows the session. The idle welcome screen stays still. The footer
-  always shows context use. Pasted rich text becomes plain text.
+  the first and last user messages. `eviq session` and the interrupted-session prompt show a resume
+  card cut from the log: the first user message, the last reply, and the message count.
+- **Terminal.** The tab title is the short session id plus the current request, or the session
+  name or first prompt before that. The idle welcome screen stays still. The footer always shows
+  context use. Pasted rich text becomes plain text.
 
 ## 0.1.0 - 2026-12-10
 

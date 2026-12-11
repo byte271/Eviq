@@ -84,6 +84,10 @@ pub struct Status {
     pub model: String,
     pub mode: String,
     pub name: Option<String>,
+    /// Session id, so a terminal tab can be told apart from another Eviq.
+    pub id: String,
+    /// Session name, or the first prompt, for the tab before a new request exists.
+    pub topic: String,
     pub effort: Option<Effort>,
     pub context: (usize, usize),
     pub computer: bool,
@@ -212,6 +216,8 @@ pub fn status(agent: &Agent) -> Status {
         model: agent.provider.label(),
         mode: command::mode_name(agent.policy.mode).into(),
         name: s.name.clone(),
+        id: s.id.clone(),
+        topic: s.title().lines().next().unwrap_or("").trim().to_string(),
         effort: agent.provider.effort_level(),
         context: (crate::context::size(&crate::context::project(s)), agent.settings.context),
         computer: agent.tools.get("computer").is_some(),
@@ -247,10 +253,7 @@ pub fn replay(agent: &Agent) -> Vec<Block> {
         }
     }
     if !out.is_empty() {
-        out.push(Block::new(Body::Note(
-            Tone::Quiet,
-            format!("resumed session {} · {} messages", agent.session.id, agent.session.messages.len()),
-        )));
+        out.push(Block::new(Body::Note(Tone::Quiet, format!("resumed {}\n{}", agent.session.id, agent.session.resume_card()))));
     }
     out
 }
