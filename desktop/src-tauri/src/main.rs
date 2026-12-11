@@ -379,6 +379,18 @@ async fn session_data(project: String, session: Option<String>, export_timeline:
 }
 
 #[tauri::command]
+async fn ensemble_scan() -> Result<Value, String> {
+    let root = std::env::current_dir().map_err(|_| "Could not locate the application directory.")?;
+    let mut command = core(&root)?;
+    command.arg("desktop-ensemble").stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = command.output().await.map_err(|_| "Could not start the bundled Eviq core.")?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the ensemble response.".into())
+}
+
+#[tauri::command]
 async fn network_data(policy: Option<Value>) -> Result<Value, String> {
     let root = std::env::current_dir().map_err(|_| "Could not locate the application directory.")?;
     let mut command = core(&root)?;
@@ -494,6 +506,7 @@ async fn send_prompt(
     ecosystem: Option<String>,
     mode: Option<String>,
     effort: Option<String>,
+    ensemble: Option<String>,
     look: Option<std::collections::BTreeMap<String, String>>,
 ) -> Result<(), String> {
     let look = look.unwrap_or_default();
@@ -558,6 +571,10 @@ async fn send_prompt(
     command.env_remove("EVIQ_EFFORT");
     if let Some(effort) = &effort {
         command.env("EVIQ_EFFORT", effort);
+    }
+    command.env_remove("EVIQ_ENSEMBLE");
+    if let Some(ensemble) = ensemble.filter(|ensemble| !ensemble.is_empty()) {
+        command.env("EVIQ_ENSEMBLE", ensemble);
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -856,6 +873,7 @@ fn main() {
             host_desktop,
             host_apps,
             session_data,
+            ensemble_scan,
             project_info,
             network_data,
             mcp_data,

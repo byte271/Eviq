@@ -15,6 +15,7 @@ mod context;
 mod desktop;
 mod diff;
 mod doctor;
+mod ensemble;
 mod ecosystem;
 mod hook;
 mod html;
@@ -142,6 +143,8 @@ enum Command {
     DesktopLegacyKey,
     #[command(hide = true)]
     DesktopMcp,
+    #[command(hide = true)]
+    DesktopEnsemble,
     #[command(hide = true)]
     DesktopSkills,
     /// List or delete this workspace's sessions.
@@ -525,6 +528,10 @@ fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
 async fn run(cli: Cli) -> Result<()> {
     if matches!(cli.command, Some(Command::DesktopLegacyKey)) {
         return desktop::legacy_key();
+    }
+    if matches!(cli.command, Some(Command::DesktopEnsemble)) {
+        println!("{}", serde_json::to_string(&ensemble::scan().await)?);
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     if let Some(Command::Mcp { action: McpAction::Authorize { name } }) = &cli.command {
@@ -1163,6 +1170,14 @@ async fn run(cli: Cli) -> Result<()> {
     index::warm(&root);
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
     agent.roles = role::available(&root, config::config_dir().as_deref(), trusted);
+    if let Some(spec) = std::env::var("EVIQ_ENSEMBLE").ok().filter(|spec| !spec.is_empty()) {
+        let external: Vec<_> = ensemble::roles(&spec).into_iter().filter(|role| !agent.roles.iter().any(|known| known.name == role.name)).collect();
+        if !external.is_empty() {
+            agent.roles.extend(external);
+            agent.settings.system.push_str("\n\n");
+            agent.settings.system.push_str(ensemble::SYSTEM);
+        }
+    }
     if !found.is_empty() {
         agent.tools.add(skill::SkillTool(found));
     }
