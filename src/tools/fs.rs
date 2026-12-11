@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::fs as stdfs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
@@ -423,7 +423,7 @@ impl Tool for Edit {
             }
             let path = cx.writable(&a.path)?;
             let rel = cx.rel(&path);
-            let bytes = stdfs::read(&path).with_context(|| format!("{rel} does not exist; use `write` to create it"))?;
+            let bytes = read_for_write(&path).with_context(|| format!("cannot open {rel} for editing; use `write` to create it"))?;
             if is_binary(&bytes) {
                 bail!("{rel} is binary");
             }
@@ -452,6 +452,7 @@ impl Tool for Edit {
                     "the edits leave {rel} unchanged; repeating this edit cannot help. Reconcile all test expectations or probe uncertain language semantics, then choose a different edit"
                 );
             }
+            cx.recheck_write(&path)?;
             replace_file(&path, applied.text.as_bytes())?;
             invalidate_python_cache(&path);
             drop(write_lock);
@@ -522,7 +523,7 @@ impl Tool for Write {
             }
             let path = cx.writable(&a.path)?;
             let rel = cx.rel(&path);
-            let before = match stdfs::read(&path) {
+            let before = match read_for_write(&path) {
                 Ok(bytes) => {
                     let seen = cx.state.lock().unwrap().seen.get(&path).copied();
                     if seen != Some(Digest::of(&bytes)) {
@@ -537,9 +538,11 @@ impl Tool for Write {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e).with_context(|| format!("cannot read {rel} before writing")),
             };
+            cx.recheck_write(&path)?;
             if let Some(parent) = path.parent() {
                 stdfs::create_dir_all(parent)?;
             }
+            cx.recheck_write(&path)?;
             let verb = if before.is_some() {
                 replace_file(&path, a.content.as_bytes())?;
                 "Rewrote"
@@ -600,8 +603,22 @@ pub(super) fn invalidate_python_cache(path: &std::path::Path) {
     }
 }
 
+pub(super) fn read_for_write(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = stdfs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds the snapshot size limit"));
+    }
+    Ok(bytes)
+}
+
 fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    let existing = stdfs::OpenOptions::new().write(true).open(path)?;
+    let existing = stdfs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     crate::snapshot::durable_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
 }
 

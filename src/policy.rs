@@ -98,7 +98,7 @@ impl Policy {
             (Mode::Auto | Mode::Full | Mode::Go, _) | (_, Effect::Read) => Verdict::Allow,
             (Mode::Plan, _) => Verdict::Ask,
             (Mode::Guarded, Effect::Write) => Verdict::Allow,
-            (Mode::Ask, Effect::Write) if self.tools.contains(tool) => Verdict::Allow,
+            (Mode::Ask, Effect::Write) if self.tools.contains(&rule(tool, input)) => Verdict::Allow,
             (Mode::Ask, Effect::Write) => Verdict::Ask,
             (_, Effect::Exec) if tool == "shell" => {
                 if all_allowed {
@@ -154,7 +154,8 @@ impl Policy {
 pub fn rule(tool: &str, input: &Value) -> String {
     match tool {
         "fetch" => format!("fetch {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
-        "read" | "find" | "grep" | "outline" => format!("{tool} {}", input["path"].as_str().unwrap_or("")),
+        "read" | "find" | "grep" | "outline" | "edit" | "write" => format!("{tool} {}", input["path"].as_str().unwrap_or("")),
+        "apply_patch" | "revert" => format!("{tool} {}", input["paths"]),
         "computer" => format!("computer {}", input.get("action").and_then(Value::as_str).unwrap_or("")),
         "browser" => match input.get("action").and_then(Value::as_str).unwrap_or("") {
             "open" => format!("browser open {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),

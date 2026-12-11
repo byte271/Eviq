@@ -427,19 +427,19 @@ impl Agent {
             let lexical = self.ctx.path(p);
             !lexical.starts_with(&self.ctx.root) || self.ctx.readable(p).is_ok_and(|real| !real.starts_with(&self.ctx.root))
         });
-        let path = input.get("path").and_then(Value::as_str).map(|p| self.ctx.path(p));
-        match (effect, name, path) {
-            (Effect::Read, _, _) if read_outside => Effect::Exec,
-            (Effect::Write, "edit" | "write", Some(p)) if crate::tools::is_agent_config(&self.ctx.rel(&p)) => Effect::Exec,
-            (Effect::Write, "apply_patch", _)
-                if crate::tools::patch_paths(crate::tools::patch_text(input))
-                    .iter()
-                    .any(|p| crate::tools::is_agent_config(&self.ctx.rel(&self.ctx.path(p)))) =>
-            {
-                Effect::Exec
-            }
-            _ => effect,
+        if effect == Effect::Read && read_outside {
+            return Effect::Exec;
         }
+        if effect == Effect::Write
+            && self.ctx.write_targets(name, input).and_then(Result::ok).is_some_and(|paths| self.protected_write(&paths))
+        {
+            return Effect::Exec;
+        }
+        effect
+    }
+
+    fn protected_write(&self, paths: &[std::path::PathBuf]) -> bool {
+        paths.iter().any(|p| crate::tools::is_agent_config(&self.ctx.rel(p)))
     }
 
     /// Policy for this call. A nested agent may not use a `go` allow to write `.git`: that grant
@@ -2008,12 +2008,36 @@ impl Agent {
                 i = end;
                 continue;
             }
-            let effect = self.effect(name, input);
+            let mut effect = self.effect(name, input);
             let title = self.title(name, input);
             let resolved = Ctx::read_target(name, input).map(|p| self.ctx.readable(p));
+            let revert = (name == "revert" && self.store.is_some()).then(|| self.revert_paths(input));
+            let writes = if let Some(revert) = &revert {
+                Some(revert.as_ref().map(|paths| paths.iter().map(|p| self.root().join(p)).collect()).map_err(|e| anyhow!("{e:#}")))
+            } else {
+                self.ctx.write_targets(name, input)
+            };
             let mut approval_input = input.clone();
-            let approval_title = match resolved.as_ref() {
-                Some(Ok(path)) => {
+            let write_display = writes.as_ref().map(|result| {
+                let paths = result.as_ref().map_err(|e| format!("{e:#}"))?;
+                paths
+                    .iter()
+                    .map(|p| p.to_str().ok_or_else(|| "The write target is not UTF-8.".to_owned()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            });
+            let approval_title = match (&write_display, &resolved) {
+                (Some(Ok(paths)), _) => {
+                    if writes.as_ref().is_some_and(|p| p.as_ref().is_ok_and(|p| self.protected_write(p))) {
+                        effect = Effect::Exec;
+                    }
+                    if matches!(name.as_str(), "edit" | "write") {
+                        approval_input["path"] = json!(paths[0]);
+                    } else {
+                        approval_input["paths"] = json!(paths);
+                    }
+                    format!("{name} {}", paths.join(", "))
+                }
+                (_, Some(Ok(path))) => {
                     if let Some(path) = path.to_str() {
                         approval_input["path"] = Value::String(path.to_owned());
                     }
@@ -2024,6 +2048,7 @@ impl Agent {
             host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
             let verdict = match self.guard(name, input, host).await {
                 Some(o) => Verdict::Deny(o.content),
+                None if let Some(Err(why)) = write_display => Verdict::Deny(why),
                 None if self.depth > 0 && effect == Effect::Exec && resolved.is_some() => {
                     Verdict::Deny("Subagents cannot read outside their workspace.".into())
                 }
@@ -2080,7 +2105,15 @@ impl Agent {
             };
             let outcome = match allowed {
                 Ok(()) => {
-                    let o = self.call_file_read(name, input.clone(), resolved).await;
+                    let o = if let Some(Ok(paths)) = &revert {
+                        self.revert_tool(input, Some(paths))
+                    } else if let Some(Ok(expected)) = &writes
+                        && !self.ctx.write_targets(name, input).is_some_and(|actual| actual.is_ok_and(|paths| paths == *expected))
+                    {
+                        Outcome::fail("The write target changed; try again to review its location.")
+                    } else {
+                        self.call_file_read(name, input.clone(), resolved).await
+                    };
                     self.record_tool_outcome(
                         name,
                         input,
@@ -2228,7 +2261,7 @@ impl Agent {
             }
             match name {
                 "changes" if self.store.is_some() => return self.changes_tool(&input),
-                "revert" if self.store.is_some() => return self.revert_tool(&input),
+                "revert" if self.store.is_some() => return self.revert_tool(&input, None),
                 "recall" if self.session.dir.is_some() && self.tools.get("recall").is_some() => return self.recall_tool(&input),
                 _ => {}
             }
@@ -6463,6 +6496,85 @@ pub(crate) mod tests {
         let allowed = a.call_file_read("read", json!({"path":"alias.py"}), Some(Ok(outside))).await;
         assert!(allowed.content.contains("def external_fixture"), "{}", allowed.content);
         assert!(a.ctx.writable("alias.py").is_err());
+    }
+
+    #[tokio::test]
+    async fn approving_one_mutation_path_does_not_approve_another() {
+        struct Approvals(Vec<String>);
+
+        impl Host for Approvals {
+            fn event(&mut self, _: Event) {}
+
+            fn approve(&mut self, _: &str, _: &str, input: &Value) -> Approval {
+                self.0.push(input["path"].as_str().unwrap().into());
+                Approval::Always
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        a.policy = Policy::new(Mode::Ask, []);
+        let mut host = Approvals(Vec::new());
+        let calls = [("create", "sub/../new.txt"), ("replace", "./new.txt"), ("another", "other.txt")]
+            .map(|(id, path)| (id.into(), "write".into(), json!({"path": path, "content": id})))
+            .to_vec();
+        a.execute(calls, None, &mut Evidence::Clear, false, None, &mut host).await.unwrap();
+        assert_eq!(host.0, [a.root().join("new.txt").display().to_string(), a.root().join("other.txt").display().to_string()]);
+        assert_eq!(std::fs::read_to_string(a.root().join("new.txt")).unwrap(), "replace");
+    }
+
+    #[tokio::test]
+    async fn mutation_rechecks_a_parent_changed_during_approval() {
+        struct ReplaceParent {
+            parent: std::path::PathBuf,
+            outside: std::path::PathBuf,
+            asked: bool,
+        }
+        impl Host for ReplaceParent {
+            fn event(&mut self, _: Event) {}
+
+            fn approve(&mut self, _: &str, _: &str, input: &Value) -> Approval {
+                assert_eq!(input["path"], json!(self.parent.join("new.txt")));
+                std::fs::remove_dir(&self.parent).unwrap();
+                std::os::unix::fs::symlink(&self.outside, &self.parent).unwrap();
+                self.asked = true;
+                Approval::Once
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        a.policy = Policy::new(Mode::Ask, []);
+        let parent = a.root().join("parent");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let mut host = ReplaceParent { parent, outside: outside.clone(), asked: false };
+        let calls = vec![("w".into(), "write".into(), json!({"path": "parent/new.txt", "content": "hello"}))];
+        a.execute(calls, None, &mut Evidence::Clear, false, None, &mut host).await.unwrap();
+        assert!(host.asked);
+        assert!(!outside.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn patch_rejects_unsafe_move_destinations_and_delete_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(dir.path(), vec![]);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("file.txt"), "preserve").unwrap();
+        std::os::unix::fs::symlink(&outside, a.root().join("alias")).unwrap();
+        for patch in [
+            "*** Begin Patch\n*** Update File: a.txt\n*** Move to: alias/new.txt\n@@\n-one\n+two\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: alias/file.txt\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: ../outside/file.txt\n*** End Patch",
+        ] {
+            let o = a.call("apply_patch", json!({"input": patch})).await;
+            assert!(o.error, "{}", o.content);
+        }
+        assert_eq!(std::fs::read_to_string(a.root().join("a.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(outside.join("file.txt")).unwrap(), "preserve");
+        assert!(!outside.join("new.txt").exists());
     }
 
     #[tokio::test]

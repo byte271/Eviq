@@ -127,6 +127,24 @@ impl Ctx {
         }
     }
 
+    pub fn write_targets(&self, name: &str, input: &Value) -> Option<Result<Vec<PathBuf>>> {
+        let paths = match name {
+            "edit" | "write" => vec![input.get("path").and_then(Value::as_str)?.to_owned()],
+            "apply_patch" => match patch::checked_patch_paths(patch_text(input)) {
+                Ok(paths) => paths,
+                Err(err) => return Some(Err(err)),
+            },
+            _ => return None,
+        };
+        Some((|| {
+            let paths: Vec<_> = paths.iter().map(|path| self.writable(path)).collect::<Result<_>>()?;
+            if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
+                bail!("the patch targets the same location more than once");
+            }
+            Ok(paths)
+        })())
+    }
+
     /// Like `path`, but only inside the workspace, where the time machine can undo changes.
     pub fn writable(&self, p: &str) -> Result<PathBuf> {
         let path = self.path(p);
@@ -144,7 +162,23 @@ impl Ctx {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
+        for existing in path.ancestors() {
+            match existing.canonicalize() {
+                Ok(real) if real == existing => break,
+                Ok(_) => bail!("refusing to write through a redirected path: {p}"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && existing != self.root => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(path)
+    }
+
+    pub fn recheck_write(&self, path: &Path) -> Result<()> {
+        let raw = path.to_str().ok_or_else(|| anyhow!("The write target is not UTF-8."))?;
+        if self.writable(raw)? != path {
+            bail!("The write target changed; try again to review its location.");
+        }
+        Ok(())
     }
 
     pub fn rel(&self, p: &Path) -> String {

@@ -55,16 +55,17 @@ pub fn patch_text(input: &Value) -> &str {
 
 /// Every path a patch touches, for policy checks before it runs.
 pub fn patch_paths(text: &str) -> Vec<String> {
-    parse(text)
-        .map(|ops| {
-            ops.into_iter()
-                .flat_map(|op| match op {
-                    Op::Add { path, .. } | Op::Delete { path } => vec![path],
-                    Op::Update { path, to, .. } => std::iter::once(path).chain(to).collect(),
-                })
-                .collect()
+    checked_patch_paths(text).unwrap_or_default()
+}
+
+pub(super) fn checked_patch_paths(text: &str) -> Result<Vec<String>> {
+    Ok(parse(text)?
+        .into_iter()
+        .flat_map(|op| match op {
+            Op::Add { path, .. } | Op::Delete { path } => vec![path],
+            Op::Update { path, to, .. } => std::iter::once(path).chain(to).collect(),
         })
-        .unwrap_or_default()
+        .collect())
 }
 
 /// Apply one update-file patch to an in-memory text. Used by oracle refinement, where the
@@ -274,6 +275,9 @@ impl Tool for ApplyPatch {
             if ops.is_empty() {
                 bail!("the patch changes nothing");
             }
+            if let Some(targets) = cx.write_targets("apply_patch", &input) {
+                targets?;
+            }
             // Work out every result first, so a failing hunk leaves every file untouched.
             let mut writes: Vec<(PathBuf, String, Option<String>)> = Vec::new();
             let mut deletes: Vec<PathBuf> = Vec::new();
@@ -300,7 +304,8 @@ impl Tool for ApplyPatch {
                     }
                     Op::Update { path, to, hunks } => {
                         let abs = cx.writable(path)?;
-                        let bytes = fs::read(&abs).with_context(|| format!("{path} does not exist; add it with `*** Add File:`"))?;
+                        let bytes = super::fs::read_for_write(&abs)
+                            .with_context(|| format!("cannot open {path} for patching; use `*** Add File:` to create it"))?;
                         if is_binary(&bytes) {
                             bail!("{path} is binary");
                         }
@@ -329,11 +334,18 @@ impl Tool for ApplyPatch {
                 }
             }
             for (abs, text, before) in &writes {
+                cx.recheck_write(abs)?;
                 if let Some(parent) = abs.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let mode = fs::metadata(abs).ok().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()));
-                crate::snapshot::durable_write(abs, text.as_bytes(), mode.or(Some(0o644)))?;
+                cx.recheck_write(abs)?;
+                if before.is_some() {
+                    let mode = fs::symlink_metadata(abs)?.permissions();
+                    let mode = std::os::unix::fs::PermissionsExt::mode(&mode);
+                    crate::snapshot::durable_write(abs, text.as_bytes(), Some(mode))?;
+                } else {
+                    crate::snapshot::durable_write_new(abs, text.as_bytes(), Some(0o644))?;
+                }
                 super::fs::invalidate_python_cache(abs);
                 let mut st = cx.state.lock().unwrap();
                 let was_seen = before.as_ref().is_some_and(|b| st.seen.get(abs) == Some(&Digest::of(b.as_bytes())));
@@ -344,6 +356,7 @@ impl Tool for ApplyPatch {
                 }
             }
             for abs in &deletes {
+                cx.recheck_write(abs)?;
                 fs::remove_file(abs)?;
                 super::fs::invalidate_python_cache(abs);
                 cx.state.lock().unwrap().seen.remove(abs);

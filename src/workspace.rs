@@ -150,36 +150,46 @@ impl Agent {
         run().unwrap_or_else(|e| Outcome::fail(format!("{e:#}")))
     }
 
-    pub(crate) fn revert_tool(&self, input: &Value) -> Outcome {
+    fn select_revert_paths(&self, input: &Value, changes: &[Change]) -> Result<Vec<String>> {
+        let paths: Vec<String> = match input.get("paths").and_then(Value::as_array) {
+            Some(ps) => ps
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|p| {
+                    let path = self.ctx.path(p);
+                    if !path.starts_with(self.root()) || path == self.root() {
+                        bail!("{p} is outside the workspace");
+                    }
+                    Ok(self.ctx.rel(&path))
+                })
+                .collect::<Result<_>>()?,
+            None => changes.iter().map(|c| c.path.clone()).collect(),
+        };
+        Ok(changes.iter().filter(|c| paths.contains(&c.path)).map(|c| c.path.clone()).collect())
+    }
+
+    pub(crate) fn revert_paths(&self, input: &Value) -> Result<Vec<String>> {
+        let (_, _, _, changes) = self.task_changes(input.get("to").and_then(Value::as_u64))?;
+        self.select_revert_paths(input, &changes)
+    }
+
+    pub(crate) fn revert_tool(&self, input: &Value, approved_paths: Option<&[String]>) -> Outcome {
         let run = || -> Result<Outcome> {
+            let _write_lock = self.ctx.lock_live_workspace_write()?;
+            anyhow::ensure!(self.root().canonicalize()? == self.root(), "The workspace root changed.");
             let to = input.get("to").and_then(Value::as_u64);
             let (at, before, now, changes) = self.task_changes(to)?;
             let store = self.store.as_ref().unwrap();
             let mut target = now.clone();
-            let paths: Vec<String> = match input.get("paths").and_then(Value::as_array) {
-                Some(ps) => ps
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|p| {
-                        let path = self.ctx.path(p);
-                        if !path.starts_with(self.root()) {
-                            bail!("{p} is outside the workspace");
-                        }
-                        Ok(self.ctx.rel(&path))
-                    })
-                    .collect::<Result<_>>()?,
-                None => changes.iter().map(|c| c.path.clone()).collect(),
+            let reverted = match approved_paths {
+                Some(paths) => changes.iter().filter(|c| paths.contains(&c.path)).map(|c| c.path.clone()).collect(),
+                None => self.select_revert_paths(input, &changes)?,
             };
-            let mut reverted = Vec::new();
-            for rel in &paths {
-                if !changes.iter().any(|c| c.path == *rel) {
-                    continue;
-                }
+            for rel in &reverted {
                 match before.get(rel) {
                     Some(e) => target.insert(rel.clone(), *e),
                     None => target.remove(rel),
                 };
-                reverted.push(rel.clone());
             }
             if reverted.is_empty() {
                 return Ok(Outcome::ok(format!("Nothing to revert: those files are unchanged since checkpoint {at}."), "revert: nothing"));
