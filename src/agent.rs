@@ -363,10 +363,14 @@ impl Agent {
             let loaded = self.session.messages.iter().rev().take_while(|m| !m.is_human_prompt()).find_map(|m| {
                 m.tool_uses().find_map(|(_, name, input)| (name == "tool_catalog").then(|| input["name"].as_str()).flatten())
             });
-            specs.retain(|t| {
-                CORE.contains(&t.name.as_str()) || hybrid && (matches!(t.name.as_str(), "grep" | "find") || loaded == Some(t.name.as_str()))
-            });
-            let mut specs: Vec<_> = specs.into_iter().map(|t| if loaded == Some(t.name.as_str()) { t } else { compact_spec(t) }).collect();
+            let base = |t: &ToolSpec| CORE.contains(&t.name.as_str()) || hybrid && matches!(t.name.as_str(), "grep" | "find");
+            let extra = if hybrid && let Some(index) = specs.iter().position(|t| loaded == Some(t.name.as_str()) && !base(t)) {
+                Some(specs.remove(index))
+            } else {
+                None
+            };
+            specs.retain(base);
+            let mut specs: Vec<_> = specs.into_iter().map(compact_spec).collect();
             if hybrid {
                 specs.extend(self.task_spec().map(compact_spec));
                 specs.push(spec(
@@ -374,6 +378,7 @@ impl Agent {
                     "List available toolbox names, or supply one exact name to load its schema on the next request.",
                     json!({"type":"object","properties":{"name":{"type":"string"}}}),
                 ));
+                specs.extend(extra);
             }
             return specs;
         }
@@ -7825,8 +7830,14 @@ def get(self, key):
     #[tokio::test]
     async fn hybrid_specs_load_named_tool_on_demand() {
         let dir = tempfile::tempdir().unwrap();
-        let mut a =
-            agent(dir.path(), vec![vec![tool("load", "tool_catalog", json!({"name":"outline"}))], vec![Block::Text { text: "OK".into() }]]);
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("load", "tool_catalog", json!({"name":"outline"}))],
+                vec![tool("load-core", "tool_catalog", json!({"name":"read"}))],
+                vec![Block::Text { text: "OK".into() }],
+            ],
+        );
         a.settings.small_model = true;
         a.settings.interface = crate::adaptive::Interface::HybridCompact;
         a.prompt("Inspect the available outline tool.", &mut Recorder::default()).await.unwrap();
@@ -7834,6 +7845,9 @@ def get(self, key):
         assert!(seen[0].tools.iter().any(|t| t.name == "tool_catalog"));
         assert!(!seen[0].tools.iter().any(|t| t.name == "outline"));
         assert!(seen[1].tools.iter().any(|t| t.name == "outline"));
+        let wire = |request: &Request| request.tools.iter().map(|t| json!([t.name, t.description, t.schema])).collect::<Vec<_>>();
+        assert_eq!(&wire(&seen[1])[..seen[0].tools.len()], wire(&seen[0]));
+        assert_eq!(wire(&seen[2]), wire(&seen[0]));
     }
 
     #[tokio::test]

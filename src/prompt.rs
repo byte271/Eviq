@@ -180,11 +180,10 @@ pub fn system(
     }
     let _ = write!(
         out,
-        "\n\n# Environment\n- Workspace: {}\n- Platform: {} {}\n- Shell: bash\n- Date: {}",
+        "\n\n# Environment\n- Workspace: {}\n- Platform: {} {}\n- Shell: bash\n- If the current date matters, check it with `date -u +%F`.",
         root.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        &crate::session::timestamp(crate::session::now())[..10],
     );
     if root.join(".git").exists() {
         out.push_str("\n- Git repository: yes (use git to inspect history and diffs)");
@@ -212,6 +211,22 @@ pub fn system(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_environment_does_not_embed_the_current_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = super::system(dir.path(), None, None, false, crate::adaptive::Interface::HybridCompact, Default::default());
+        let (_, environment) = prompt.split_once("\n\n# Environment\n").unwrap();
+        assert_eq!(
+            environment,
+            format!(
+                "- Workspace: {}\n- Platform: {} {}\n- Shell: bash\n- If the current date matters, check it with `date -u +%F`.",
+                dir.path().display(),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        );
+    }
+
     #[test]
     fn native_prompt_keeps_meta_tools_action_oriented() {
         let prompt =
