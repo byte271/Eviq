@@ -175,7 +175,7 @@ async fn token(http: &reqwest::Client, fields: &[(&str, &str)]) -> Result<Value>
     Ok(v)
 }
 
-fn form(fields: &[(&str, &str)]) -> String {
+pub(crate) fn form(fields: &[(&str, &str)]) -> String {
     let mut u = Url::parse("x:").unwrap();
     u.query_pairs_mut().extend_pairs(fields);
     u.query().unwrap_or_default().to_string()
@@ -207,7 +207,7 @@ async fn verify_id_token(http: &reqwest::Client, jwt: &str, client_id: &str, non
 }
 
 /// Waits for the browser's redirect to the loopback listener and answers it.
-async fn callback(listener: &tokio::net::TcpListener, state: &str, limit: Duration) -> Result<Url> {
+pub(crate) async fn callback(listener: &tokio::net::TcpListener, state: &str, limit: Duration) -> Result<Url> {
     tokio::time::timeout(limit, async {
         loop {
             let (mut sock, _) = listener.accept().await?;
@@ -258,7 +258,7 @@ async fn receive_callback(sock: &mut tokio::net::TcpStream, state: &str) -> std:
     Ok(url)
 }
 
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }

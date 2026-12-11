@@ -2,7 +2,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 
@@ -16,10 +16,11 @@ pub(super) struct Transport {
     url: Url,
     session: Mutex<Option<HeaderValue>>,
     version: OnceLock<&'static str>,
+    authorization: Option<HeaderValue>,
 }
 
 impl Transport {
-    pub(super) async fn new(url: &str, name: &str, session: &str) -> Result<Self> {
+    pub(super) async fn new(url: &str, name: &str, session: &str, oauth: Option<&super::OAuthConfig>) -> Result<Self> {
         let url = Url::parse(url).map_err(|_| anyhow::anyhow!("invalid MCP URL"))?;
         let loopback = url
             .host_str()
@@ -33,12 +34,15 @@ impl Transport {
                 && url.fragment().is_none(),
             "MCP URL must use HTTPS without user info or a fragment (HTTP is allowed for loopback IPs)"
         );
+        let authorization = oauth.map(|cfg| super::oauth::authorization(name, url.as_str(), cfg)).transpose()?;
         let http = http_client(builder(), &format!("mcp:{name}"), Some(session), Destinations::ConfiguredService).await?;
-        Ok(Self::with_client(url, http))
+        let mut transport = Self::with_client(url, http);
+        transport.authorization = authorization;
+        Ok(transport)
     }
 
     fn with_client(url: Url, http: HttpClient) -> Self {
-        Self { http, url, session: Mutex::new(None), version: OnceLock::new() }
+        Self { http, url, session: Mutex::new(None), version: OnceLock::new(), authorization: None }
     }
 
     pub(super) fn negotiate(&self, result: &Value) -> Result<()> {
@@ -56,6 +60,9 @@ impl Transport {
 
     async fn exchange(&self, msg: &Value, id: Option<u64>) -> Result<Value> {
         let mut req = self.http.post(self.url.clone()).header("accept", "application/json, text/event-stream").json(msg);
+        if let Some(value) = &self.authorization {
+            req = req.header(AUTHORIZATION, value.clone());
+        }
         if let Some(version) = self.version.get() {
             req = req.header("mcp-protocol-version", *version);
         }
@@ -109,7 +116,7 @@ impl Transport {
     }
 }
 
-fn builder() -> reqwest::ClientBuilder {
+pub(super) fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10))
 }
 

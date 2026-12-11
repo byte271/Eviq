@@ -221,6 +221,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum McpAction {
+    /// Authorize a configured remote server in the browser (Linux).
+    #[cfg(target_os = "linux")]
+    Authorize { name: String },
     /// Preview an explicit config file. Pass --apply only after reviewing its commands and URLs.
     Import {
         #[arg(value_enum)]
@@ -484,6 +487,10 @@ fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(Command::Mcp { action: McpAction::Authorize { name } }) = &cli.command {
+        return mcp::oauth::authorize(name).await;
+    }
     if let Some(Command::Mcp { action: McpAction::Import { source, file, apply } }) = &cli.command {
         return mcp::import::run(*source, file, *apply);
     }

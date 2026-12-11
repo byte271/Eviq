@@ -105,7 +105,9 @@ url = "https://example.com/mcp"
 disabled_tools = ["write_record"]
 ```
 
-Connections use Eviq's network rules. `disabled_tools` matches exact server tool names and also works for stdio servers. This transport accepts JSON and SSE responses to Streamable HTTP requests; it does not yet support legacy SSE endpoints or OAuth.
+Connections use Eviq's network rules. `disabled_tools` matches exact server tool names and also works for stdio servers. This transport accepts JSON and SSE responses to Streamable HTTP requests; it does not yet support legacy SSE endpoints.
+
+For an OAuth server, add `[mcp.example.oauth]` with the public client's `client_id`, HTTPS `authorization_url` and `token_url`, and optional `scope`. Register a loopback redirect at `http://127.0.0.1:<dynamic-port>/auth/callback` with the authorization server. Run `eviq mcp authorize example` to sign in explicitly using PKCE S256. The token exchange and MCP requests use the managed broker; the consent page uses your browser. The access token is stored locally with owner-only permissions. Automatic discovery, registration, and token refresh are not supported; authorize again when the token expires.
 
 To import MCP definitions, run `eviq mcp import <claude-code|cursor|codex|open-code> <file>` to preview an explicit config file. Review the commands, arguments and destinations, then rerun with `--apply` to add them to your user configuration. Import never starts a server or overwrites a name. Environment variables, headers, OAuth settings, and trust are not copied; review arguments and URL paths for any embedded credentials before applying.
 

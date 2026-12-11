@@ -4,6 +4,8 @@
 mod http;
 pub(crate) mod import;
 pub(crate) mod manage;
+#[cfg(target_os = "linux")]
+pub(crate) mod oauth;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
@@ -31,6 +33,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub command: String,
     pub url: Option<String>,
+    pub oauth: Option<OAuthConfig>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -43,6 +46,15 @@ pub struct ServerConfig {
     pub read_only: BTreeMap<String, bool>,
     #[serde(default)]
     pub disabled_tools: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuthConfig {
+    pub authorization_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub scope: Option<String>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -71,17 +83,18 @@ impl Client {
             ensure!(cfg.command.is_empty() && cfg.args.is_empty() && cfg.env.is_empty(), "MCP URL cannot be combined with stdio settings");
             #[cfg(target_os = "linux")]
             {
-                let transport = http::Transport::new(url, name, session).await?;
+                let transport = http::Transport::new(url, name, session, cfg.oauth.as_ref()).await?;
                 return Arc::new(Self { name: name.into(), transport: Transport::Http(Box::new(transport)), next: AtomicU64::new(1) })
                     .initialize()
                     .await;
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = url;
+                let _ = (url, cfg.oauth.as_ref().map(|o| (&o.authorization_url, &o.token_url, &o.client_id, &o.scope)));
                 bail!("remote MCP requires the managed Linux network broker");
             }
         }
+        ensure!(cfg.oauth.is_none(), "MCP OAuth requires a remote URL");
         ensure!(!cfg.command.trim().is_empty(), "MCP server requires a command or URL");
         let mut command = server_command(name, cfg, root, session)?;
         let mut child = command
