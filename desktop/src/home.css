@@ -420,3 +420,30 @@ input:not([type="checkbox"]):not([type="radio"]), textarea, select { transition:
 .tab-body { display: flex; flex-direction: column; gap: 5px; min-height: 0; overflow-y: auto; animation: rise-in 220ms var(--ease) both; }
 .review .aside { animation: rise-in 220ms var(--ease) both; }
 .review .live-page .live-actions button { padding: 6px 11px; font-size: .8rem; }
+
+/* The task list that drops from the header. */
+.peek-pop { min-width: 280px; max-width: 360px; max-height: min(60vh, 440px); overflow-y: auto; padding: 10px 12px 12px; gap: 6px; font-size: .82rem; }
+.peek-pop h4 { margin: 4px 0 2px; color: var(--dim); font-size: .68rem; font-weight: 560; letter-spacing: .06em; text-transform: uppercase; }
+.peek-empty { margin: 4px 0; color: var(--muted); }
+.peek .count { color: var(--muted); }
+.tasks { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.tasks li { display: flex; align-items: flex-start; gap: 9px; color: var(--muted); line-height: 1.35; }
+.tasks i { flex: none; display: grid; place-items: center; width: 14px; height: 14px; margin-top: 2px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ink) 28%, transparent); }
+.tasks i .icon { width: 10px; height: 10px; }
+.tasks [data-status="done"] { color: var(--dim); }
+.tasks [data-status="done"] i { background: var(--ok); box-shadow: none; color: var(--bg); }
+.tasks [data-status="active"] { color: var(--ink); }
+.tasks [data-status="active"] i { box-shadow: inset 0 0 0 1.5px var(--ink); animation: task-pulse 1.6s ease-in-out infinite; }
+.tasks.people small { color: var(--dim); }
+.tasks.people em { display: block; color: var(--muted); font: .74rem var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 270px; }
+@keyframes task-pulse { 50% { box-shadow: inset 0 0 0 4px var(--ink); } }
+
+/* Messages held until the current work ends. */
+.held { display: grid; gap: 4px; margin: 0 0 6px; padding: 0; list-style: none; }
+.held li { display: flex; align-items: center; gap: 2px; padding: 3px 4px 3px 12px; border-radius: 999px; background: var(--raised); color: var(--muted); font-size: .8rem; animation: rise-in 220ms var(--ease) both; }
+.held li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.held .icon-button { width: 24px; height: 24px; }
+.held .icon-button .icon { width: 13px; height: 13px; }
+.held .shut .icon { rotate: 45deg; }
+.compose-actions .later { margin: 0; padding: 5px 10px; font-size: .78rem; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .tasks [data-status="active"] i { animation: none; } }

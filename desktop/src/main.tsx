@@ -5,6 +5,7 @@ import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import { Logo } from "./brand";
 import { Mascot, kitchenState } from "./cooking";
+import { Elapsed, Peek, TaskList, readPlan, type Task } from "./glance";
 import { Menu } from "./menu";
 import HostAccess from "./host";
 import { ContextMenu, menuAt, selection } from "./context";
@@ -165,6 +166,9 @@ function App() {
   const [changesShut, setChangesShut] = createSignal(0);
   const [panelShut, setPanelShut] = createSignal(false);
   const [steps, setSteps] = createSignal<Step[]>([]);
+  const [tasks, setTasks] = createSignal<Task[]>([]);
+  /** Messages held back until Eviq finishes what it is doing. */
+  const [queue, setQueue] = createSignal<string[]>([]);
   const [diffs, setDiffs] = createSignal<Diff[]>([]);
   const [selectedDiff, setSelectedDiff] = createSignal(0);
   const [approval, setApproval] = createSignal<Approval>();
@@ -330,7 +334,7 @@ function App() {
 
   function clearTurn() {
     glide(() => {
-      setSession(undefined); setMessages([]); setReply(""); setAside(undefined); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
+      setSession(undefined); setMessages([]); setReply(""); setAside(undefined); setSteps([]); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
       setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
       setNotice("");
     });
@@ -364,7 +368,7 @@ function App() {
     try {
       const history = await invoke<{ messages: Message[]; actions: Action[] }>("session_data", { project: target, session: id });
       if (target !== project() || id !== session() || busy()) return;
-      glide(() => { setMessages(history.messages); setActivity(history.actions); setSteps([]); setDiffs([]); setSelectedDiff(0); setDone(false); });
+      glide(() => { setMessages(history.messages); setActivity(history.actions); setSteps([]); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setDone(false); });
       if (prompt && !draft()) { setDraft(prompt); fit(); composer?.focus(); }
     } catch (err) { setIssue(String(err)); }
   }
@@ -464,6 +468,7 @@ function App() {
         break;
       case "result": {
         setSteps(old => old.map(step => step.id === event.id ? { ...step, ...event.outcome, end: Date.now() } : step));
+        if (!event.outcome.error && steps().find(step => step.id === event.id)?.tool === "plan") setTasks(readPlan(event.outcome.content));
         const change = event.outcome.diff;
         if (change) setDiffs(old => [...old.filter(item => item.path !== change.path), change]);
         break;
@@ -480,6 +485,7 @@ function App() {
         setPlanned(event.type === "done" && !quiet && mode() === "plan");
         setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project());
         if (reload) { void refresh(reload.prompt); reload = undefined; }
+        else if (event.type === "done" && queue().length > 0) { const next = queue()[0]; setQueue(old => old.slice(1)); queueMicrotask(() => void send(next)); }
         break;
     }
   }
@@ -584,15 +590,22 @@ function App() {
     } catch (error) { setNotice(String(error)); }
   }
 
-  async function send() {
+  const sendLater = () => {
+    const text = draft().trim();
+    if (!text) return;
+    setQueue(old => [...old, text]); setDraft(""); fit(); composer?.focus();
+  };
+
+  /** Sends the draft, or `held`: a queued message whose turn has come, which leaves the draft alone. */
+  async function send(held?: string) {
     if (busy()) { await interject(); return; }
-    if (!draft().trim()) return;
+    const prompt = (held ?? draft()).trim();
+    if (!prompt) return;
     setPlanned(false);
-    const prompt = draft().trim();
-    if (session() && !prompt.includes("\n") && sessionCommands.has(prompt.split(/\s+/)[0])) { setDraft(""); fit(); await run(prompt); return; }
+    if (session() && !prompt.includes("\n") && sessionCommands.has(prompt.split(/\s+/)[0])) { if (held === undefined) setDraft(""); fit(); await run(prompt); return; }
     const command = workflowCommand(ecosystem(), prompt);
     if (command) {
-      setDraft("");
+      if (held === undefined) setDraft("");
       switch (command.action) {
         case "clear": clearTurn(); return;
         case "resume": {
@@ -607,10 +620,10 @@ function App() {
     }
     if (!project()) { await browse(); return; }
     if (!connected()) { setScreen("provider"); return; }
-    liftDraft(prompt);
-    setSentPulse(true);
+    if (held === undefined) { liftDraft(prompt); setSentPulse(true); }
     glide(() => {
-      setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice(""); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined);
+      if (held === undefined) setDraft("");
+      setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice(""); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined);
       if (ecosystem() !== "claude-code" || prompt !== "/compact") setMessages(old => [...old, { role: "user", text: prompt }]);
       fit();
     });
@@ -784,6 +797,11 @@ function App() {
                   { label: "Token usage", hint: "What this session has used", icon: "gauge", run: () => void run("/usage") },
                 ]} />
               </Show>
+              <Show when={!home()}>
+                <Peek label="Tasks" icon="list" badge={tasks().length ? `${tasks().filter(task => task.status === "done").length}/${tasks().length}` : undefined}>
+                  <TaskList tasks={tasks()} people={teamMembers().map(one => ({ name: person(one.member), role: one.member, doing: one.detail, working: one.state === "working" }))} />
+                </Peek>
+              </Show>
               <Menu label="Workspace" icon="more" align="right" items={[
                 { label: "Appearance", hint: "Theme, light or dark", icon: "spark", run: () => setPage("appearance") },
                 { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setPage("network") },
@@ -834,10 +852,27 @@ function App() {
                 </div>
               </section>
             </Show>
-            <Mascot state={kitchen()} typing={!!draft()} />
+            <Mascot state={kitchen()} typing={!!draft()}>
+              <Show when={approval()}><p><b>Waiting for you</b>An action needs your approval above.</p></Show>
+              <For each={steps().filter(step => step.content === undefined)}>{step => <p><b>Running <Elapsed since={step.at ?? Date.now()} /></b><code>{step.title}</code></p>}</For>
+              <Show when={tasks().find(task => task.status === "active")}>{task => <p><b>Current task</b>{task().text}</p>}</Show>
+              <Show when={queue().length > 0}><p><b>Held for later</b>{queue().length === 1 ? "1 message" : `${queue().length} messages`}</p></Show>
+              <Show when={!approval() && !steps().some(step => step.content === undefined)}><p>{busy() ? "Thinking it over." : done() ? "All done. Tell me what's next." : "Nothing is running. Tell me what to build."}</p></Show>
+            </Mascot>
+            <Show when={queue().length > 0}>
+              <ul class="held" aria-label="Messages held for later">
+                <For each={queue()}>{(text, index) => <li>
+                  <span title={text}>{text}</span>
+                  <Show when={index() > 0}><button type="button" class="icon-button" aria-label="Send this one first" title="Send first" onClick={() => setQueue(old => [text, ...old.filter((_, at) => at !== index())])}><Icon name="send" /></button></Show>
+                  <button type="button" class="icon-button" aria-label="Edit this message" title="Edit" onClick={() => { setQueue(old => old.filter((_, at) => at !== index())); setDraft(text); fit(); composer?.focus(); }}><Icon name="pencil" /></button>
+                  <button type="button" class="icon-button shut" aria-label="Remove this message" title="Remove" onClick={() => setQueue(old => old.filter((_, at) => at !== index()))}><Icon name="plus" /></button>
+                </li>}</For>
+              </ul>
+            </Show>
             <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
               <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : member() && busy() ? (member()!.state === "working" ? `Tell ${person(member()!.member)} something while it works` : `${fullName(member()!.member)} has finished`) : busy() ? "Tell Eviq something while it works" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
                 if (e.key === "Tab" && e.shiftKey && !busy()) { e.preventDefault(); togglePlan(); return; }
+                if (busy() && !member() && e.key === "Enter" && e.ctrlKey) { e.preventDefault(); sendLater(); return; }
                 const action = composerKey(ecosystem(), e);
                 if (action === "send") { e.preventDefault(); void send(); }
                 if (action === "newline") {
@@ -865,7 +900,10 @@ function App() {
                   run: () => item.value === "full" && mode() !== "full" ? setConfirmFull(true) : pickMode(item.value),
                 }))}><span classList={{ "mode-name": true, full: mode() === "full" }}>{modes.find(item => item.value === mode())!.label}</span></Menu>
                 <span class="compose-hint" role="status">{notice() || (busy() ? "" : `${ecosystem() === "claude-code" ? "Alt + Enter" : ecosystem() === "codex" ? "Ctrl + J" : "Shift + Enter"} for a new line`)}</span>
-                <Show when={busy() && draft().trim()}><button class="send" type="submit" aria-label="Send note"><Icon name="send" /></button></Show>
+                <Show when={busy() && draft().trim()}>
+                  <Show when={!member()}><button class="quiet later" type="button" title="Hold this until Eviq finishes, then send it (Ctrl + Enter)" onClick={sendLater}>Send later</button></Show>
+                  <button class="send" type="submit" aria-label="Send now" title="Send now: Eviq reads it at its next step (Enter)"><Icon name="send" /></button>
+                </Show>
                 <Show when={busy()} fallback={<button class="send" classList={{ sent: sentPulse() }} type="submit" aria-label="Send" disabled={!draft().trim()} onAnimationEnd={() => setSentPulse(false)}><Icon name="send" /></button>}>
                   <button class="send stop" type="button" aria-label="Stop" onClick={() => void invoke("stop")}><Icon name="stop" /></button>
                 </Show>
