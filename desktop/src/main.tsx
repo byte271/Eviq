@@ -373,6 +373,12 @@ function App() {
     return out;
   });
 
+  /** Whether the block at `index` is the reply that ends a finished turn: only that one carries the copy control. */
+  const closes = (index: number) => {
+    const next = blocks()[index + 1];
+    return next ? next.role === "user" : !busy();
+  };
+
   function agentEvent(event: AgentEvent) {
     switch (event.type) {
       case "session": setSession(event.id); setContextLimit(event.context_limit); break;
@@ -749,7 +755,7 @@ function App() {
                   : <article class={`message ${now.role}`} onContextMenu={e => { if (!window.getSelection()?.toString().trim() && !(e.target as HTMLElement).closest("pre")) menuAt(e, [
                       { label: now.role === "user" ? "Copy message" : "Copy reply", icon: "copy", run: () => void navigator.clipboard?.writeText((block() as { text: string }).text) },
                       ...(now.role === "user" ? [{ label: "Edit and resend", icon: "pencil" as const, disabled: busy(), run: () => { setDraft((block() as { text: string }).text); fit(); composer?.focus(); } }] : []),
-                    ]); }}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /><Show when={now.role === "assistant"}><Copy text={() => (block() as { text: string }).text} /></Show></article>;
+                    ]); }}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /><Show when={now.role === "assistant" && closes(index)}><Copy text={() => (block() as { text: string }).text} /></Show></article>;
               }}</Index>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
@@ -786,10 +792,13 @@ function App() {
                 }
               }} />
               <div class="compose-actions">
-                <button type="button" class="icon-button" aria-label="Attach files from this project" title="Attach files from this project" disabled={!project()} onClick={() => void attach()}><Icon name="plus" /></button>
+                <Menu label="Add" icon="plus" up={!home()} title="Add files, or plan first" items={[
+                  { label: "Add files", hint: "Attach files from this project", icon: "folder", disabled: !project(), run: () => void attach() },
+                  { label: "Plan mode", hint: "Reads and proposes, changes nothing", icon: "pencil", current: mode() === "plan", disabled: busy(), run: togglePlan },
+                ]} />
                 <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
                 <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPage("team") : setScreen("provider")}><Icon name="team" /></button>
-                <button type="button" classList={{ quiet: true, "plan-toggle": true, on: mode() === "plan" }} aria-pressed={mode() === "plan"} title="Plan first: Eviq reads and proposes, and changes nothing (Shift+Tab)" disabled={busy()} onClick={togglePlan}><Icon name="check" />Plan</button>
+                <Show when={mode() === "plan"}><button type="button" class="quiet plan-toggle on" title="Plan mode is on: Eviq reads and proposes, and changes nothing. Click to turn off (Shift+Tab)" disabled={busy()} onClick={togglePlan}><Icon name="check" />Plan</button></Show>
                 <Menu label="Thinking depth" icon="spark" up={!home()} disabled={busy()} title="How hard the model thinks before it answers" items={[
                   { label: "Default", hint: "Whatever the model normally uses", icon: "spark", current: effort() === "", run: () => { setEffort(""); savePreference("eviq.effort", ""); } },
                   ...efforts.map(item => ({ label: item.label, hint: item.hint, icon: "spark" as const, current: effort() === item.value, run: () => { setEffort(item.value); savePreference("eviq.effort", item.value); } })),

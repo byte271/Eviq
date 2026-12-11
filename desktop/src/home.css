@@ -357,6 +357,7 @@ body, .shell { background: #000; }
 .plan-toggle.on { background: var(--ink); color: #000; }
 .plan-toggle.on:hover:not(:disabled) { background: #fff; color: #000; }
 .plan-toggle.on .icon { opacity: 1; margin-left: 0; }
+.plan-toggle { animation: rise-in 220ms var(--ease) both; }
 .plan-ready { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 16px; border-radius: 16px; background: var(--raised); font-size: .84rem; color: var(--muted); animation: rise-in 280ms var(--ease) both; }
 .plan-ready span { flex: 1; }
 .plan-ready button { margin: 0; padding: 6px 14px; border-radius: 999px; }
