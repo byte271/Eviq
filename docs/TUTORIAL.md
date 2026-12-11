@@ -59,8 +59,9 @@ and tells you which step was interrupted. A message you were still typing comes 
 - **ctrl+t** (or `/think high`) cycles low → medium → high → xhigh → max. Deeper is slower and
   better on hard problems; at xhigh and max, a fresh reviewer checks large changes before Eviq
   reports them done.
-- **shift+tab** (or `/mode`) cycles plan (read-only) → ask → guarded → auto. `/mode full` turns off
-  approvals and the sandbox; every change is still rewindable.
+- **shift+tab** (or `/mode`) cycles plan (read-only) → ask → guarded → go → auto. `go` keeps the
+  sandbox, runs ordinary commands, and still asks before a delete, a push, an install, or the
+  network. `/mode full` turns off approvals and the sandbox; every change is still rewindable.
 
 ## 6. It checks its own work
 

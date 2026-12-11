@@ -144,8 +144,9 @@ you approve reading that session log (`--yes` is the explicit non-interactive co
 Keys are configurable; `/keys` lists them. `/help` is a short command map, `/help COMMAND`
 explains one feature, and `/help all` lists every command.
 
-There are five permission modes: `plan` (read-only), `ask`, `guarded` (the default), `auto` and
-`full` (no sandbox, no approvals).
+There are six permission modes: `plan` (read-only), `ask`, `guarded` (the default), `go`, `auto` and
+`full` (no sandbox, no approvals). `go` keeps the sandbox and runs ordinary commands; it still asks
+before a delete, a push, an install, or the network.
 
 ## Configure
 

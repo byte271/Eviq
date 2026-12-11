@@ -754,7 +754,10 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Session { .. }) = cli.command {
         for path in session::list(&sessions) {
             let s = Session::open(&path)?;
-            println!("{}  {}  {}", s.id, ui::dim(&session::timestamp(s.created)), s.title().lines().next().unwrap_or(""));
+            let title = s.title();
+            let title = title.lines().next().unwrap_or("");
+            println!("{}  {}  {}", s.id, ui::dim(&session::timestamp(s.created)), title);
+            println!("  {}", s.resume_card());
         }
         return Ok(());
     }

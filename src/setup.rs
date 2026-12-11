@@ -87,6 +87,7 @@ pub async fn run() -> Result<()> {
     };
     let modes = [
         "guarded  edits run freely (every one is rewindable), commands ask unless read-only",
+        "go       ordinary commands run inside the sandbox; deletes, pushes, installs and network ask",
         "ask      every edit and command asks",
         "auto     nothing asks except installs and network",
         "plan     read-only",

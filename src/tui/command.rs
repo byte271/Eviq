@@ -20,7 +20,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "[COMMAND|all]  short command map, or detailed feature help"),
     ("tutorial", "a ten-minute tour of Eviq"),
     ("think", "[low|medium|high|xhigh|max]  how hard the model thinks (ctrl+t cycles)"),
-    ("mode", "[plan|ask|guarded|auto|full]  permission mode (shift+tab cycles)"),
+    ("mode", "[plan|ask|guarded|go|auto|full]  permission mode (shift+tab cycles)"),
     ("model", "NAME  switch model"),
     ("undo", "revert the last prompt: files and conversation"),
     ("redo", "put back what the last /undo or /rewind removed"),
@@ -85,6 +85,7 @@ pub fn mode_name(m: Mode) -> &'static str {
         Mode::Plan => "plan",
         Mode::Ask => "ask",
         Mode::Guarded => "guarded",
+        Mode::Go => "go",
         Mode::Auto => "auto",
         Mode::Full => "full",
     }
@@ -1055,16 +1056,18 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                     "plan" => Mode::Plan,
                     "ask" => Mode::Ask,
                     "guarded" => Mode::Guarded,
+                    "go" => Mode::Go,
                     "auto" => Mode::Auto,
                     "full" => Mode::Full,
                     // Cycling never lands on full access; that takes an explicit `/mode full`.
                     "next" => match agent.policy.mode {
                         Mode::Plan => Mode::Ask,
                         Mode::Ask => Mode::Guarded,
-                        Mode::Guarded => Mode::Auto,
+                        Mode::Guarded => Mode::Go,
+                        Mode::Go => Mode::Auto,
                         Mode::Auto | Mode::Full => Mode::Plan,
                     },
-                    other => bail!("unknown mode `{other}`; use plan, ask, guarded, auto or full"),
+                    other => bail!("unknown mode `{other}`; use plan, ask, guarded, go, auto or full"),
                 };
                 crate::sandbox::full_access(agent.policy.mode == Mode::Full);
                 if agent.policy.mode == Mode::Full {

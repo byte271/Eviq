@@ -33,3 +33,7 @@ non-zero for bad (125 to skip). Finish with `git bisect reset`.
 One logical change per commit. Follow the project's convention (look at `git log`); otherwise
 Conventional Commits: `type(scope): summary` in the imperative, at most 72 characters, with a body
 that says why.
+
+Pass the message with `-m`. Eviq does not open an editor. Before git runs, Eviq masks API keys and
+drops lines that are a session id, a machine path, or a note that the project is English-only.
+Do not write those. Relative paths such as `src/main.rs` stay.

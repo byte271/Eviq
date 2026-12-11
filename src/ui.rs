@@ -93,7 +93,7 @@ impl Host for Headless {
         if self.auto {
             Approval::Once
         } else {
-            Approval::Deny("Eviq is running non-interactively and this needs approval; the user can allow it in config `allow` or rerun with --mode full".into())
+            Approval::Deny("Eviq is running non-interactively and this needs approval; allow it in config `allow`, or rerun with --mode go (sandbox stays on) or --mode full".into())
         }
     }
 }

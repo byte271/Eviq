@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-Nothing yet.
+- **`go` mode.** Ordinary commands and workspace edits run inside the sandbox. Deletes, pushes,
+  installs, and network still ask. `full` remains the mode that turns the sandbox off.
+- **Commit messages.** `git commit` requires `-m`. API keys are masked, and lines that are a
+  session id, a machine path, or a note that the project is English-only are removed.
+- **Long sessions.** The brief restates the exact project instruction file. Dropped history keeps
+  the first and last user messages. `eviq session list` shows a resume card cut from the log.
+- **Terminal.** The tab title follows the session. The idle welcome screen stays still. The footer
+  always shows context use. Pasted rich text becomes plain text.
 
 ## 0.1.0 - 2026-12-10
 

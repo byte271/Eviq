@@ -398,6 +398,38 @@ impl Session {
         self.name.clone().unwrap_or_else(|| self.messages.iter().find(|m| m.is_prompt()).map(Message::words).unwrap_or_default())
     }
 
+    /// Deterministic resume card: the person's first message and the agent's last reply.
+    /// Excerpts are cut from the log. No model writes them.
+    pub fn resume_card(&self) -> String {
+        let line = |text: &str| {
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut end = flat.len().min(160);
+            while !flat.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut out = flat[..end].to_string();
+            if end < flat.len() {
+                out.push('…');
+            }
+            out
+        };
+        let first = self
+            .messages
+            .iter()
+            .find(|m| m.is_human_prompt())
+            .map(|m| line(&m.words()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(no user message)".into());
+        let last = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == crate::message::Role::Assistant && !m.text().trim().is_empty())
+            .map(|m| line(&m.text()))
+            .unwrap_or_else(|| "(no agent reply)".into());
+        format!("first: {first}\n  last: {last}\n  {} messages", self.messages.len())
+    }
+
     /// A new session beside this one holding its first `upto` messages and the state that goes
     /// with them. This session is left as it is, so both branches can be resumed.
     pub fn fork(&self, root: &Path, upto: usize) -> Result<Self> {

@@ -187,6 +187,8 @@ pub struct App {
     /// Screen row of each visible block's first line, for clicks.
     heads: Vec<(u16, usize)>,
     start: Instant,
+    /// Terminal tab title last sent, so a redraw does not rewrite it.
+    shown_title: Option<String>,
     quit: bool,
     clear: bool,
     /// `plan` calls whose result redraws the checklist.
@@ -435,7 +437,7 @@ fn command_detail(topic: &str) -> Option<&'static str> {
             "Usage: /think low|medium|high|xhigh|max\n\nControls how much reasoning the model is asked to spend. Higher levels can help difficult design and repair work; lower levels are faster and cheaper. ctrl+t cycles levels.",
         ),
         "mode" => Some(
-            "Usage: /mode plan|ask|guarded|auto|full\n\nControls what Eviq may do: plan is read-only, ask confirms actions, guarded is the balanced default, auto permits ordinary workspace work, and full disables sandbox approvals. shift+tab cycles modes.",
+            "Usage: /mode plan|ask|guarded|go|auto|full\n\nControls what Eviq may do: plan is read-only, ask confirms actions, guarded is the balanced default, go runs ordinary work inside the sandbox and still asks before a delete, a push, an install, or the network, auto permits ordinary workspace work, and full disables the sandbox and approvals. shift+tab cycles modes and never lands on full.",
         ),
         "review" => Some(
             "Usage: /review [BRANCH]\n\nA read-only reviewer inspects uncommitted changes, or everything since BRANCH. It reports concrete bugs, security issues, missing tests and breaking changes; it does not edit files.",
@@ -556,6 +558,7 @@ impl App {
             quit_armed: None,
             heads: Vec::new(),
             start: Instant::now(),
+            shown_title: None,
             quit: false,
             clear: false,
             plan_ids: Vec::new(),
@@ -809,7 +812,7 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.busy.is_some() || self.blocks.is_empty() || self.toast.is_some() || self.think_change.is_some()
+        self.busy.is_some() || self.toast.is_some() || self.think_change.is_some()
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -1819,7 +1822,28 @@ impl App {
 
     // ---- drawing ----
 
+    fn sync_title(&mut self) {
+        let label = self
+            .status
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.task.as_ref().and_then(|t| t.request.lines().next().map(str::trim)).filter(|s| !s.is_empty()))
+            .unwrap_or("new");
+        let mut end = label.len().min(48);
+        while end > 0 && !label.is_char_boundary(end) {
+            end -= 1;
+        }
+        let title = format!("eviq {}", &label[..end]);
+        if self.shown_title.as_deref() == Some(title.as_str()) {
+            return;
+        }
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(&title));
+        self.shown_title = Some(title);
+    }
+
     fn draw(&mut self, f: &mut Frame) {
+        self.sync_title();
         let area = f.area();
         if self.toast.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(3200)) {
             self.toast = None;
@@ -2183,7 +2207,7 @@ impl App {
         let s = &self.status;
         let mode_color = match s.mode.as_str() {
             "plan" => p.read,
-            "auto" => p.ok,
+            "go" | "auto" => p.ok,
             "full" => p.err,
             "guarded" => p.accent,
             _ => p.muted,
@@ -2191,9 +2215,14 @@ impl App {
         let mut spans =
             vec![Span::raw(" "), Span::styled(s.mode.clone(), p.bold(mode_color)), Span::styled(format!("  {}", s.model), p.muted())];
         let (used, budget) = s.context;
-        if let Some(pct) = (used * 100).checked_div(budget) {
-            spans.push(Span::styled(format!("  ctx {}%", pct.min(100)), p.faint()));
-        }
+        let ctx = match (used.saturating_mul(100)).checked_div(budget) {
+            None => "  ctx —".to_string(),
+            Some(pct) => {
+                let approx = |n: usize| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
+                format!("  ctx {}% {}/{}", pct.min(100), approx(used), approx(budget))
+            }
+        };
+        spans.push(Span::styled(ctx, p.faint()));
         if s.computer {
             spans.push(Span::styled("  desktop on", p.fg(p.warn)));
         }
