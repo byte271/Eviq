@@ -14,7 +14,7 @@
       { "label": "main", "title": "Eviq", "width": 1240, "height": 800, "minWidth": 820, "minHeight": 600, "backgroundColor": "#101010" }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self'; style-src 'self' 'sha256-VX6uZKzb9o+1B0y9aBAKarhzAUEU80Er3rg/VUEF3Jo='; object-src 'none'; frame-src 'none'; base-uri 'none'"
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'sha256-VX6uZKzb9o+1B0y9aBAKarhzAUEU80Er3rg/VUEF3Jo='; object-src 'none'; frame-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

@@ -328,6 +328,8 @@ pub struct Outcome {
     /// `(media type, base64)` shown to the model after the tool results, e.g. a screenshot.
     #[serde(skip)]
     pub image: Option<(String, String)>,
+    #[serde(skip)]
+    pub pictures: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

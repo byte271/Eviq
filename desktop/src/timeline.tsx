@@ -8,6 +8,7 @@ export type Action = {
   time_ms: number;
   duration_ms: number;
   result: string;
+  pictures?: string[];
 };
 
 export default function Timeline(props: { actions: Action[]; project: string; session?: string; busy: boolean; close: () => void }) {
@@ -41,6 +42,16 @@ export default function Timeline(props: { actions: Action[]; project: string; se
           <span>{action.result}</span>
           <small>{new Date(action.time_ms).toLocaleTimeString()}</small>
           <small>{action.duration_ms.toLocaleString()} ms</small>
+          <Show when={action.pictures?.length}>
+            <details class="timeline-pictures">
+              <summary>Picture mode · {action.pictures!.length} {action.pictures!.length === 1 ? "frame" : "frames"}</summary>
+              <For each={action.pictures}>{(png, index) =>
+                <Show when={/^iVBOR[A-Za-z0-9+/=]+$/.test(png)}>
+                  <img loading="lazy" width="640" height="400" src={`data:image/png;base64,${png}`} alt={`Isolated desktop, step ${index() + 1}`} />
+                </Show>
+              }</For>
+            </details>
+          </Show>
         </div>
       }</For>
     </section>

@@ -1076,7 +1076,7 @@ impl Agent {
                 Err(_) if cancel.is_fired() => "Cancelled".into(),
                 Err(_) => "Failed".into(),
             };
-            self.record_action(host, ActionKind::Model, "Model response", model_started.elapsed(), model_result)?;
+            self.record_action(host, ActionKind::Model, "Model response", model_started.elapsed(), model_result, Vec::new())?;
             let done = match done {
                 Ok(done) => done,
                 Err(_) if thinking_interrupted && !cancel.is_fired() => {
@@ -1852,6 +1852,7 @@ impl Agent {
         name: &str,
         duration: std::time::Duration,
         result: String,
+        pictures: Vec<String>,
     ) -> Result<()> {
         let action = Action {
             kind,
@@ -1860,6 +1861,7 @@ impl Agent {
             time_ms: crate::session::now_ns() / 1_000_000,
             result,
             at_msg: self.session.messages.len(),
+            pictures,
         };
         self.session.record(Record::Action { action: action.clone() })?;
         host.event(Event::Action { action });
@@ -1876,6 +1878,7 @@ impl Agent {
                 "Paused for system resources",
                 started.elapsed(),
                 if cancel.is_fired() { "Cancelled".into() } else { "Resumed".into() },
+                Vec::new(),
             )?;
         }
         Ok(())
@@ -1898,7 +1901,14 @@ impl Agent {
             "grep" | "glob" | "search" | "web_search" => ActionKind::Search,
             _ => ActionKind::Tool,
         };
-        self.record_action(host, kind, name, duration, if outcome.error { "Failed".into() } else { "Succeeded".into() })
+        self.record_action(
+            host,
+            kind,
+            name,
+            duration,
+            if outcome.error { "Failed".into() } else { "Succeeded".into() },
+            outcome.pictures.clone(),
+        )
     }
 
     async fn execute(

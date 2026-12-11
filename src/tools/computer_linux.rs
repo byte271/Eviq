@@ -197,7 +197,9 @@ impl Tool for Computer {
 
     fn run<'a>(&'a self, input: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
-            let input = request(input, &crate::config::Config::load()?.computer_apps)?;
+            let cfg = crate::config::Config::load()?;
+            let mut input = request(input, &cfg.computer_apps)?;
+            input["picture"] = json!(cfg.computer_picture == Some(true));
             let mut slot = self.session.lock().await;
             let mut session = match slot.take() {
                 Some((id, session)) if id == cx.session_id => session,
@@ -209,11 +211,12 @@ impl Tool for Computer {
                 result = tokio::time::timeout(Duration::from_secs(15), session.request(&input)) => result.context("isolated desktop timed out")??,
             };
             *slot = Some((cx.session_id.clone(), session));
-            if let Some(error) = response["error"].as_str() {
-                return Ok(Outcome::fail(crate::redact::redact(error)));
-            }
-            let mut result = Outcome::ok(crate::redact::redact(response["text"].as_str().unwrap_or_default()), self.title(&input));
+            let mut result = match response["error"].as_str() {
+                Some(error) => Outcome::fail(crate::redact::redact(error)),
+                None => Outcome::ok(crate::redact::redact(response["text"].as_str().unwrap_or_default()), self.title(&input)),
+            };
             result.image = response["png"].as_str().map(|png| ("image/png".into(), png.into()));
+            result.pictures = response["pictures"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
             Ok(result)
         })
     }
@@ -290,13 +293,15 @@ os.chmod("/tmp/fixture", 0o700)
             assert_eq!(details["marks"][0]["name"], "After");
             assert!(details["changed_region"].is_array() && details["changed_region"] != json!([0, 0, 1280, 800]), "{details}");
             assert!(changed["png"].is_string());
-            let batch = json!({"action":"batch","app":"fixture","steps":[
+            let batch = json!({"action":"batch","app":"fixture","picture":true,"steps":[
                 {"name":"After","role":"push button","operation":"click","expect":{"name":"Before","role":"push button","present":true}},
                 {"name":"Before","role":"push button","operation":"click","expect":{"name":"Before","role":"push button","present":true}},
                 {"name":"After","role":"push button","operation":"click","expect":{"name":"Before","role":"push button","present":true}}
             ]});
             let reply = session.request(&batch).await.unwrap();
             assert!(reply["error"].as_str().is_some_and(|error| error.contains("Step 2 (1 verified)")), "{reply}");
+            assert_eq!(reply["pictures"].as_array().unwrap().len(), 1);
+            assert!(reply["pictures"][0].as_str().unwrap().starts_with("iVBOR"));
             let reply = session.request(&tree).await.unwrap();
             assert!(reply["text"].as_str().is_some_and(|text| text.contains("After")), "{reply}");
             let response = session.request(&json!({"action":"screenshot"})).await.unwrap();

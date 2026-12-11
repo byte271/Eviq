@@ -342,6 +342,7 @@ impl Tool for McpTool {
                 error,
                 diff: None,
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }

@@ -66,7 +66,7 @@ def invoke(root, selector):
         raise ValueError("The application did not accept the accessibility action")
 
 
-def batch(process, steps):
+def batch(process, steps, pictures):
     for index, step in enumerate(steps):
         try:
             invoke(application_root(process), step)
@@ -76,6 +76,8 @@ def batch(process, steps):
                 if time.monotonic() >= until:
                     raise ValueError("Action ran, but the expected accessibility state was not observed")
                 time.sleep(0.05)
+            if pictures is not None:
+                pictures.append(picture())
         except (ValueError, RuntimeError, OSError, gi.repository.GLib.Error) as error:
             raise ValueError(f"Step {index + 1} ({index} verified): {error}. Later steps were not run.") from error
     return {"text": f"Verified all {len(steps)} steps against the accessibility tree."}
@@ -84,6 +86,12 @@ def batch(process, steps):
 def capture():
     window = Gdk.get_default_root_window()
     return Gdk.pixbuf_get_from_window(window, 0, 0, window.get_width(), window.get_height())
+
+
+def picture():
+    frame = capture().scale_simple(640, 400, GdkPixbuf.InterpType.BILINEAR)
+    _, png = frame.save_to_bufferv("png", [], [])
+    return base64.b64encode(png).decode()
 
 
 def marked_frame(alias, root, full):
@@ -172,7 +180,7 @@ def changed_bounds(previous, frame, width, height):
     return (left, top, right, bottom) if bottom else None
 
 
-def perform(request):
+def perform(request, pictures):
     action = request["action"]
     if action == "screenshot":
         _, png = capture().save_to_bufferv("png", [], [])
@@ -188,7 +196,7 @@ def perform(request):
         )
         return {"text": "Application started. Use tree to inspect its accessibility controls."}
     if action == "batch":
-        return batch(process, request["steps"])
+        return batch(process, request["steps"], pictures)
     root = application_root(process)
     if action == "marks":
         return marked_frame(alias, root, request.get("full") is True)
@@ -208,8 +216,15 @@ def perform(request):
 
 
 for line in sys.stdin:
+    pictures = None
     try:
-        response = perform(json.loads(line))
+        request = json.loads(line)
+        pictures = [] if request.get("picture") is True else None
+        response = perform(request, pictures)
+        if pictures is not None and request["action"] != "batch":
+            pictures.append(picture())
     except (ValueError, RuntimeError, OSError, gi.repository.GLib.Error) as error:
         response = {"error": str(error)[:512]}
+    if pictures:
+        response["pictures"] = pictures
     print("EVIQ " + json.dumps(response), file=protocol, flush=True)

@@ -517,6 +517,7 @@ impl Tool for Edit {
                 error: false,
                 diff: Some(Diff { path: rel, before, after: applied.text }),
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }
@@ -621,6 +622,7 @@ impl Tool for Write {
                 error: false,
                 diff: Some(Diff { path: rel, before: before.unwrap_or_default(), after: a.content }),
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }

@@ -28,6 +28,9 @@
 .network-rule code { flex: 1; overflow-wrap: anywhere; }
 .connection-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; padding: 9px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .connection-row small { color: var(--muted); }
+.timeline-pictures { grid-column: 1 / -1; padding: 6px 0; }
+.timeline-pictures summary { cursor: pointer; color: var(--muted); }
+.timeline-pictures img { display: block; max-width: 100%; height: auto; margin-top: 8px; border: 1px solid var(--border); border-radius: var(--radius); }
 .connection-verdict, .network-live { color: var(--accent); letter-spacing: .05em; font-size: .75rem; text-transform: uppercase; }
 .connection-allowed { color: var(--add); }
 @media (max-width: 650px) { .network-policy { grid-template-columns: 1fr; gap: 0; } }

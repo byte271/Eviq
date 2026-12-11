@@ -102,6 +102,7 @@ impl Tool for Fetch {
                 error: !status.is_success(),
                 diff: None,
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }

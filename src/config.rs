@@ -52,8 +52,10 @@ pub struct Config {
     pub sandbox: Option<bool>,
     /// Let sandboxed commands use the network without asking per call (default false).
     pub network: Option<bool>,
-    /// Give the model the `computer` tool (screenshots, mouse, keyboard). Off by default.
+    /// Enable the isolated Linux computer tool. Off by default.
     pub computer: Option<bool>,
+    /// Save isolated computer screenshots in the local action timeline. Off by default.
+    pub computer_picture: Option<bool>,
     /// Absolute executable paths for applications allowed in the isolated computer session.
     #[serde(default)]
     pub computer_apps: std::collections::BTreeMap<String, PathBuf>,

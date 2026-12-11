@@ -60,6 +60,8 @@ pub struct Action {
     pub duration_ms: u64,
     pub result: String,
     pub at_msg: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -592,13 +594,22 @@ mod tests {
             session.record(Record::Msg { m: Message::user_text("fixture") }).unwrap();
             session
                 .record(Record::Action {
-                    action: Action { kind, at_msg, name: "fixture".into(), time_ms: 100, duration_ms: 25, result: "Succeeded".into() },
+                    action: Action {
+                        kind,
+                        at_msg,
+                        name: "fixture".into(),
+                        time_ms: 100,
+                        duration_ms: 25,
+                        result: "Succeeded".into(),
+                        pictures: if at_msg == 1 { vec!["iVBORw0KGgo=".into()] } else { vec![] },
+                    },
                 })
                 .unwrap();
         }
         let replay = Session::read(&session.path().unwrap()).unwrap();
         assert_eq!(replay.actions[0].duration_ms, 25);
         assert_eq!(replay.actions[0].result, "Succeeded");
+        assert_eq!(replay.actions[0].pictures, ["iVBORw0KGgo="]);
         assert_eq!(replay.actions[1].kind, ActionKind::Run);
         let fork = replay.fork(dir.path(), 1).unwrap();
         assert_eq!(fork.actions.len(), 1);

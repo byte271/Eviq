@@ -287,6 +287,7 @@ async fn run_one(
                 error: !s.success(),
                 diff: None,
                 image: None,
+                pictures: Vec::new(),
             }
         }
         Err(why) => Outcome {
@@ -295,6 +296,7 @@ async fn run_one(
             error: true,
             diff: None,
             image: None,
+            pictures: Vec::new(),
         },
     })
 }
@@ -423,6 +425,7 @@ impl Tool for Shell {
                 error: failures > 0,
                 diff: None,
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }
