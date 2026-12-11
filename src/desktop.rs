@@ -43,6 +43,13 @@ fn read_frame(limit: usize) -> Result<Value> {
     }
 }
 
+pub(crate) async fn mcp(root: &Path) -> Result<()> {
+    let request = serde_json::from_value(read_frame(32_768)?)?;
+    let response = crate::mcp::manage::run(root, request).await?;
+    emit(&response);
+    Ok(())
+}
+
 #[derive(Default, Deserialize)]
 struct Allowances {
     commands: BTreeSet<String>,

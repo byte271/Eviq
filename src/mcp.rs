@@ -3,6 +3,7 @@
 #[cfg(target_os = "linux")]
 mod http;
 pub(crate) mod import;
+pub(crate) mod manage;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
@@ -195,15 +196,15 @@ impl Client {
         }
     }
 
-    pub async fn tools(self: &Arc<Self>, cfg: &ServerConfig) -> Result<Vec<McpTool>> {
+    pub async fn tools(self: &Arc<Self>, cfg: &ServerConfig, include_disabled: bool) -> Result<Vec<McpTool>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        for _ in 0..32 {
             let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({"cursor": c}));
             let page = self.request("tools/list", params, Duration::from_secs(30)).await?;
             for t in page["tools"].as_array().into_iter().flatten() {
                 let Some(name) = t["name"].as_str() else { continue };
-                if cfg.disabled_tools.contains(name) {
+                if !include_disabled && cfg.disabled_tools.contains(name) {
                     continue;
                 }
                 let read_only =
@@ -221,10 +222,10 @@ impl Client {
             }
             match page["nextCursor"].as_str() {
                 Some(c) if !c.is_empty() => cursor = Some(c.to_string()),
-                _ => break,
+                _ => return Ok(out),
             }
         }
-        Ok(out)
+        bail!("MCP server exceeded the tool listing page limit")
     }
 }
 
@@ -327,7 +328,7 @@ pub async fn connect(servers: &BTreeMap<String, ServerConfig>, root: &std::path:
             let c = tokio::time::timeout(Duration::from_secs(15), Client::start(name, cfg, root, session))
                 .await
                 .map_err(|_| anyhow!("timed out"))??;
-            c.tools(cfg).await
+            c.tools(cfg, false).await
         }
         .await;
         (name, r)

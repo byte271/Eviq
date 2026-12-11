@@ -138,6 +138,8 @@ enum Command {
     },
     #[command(hide = true)]
     DesktopTransfer,
+    #[command(hide = true)]
+    DesktopMcp,
     /// List or delete this workspace's sessions.
     #[command(alias = "sessions")]
     Session {
@@ -503,6 +505,9 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     let root = workspace(cli.dir.as_deref())?;
+    if matches!(cli.command, Some(Command::DesktopMcp)) {
+        return desktop::mcp(&root).await;
+    }
     if let Some(Command::Import { source: Some(source), yes, sha256, scan_only }) = &cli.command
         && (source.to_ascii_lowercase().ends_with(".eviq") || sha256.is_some())
     {

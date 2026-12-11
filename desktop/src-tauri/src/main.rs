@@ -183,6 +183,37 @@ async fn network_data(policy: Option<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn mcp_data(state: State<'_, Desktop>, project: Option<String>, request: Value) -> Result<Value, String> {
+    let turn = state.turn.lock().await;
+    if turn.is_some() {
+        return Err("Wait for the current turn to finish.".into());
+    }
+    let root = match project {
+        Some(project) => project_root(&project)?,
+        None => std::env::current_dir().map_err(|_| "Could not locate the application directory.")?,
+    };
+    let mut frame = serde_json::to_vec(&request).map_err(|_| "Could not encode the MCP request.")?;
+    frame.push(b'\n');
+    if frame.len() > 32_768 {
+        return Err("MCP request is too large.".into());
+    }
+    let mut command = core(&root)?;
+    command.arg("desktop-mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|_| "Could not start the bundled Eviq core.")?;
+    child.stdin.take().ok_or("Could not open MCP input.")?.write_all(&frame).await.map_err(|_| "Could not send MCP request.")?;
+    let output = child.wait_with_output().await.map_err(|_| "Could not read the MCP response.")?;
+    if !output.status.success() {
+        let error = if request["action"] == "test" {
+            "Could not test this MCP server. Check its command or endpoint and your network rules.".into()
+        } else {
+            String::from_utf8_lossy(&output.stderr).trim().to_owned()
+        };
+        return Err(error);
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the MCP response.".into())
+}
+
+#[tauri::command]
 async fn workspace_transfer(state: State<'_, Desktop>, project: String, request: Value) -> Result<Value, String> {
     let turn = state.turn.lock().await;
     if turn.is_some() {
@@ -375,6 +406,7 @@ fn main() {
             connect,
             session_data,
             network_data,
+            mcp_data,
             workspace_transfer,
             send_prompt,
             respond,

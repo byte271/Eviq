@@ -3,10 +3,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Source {
     ClaudeCode,
     Cursor,
@@ -99,9 +100,9 @@ fn parse(source: Source, raw: &[u8]) -> Result<(BTreeMap<String, Server>, Vec<St
     Ok((imported, skipped))
 }
 
-fn save(dir: &Path, servers: BTreeMap<String, Server>) -> Result<()> {
+pub(super) fn update(dir: &Path, edit: impl FnOnce(&mut toml::Table) -> Result<()>) -> Result<()> {
     crate::snapshot::create_private_dir(dir)?;
-    let _lock = crate::tasks::FileLock::acquire(&dir.join("mcp-import.lock"), "importing MCP servers")?;
+    let _lock = crate::tasks::FileLock::acquire(&dir.join("mcp.lock"), "updating MCP servers")?;
     let path = dir.join("config.toml");
     let mut table: toml::Table = match std::fs::read_to_string(&path) {
         Ok(raw) => toml::from_str(&raw).context("invalid Eviq configuration")?,
@@ -110,24 +111,42 @@ fn save(dir: &Path, servers: BTreeMap<String, Server>) -> Result<()> {
     };
     let target = table.entry("mcp").or_insert_with(|| toml::Value::Table(toml::Table::new()));
     let target = target.as_table_mut().context("invalid MCP section in Eviq configuration")?;
-    for (name, server) in servers {
-        ensure!(!target.contains_key(&name), "MCP server {name} already exists; no servers were imported");
-        target.insert(name, toml::Value::try_from(server)?);
-    }
+    edit(target)?;
     crate::setup::write_private(&path, &toml::to_string_pretty(&table)?)
 }
 
-pub(crate) fn run(source: Source, path: &Path, apply: bool) -> Result<()> {
+fn save(dir: &Path, servers: BTreeMap<String, Server>) -> Result<()> {
+    update(dir, |target| {
+        for (name, server) in servers {
+            ensure!(!target.contains_key(&name), "MCP server {name} already exists; no servers were imported");
+            target.insert(name, toml::Value::try_from(server)?);
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn preview_or_apply(source: Source, path: &Path, reviewed: Option<&str>) -> Result<Value> {
     let path = path.canonicalize().context("locating the MCP configuration")?;
     let raw = crate::tools::read_open_file(&crate::tools::open_read_path(&path)?, 1024 * 1024)?;
     let (servers, skipped) = parse(source, &raw)?;
-    if apply {
+    let digest = blake3::hash(&raw).to_hex();
+    if let Some(expected) = reviewed {
+        ensure!(expected == "*" || expected == digest.as_str(), "MCP configuration changed; preview it again");
         ensure!(!servers.is_empty(), "no supported servers to import");
         let count = servers.len();
         save(&crate::config::config_dir().context("no Eviq config directory")?, servers)?;
-        println!("Imported {count} MCP server definitions. No server was started.");
+        Ok(serde_json::json!({"imported": count}))
     } else {
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"servers": servers, "skipped": skipped}))?);
+        Ok(serde_json::json!({"servers": servers, "skipped": skipped, "digest": digest.as_str()}))
+    }
+}
+
+pub(crate) fn run(source: Source, path: &Path, apply: bool) -> Result<()> {
+    let result = preview_or_apply(source, path, apply.then_some("*"))?;
+    if apply {
+        println!("Imported {} MCP server definitions. No server was started.", result["imported"]);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&result)?);
         eprintln!(
             "Preview only. Environment variables, headers, OAuth settings and trust are not copied. Review commands, arguments and URLs before passing --apply."
         );

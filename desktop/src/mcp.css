@@ -1,0 +1,6 @@
+.mcp-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.mcp-server { border: 1px solid var(--border); border-radius: 10px; padding: 12px; background: var(--raised); }
+.mcp-server label { display: block; margin-top: 8px; }
+.mcp-server input { accent-color: var(--accent); }
+.mcp-tool code, .mcp-definition code { overflow-wrap: anywhere; }
+.mcp-definition { display: grid; gap: 3px; padding: 8px 0; }

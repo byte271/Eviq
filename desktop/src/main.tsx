@@ -12,6 +12,7 @@ import "./polish.css";
 
 const Markdown = lazy(() => import("./markdown"));
 const NetworkPanel = lazy(() => import("./network"));
+const McpPanel = lazy(() => import("./mcp"));
 const Timeline = lazy(() => import("./timeline"));
 const Transfer = lazy(() => import("./transfer"));
 
@@ -101,6 +102,7 @@ function ReportError(props: { retry: () => void }) {
 function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
   const [network, setNetwork] = createSignal(false);
+  const [mcp, setMcp] = createSignal(false);
   const [showTimeline, setShowTimeline] = createSignal(false);
   const [transfer, setTransfer] = createSignal<"export" | "import">();
   const [activity, setActivity] = createSignal<Action[]>([]);
@@ -365,10 +367,12 @@ function App() {
           <nav class="workspace-nav" aria-label="Workspace tools">
             <button class="quiet" onClick={() => setNetwork(true)}>Network</button>
             <button class="quiet" onClick={() => setShowTimeline(true)}>Timeline</button>
+            <button class="quiet" disabled={busy()} onClick={() => setMcp(true)}>MCP</button>
           </nav>
           <button class="quiet model-control" title={connected() ? model() : undefined} disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
         </header>
         <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
+        <Show when={mcp()}><McpPanel project={project()} profile={ecosystem()} close={() => setMcp(false)} /></Show>
         <Show when={showTimeline()}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={() => setShowTimeline(false)} /></Show>
         <Show when={transfer()} keyed>{mode => <Transfer mode={mode} project={project()} session={session()} close={() => setTransfer(undefined)}
           restored={(target, id) => {
