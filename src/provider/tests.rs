@@ -25,6 +25,7 @@ async fn serve(responses: Vec<(u16, String)>) -> (String, tokio::task::JoinHandl
                 }
             };
             let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+            assert!(!head.lines().any(|line| line.starts_with("user-agent:")));
             let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
             while buf.len() < body_start + len {
                 let n = sock.read(&mut chunk).await.unwrap();

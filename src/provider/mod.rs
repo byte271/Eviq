@@ -677,10 +677,7 @@ pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl
 }
 
 fn http_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(300))
-        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(300))
 }
 
 /// Minimal containers may not carry an operating-system certificate bundle. Prefer the platform

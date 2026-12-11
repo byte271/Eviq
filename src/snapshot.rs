@@ -143,7 +143,6 @@ impl Store {
     /// Opens the store for `root`, kept under `data_dir` so the workspace itself is never touched.
     pub fn open(root: &Path, data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join("objects");
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let index_path = index_path(data_dir, root);
         let index = fs::read(&index_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Ok(Self { root: root.to_path_buf(), dir, index_path, index: Mutex::new(index) })
@@ -257,7 +256,12 @@ impl Store {
             live.extend(m.values().map(|e| e.hash));
         }
         let (mut files, mut bytes) = (0, 0);
-        for shard in fs::read_dir(&self.dir)?.flatten() {
+        let shards = match fs::read_dir(&self.dir) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e.into()),
+        };
+        for shard in shards.flatten() {
             for obj in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
                 let name = format!("{}{}", shard.file_name().to_string_lossy(), obj.file_name().to_string_lossy());
                 if Digest::parse(&name).is_ok_and(|d| !live.contains(&d)) {
@@ -653,6 +657,17 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let store = Store::open(ws.path(), data.path()).unwrap();
         (ws, data, store)
+    }
+
+    #[test]
+    fn object_storage_is_created_only_when_snapshotting() {
+        let (_ws, data, store) = setup();
+        let objects = data.path().join("objects");
+        assert!(!objects.exists());
+        assert_eq!(store.gc(&[]).unwrap(), (0, 0));
+        assert!(!objects.exists());
+        store.snapshot().unwrap();
+        assert!(objects.is_dir());
     }
 
     #[test]

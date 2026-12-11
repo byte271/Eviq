@@ -137,8 +137,7 @@ impl WebSearch {
 
     /// Raw search results, shared by the model-facing tool and install-time reputation research.
     pub(crate) async fn query(&self, query: &str, n: usize, cancel: &crate::cancel::Cancel) -> Result<Vec<SearchResult>> {
-        let http =
-            reqwest::Client::builder().user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).build()?;
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
         let with = |base: &str, pairs: &[(&str, &str)]| -> Result<reqwest::Url> {
             let mut u = reqwest::Url::parse(base)?;
             u.query_pairs_mut().extend_pairs(pairs);
@@ -414,10 +413,7 @@ pub(crate) async fn client_for(url: &reqwest::Url) -> Result<reqwest::Client> {
 
 async fn client_for_inner(url: &reqwest::Url) -> Result<reqwest::Client> {
     let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
-    let mut builder = reqwest::Client::builder()
-        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none());
     if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         bail!("refusing to fetch {host}: it is this machine");
     }

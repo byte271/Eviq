@@ -677,10 +677,7 @@ fn vcard_fn(entity: &serde_json::Value) -> Option<String> {
 }
 
 async fn rdap_summary(domain: &str) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(8))
-        .build()?;
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build()?;
     let v: serde_json::Value = client.get(format!("https://rdap.org/domain/{domain}")).send().await?.json().await?;
     let registrar = v
         .get("entities")
