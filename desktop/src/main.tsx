@@ -39,6 +39,8 @@ type AgentEvent =
   | { type: "result"; id: string; outcome: { content: string; summary: string; error: boolean; diff?: Diff } }
   | { type: "context"; tokens: number }
   | { type: "notice"; text: string }
+  | { type: "reload"; prompt: string | null }
+  | { type: "checkpoints"; items: Checkpoint[] }
   | { type: "usage"; usage: { input: number; cache_read: number; cache_write: number } }
   | { type: "action"; action: Action }
   | ({ type: "captcha_start" } & import("./captcha").Captcha)
@@ -46,6 +48,9 @@ type AgentEvent =
   | { type: "captcha_end" }
   | ({ type: "approval" } & Approval)
   | { type: "done" | "error" | "cancelled" };
+
+type Checkpoint = { n: number; label: string; prompt: boolean; time: number };
+const sessionCommands = new Set(["/undo", "/rewind", "/checkpoints", "/fork", "/name", "/usage", "/export"]);
 
 function readPreference<T,>(key: string, fallback: T): T {
   try { return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback; } catch { return fallback; }
@@ -162,6 +167,10 @@ function App() {
   const [effort, setEffort] = createSignal<Effort | "">(readPreference("eviq.effort", ""));
   // Full access is never restored on launch: it has to be chosen again each time the app starts.
   const [mode, setMode] = createSignal<Mode>((saved => saved === "full" || !modes.some(item => item.value === saved) ? "ask" : saved)(readPreference<Mode>("eviq.mode", "ask")));
+  const [checkpoints, setCheckpoints] = createSignal<Checkpoint[]>();
+  const [renaming, setRenaming] = createSignal<string>();
+  let reload: { prompt: string | null } | undefined;
+  let quiet = false;
   const [confirmFull, setConfirmFull] = createSignal(false);
   const pickMode = (value: Mode) => { setMode(value); savePreference("eviq.mode", value); };
   const [folded, setFolded] = createSignal(readPreference("eviq.sidebar.folded", false));
@@ -284,6 +293,18 @@ function App() {
     } catch (err) { setIssue(String(err)); }
   }
 
+  /** Shows the session as the core now has it, after an undo, rewind or fork changed it. */
+  async function refresh(prompt: string | null) {
+    const target = project(), id = session();
+    if (!id) return;
+    try {
+      const history = await invoke<{ messages: Message[]; actions: Action[] }>("session_data", { project: target, session: id });
+      if (target !== project() || id !== session() || busy()) return;
+      glide(() => { setMessages(history.messages); setActivity(history.actions); setSteps([]); setDiffs([]); setSelectedDiff(0); setDone(false); });
+      if (prompt && !draft()) { setDraft(prompt); fit(); composer?.focus(); }
+    } catch (err) { setIssue(String(err)); }
+  }
+
   async function loadSession(id: string) {
     if (busy()) return;
     const target = project();
@@ -305,6 +326,8 @@ function App() {
       case "session": setSession(event.id); setContextLimit(event.context_limit); break;
       case "context": setContext(event.tokens); break;
       case "notice": setNotice(event.text); break;
+      case "reload": reload = event; break;
+      case "checkpoints": setCheckpoints(event.items); break;
       case "captcha_start": setShowLive(false); setCaptcha(event); break;
       case "captcha_frame": setCaptcha(old => old && { ...old, png: event.png }); break;
       case "captcha_end": setCaptcha(undefined); break;
@@ -346,7 +369,9 @@ function App() {
       case "done":
       case "cancelled":
         if (event.type === "error") setFailed(true);
-        setDone(event.type === "done"); setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project()); break;
+        setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project());
+        if (reload) { void refresh(reload.prompt); reload = undefined; }
+        break;
     }
   }
 
@@ -408,9 +433,18 @@ function App() {
     finally { setTesting(false); }
   }
 
+  /** Runs a session command in the core without adding it to the conversation. */
+  async function run(command: string) {
+    if (busy() || !project() || !session()) return;
+    quiet = true; setBusy(true); setIssue(""); setNotice(""); setDone(false);
+    try { await invoke("send_prompt", { project: project(), session: session(), prompt: command, ecosystem: ecosystem(), mode: "ask", effort: null }); }
+    catch (err) { quiet = false; setBusy(false); setIssue(String(err)); }
+  }
+
   async function send() {
     if (busy() || !draft().trim()) return;
     const prompt = draft().trim();
+    if (session() && !prompt.includes("\n") && sessionCommands.has(prompt.split(/\s+/)[0])) { setDraft(""); fit(); await run(prompt); return; }
     const command = workflowCommand(ecosystem(), prompt);
     if (command) {
       setDraft("");
@@ -557,6 +591,16 @@ function App() {
             <h2>{home() ? "" : sessionTitle()}</h2>
             <nav class="workspace-nav" aria-label="Workspace tools">
               <Show when={contextLimit()}><span class="context" title={`${context()} tokens in active context`}>Context <b>{contextPercent()}%</b></span></Show>
+              <Show when={session()}>
+                <Menu label="Session" icon="clock" align="right" disabled={busy()} items={[
+                  { label: "Undo last prompt", hint: "Restore files and conversation", icon: "undo", run: () => void run("/undo") },
+                  { label: "Checkpoints", hint: "Rewind or branch from any step", icon: "clock", run: () => void run("/rewind") },
+                  { label: "Fork session", hint: "Continue in a copy; this one stays", icon: "branch", run: () => void run("/fork") },
+                  { label: "Rename", hint: "Give this session a name", icon: "pencil", run: () => setRenaming(sessionTitle() ?? "") },
+                  { label: "Export as Markdown", hint: "Write the conversation to the project", icon: "export", run: () => void run("/export") },
+                  { label: "Token usage", hint: "What this session has used", icon: "gauge", run: () => void run("/usage") },
+                ]} />
+              </Show>
               <Menu label="Workspace" icon="more" align="right" items={[
                 { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setNetwork(true) },
                 { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setShowTimeline(true) },
@@ -619,6 +663,37 @@ function App() {
             </Show>
           </div>
         </section>
+        <Show when={checkpoints()}>{items => <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setCheckpoints(undefined); }} onClick={e => { if (e.target === e.currentTarget) setCheckpoints(undefined); }}>
+          <section class="modal checkpoints" role="dialog" aria-modal="true" aria-labelledby="checkpoints-title">
+            <h2 id="checkpoints-title">Checkpoints</h2>
+            <Show when={items().length} fallback={<p class="dim">No checkpoints yet. Eviq saves one before every prompt and every change.</p>}>
+              <ul>
+                <For each={items()}>{item => <li>
+                  <span class="checkpoint-n">#{item.n}</span>
+                  <span class="checkpoint-label" title={item.label}>{item.label}<small>{item.prompt ? "Prompt" : "Step"} · {new Date(item.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small></span>
+                  <button class="quiet" title="Restore files and conversation to this point" onClick={() => { setCheckpoints(undefined); void run(`/rewind ${item.n}`); }}>Rewind</button>
+                  <button class="quiet" title="Restore only the files; keep the conversation" onClick={() => { setCheckpoints(undefined); void run(`/rewind ${item.n} code`); }}>Files only</button>
+                  <button class="quiet" title="Continue from here in a new session" onClick={() => { setCheckpoints(undefined); void run(`/fork ${item.n}`); }}>Fork</button>
+                </li>}</For>
+              </ul>
+            </Show>
+            <div class="modal-actions"><button ref={el => queueMicrotask(() => el.focus())} onClick={() => setCheckpoints(undefined)}>Close</button></div>
+          </section>
+        </div>}</Show>
+        <Show when={renaming() !== undefined}>
+          <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setRenaming(undefined); }}>
+            <form class="modal" role="dialog" aria-modal="true" aria-labelledby="rename-title" onSubmit={e => {
+              e.preventDefault();
+              const name = (renaming() ?? "").replace(/\s+/g, " ").trim();
+              setRenaming(undefined);
+              if (name) void run(`/name ${name}`);
+            }}>
+              <h2 id="rename-title">Rename session</h2>
+              <input ref={el => queueMicrotask(() => { el.focus(); el.select(); })} aria-label="Session name" maxLength={80} value={renaming()} onInput={e => setRenaming(e.currentTarget.value)} />
+              <div class="modal-actions"><button type="button" onClick={() => setRenaming(undefined)}>Cancel</button><button class="primary" type="submit">Rename</button></div>
+            </form>
+          </div>
+        </Show>
         <Show when={confirmFull()}>
           <div class="scrim" onKeyDown={e => { if (e.key === "Escape") setConfirmFull(false); }}>
             <section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="full-title" aria-describedby="full-text">

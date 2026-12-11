@@ -188,3 +188,11 @@ button.danger { border-color: #7a2f25; background: #3a1712; color: #ffb4a6; }
 button.danger:hover { background: #4a1c15; }
 .menu-pop button small { white-space: nowrap; }
 .meta .exposed, .meta .exposed .icon { color: #ff8f7a; }
+.modal.checkpoints { width: min(100%, 620px); }
+.checkpoints ul { display: flex; flex-direction: column; gap: 2px; max-height: 52vh; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.checkpoints li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 10px; }
+.checkpoints li:hover, .checkpoints li:focus-within { background: #ffffff0a; }
+.checkpoint-n { width: 38px; color: var(--dim); font: .74rem var(--mono); }
+.checkpoint-label { display: flex; flex: 1; flex-direction: column; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .84rem; }
+.checkpoint-label small { color: var(--dim); font-size: .72rem; }
+.checkpoints li .quiet { margin: 0; padding: 4px 8px; border-radius: 8px; font-size: .76rem; }
