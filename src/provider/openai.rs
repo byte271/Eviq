@@ -329,7 +329,7 @@ pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Va
                 if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
                     for call in calls {
                         if let Some(raw) = call.pointer("/function/arguments").and_then(Value::as_str).map(str::to_string) {
-                            call["function"]["arguments"] = serde_json::from_str(&raw).unwrap_or_else(|_| json!({"_invalid_json": raw}));
+                            call["function"]["arguments"] = super::tool_input(&raw);
                         }
                         if let Some(index) = call["index"].as_u64().or(Some(0)) {
                             call["function"]["index"] = json!(index);

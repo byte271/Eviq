@@ -747,13 +747,40 @@ pub(crate) fn http() -> reqwest::Client {
     })
 }
 
-/// Parses streamed tool-call JSON. Invalid or truncated input is passed through under a marker
-/// key so the tool reports it to the model instead of the turn failing.
+/// Parses streamed tool-call JSON; only repair trailing commas outside strings.
 pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
     if raw.trim().is_empty() {
         return serde_json::json!({});
     }
-    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({ "_invalid_json": raw }))
+    serde_json::from_str(raw)
+        .or_else(|_| serde_json::from_str(&without_trailing_commas(raw)))
+        .unwrap_or_else(|_| serde_json::json!({ "_invalid_json": raw }))
+}
+
+fn without_trailing_commas(raw: &str) -> String {
+    let (mut quoted, mut escaped, mut previous) = (false, false, None);
+    let mut out = String::with_capacity(raw.len());
+    for (i, ch) in raw.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+        } else if ch == '"' {
+            quoted = true;
+        } else if ch == ',' && !matches!(previous, None | Some('{' | '[' | ',' | ':')) && raw[i + 1..].trim_start().starts_with(['}', ']'])
+        {
+            continue;
+        }
+        if !ch.is_whitespace() {
+            previous = Some(ch);
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Tool calls some local models write into their text instead of the tool-call channel:
@@ -766,7 +793,7 @@ fn parse_call_json(raw: &str) -> Option<serde_json::Value> {
     use std::sync::LazyLock;
     static NAME_TYPOS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""name:\s*"([A-Za-z_][A-Za-z0-9_]*)""#).unwrap());
     let fixed = NAME_TYPOS.replace_all(raw, r#""name": "$1""#);
-    serde_json::from_str(fixed.as_ref()).ok()
+    serde_json::from_str(&without_trailing_commas(fixed.as_ref())).ok()
 }
 
 fn malformed_name_end(slice: &str, pos: usize) -> Option<usize> {

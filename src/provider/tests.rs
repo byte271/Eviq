@@ -195,6 +195,14 @@ fn ollama_metadata_respects_positive_configured_limits() {
     assert_eq!(facts.native_tools, Some(true));
 }
 
+#[test]
+fn tool_input_repairs_only_unambiguous_trailing_commas() {
+    assert_eq!(tool_input(r#"{"path":"literal,}", "args":[1,2,],}"#), json!({"path":"literal,}", "args":[1,2]}));
+    for malformed in [r#"{"command":"echo broken}"#, r#"{"command":,}"#, r#"{"command":"echo x",,}"#] {
+        assert_eq!(tool_input(malformed), json!({"_invalid_json":malformed}));
+    }
+}
+
 #[tokio::test]
 async fn local_probe_combines_authenticated_catalog_and_slot_metadata() {
     use axum::{

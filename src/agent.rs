@@ -286,7 +286,7 @@ fn list_short(paths: &[String]) -> String {
 }
 
 /// Tools the agent itself answers rather than the toolbox; call repair leaves them alone.
-const AGENT_TOOLS: [&str; 6] = ["task", "ask", "remember", "changes", "revert", "recall"];
+const AGENT_TOOLS: [&str; 7] = ["task", "ask", "remember", "changes", "revert", "recall", "tool_catalog"];
 
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
@@ -359,10 +359,21 @@ impl Agent {
         }
         if self.settings.small_model {
             const CORE: &[&str] = &["read", "edit", "write", "shell", "recall", "tasks"];
-            specs.retain(|t| CORE.contains(&t.name.as_str()));
-            let mut specs: Vec<_> = specs.into_iter().map(compact_spec).collect();
-            if self.settings.interface == crate::adaptive::Interface::HybridCompact {
+            let hybrid = self.settings.interface == crate::adaptive::Interface::HybridCompact;
+            let loaded = self.session.messages.iter().rev().take_while(|m| !m.is_human_prompt()).find_map(|m| {
+                m.tool_uses().find_map(|(_, name, input)| (name == "tool_catalog").then(|| input["name"].as_str()).flatten())
+            });
+            specs.retain(|t| {
+                CORE.contains(&t.name.as_str()) || hybrid && (matches!(t.name.as_str(), "grep" | "find") || loaded == Some(t.name.as_str()))
+            });
+            let mut specs: Vec<_> = specs.into_iter().map(|t| if loaded == Some(t.name.as_str()) { t } else { compact_spec(t) }).collect();
+            if hybrid {
                 specs.extend(self.task_spec().map(compact_spec));
+                specs.push(spec(
+                    "tool_catalog",
+                    "List available toolbox names, or supply one exact name to load its schema on the next request.",
+                    json!({"type":"object","properties":{"name":{"type":"string"}}}),
+                ));
             }
             return specs;
         }
@@ -1233,7 +1244,9 @@ impl Agent {
             if let Some(id) = &oracle_call {
                 actuated_ids.insert(id.clone());
             }
-            let pasted = calls.is_empty().then(|| self.pasted_into(&text)).flatten();
+            let task_text = self.session.messages.iter().rev().find(|m| m.is_human_prompt()).map(Message::words).unwrap_or_default();
+            let answer_only = answer_only_request(&task_text);
+            let pasted = (calls.is_empty() && !answer_only).then(|| self.pasted_into(&text)).flatten();
             let scan_violation = if scan_guidance_active(&self.session) {
                 pasted.as_ref().and_then(|(path, input)| {
                     input.as_ref().and_then(pasted_scan_payload).and_then(|code| scan_pattern_violation(&code, path.ends_with(".py")))
@@ -1269,7 +1282,7 @@ impl Agent {
                 calls.push((id, "shell".into(), input));
             }
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
-            let task_text = self.session.messages.first().map(Message::text).unwrap_or_default().to_ascii_lowercase();
+            let task_text = task_text.to_ascii_lowercase();
             let informational = task_text.starts_with("how ")
                 || task_text.starts_with("what ")
                 || task_text.starts_with("why ")
@@ -1280,7 +1293,7 @@ impl Agent {
                         .iter()
                         .any(|w| task_text.contains(w)));
             let unmatched_fence = self.settings.small_model && repair_intent && crate::message::closed_fence_end(&text).is_some();
-            let stalled = calls.is_empty() && (pasted.is_some() || unmatched_fence || announces_action(&text));
+            let stalled = calls.is_empty() && !answer_only && (pasted.is_some() || unmatched_fence || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
             if let Some(violation) = scan_violation {
                 let note = format!(
@@ -2404,6 +2417,18 @@ impl Agent {
             if name == "task" && self.depth == 0 {
                 return self.task(input).await;
             }
+            if name == "tool_catalog" && self.settings.interface == crate::adaptive::Interface::HybridCompact {
+                return match input.get("name") {
+                    Some(Value::String(name)) if self.tools.get(name).is_some() => {
+                        Outcome::ok(format!("Schema for {name} will appear on the next request."), format!("Loaded {name}"))
+                    }
+                    Some(_) => Outcome::fail("Supply an exact tool name from the catalog."),
+                    None => {
+                        let names = self.tools.specs().into_iter().map(|t| t.name).collect::<Vec<_>>().join(", ");
+                        Outcome::ok(format!("Available toolbox names: {names}"), "Listed tools")
+                    }
+                };
+            }
             match name {
                 "changes" if self.store.is_some() => return self.changes_tool(&input),
                 "revert" if self.store.is_some() => return self.revert_tool(&input, None),
@@ -2434,6 +2459,11 @@ impl Agent {
 
     /// The `before_tool` hooks' verdict on a call: the refusal when one says no.
     async fn guard(&self, name: &str, input: &Value, host: &mut dyn Host) -> Option<Outcome> {
+        if input.get("_invalid_json").is_some() || !input.is_object() {
+            return Some(Outcome::fail(format!(
+                "Tool `{name}` received invalid arguments: send one complete JSON object matching the tool schema. No action ran."
+            )));
+        }
         let hooks = self.hooks(When::BeforeTool, Some(name));
         if hooks.is_empty() {
             return None;
@@ -6152,6 +6182,11 @@ fn explains_missing_verification(text: &str) -> bool {
     admits_missing && gives_reason
 }
 
+fn answer_only_request(text: &str) -> bool {
+    let request = text.to_ascii_lowercase();
+    ["do not call tools", "don't call tools", "without calling tools"].into_iter().any(|phrase| request.trim_start().starts_with(phrase))
+}
+
 fn announces_action(text: &str) -> bool {
     static INTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -7785,6 +7820,56 @@ def get(self, key):
             edit.contains("start_anchor") && edit.contains("end_anchor") && edit.contains("text") && !edit.contains("\"edits\""),
             "{edit}"
         );
+    }
+
+    #[tokio::test]
+    async fn hybrid_specs_load_named_tool_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a =
+            agent(dir.path(), vec![vec![tool("load", "tool_catalog", json!({"name":"outline"}))], vec![Block::Text { text: "OK".into() }]]);
+        a.settings.small_model = true;
+        a.settings.interface = crate::adaptive::Interface::HybridCompact;
+        a.prompt("Inspect the available outline tool.", &mut Recorder::default()).await.unwrap();
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[0].tools.iter().any(|t| t.name == "tool_catalog"));
+        assert!(!seen[0].tools.iter().any(|t| t.name == "outline"));
+        assert!(seen[1].tools.iter().any(|t| t.name == "outline"));
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_arguments_return_feedback_without_approval_or_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("broken", "shell", json!({"_invalid_json":"{\"command\":"}))],
+                vec![tool("retry", "read", json!({"path":"a.txt"}))],
+                vec![Block::Text { text: "Read a.txt.".into() }],
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("Read a.txt", &mut host).await.unwrap();
+        assert_eq!(host.asked, 0);
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(
+            seen[1]
+                .messages
+                .iter()
+                .flat_map(|m| &m.blocks)
+                .any(|b| matches!(b, Block::ToolResult { content, is_error: true, .. } if content.contains("No action ran.")))
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_only_code_fence_is_not_treated_as_unapplied_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![vec![Block::Text { text: " ```python\ndef add(a, b):\n    return a + b\n```".into() }]]);
+        a.settings.small_model = true;
+        a.settings.interface = crate::adaptive::Interface::HybridCompact;
+        let mut host = Recorder::default();
+        a.prompt("Do not call tools. Return a Python function named add.", &mut host).await.unwrap();
+        assert_eq!(script(&a).seen.lock().unwrap().len(), 1);
+        assert!(!host.events.iter().any(|event| matches!(event, Event::Call { .. })));
     }
 
     #[tokio::test]
