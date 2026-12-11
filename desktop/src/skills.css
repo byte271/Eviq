@@ -11,9 +11,9 @@
 .skill-text code { overflow: hidden; color: var(--dim); font-size: .72rem; text-overflow: ellipsis; white-space: nowrap; }
 .skill-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--dim); font-size: .7rem; }
-.tag[data-state="in use"] { border-color: #5fbf7a66; color: #7fd697; }
-.tag[data-state="changed"], .tag[data-risk="medium"] { border-color: #e0a84a66; color: #e8b866; }
-.tag[data-state="rejected"], .tag[data-state="incompatible"], .tag[data-risk="high"], .tag[data-risk="critical"] { border-color: #e5484d66; color: #f0787c; }
+.tag[data-state="in use"] { border-color: color-mix(in srgb, var(--ok) 40%, transparent); color: var(--ok); }
+.tag[data-state="changed"], .tag[data-risk="medium"] { border-color: color-mix(in srgb, var(--warn) 40%, transparent); color: var(--warn); }
+.tag[data-state="rejected"], .tag[data-state="incompatible"], .tag[data-risk="high"], .tag[data-risk="critical"] { border-color: color-mix(in srgb, var(--remove) 40%, transparent); color: var(--remove); }
 .skill-actions button { margin: 0; padding: 6px 14px; border-radius: var(--r-sm); font-size: .8rem; }
 .skill-review { margin-top: 14px; padding: 14px 16px; border: 1px solid #e5484d55; border-radius: var(--r-lg); background: #e5484d0d; }
 .skill-review h3 { margin: 0 0 6px; font-size: .95rem; }

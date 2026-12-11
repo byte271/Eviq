@@ -9,6 +9,6 @@
 .live-input:hover, .live-input:active { transform: none; }
 .live-input img { display: block; width: 100%; height: 100%; user-select: none; }
 .live-actions { justify-content: flex-start; margin-top: 12px; }
-.live-stop { color: #ffc0ae; }
+.live-stop { color: var(--remove); }
 .live-page .hint { margin: 10px 0 0; }
 .live-page .live-preview { max-width: 960px; }
