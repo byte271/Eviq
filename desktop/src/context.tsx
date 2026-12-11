@@ -11,6 +11,9 @@ export function menuAt(event: MouseEvent, items: MenuItem[]) {
   if (items.length) setAt({ x: event.clientX, y: event.clientY, items });
 }
 
+/** What the app offers for text selected in the conversation, ahead of Copy. Set once by the app. */
+export const selection: { items?: (picked: string) => MenuItem[] } = {};
+
 const copy = (text: string) => void navigator.clipboard?.writeText(text);
 
 /** What a right-click offers anywhere nothing more specific claimed it: the selection, a code block, a text field. */
@@ -31,7 +34,10 @@ function fallback(event: MouseEvent) {
       { label: "Select all", icon: "check", disabled: !field.value, run: () => { field.focus(); field.select(); } },
     );
   } else {
-    if (picked.trim()) items.push({ label: "Copy", icon: "copy", run: () => copy(picked) });
+    if (picked.trim()) {
+      if (target.closest(".message")) items.push(...(selection.items?.(picked.trim()) ?? []));
+      items.push({ label: "Copy", icon: "copy", run: () => copy(picked) });
+    }
     if (code) items.push({ label: "Copy code", icon: "copy", run: () => copy(code.innerText) });
   }
   menuAt(event, items);

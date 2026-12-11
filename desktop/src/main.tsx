@@ -7,7 +7,7 @@ import { Logo } from "./brand";
 import { Mascot, kitchenState } from "./cooking";
 import { Menu } from "./menu";
 import HostAccess from "./host";
-import { ContextMenu, menuAt } from "./context";
+import { ContextMenu, menuAt, selection } from "./context";
 import Page from "./page";
 import { Icon } from "./icons";
 import type { Step } from "./step";
@@ -32,12 +32,15 @@ const CaptchaLive = lazy(() => import("./captcha"));
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai";
-type Session = { id: string; title: string };
+type Session = { id: string; title: string; parent?: string | null };
+/** A side question: answered from the conversation and kept out of it. */
+type Aside = { quote: string; question: string; answer: string; asked: boolean; live: boolean };
 type Message = { role: "user" | "assistant" | "step" | "thought"; text: string; at?: number; end?: number };
 type Diff = { path: string; before: string; after: string };
 type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
   | { type: "text"; text: string }
+  | { type: "aside"; on: boolean }
   | { type: "thinking"; text: string }
   | { type: "response_start" }
   | { type: "response_final"; text: string | null }
@@ -152,6 +155,8 @@ function App() {
   });
   const [messages, setMessages] = createSignal<Message[]>([]);
   const [reply, setReply] = createSignal("");
+  const [aside, setAside] = createSignal<Aside>();
+  let asideBox: HTMLInputElement | undefined;
   const [steps, setSteps] = createSignal<Step[]>([]);
   const [diffs, setDiffs] = createSignal<Diff[]>([]);
   const [selectedDiff, setSelectedDiff] = createSignal(0);
@@ -177,7 +182,12 @@ function App() {
   const home = () => messages().length === 0 && !busy() && !session();
   const shownSessions = createMemo(() => {
     const words = query().trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return sessions().filter(item => words.every(word => (item.title || item.id).toLowerCase().includes(word)));
+    const found = sessions().filter(item => words.every(word => (item.title || item.id).toLowerCase().includes(word)));
+    // A sub-session sits right under the session it was opened from.
+    const known = new Set(found.map(item => item.id));
+    const under = (id: string, depth: number): (Session & { depth: number })[] =>
+      depth > 8 ? [] : found.filter(item => item.parent === id).flatMap(item => [{ ...item, depth }, ...under(item.id, depth + 1)]);
+    return found.filter(item => !item.parent || !known.has(item.parent)).flatMap(item => [{ ...item, depth: 0 }, ...under(item.id, 1)]);
   });
   const sessionTitle = () => sessions().find(item => item.id === session())?.title
     || messages().find(message => message.role === "user")?.text.split("\n")[0]
@@ -300,7 +310,7 @@ function App() {
 
   function clearTurn() {
     glide(() => {
-      setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
+      setSession(undefined); setMessages([]); setReply(""); setAside(undefined); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
       setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
       setNotice("");
     });
@@ -419,7 +429,9 @@ function App() {
         });
         follow();
         break;
+      case "aside": setAside(old => old && { ...old, live: event.on }); break;
       case "text":
+        if (aside()?.live) { setAside(old => old && { ...old, answer: old.answer + event.text }); break; }
         endThought();
         setReply(old => old + event.text);
         follow();
@@ -517,6 +529,25 @@ function App() {
     try { await invoke("send_prompt", { project: project(), session: session(), prompt: command, ecosystem: ecosystem(), mode: "ask", effort: null }); }
     catch (err) { quiet = false; setBusy(false); setIssue(String(err)); }
   }
+
+  const quote = (text: string) => {
+    setDraft(old => `${old ? `${old.trimEnd()}\n\n` : ""}${text.split("\n").map(line => `> ${line}`).join("\n")}\n\n`);
+    fit(); composer?.focus();
+  };
+  const openAside = (text = "") => { setAside({ quote: text, question: "", answer: "", asked: false, live: false }); queueMicrotask(() => asideBox?.focus()); };
+  async function askAside() {
+    const now = aside();
+    const question = now?.question.trim();
+    if (!now || !question || busy()) return;
+    if (!session()) { setNotice("A side chat needs a conversation to draw on. Send a message first."); return; }
+    const flat = (text: string) => text.split(/\s+/).join(" ");
+    setAside({ ...now, asked: true, answer: "", live: true });
+    await run(`/btw ${now.quote ? `About this passage: "${flat(now.quote).slice(0, 4000)}" ` : ""}${flat(question)}`);
+  }
+  selection.items = picked => [
+    { label: "Quote in reply", icon: "pencil", run: () => quote(picked) },
+    { label: "Ask on the side", icon: "spark", run: () => openAside(picked) },
+  ];
 
   /** While Eviq works, what you type goes to it, or to the team member you have open, at its next step. */
   async function interject() {
@@ -665,11 +696,12 @@ function App() {
               <Show when={path === project()}>
                 <div class="session-list">
                   <For each={shownSessions()} fallback={<p class="hint">{query().trim() ? "No sessions match." : "No saved sessions here yet."}</p>}>{item =>
-                    <button classList={{ row: true, current: item.id === session() }} title={item.title || item.id} disabled={busy()} onClick={() => { setPage(undefined); void loadSession(item.id); }}
+                    <button classList={{ row: true, current: item.id === session(), sub: item.depth > 0 }} style={{ "--depth": Math.min(item.depth, 4) }} title={item.title || item.id} disabled={busy()} onClick={() => { setPage(undefined); void loadSession(item.id); }}
                       onContextMenu={e => menuAt(e, [
                         { label: "Open", icon: "chevron", disabled: busy() || item.id === session(), run: () => { setPage(undefined); void loadSession(item.id); } },
                         { label: "Rename", icon: "pencil", disabled: busy(), run: () => { setPage(undefined); void Promise.resolve(item.id === session() || loadSession(item.id)).then(() => setRenaming(item.title ?? "")); } },
                         { label: "Export chat", icon: "export", disabled: busy(), run: () => void Promise.resolve(item.id === session() || loadSession(item.id)).then(() => setPage("export")) },
+                        { label: "Open a sub-session", icon: "branch", disabled: busy(), run: () => { setPage(undefined); void Promise.resolve(item.id === session() || loadSession(item.id)).then(() => run("/sub")); } },
                         { label: "Copy session ID", icon: "copy", run: () => void navigator.clipboard?.writeText(item.id) },
                       ])}>{item.title || item.id}</button>
                   }</For>
@@ -760,6 +792,26 @@ function App() {
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
               </Show>
+              <Show when={aside()}>{now =>
+                <section class="aside" aria-label="Side chat">
+                  <header><Icon name="spark" /><b>Side chat</b><small>Stays out of this conversation</small>
+                    <button type="button" class="icon-button" aria-label="Close side chat" title="Close" onClick={() => setAside(undefined)}><Icon name="plus" /></button></header>
+                  <Show when={now().quote}><blockquote>{now().quote}</blockquote></Show>
+                  <Show when={now().asked} fallback={
+                    <form onSubmit={e => { e.preventDefault(); void askAside(); }}>
+                      <input ref={asideBox} aria-label="Side question" placeholder={now().quote ? "Ask about this" : "Ask a quick question"} value={now().question} disabled={busy()}
+                        onInput={e => setAside(old => old && { ...old, question: e.currentTarget.value })} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setAside(undefined); } }} />
+                      <button type="submit" class="primary" disabled={busy() || !now().question.trim()}>Ask</button>
+                    </form>}>
+                    <p class="aside-q">{now().question}</p>
+                    <Show when={now().answer} fallback={<p class="shimmer">Thinking</p>}><Markdown text={now().answer} /></Show>
+                    <Show when={!now().live && !busy()}><div class="aside-foot">
+                      <Copy text={() => now().answer} />
+                      <button type="button" class="quiet" onClick={() => { setAside(old => old && { ...old, asked: false, question: "" }); queueMicrotask(() => asideBox?.focus()); }}>Ask another</button>
+                      <button type="button" class="quiet" onClick={() => { quote(now().answer); setAside(undefined); }}>Bring into chat</button>
+                    </div></Show>
+                  </Show>
+                </section>}</Show>
               <Show when={planned() && !busy()}>
                 <div class="plan-ready"><span>This is a plan. Nothing has been changed.</span><button type="button" class="quiet" onClick={() => { setPlanned(false); composer?.focus(); }}>Revise</button><button type="button" class="primary" onClick={runPlan}>Run this plan</button></div>
               </Show>
@@ -794,6 +846,8 @@ function App() {
               <div class="compose-actions">
                 <Menu label="Add" icon="plus" up={!home()} title="Add files, or plan first" items={[
                   { label: "Add files", hint: "Attach files from this project", icon: "folder", disabled: !project(), run: () => void attach() },
+                  { label: "Side chat", hint: "A question that stays out of this conversation", icon: "spark", disabled: !session(), run: () => openAside() },
+                  { label: "Sub-session", hint: "Continue in a copy listed under this one", icon: "branch", disabled: busy() || !session(), run: () => void run("/sub") },
                   { label: "Plan mode", hint: "Reads and proposes, changes nothing", icon: "pencil", current: mode() === "plan", disabled: busy(), run: togglePlan },
                 ]} />
                 <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
