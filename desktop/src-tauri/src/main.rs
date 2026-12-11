@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod credentials;
 #[cfg(target_os = "linux")]
 mod host;
@@ -194,6 +195,9 @@ fn core_sidecar() -> Result<Command, String> {
     bin.set_file_name(if cfg!(windows) { "eviq-core.exe" } else { "eviq-core" });
     let mut command = Command::new(bin);
     command.env("NO_COLOR", "1").kill_on_drop(true);
+    // CREATE_NO_WINDOW: the sidecar and the commands it runs get a console with no window.
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     #[cfg(target_os = "linux")]
     {
         let parent = std::process::id();
