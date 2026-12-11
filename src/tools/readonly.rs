@@ -7,11 +7,15 @@
 /// True when every part of `cmd` is a command known to only read.
 pub fn is_read_only(cmd: &str) -> bool {
     let Some(segments) = segments(cmd) else { return false };
-    !segments.is_empty() && segments.iter().all(|s| segment_reads(s))
+    !segments.is_empty() && segments.iter().all(|(_, words)| segment_reads(words))
 }
 
 pub(crate) fn command_words(cmd: &str) -> Option<Vec<Vec<String>>> {
-    segments(cmd).map(|segments| segments.into_iter().map(|segment| segment.into_iter().map(|word| word.text).collect()).collect())
+    segments(cmd).map(|segments| segments.into_iter().map(|(_, words)| words.into_iter().map(|word| word.text).collect()).collect())
+}
+
+pub(crate) fn command_segments(cmd: &str) -> Option<Vec<&str>> {
+    segments(cmd).map(|segments| segments.into_iter().map(|(source, _)| source).collect())
 }
 
 /// One shell word after quote removal. `dynamic` marks words whose value depends on expansion
@@ -26,9 +30,12 @@ struct Word {
 /// `None` when the command uses anything that could run code or write outside its arguments:
 /// command or process substitution, backgrounding, heredocs, unterminated quotes, environment
 /// prefixes, or output redirection anywhere but `/dev/null`.
-fn segments(cmd: &str) -> Option<Vec<Vec<Word>>> {
-    let chars: Vec<char> = cmd.chars().collect();
+fn segments(cmd: &str) -> Option<Vec<(&str, Vec<Word>)>> {
+    let (offsets, chars): (Vec<_>, Vec<_>) = cmd.char_indices().unzip();
     let mut out: Vec<Vec<Word>> = vec![Vec::new()];
+    let mut sources = Vec::new();
+    let mut start = 0;
+    let mut comment = None;
     let mut word = String::new();
     let mut in_word = false;
     let mut dynamic = false;
@@ -63,6 +70,11 @@ fn segments(cmd: &str) -> Option<Vec<Vec<Word>>> {
             ' ' | '\t' => end_word(&mut out, &mut word, &mut in_word, &mut dynamic, &mut redirect)?,
             '\n' | ';' => {
                 end_word(&mut out, &mut word, &mut in_word, &mut dynamic, &mut redirect)?;
+                if redirect.is_some() {
+                    return None;
+                }
+                sources.push(cmd[start..comment.take().unwrap_or(offsets[i])].trim());
+                start = offsets[i] + 1;
                 out.push(Vec::new());
             }
             '|' | '&' => {
@@ -70,9 +82,14 @@ fn segments(cmd: &str) -> Option<Vec<Vec<Word>>> {
                 if c == '&' && next != Some('&') {
                     return None;
                 }
+                if redirect.is_some() {
+                    return None;
+                }
+                sources.push(cmd[start..offsets[i]].trim());
                 if next == Some(c) {
                     i += 1;
                 }
+                start = offsets[i] + 1;
                 out.push(Vec::new());
             }
             '>' | '<' => {
@@ -145,6 +162,7 @@ fn segments(cmd: &str) -> Option<Vec<Vec<Word>>> {
                 word.push('$');
             }
             '#' if !in_word => {
+                comment = Some(offsets[i]);
                 while chars.get(i + 1).is_some_and(|&next| next != '\n') {
                     i += 1;
                 }
@@ -161,8 +179,8 @@ fn segments(cmd: &str) -> Option<Vec<Vec<Word>>> {
     if redirect.is_some() {
         return None;
     }
-    out.retain(|s| !s.is_empty());
-    Some(out)
+    sources.push(cmd[start..comment.unwrap_or(cmd.len())].trim());
+    Some(sources.into_iter().zip(out).filter(|(_, words)| !words.is_empty()).collect())
 }
 
 /// A short-option cluster (`-nro`) that contains `letter`.

@@ -158,14 +158,14 @@ impl Host for Bridge {
         } else {
             cmd.map_or_else(|| preview(tool, input).unwrap_or_default(), str::to_string)
         };
-        let hint = if tool == "shell" && commands.len() > 1 {
-            "always these shell rules".into()
-        } else {
-            match crate::policy::prefix(cmd.unwrap_or("")) {
-                Some(p) if tool == "shell" => format!("always `{p}`"),
-                _ if tool == "shell" => "always this exact command".into(),
-                _ => format!("always {}", crate::policy::rule(tool, input)),
+        let hint = if tool == "shell" {
+            match crate::policy::shell_rules(input) {
+                Some(rules) if rules.len() == 1 => format!("always `{}`", rules[0]),
+                Some(_) => "always these shell rules".into(),
+                None => "approval applies only to this run".into(),
             }
+        } else {
+            format!("always {}", crate::policy::rule(tool, input))
         };
         self.wait(|reply| Ask::Approve { tool: tool.into(), title: title.into(), detail, hint, reply })
             .unwrap_or_else(|| Approval::Deny("the interface closed".into()))

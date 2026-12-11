@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tools::{Effect, host, is_read_only};
+use crate::tools::{Effect, command_segments, host, is_read_only};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -77,6 +77,14 @@ impl Policy {
         if self.mode == Mode::Plan {
             return Verdict::Deny("Plan mode is read-only. Investigate and propose changes; do not make them.".into());
         }
+        let parts = if tool == "shell" {
+            let Some(parts) = cmds.iter().map(|command| command_segments(command)).collect::<Option<Vec<_>>>() else {
+                return Verdict::Ask;
+            };
+            parts
+        } else {
+            Vec::new()
+        };
         // Filling a saved password asks every time, whatever was approved before.
         if tool == "browser" && input["action"] == "login" {
             return Verdict::Ask;
@@ -86,17 +94,23 @@ impl Policy {
             if tool == "computer" {
                 return Verdict::Ask;
             }
-            if tool == "shell" && (input["network"] == true || cmds.iter().any(|command| dangerous(command))) {
+            if tool == "shell" && (input["network"] == true || parts.iter().flatten().chain(&cmds).any(|command| dangerous(command))) {
                 return Verdict::Ask;
             }
             return Verdict::Allow;
         }
         // Installs and `.git` writes ask in every mode but `full`: one reaches outside the project,
         // the other changes what git later runs outside the sandbox.
-        let all_allowed =
-            cmds.iter().all(|command| (!granted && is_read_only(command)) || self.command_allowed(command, input["network"] == true));
+        let network = input["network"] == true;
+        let all_allowed = !parts.is_empty()
+            && cmds.iter().zip(&parts).all(|(command, parts)| {
+                self.command_allowed(command, network)
+                    || (!parts.is_empty()
+                        && parts.iter().all(|part| (!granted && is_read_only(part)) || self.command_allowed(part, network)))
+            });
         if tool == "shell"
-            && ((!all_allowed && (cmds.iter().any(|command| installs(command)) || input["git_write"] == true || writes_git))
+            && ((!all_allowed
+                && (parts.iter().flatten().chain(&cmds).any(|command| installs(command)) || input["git_write"] == true || writes_git))
                 || (self.mode == Mode::Auto && input["network"] == true && !all_allowed))
         {
             return Verdict::Ask;
@@ -120,8 +134,7 @@ impl Policy {
     }
 
     fn command_allowed(&self, cmd: &str, network: bool) -> bool {
-        let simple = !["&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "&"].iter().any(|t| cmd.contains(t));
-        let matches = |rule: &str| rule == cmd || (simple && cmd.starts_with(&format!("{rule} ")));
+        let matches = |rule: &str| rule == cmd || (simple_shell_rule(cmd) && cmd.starts_with(&format!("{rule} ")));
         if network {
             // Network access is a separate grant. Approving `cargo test` for local use must never
             // approve the same command when it is allowed to reach the network.
@@ -138,15 +151,8 @@ impl Policy {
                 if shell_risk(input).is_some() {
                     return None;
                 }
-                let mut rules = Vec::new();
-                for cmd in shell_commands(input) {
-                    let mut rule = prefix(cmd).unwrap_or_else(|| cmd.to_string());
-                    if input["network"] == true {
-                        rule = format!("network {rule}");
-                    }
-                    self.commands.insert(rule.clone());
-                    rules.push(rule);
-                }
+                let rules = shell_rules(input)?;
+                self.commands.extend(rules.iter().cloned());
                 Some(rules.join(" + "))
             }
             Effect::Exec if tool == "browser" && input["action"] == "login" => None,
@@ -158,6 +164,28 @@ impl Policy {
             Effect::Read => None,
         }
     }
+}
+
+pub(crate) fn shell_rules(input: &Value) -> Option<Vec<String>> {
+    shell_commands(input)
+        .into_iter()
+        .map(|cmd| {
+            let parts = command_segments(cmd)?;
+            if parts.is_empty() {
+                return None;
+            }
+            let rule = if parts.len() == 1 && parts[0] == cmd && simple_shell_rule(cmd) {
+                prefix(cmd).unwrap_or_else(|| cmd.to_string())
+            } else {
+                cmd.to_owned()
+            };
+            Some(if input["network"] == true { format!("network {rule}") } else { rule })
+        })
+        .collect()
+}
+
+fn simple_shell_rule(cmd: &str) -> bool {
+    !cmd.contains(['&', ';', '|', '`', '$', '>', '<', '\n', '(', ')', '{', '}', '\\'])
 }
 
 /// What an "always" approval of a non-shell tool covers.
@@ -378,6 +406,34 @@ mod tests {
             }
             let plan = Policy::new(Mode::Plan, []);
             assert!(matches!(plan.check("shell", Effect::Exec, &input), Verdict::Deny(_)));
+        }
+    }
+
+    #[test]
+    fn compound_permissions_cover_every_segment_or_an_exact_approval() {
+        let mut policy = Policy::new(Mode::Guarded, ["cargo test".into(), "cargo check".into()]);
+        let check = |policy: &Policy, command: &str| policy.check("shell", Effect::Exec, &json!({"command": command}));
+        assert_eq!(check(&policy, "cargo test -q && cargo check; printf 'a|b' | head"), Verdict::Allow);
+        assert_eq!(check(&policy, "cargo test -q # built\ncargo check"), Verdict::Allow);
+        assert_eq!(check(&policy, "cargo test -q || cargo fmt"), Verdict::Ask);
+        let exact = json!({"command": "cargo test && cargo fmt"});
+        assert_eq!(policy.remember("shell", Effect::Exec, &exact).as_deref(), exact["command"].as_str());
+        assert_eq!(check(&policy, "cargo test && cargo fmt"), Verdict::Allow);
+        assert_eq!(check(&policy, "cargo fmt"), Verdict::Ask);
+        assert_eq!(check(&policy, "cargo test && cargo fmt --all"), Verdict::Ask);
+        assert_eq!(check(&Policy::new(Mode::Auto, []), "true;npm install"), Verdict::Ask);
+        assert_eq!(check(&Policy::new(Mode::Auto, []), "true;git add src"), Verdict::Ask);
+    }
+
+    #[test]
+    fn opaque_shell_syntax_requires_a_fresh_approval_in_sandboxed_modes() {
+        for command in ["(cargo check)", "printf '%s' \"$(cargo check)\"", "cargo check > output.txt"] {
+            let input = json!({"command": command});
+            for mode in [Mode::Ask, Mode::Guarded, Mode::Auto, Mode::Go] {
+                let mut policy = Policy::new(mode, [command.into()]);
+                assert_eq!(policy.check("shell", Effect::Exec, &input), Verdict::Ask, "{mode:?}: {command}");
+                assert_eq!(policy.remember("shell", Effect::Exec, &input), None);
+            }
         }
     }
 

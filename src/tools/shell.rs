@@ -595,6 +595,10 @@ fn tokenize(cmd: &str) -> Option<Vec<Tok>> {
 /// True when `cmd` invokes git for something other than inspection. The sandbox keeps `.git`
 /// read-only unless this is granted, and every mode except `go` and `full` asks first.
 pub(crate) fn writes_git(cmd: &str) -> bool {
+    super::command_segments(cmd).map_or_else(|| writes_git_segment(cmd), |parts| parts.into_iter().any(writes_git_segment))
+}
+
+fn writes_git_segment(cmd: &str) -> bool {
     let Some(tokens) = tokenize(cmd) else {
         return cmd.contains("git");
     };
