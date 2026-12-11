@@ -31,13 +31,25 @@ fn profile() -> Result<PathBuf> {
     Ok(home()?.join("profile"))
 }
 
-/// The Chrome to run: `EVIQ_CHROME`, one Eviq installed, then the usual places.
 #[cfg(windows)]
 pub fn find() -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub fn find() -> Option<PathBuf> {
+    const NAME: &str = "chrome-headless-shell";
+    if let Some(path) = std::env::var_os("EVIQ_CHROME") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    home()
+        .ok()
+        .and_then(|dir| std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path().join(NAME)).find(|path| path.is_file()))
+        .or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(NAME)).find(|path| path.is_file()))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn find() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("EVIQ_CHROME").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
@@ -128,9 +140,8 @@ impl Cdp {
         .map(str::to_owned)
         .to_vec();
         args.push(format!("--user-data-dir={}", profile.display()));
-        // SAFETY: geteuid has no preconditions.
+        #[cfg(not(target_os = "linux"))]
         if unsafe { libc::geteuid() } == 0 {
-            // Chrome refuses to run its own sandbox as root, which containers often are.
             args.push("--no-sandbox".into());
         }
         args.push("about:blank".into());
@@ -139,7 +150,11 @@ impl Cdp {
             let directory = home()?.canonicalize()?;
             let launch =
                 crate::network::Launch { program: exe.to_str().context("Chrome path is not UTF-8")?.to_owned(), args, chrome: true };
-            let mut cmd = crate::child_env::command(std::env::current_exe()?);
+            #[cfg(not(test))]
+            let core = std::env::current_exe()?;
+            #[cfg(test)]
+            let core = std::env::var_os("EVIQ_TEST_CORE").context("set EVIQ_TEST_CORE to a built Eviq binary")?;
+            let mut cmd = crate::child_env::command(core);
             cmd.arg("__sandbox")
                 .arg(directory)
                 .args(["3", "all", ""])
@@ -147,6 +162,8 @@ impl Cdp {
                 .env("EVIQ_MANAGED_NETWORK_DIR", crate::config::data_dir()?.join("network"))
                 .env("EVIQ_MANAGED_NETWORK_SESSION", agent_session)
                 .env("EVIQ_MANAGED_NETWORK_TOOL", "browser")
+                .env("EVIQ_MANAGED_CHILD_XDG_CONFIG_HOME", profile.join("xdg-config"))
+                .env("EVIQ_MANAGED_CHILD_XDG_CACHE_HOME", profile.join("xdg-cache"))
                 .env("EVIQ_MANAGED_NETWORK_COMMAND", exe);
             cmd
         };
@@ -159,7 +176,7 @@ impl Cdp {
         };
         let (chrome_reads, we_write) = pipe()?;
         let (we_read, chrome_writes) = pipe()?;
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(if cfg!(test) { Stdio::inherit() } else { Stdio::null() });
         // SAFETY: only async-signal-safe calls between fork and exec. The pipe ends move to the
         // descriptors Chrome expects. They are first copied above 10, because an end that already
         // is fd 3 or 4 would otherwise keep close-on-exec (dup2 onto itself changes nothing) or be
@@ -253,9 +270,16 @@ pub fn with<T>(agent_session: &str, f: impl FnOnce(&Browser) -> Result<T>) -> Re
     }
     if slot.is_none() {
         let exe = find().ok_or_else(|| {
-            anyhow!("no Chrome found. Run /chrome and choose install, install Chrome or Chromium, or set EVIQ_CHROME to its path")
+            if cfg!(target_os = "linux") {
+                anyhow!("no Chrome Headless Shell found. Run /chrome and choose install, or set EVIQ_CHROME to chrome-headless-shell")
+            } else {
+                anyhow!("no Chrome found. Run /chrome and choose install, install Chrome or Chromium, or set EVIQ_CHROME to its path")
+            }
         })?;
-        *slot = Some(Browser::start(&exe, agent_session)?);
+        let browser = Browser::start(&exe, agent_session);
+        #[cfg(target_os = "linux")]
+        let browser = browser.context("managed Chrome failed to start; use Chrome Headless Shell, not the full Chrome executable");
+        *slot = Some(browser?);
     }
     f(slot.as_ref().expect("started"))
 }
@@ -651,12 +675,18 @@ mod tests {
         assert!(vault::list().is_empty());
     }
 
-    /// Needs a Chrome: `EVIQ_CHROME=/path cargo test browser -- --ignored --nocapture`
+    /// Needs Chrome and a built Eviq core (EVIQ_CHROME and EVIQ_TEST_CORE).
     #[test]
     #[ignore]
     fn drives_a_real_page() {
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("EVIQ_DATA_DIR", dir.path()) };
+        #[cfg(target_os = "linux")]
+        {
+            let network = dir.path().join("network");
+            crate::snapshot::create_private_dir(&network).unwrap();
+            crate::snapshot::atomic_write(&network.join("rules.json"), br#"{"domains":{"127.0.0.1":"allow"}}"#, Some(0o600)).unwrap();
+        }
         let page = dir.path().join("page.html");
         std::fs::write(
             &page,

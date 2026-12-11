@@ -638,7 +638,13 @@ pub(crate) fn supervise(args: &[String]) -> Result<i32> {
     let (_broker, ready) = Helper::launch(broker)?;
     ensure!(ready == "ready", "unexpected network broker response");
     let mut sandbox = crate::child_env::command(exe);
-    let isolated = if mode == "1" { "2" } else { "4" };
+    let isolated = if mode == "1" {
+        "2"
+    } else if serde_json::from_str::<Launch>(command)?.chrome {
+        "chrome"
+    } else {
+        "4"
+    };
     sandbox.arg("__sandbox").args([root.as_str(), isolated, protect, extra, command]).arg(&socket).arg(fs::canonicalize(data)?);
     if mode == "3" {
         sandbox.envs(std::env::vars().filter(|(key, _)| key.starts_with("EVIQ_MANAGED_CHILD_")));

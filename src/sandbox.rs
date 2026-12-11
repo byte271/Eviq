@@ -343,7 +343,7 @@ pub fn enter(args: &[String]) -> ! {
         eprintln!("usage: eviq __sandbox ROOT NET PROTECT EXTRA CMD");
         std::process::exit(2);
     };
-    if !matches!((net.as_str(), tail), ("0", []) | ("2" | "4", [_, _])) {
+    if !matches!((net.as_str(), tail), ("0", []) | ("2" | "4" | "chrome", [_, _])) {
         std::process::exit(126);
     }
     let extra = (!extra.is_empty()).then(|| Path::new(extra.as_str()));
@@ -351,7 +351,18 @@ pub fn enter(args: &[String]) -> ! {
         [socket, data] => Some((Path::new(socket), Path::new(data))),
         _ => None,
     };
-    if let Err(e) = enforce_linux(Path::new(root), net, protect, extra, managed) {
+    if net == "chrome" {
+        let (socket, data) = managed.expect("managed browser arguments");
+        match spawn_browser_pid_namespace(Path::new(root), protect, extra, cmd, socket, data) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("[eviq] browser sandbox setup failed; refusing to launch: {e:#}");
+                std::process::exit(126);
+            }
+        }
+    }
+    let enforcement = mount_linux(Path::new(root), protect, managed).and_then(|()| enforce_linux(Path::new(root), net, extra, false));
+    if let Err(e) = enforcement {
         eprintln!("[eviq] sandbox setup failed; refusing to run the command: {e:#}");
         std::process::exit(126);
     }
@@ -370,13 +381,9 @@ pub fn enter(args: &[String]) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>, managed: Option<(&Path, &Path)>) -> Result<()> {
-    use landlock::{
-        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    };
-
+fn mount_linux(root: &Path, protect: &str, managed: Option<(&Path, &Path)>) -> Result<()> {
     anyhow::ensure!(root.is_absolute() && root.is_dir(), "sandbox root is not an absolute directory");
-    anyhow::ensure!(matches!(net, "0" | "2" | "4") && matches!(protect, "all" | "config"), "invalid sandbox capabilities");
+    anyhow::ensure!(matches!(protect, "all" | "config"), "invalid sandbox capabilities");
     let mut protected = protected(root, protect == "config");
     if let Some((socket, data)) = managed {
         let bridge_dir = socket.parent().context("missing bridge directory")?;
@@ -385,7 +392,81 @@ fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>, ma
             protected.push(location.to_path_buf());
         }
     }
-    make_read_only(&protected, true).context("setting up sandbox namespaces")?;
+    make_read_only(&protected, true).context("setting up sandbox namespaces")
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_browser_pid_namespace(root: &Path, protect: &str, extra: Option<&Path>, cmd: &str, socket: &Path, data: &Path) -> Result<i32> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    mount_linux(root, protect, Some((socket, data)))?;
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    if pidfd == -1 {
+        return Err(std::io::Error::last_os_error()).context("isolating browser processes");
+    }
+    let parent = unsafe { OwnedFd::from_raw_fd(pidfd as i32) };
+    if unsafe { libc::unshare(libc::CLONE_NEWPID) } == -1 {
+        return Err(std::io::Error::last_os_error()).context("isolating browser processes");
+    }
+    // SAFETY: the __sandbox entry point is still single-threaded. No runtime or child helpers
+    // have started, and the child exits without returning to the caller.
+    let pid = unsafe { libc::fork() };
+    if pid == -1 {
+        return Err(std::io::Error::last_os_error()).context("starting browser namespace");
+    }
+    if pid == 0 {
+        let result = (|| {
+            // The PID namespace init cannot see its parent with getppid().
+            let mut poll = libc::pollfd { fd: parent.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 || libc::poll(&mut poll, 1, 0) != 0 } {
+                anyhow::bail!("cannot monitor browser namespace supervisor");
+            }
+            drop(parent);
+            mount_browser_proc()?;
+            enforce_linux(root, "4", extra, true)?;
+            crate::network::run_isolated(socket, cmd, false)
+        })();
+        match result {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("[eviq] browser sandbox: {e:#}");
+                std::process::exit(126);
+            }
+        }
+    }
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+    Ok(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 126 })
+}
+
+#[cfg(target_os = "linux")]
+fn mount_browser_proc() -> Result<()> {
+    anyhow::ensure!(std::process::id() == 1, "browser must start in a private PID namespace");
+    let mounted = unsafe {
+        libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            c"subset=pid".as_ptr().cast(),
+        )
+    };
+    if mounted == -1 {
+        return Err(std::io::Error::last_os_error()).context("mounting browser-private procfs");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn enforce_linux(root: &Path, net: &str, extra: Option<&Path>, browser: bool) -> Result<()> {
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    };
 
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
     let version = unsafe {
@@ -397,6 +478,11 @@ fn enforce_linux(root: &Path, net: &str, protect: &str, extra: Option<&Path>, ma
         rules = rules.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
     }
     let mut rules = rules.create()?.add_rule(PathBeneath::new(PathFd::new("/")?, AccessFs::from_read(abi)))?;
+    if browser {
+        // Chromium's native sandbox writes its nested user namespace maps. Only its private,
+        // PID-only procfs is writable; host PIDs and global kernel controls are not mounted.
+        rules = rules.add_rule(PathBeneath::new(PathFd::new("/proc")?, AccessFs::WriteFile))?;
+    }
     for path in writable(root, extra) {
         let fd = PathFd::new(&path).with_context(|| format!("opening sandbox writable path {}", path.display()))?;
         let access = if path.is_dir() { AccessFs::from_all(abi) } else { AccessFs::from_file(abi) };

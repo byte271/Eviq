@@ -50,6 +50,45 @@ fn network_denied_shell_has_no_host_network_namespace() {
 
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn browser_sandbox_has_private_proc_and_can_create_nested_user_namespaces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let exe = env!("CARGO_BIN_EXE_eviq");
+    if !Command::new(exe).args(["__sandbox", "--probe"]).status().unwrap().success() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("check.sh");
+    std::fs::write(
+        &fixture,
+        "#!/bin/bash -e\ntest ! -e /proc/sys\nreadlink /proc/self/ns/pid\nreadlink /proc/self/ns/net\nunshare --user --map-current-user true\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = serde_json::json!({
+        "program": fixture,
+        "args": [],
+        "chrome": true,
+    });
+    let output = Command::new(exe)
+        .env("EVIQ_MANAGED_NETWORK_DIR", dir.path().join("network"))
+        .arg("__sandbox")
+        .arg(dir.path())
+        .args(["3", "all", "", &launch.to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for (line, namespace) in stdout.lines().zip(["pid", "net"]) {
+        assert!(line.starts_with(&format!("{namespace}:[")), "{line}");
+        let host = std::fs::read_link(format!("/proc/self/ns/{namespace}")).unwrap();
+        assert_ne!(line, host.to_str().unwrap());
+    }
+    assert_eq!(stdout.lines().count(), 2);
+}
+
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn network_granted_shell_connects_only_through_the_managed_bridge() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
