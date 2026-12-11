@@ -269,7 +269,7 @@ impl Session {
     }
 
     pub fn create(dir: &Path, root: &Path) -> Result<Self> {
-        fs::create_dir_all(dir)?;
+        crate::snapshot::create_private_dir(dir)?;
         let created = now();
         let base = format!("{}-{:04x}", timestamp(created).replace(['-', ':'], "").replace(' ', "-"), std::process::id() & 0xffff);
         let mut options = OpenOptions::new();
@@ -492,9 +492,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let session = Session::create(dir.path(), dir.path()).unwrap();
+        let sessions = dir.path().join("sessions");
+        let session = Session::create(&sessions, dir.path()).unwrap();
         let path = session.path().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&sessions).unwrap().permissions().mode() & 0o077, 0);
         assert_eq!(Session::open(&path).unwrap().id, session.id);
     }
 

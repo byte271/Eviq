@@ -79,6 +79,21 @@ These are trusted: you, your user account, your config directory and the model e
 
 `eviq doctor` shows which of these defenses are active on your machine.
 
+## Local data retention
+
+Session logs and snapshot objects are retained until removed. Session logs preserve the
+conversation for exact replay, including any sensitive text you supply. Snapshots can keep
+historical copies of files even after the originals are deleted. The local data is not encrypted.
+New session directories and snapshot object directories are owner-only on Unix, as are newly
+created logs and objects. Existing permissions are not rewritten.
+
+Keep credentials out of prompts and place secret files outside the workspace or exclude them
+with `.eviqignore` or `.gitignore` before starting a session. Ignore rules do not purge earlier
+copies. `eviq session rm ID` removes a session and collects snapshot objects that are no longer
+referenced; objects shared by remaining sessions or the scan cache can remain. Use
+`eviq session rm --all` to remove the workspace's stored sessions and snapshots; persistent tasks
+are kept. These commands do not securely erase disk blocks, backups, or data already sent elsewhere.
+
 ## Supply chain
 
 CI runs `cargo deny`, which checks RustSec advisories, yanked crates, unknown sources and licenses.

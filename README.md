@@ -91,7 +91,7 @@ Inside a session, `/help` lists every command. `/help COMMAND` explains one.
 
 ## What leaves the machine
 
-Three things can leave: requests to the model endpoint you configured, calls you approve, and MCP servers you configured. There is no telemetry and no account. Sessions and snapshots stay in `~/.local/share/eviq`. `eviq session rm` deletes them.
+Three things can leave: requests to the model endpoint you configured, calls you approve, and MCP servers you configured. There is no telemetry and no account. Sessions and snapshots stay in `~/.local/share/eviq` by default on Linux. See [local data retention](SECURITY.md#local-data-retention) for what is saved and how to remove it.
 
 The limits of the sandbox, the browser, and desktop control are in [SECURITY.md](SECURITY.md).
 

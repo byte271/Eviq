@@ -8,7 +8,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -240,8 +240,8 @@ impl Store {
         let id = Digest::of(bytes);
         let path = self.object(id);
         if !path.exists() {
-            fs::create_dir_all(path.parent().unwrap())?;
-            atomic_write(&path, bytes, None)?;
+            create_private_dir(path.parent().unwrap())?;
+            atomic_write(&path, bytes, Some(0o600))?;
         }
         Ok(id)
     }
@@ -573,6 +573,10 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
     f.write_all(bytes)?;
@@ -668,6 +672,20 @@ mod tests {
         assert!(!objects.exists());
         store.snapshot().unwrap();
         assert!(objects.is_dir());
+    }
+
+    #[test]
+    fn newly_stored_snapshots_have_owner_only_permissions() {
+        let (ws, data, store) = setup();
+        fs::write(ws.path().join("fixture"), "content").unwrap();
+        let (id, manifest) = store.snapshot().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o077;
+        assert_eq!(mode(&data.path().join("objects")), 0);
+        for id in [id, manifest["fixture"].hash] {
+            let object = store.object(id);
+            assert_eq!(mode(object.parent().unwrap()), 0);
+            assert_eq!(mode(&object), 0);
+        }
     }
 
     #[test]
