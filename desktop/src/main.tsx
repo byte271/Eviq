@@ -20,6 +20,7 @@ const Markdown = lazy(() => import("./markdown"));
 import { TeamDialog, TeamPanel, type Member, type Plan } from "./team";
 const NetworkPanel = lazy(() => import("./network"));
 const McpPanel = lazy(() => import("./mcp"));
+const SkillLibrary = lazy(() => import("./skills"));
 const Timeline = lazy(() => import("./timeline"));
 const Transfer = lazy(() => import("./transfer"));
 const LivePanel = lazy(() => import("./live"));
@@ -108,6 +109,7 @@ function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
   const [network, setNetwork] = createSignal(false);
   const [mcp, setMcp] = createSignal(false);
+  const [skills, setSkills] = createSignal(false);
   const [showTimeline, setShowTimeline] = createSignal(false);
   const [showLive, setShowLive] = createSignal(false);
   const [transfer, setTransfer] = createSignal<"export" | "import">();
@@ -562,6 +564,7 @@ function App() {
     <Show when={screen() === "workspace"}>
       <main classList={{ workspace: true, reviewing: diffs().length > 0, folded: folded() }}>
         <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
+        <Show when={skills()}><SkillLibrary project={project()} close={() => setSkills(false)} /></Show>
         <Show when={mcp()}><McpPanel project={project()} profile={ecosystem()} close={() => setMcp(false)} /></Show>
         <Show when={showTimeline()}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={() => setShowTimeline(false)} /></Show>
         <Show when={liveScope()} keyed>{scope =>
@@ -613,6 +616,7 @@ function App() {
                 { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setNetwork(true) },
                 { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setShowTimeline(true) },
                 { label: showLive() ? "Hide live desktop" : "Live desktop", hint: "Watch the isolated screen", icon: "screen", disabled: !session() || !!captcha(), run: () => setShowLive(open => !open) },
+                { label: "Skill library", hint: "Skills from Eviq and your other tools", icon: "book", run: () => setSkills(true) },
                 { label: "MCP servers", hint: "Connect tools", icon: "plug", disabled: busy(), run: () => setMcp(true) },
                 { label: "Export workspace", hint: "Pack this session as .eviq", icon: "export", disabled: busy() || !session(), run: () => setTransfer("export") },
                 { label: "Import workspace", hint: "Open a .eviq file", icon: "import", disabled: busy(), run: () => setTransfer("import") },

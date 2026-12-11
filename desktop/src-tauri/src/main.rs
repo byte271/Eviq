@@ -328,6 +328,28 @@ async fn mcp_data(state: State<'_, Desktop>, project: Option<String>, request: V
 }
 
 #[tauri::command]
+async fn skill_data(project: Option<String>, request: Value) -> Result<Value, String> {
+    let root = match project {
+        Some(project) => project_root(&project)?,
+        None => std::env::current_dir().map_err(|_| "Could not locate the application directory.")?,
+    };
+    let mut frame = serde_json::to_vec(&request).map_err(|_| "Could not encode the skill request.")?;
+    frame.push(b'\n');
+    if frame.len() > 8_192 {
+        return Err("Skill request is too large.".into());
+    }
+    let mut command = core(&root)?;
+    command.arg("desktop-skills").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|_| "Could not start the bundled Eviq core.")?;
+    child.stdin.take().ok_or("Could not open skill input.")?.write_all(&frame).await.map_err(|_| "Could not send the skill request.")?;
+    let output = child.wait_with_output().await.map_err(|_| "Could not read the skill library.")?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the skill library.".into())
+}
+
+#[tauri::command]
 async fn workspace_transfer(state: State<'_, Desktop>, project: String, request: Value) -> Result<Value, String> {
     let turn = state.turn.lock().await;
     if turn.is_some() {
@@ -648,6 +670,7 @@ fn main() {
             project_info,
             network_data,
             mcp_data,
+            skill_data,
             workspace_transfer,
             send_prompt,
             captcha_input,
