@@ -194,16 +194,21 @@ async fn serve(
                 let Ok(bytes) = stream.get_ref().1.export_keying_material([0u8; 4], b"EXPORTER-Eviq", None) else { continue };
                 let check = format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000);
                 emit(json!({"type":"confirm","request":request,"check":check}));
-                let accepted = timeout(Duration::from_secs(40), async {
+                let confirmation = async {
                     while let Some((key, answer)) = replies.recv().await {
                         if key == request {
                             return answer;
                         }
                     }
                     false
-                })
-                .await
-                .unwrap_or(false);
+                };
+                // A phone can cancel and immediately try a different pairing method.
+                let mut unexpected = [0u8; 1];
+                let accepted = tokio::select! {
+                    _ = stream.read(&mut unexpected) => false,
+                    _ = tokio::time::sleep_until(expiry) => false,
+                    result = timeout(Duration::from_secs(40), confirmation) => result.unwrap_or(false),
+                };
                 emit(json!({"type":"dismiss"}));
                 if !accepted || Instant::now() >= expiry {
                     continue;
