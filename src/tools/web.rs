@@ -115,6 +115,11 @@ enum Backend {
 }
 
 impl WebSearch {
+    #[cfg(test)]
+    pub(crate) fn local_test_backend() -> Self {
+        Self { backend: Backend::Searxng("http://localhost".into()) }
+    }
+
     pub fn from_env() -> Option<Self> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let backend = if let Some(k) = env("BRAVE_API_KEY") {

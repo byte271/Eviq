@@ -7778,6 +7778,32 @@ def get(self, key):
     }
 
     #[test]
+    fn registered_tools_have_guidance_for_each_interface() {
+        use crate::adaptive::Interface;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), vec![]);
+        a.ctx.project = Some(dir.path().join("data"));
+        a.memory = Some(crate::memory::Memory::new(dir.path()));
+        a.settings.check = Some("cargo test".into());
+        a.tools.add(crate::skill::SkillTool(Vec::new()));
+        a.tools.add(crate::tools::computer::Computer::new());
+        a.tools.add(crate::tools::WebSearch::local_test_backend());
+        for interface in [Interface::NativeFull, Interface::NativeCompact, Interface::HybridCompact, Interface::PlainAction] {
+            a.settings.interface = interface;
+            a.settings.small_model = interface.compact();
+            let prompt = crate::prompt::system(a.root(), None, None, false, interface);
+            let mut specs = a.specs();
+            if !interface.compact() {
+                specs.extend(a.tools.specs());
+            }
+            for spec in specs {
+                assert!(prompt.contains(&format!("`{}`", spec.name)), "{interface:?} lacks guidance for {}", spec.name);
+            }
+        }
+    }
+
+    #[test]
     fn unavailable_persistent_tasks_are_not_advertised() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(dir.path(), vec![]);

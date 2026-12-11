@@ -325,7 +325,7 @@ impl Tool for Shell {
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
              unless you set `network: true` (installs, downloads). Both flags ask the user. \
              `git commit` must pass `-m` (there is no editor). Eviq removes API keys, session ids, \
-             machine paths, and notes that the project is English-only from that message before git runs.",
+             and machine paths from that message before git runs.",
             json!({
                 "type": "object",
                 "properties": {
