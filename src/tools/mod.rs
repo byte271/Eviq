@@ -17,6 +17,12 @@ mod syntax;
 pub(crate) mod web;
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -200,26 +206,81 @@ impl Ctx {
 
     /// Files automatically attached to a request must stay inside the workspace.
     pub fn attachment(&self, rel: &str, limit: u64) -> Result<Vec<u8>> {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
         let path = self.writable(rel)?;
-        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > limit {
-            bail!("not a regular file within the remaining {limit}-byte budget");
-        }
-        let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            bail!("file grew beyond the remaining budget");
-        }
-        Ok(bytes)
+        read_open_file(&open_read_path(&path)?, limit)
     }
+}
+
+/// Opens an already resolved path without following a replacement symlink in any component.
+pub(crate) fn open_read_path(path: &Path) -> io::Result<File> {
+    let mut parts = path.components().peekable();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected an absolute read path"));
+    }
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open("/")?;
+    while let Some(Component::Normal(name)) = parts.next_if(|c| matches!(c, Component::Normal(_))) {
+        let name = CString::new(name.as_bytes())?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // The directory descriptor stays open throughout the lookup; the new fd is owned below.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    if parts.peek().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a resolved read path"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_open_file(file: &File, limit: u64) -> Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        bail!("not a regular file within the {limit}-byte budget");
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        bail!("file grew beyond the {limit}-byte budget");
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn scoped_file(root: &Path, path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     (path.starts_with(root) && path.is_file()).then_some(path)
+}
+
+#[cfg(test)]
+mod read_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_reads_stay_on_the_open_file_and_reject_symlink_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let approved = root.join("approved");
+        let sibling = root.join("sibling");
+        std::fs::create_dir(&approved).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let path = approved.join("fixture.txt");
+        std::fs::write(&path, b"approved").unwrap();
+        std::fs::write(sibling.join("fixture.txt"), b"sibling").unwrap();
+
+        let file = open_read_path(&path).unwrap();
+        std::fs::rename(&approved, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&sibling, &approved).unwrap();
+        assert!(open_read_path(&path).is_err());
+        assert_eq!(read_open_file(&file, 32).unwrap(), b"approved");
+
+        let leaf = root.join("leaf.txt");
+        std::os::unix::fs::symlink(sibling.join("fixture.txt"), &leaf).unwrap();
+        assert!(open_read_path(&leaf).is_err());
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

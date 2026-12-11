@@ -1,8 +1,10 @@
 //! File tools: read, find, grep, edit, write.
 
+use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::fs as stdfs;
 use std::io::Write as _;
+use std::os::fd::IntoRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, Result, bail};
@@ -11,13 +13,45 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, scoped_file, spec, str_arg};
+use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, open_read_path, read_open_file, scoped_file, spec, str_arg};
 use crate::anchor::{self, Op};
 use crate::message::ToolSpec;
 use crate::snapshot::{Digest, MAX_FILE, walk};
 
 const READ_LINES: usize = 2000;
 const LINE_CHARS: usize = 2000;
+
+fn directory_names(file: stdfs::File) -> std::io::Result<Vec<String>> {
+    struct Dir(*mut libc::DIR);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    let fd = file.into_raw_fd();
+    // fdopendir owns the descriptor only if it succeeds.
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    let dir = Dir(dir);
+    let mut names = Vec::new();
+    loop {
+        let entry = unsafe { libc::readdir(dir.0) };
+        if entry.is_null() {
+            return Ok(names);
+        }
+        // The entry belongs to dir and stays valid until the next readdir call.
+        let (name, is_dir) = unsafe { (CStr::from_ptr((*entry).d_name.as_ptr()), (*entry).d_type == libc::DT_DIR) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        names.push(format!("{}{}", name.to_string_lossy(), if is_dir { "/" } else { "" }));
+    }
+}
 
 pub struct Read;
 
@@ -62,15 +96,10 @@ impl Tool for Read {
             let a: ReadArgs = args(input)?;
             let path = cx.path(&a.path);
             let rel = cx.rel(&path);
-            let meta = stdfs::metadata(&path).with_context(|| format!("{rel}: no such file or directory"))?;
+            let file = open_read_path(&path).with_context(|| format!("{rel}: cannot open read target"))?;
+            let meta = file.metadata()?;
             if meta.is_dir() {
-                let mut names: Vec<String> = stdfs::read_dir(&path)?
-                    .filter_map(|e| e.ok())
-                    .map(|e| {
-                        let dir = e.file_type().is_ok_and(|t| t.is_dir());
-                        format!("{}{}", e.file_name().to_string_lossy(), if dir { "/" } else { "" })
-                    })
-                    .collect();
+                let mut names = directory_names(file)?;
                 names.sort();
                 let n = names.len();
                 names.truncate(500);
@@ -82,7 +111,7 @@ impl Tool for Read {
             if meta.len() > MAX_FILE {
                 bail!("{rel} is {} bytes; use grep or shell (head, sed -n) to inspect it", meta.len());
             }
-            let bytes = stdfs::read(&path)?;
+            let bytes = read_open_file(&file, MAX_FILE)?;
             if is_binary(&bytes) {
                 return Ok(Outcome::ok(format!("{rel} is a binary file ({} bytes)", bytes.len()), format!("read {rel} (binary)")));
             }
@@ -160,6 +189,7 @@ impl Tool for Find {
         Box::pin(async move {
             let a: FindArgs = args(input)?;
             let dir = cx.path(a.path.as_deref().unwrap_or("."));
+            open_read_path(&dir)?;
             let pattern = if a.pattern.contains('/') { a.pattern.clone() } else { format!("**/{}", a.pattern) };
             let glob = globset::GlobBuilder::new(&pattern).literal_separator(true).build()?.compile_matcher();
             let base = cx.rel(&dir);
@@ -235,7 +265,8 @@ impl Tool for Grep {
             let a: GrepArgs = args(input)?;
             let re = regex::RegexBuilder::new(&a.pattern).case_insensitive(a.ignore_case).build()?;
             let target = cx.path(a.path.as_deref().unwrap_or("."));
-            let single = target.is_file();
+            let file = open_read_path(&target)?;
+            let single = file.metadata()?.is_file();
             let scope = if target.starts_with(&cx.root) { &cx.root } else { &target };
             let files = if single { vec![cx.rel(&target)] } else { walk(scope, &target)? };
             let glob = match &a.glob {
@@ -251,13 +282,13 @@ impl Tool for Grep {
                 .par_iter()
                 .filter(|p| glob.as_ref().is_none_or(|g| g.is_match(p.as_str())))
                 .filter_map(|p| {
-                    let path = if single { target.clone() } else { scoped_file(scope, &scope.join(p))? };
-                    let meta = stdfs::metadata(&path).ok()?;
-                    if !meta.is_file() || meta.len() > MAX_FILE {
-                        return None;
-                    }
-                    let bytes = stdfs::read(path).ok()?;
-                    if bytes.len() as u64 > MAX_FILE || is_binary(&bytes) {
+                    let bytes = if single {
+                        read_open_file(&file, MAX_FILE).ok()?
+                    } else {
+                        let path = scoped_file(scope, &scope.join(p))?;
+                        read_open_file(&open_read_path(&path).ok()?, MAX_FILE).ok()?
+                    };
+                    if is_binary(&bytes) {
                         return None;
                     }
                     let raw = String::from_utf8_lossy(&bytes);
