@@ -97,6 +97,16 @@ The Claude Code profile supports `/compact`, `/clear`, `/init`, and `/resume [ID
 
 Three things can leave: requests to the model endpoint you configured, calls you approve, and MCP servers you configured. There is no telemetry and no account. Sessions and snapshots stay in `~/.local/share/eviq` by default on Linux. See [local data retention](SECURITY.md#local-data-retention) for what is saved and how to remove it.
 
+For a Streamable HTTP MCP server on Linux, add a server to your Eviq user `config.toml`:
+
+```toml
+[mcp.example]
+url = "https://example.com/mcp"
+disabled_tools = ["write_record"]
+```
+
+Connections use Eviq's network rules. `disabled_tools` matches exact server tool names and also works for stdio servers. This transport accepts JSON and SSE responses to Streamable HTTP requests; it does not yet support legacy SSE endpoints or OAuth.
+
 The limits of the sandbox, the browser, and desktop control are in [SECURITY.md](SECURITY.md).
 
 ## Move a session

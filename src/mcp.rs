@@ -1,5 +1,7 @@
-//! Model Context Protocol client over stdio: tools from servers the user configured, exposed to
-//! the model as `mcp__server__tool`. Servers are started only from the user's own config.
+//! Model Context Protocol client for servers explicitly configured by the user.
+
+#[cfg(target_os = "linux")]
+mod http;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
@@ -7,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,10 +23,12 @@ use crate::tools::{Ctx, Effect, Outcome, Tool, clip};
 const PROTOCOL: &str = "2025-06-18";
 const RESULT_CHARS: usize = 40_000;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    #[serde(default)]
     pub command: String,
+    pub url: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -35,20 +39,48 @@ pub struct ServerConfig {
     /// Overrides the hint for exact remote tool names on a trusted server.
     #[serde(default)]
     pub read_only: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub disabled_tools: std::collections::BTreeSet<String>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
 pub struct Client {
     name: String,
+    transport: Transport,
+    next: AtomicU64,
+}
+
+enum Transport {
+    Stdio(Box<StdioTransport>),
+    #[cfg(target_os = "linux")]
+    Http(Box<http::Transport>),
+}
+
+struct StdioTransport {
     stdin: tokio::sync::Mutex<ChildStdin>,
     pending: Pending,
-    next: AtomicU64,
     _child: Child,
 }
 
 impl Client {
     pub async fn start(name: &str, cfg: &ServerConfig, root: &std::path::Path, session: &str) -> Result<Arc<Self>> {
+        if let Some(url) = &cfg.url {
+            ensure!(cfg.command.is_empty() && cfg.args.is_empty() && cfg.env.is_empty(), "MCP URL cannot be combined with stdio settings");
+            #[cfg(target_os = "linux")]
+            {
+                let transport = http::Transport::new(url, name, session).await?;
+                return Arc::new(Self { name: name.into(), transport: Transport::Http(Box::new(transport)), next: AtomicU64::new(1) })
+                    .initialize()
+                    .await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = url;
+                bail!("remote MCP requires the managed Linux network broker");
+            }
+        }
+        ensure!(!cfg.command.trim().is_empty(), "MCP server requires a command or URL");
         let mut command = server_command(name, cfg, root, session)?;
         let mut child = command
             .current_dir(root)
@@ -61,13 +93,19 @@ impl Client {
         let stdout = child.stdout.take().unwrap();
         let client = Arc::new(Self {
             name: name.to_string(),
-            stdin: tokio::sync::Mutex::new(child.stdin.take().unwrap()),
-            pending: Pending::default(),
+            transport: Transport::Stdio(Box::new(StdioTransport {
+                stdin: tokio::sync::Mutex::new(child.stdin.take().unwrap()),
+                pending: Pending::default(),
+                _child: child,
+            })),
             next: AtomicU64::new(1),
-            _child: child,
         });
         let weak = Arc::downgrade(&client);
-        let pending = client.pending.clone();
+        let pending = match &client.transport {
+            Transport::Stdio(stdio) => stdio.pending.clone(),
+            #[cfg(target_os = "linux")]
+            Transport::Http(_) => unreachable!(),
+        };
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -96,21 +134,36 @@ impl Client {
                 let _ = tx.send(Err("the server exited".into()));
             }
         });
-        client
+        client.initialize().await
+    }
+
+    async fn initialize(self: Arc<Self>) -> Result<Arc<Self>> {
+        let initialized = self
             .request(
                 "initialize",
                 json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "eviq", "version": env!("CARGO_PKG_VERSION")}}),
                 Duration::from_secs(30),
             )
             .await?;
-        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
-        Ok(client)
+        #[cfg(target_os = "linux")]
+        if let Transport::Http(transport) = &self.transport {
+            transport.negotiate(&initialized)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = initialized;
+        self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
+        Ok(self)
     }
 
     async fn send(&self, msg: &Value) -> Result<()> {
+        let stdio = match &self.transport {
+            Transport::Stdio(stdio) => stdio,
+            #[cfg(target_os = "linux")]
+            Transport::Http(http) => return http.post(msg, None, Duration::from_secs(10)).await.map(|_| ()),
+        };
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
-        let mut w = self.stdin.lock().await;
+        let mut w = stdio.stdin.lock().await;
         w.write_all(&line).await?;
         w.flush().await?;
         Ok(())
@@ -118,14 +171,23 @@ impl Client {
 
     pub async fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let stdio = match &self.transport {
+            Transport::Stdio(stdio) => stdio,
+            #[cfg(target_os = "linux")]
+            Transport::Http(http) => return http.post(&msg, Some(id), limit).await,
+        };
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+        stdio.pending.lock().unwrap().insert(id, tx);
+        if let Err(err) = self.send(&msg).await {
+            stdio.pending.lock().unwrap().remove(&id);
+            return Err(err);
+        }
         match tokio::time::timeout(limit, rx).await {
             Ok(Ok(r)) => r.map_err(|e| anyhow!("{}: {e}", self.name)),
             Ok(Err(_)) => bail!("{}: the server exited", self.name),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                stdio.pending.lock().unwrap().remove(&id);
                 let _ = self.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}})).await;
                 bail!("{}: no reply to {method} within {}s", self.name, limit.as_secs())
             }
@@ -140,6 +202,9 @@ impl Client {
             let page = self.request("tools/list", params, Duration::from_secs(30)).await?;
             for t in page["tools"].as_array().into_iter().flatten() {
                 let Some(name) = t["name"].as_str() else { continue };
+                if cfg.disabled_tools.contains(name) {
+                    continue;
+                }
                 let read_only =
                     cfg.trusted && cfg.read_only.get(name).copied().unwrap_or(t["annotations"]["readOnlyHint"].as_bool() == Some(true));
                 out.push(McpTool {
@@ -292,7 +357,7 @@ for line in sys.stdin:
     if m["method"] == "initialize": r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "t"}}
     elif m["method"] == "tools/list" and not m["params"].get("cursor"):
         r = {"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}], "nextCursor": "2"}
-    elif m["method"] == "tools/list": r = {"tools": [{"name": "boom.now", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/list": r = {"tools": [{"name": "boom.now", "inputSchema": {"type": "object"}}, {"name": "hidden"}]}
     elif m["params"]["name"] == "echo": r = {"content": [{"type": "text", "text": "said " + m["params"]["arguments"]["x"]}]}
     else: r = {"content": [{"type": "text", "text": "it broke"}], "isError": True}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
@@ -306,7 +371,8 @@ for line in sys.stdin:
             args: vec!["-c".into(), SERVER.into()],
             env: BTreeMap::new(),
             trusted: true,
-            read_only: BTreeMap::new(),
+            disabled_tools: std::collections::BTreeSet::from(["hidden".into()]),
+            ..Default::default()
         };
         let servers = BTreeMap::from([("t s".to_string(), cfg)]);
         let (tools, errors) = connect(&servers, dir.path(), "").await;
@@ -331,6 +397,7 @@ for line in sys.stdin:
             env: BTreeMap::new(),
             trusted: false,
             read_only: BTreeMap::from([("echo".into(), true)]),
+            ..Default::default()
         };
         let servers = BTreeMap::from([("fixture".to_owned(), cfg)]);
         let (tools, errors) = connect(&servers, dir.path(), "").await;
@@ -358,5 +425,6 @@ echo = false
         let (tools, errors) = connect(&BTreeMap::from([("fixture".into(), cfg)]), dir.path(), "").await;
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!((tools[0].effect, tools[1].effect), (Effect::Exec, Effect::Read));
+        assert!(tools.iter().any(|tool| tool.remote == "hidden"));
     }
 }

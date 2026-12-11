@@ -60,7 +60,7 @@ pub struct Config {
     pub temperature: Option<f32>,
     /// Force the compact small-model protocol on/off; by default it is on for local endpoints.
     pub small_model: Option<bool>,
-    /// MCP servers by name, started over stdio.
+    /// MCP servers by name, using stdio or managed Streamable HTTP.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
     /// A fast, cheap model on the same endpoint (e.g. `claude-haiku-5-5`) that answers simple

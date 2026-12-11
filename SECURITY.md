@@ -73,6 +73,9 @@ These are trusted: you, your user account, your config directory and the model e
   `readOnlyHint`. In user configuration, set `[mcp.SERVER.read_only]` entries to `true` or `false`
   using exact remote tool names to override the hints for that trusted server. These classifications
   control approvals; they do not constrain what the server can execute.
+- Remote Streamable HTTP MCP uses the managed Linux broker and does not follow redirects. Only
+  user-configured URLs are contacted. Explicitly configured remote endpoints can resolve to private
+  addresses, but offline and deny rules still apply. Remote MCP fails closed on Windows and macOS.
 - Watch mode requires explicit workspace trust. It takes a new `eviq!` comment in an uncommitted
   file as yours, so a program that writes one there can still steer Eviq. `/watch off` or
   `watch = false` turns it off.

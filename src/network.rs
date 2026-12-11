@@ -524,7 +524,7 @@ pub(crate) async fn http_client(
     http_client_at(builder, tool, session, destinations, &crate::config::data_dir()?.join("network")).await
 }
 
-async fn http_client_at(
+pub(crate) async fn http_client_at(
     builder: reqwest::ClientBuilder,
     tool: &str,
     session: Option<&str>,
