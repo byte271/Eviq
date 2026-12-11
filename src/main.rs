@@ -64,7 +64,7 @@ use session::Session;
 use snapshot::Store;
 
 #[derive(Parser)]
-#[command(name = "eviq", version, about, after_help = "Eviq by Eusophic")]
+#[command(name = "eviq", version, about)]
 struct Cli {
     /// Prompt to start with. With --print, read from stdin when omitted.
     prompt: Option<String>,

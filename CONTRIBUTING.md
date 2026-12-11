@@ -39,7 +39,7 @@ Names follow these rules.
 | Config and env | `snake_case` keys; `EVIQ_*` variables | `small_model`, `EVIQ_MODEL` |
 | Modules | The singular domain noun the module owns | `snapshot.rs`, `subagent.rs` |
 
-Product names are written as **Eviq** and **Eusophic**. The binary is `eviq`.
+The product name is **Eviq**. The binary is `eviq`.
 
 ## Benchmark tasks
 
