@@ -28,6 +28,7 @@ import "./home.css";
 
 const Markdown = lazy(() => import("./markdown"));
 import { MemberSession, TeamStart, TeamPanel, fullName, logged, person, type Entry, type Member, type Plan } from "./team";
+import { catalogue, describe, type Entry as Listing } from "./catalogue";
 const NetworkPanel = lazy(() => import("./network"));
 const McpPanel = lazy(() => import("./mcp"));
 const SkillLibrary = lazy(() => import("./skills"));
@@ -45,7 +46,18 @@ const same = (a: Profile, b: Profile) => a.provider === b.provider && a.model ==
 const providerNames: Record<Provider, string> = { local: "Local (Ollama)", anthropic: "Anthropic", openai: "OpenAI", custom: "Custom" };
 const where = (profile: Profile) => profile.provider === "custom" ? presets.find(item => item.base && item.base === profile.base)?.name ?? profile.base.replace(/^https?:\/\//, "") : providerNames[profile.provider];
 /** Services that speak the OpenAI chat API, offered as suggestions for a custom address. */
-type Preset = { name: string; hint: string; provider: Provider; base?: string; model?: string };
+/** A coding-agent CLI found on this computer, as the core's scan reports it. */
+type Found = { id: string; name: string; installed: boolean; path?: string | null; version?: string | null; status: "ready" | "signed_out" | "no_models" | "missing" | "error"; models: string[]; detail: string };
+type Pick = { on: boolean; model: string };
+const signIn: Record<string, string> = { "claude-code": "claude auth login", codex: "codex login", "grok-build": "grok login", pi: "pi, then /login", opencode: "opencode auth login" };
+function agentState(item: Found) {
+  if (item.status === "ready") return `Ready${item.version ? ` · ${item.version}` : ""} · ${item.models.length ? `${item.models.length} ${item.models.length === 1 ? "model" : "models"}` : "uses its own default model"}`;
+  if (item.status === "signed_out") return `Installed, not signed in. Run ${signIn[item.id] ?? "its sign-in"} in a terminal, then rescan.`;
+  if (item.status === "no_models") return "Installed, but it lists no model it can use. Set one up in it, then rescan.";
+  if (item.status === "missing") return "Not installed on this computer.";
+  return item.detail || "Could not be checked.";
+}
+type Preset = { name: string; hint: string; provider: Provider; base?: string; model?: string; doc?: string };
 /** Providers offered in Settings. The first six are shown before "Show all". */
 const presets: Preset[] = [
   { name: "Local (Ollama)", hint: "Runs on this computer. Nothing leaves it.", provider: "local", model: "qwen3-coder" },
@@ -615,7 +627,9 @@ function App() {
             <datalist id="eviq-services"><For each={presets.filter(item => item.base)}>{item => <option value={item.base}>{item.name}</option>}</For></datalist>
             <p class="hint">Any server that speaks the OpenAI chat API, such as OpenRouter, LM Studio, vLLM or llama.cpp. Plain http is accepted only for this computer or a private network address.</p>
           </Show>
-          <label>Model<input required disabled={testing()} placeholder={provider() === "custom" ? "The model ID the provider lists" : undefined} value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
+          {(loadDirectory(), null)}<label>Model<input required list="eviq-models" disabled={testing()} placeholder={provider() === "custom" ? "The model ID the provider lists" : undefined} value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
+          <datalist id="eviq-models"><For each={choices()}>{item => <option value={item.id}>{item.name}</option>}</For></datalist>
+          <Show when={chosen()}>{item => <p class="hint">{item().name}: {describe(item())}</p>}</Show>
           <Show when={provider() !== "local"} fallback={<p class="hint">Tests the local model service at 127.0.0.1:11434.</p>}>
             <label>API key<input type="password" disabled={testing() || migrateKey()} value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
             <p class="hint">{provider() === "custom" ? "Leave blank if the server needs no key, or to use the key saved for this address. " : "Leave blank to use the key saved for this provider. "}Keys are never saved in desktop preferences or included in reports.</p>
@@ -658,6 +672,51 @@ function App() {
 
   const [connecting, setConnecting] = createSignal<Preset>();
   const [allProviders, setAllProviders] = createSignal(false);
+  const [directory, setDirectory] = createSignal<Listing[]>([]);
+  const loadDirectory = () => { if (!directory().length) void catalogue().then(setDirectory).catch(() => {}); };
+  const [providerQuery, setProviderQuery] = createSignal("");
+  const [modelQuery, setModelQuery] = createSignal("");
+  /** Models shown in the model menu besides the ones already connected. */
+  const [menuModels, setMenuModels] = createSignal<Profile[]>(readPreference<Profile[]>("eviq.menuModels", []));
+  const pin = (item: Profile, on: boolean) => {
+    const next = [...menuModels().filter(one => !same(one, item)), ...(on ? [item] : [])];
+    setMenuModels(next); savePreference("eviq.menuModels", next);
+  };
+  const listingFor = (kind: Provider, address: string) => directory().find(item => item.kind === kind && (kind !== "custom" || item.api === address.trim().replace(/\/+$/, "")));
+  const presetOf = (item: Listing): Preset => ({
+    name: item.name, hint: item.local ? "A model server on this computer" : `${item.models.length} ${item.models.length === 1 ? "model" : "models"}, with your API key`,
+    provider: item.kind, base: item.kind === "custom" ? item.api : undefined, model: item.models[0]?.id, doc: item.doc,
+  });
+  const listed = () => { const words = providerQuery().trim().toLowerCase(); return directory().filter(item => !words || `${item.name} ${item.id}`.toLowerCase().includes(words)); };
+  const choices = () => listingFor(provider(), base())?.models ?? [];
+  const chosen = () => choices().find(item => item.id === model().trim());
+  const [ensembleOn, setEnsembleOn] = createSignal(readPreference("eviq.ensemble", false));
+  const [picks, setPicks] = createSignal<Record<string, Pick>>(readPreference<Record<string, Pick>>("eviq.ensemble.agents", {}));
+  const [found, setFound] = createSignal<Found[]>();
+  const [scanning, setScanning] = createSignal(false);
+  const [scanIssue, setScanIssue] = createSignal("");
+  const pickAgent = (id: string, change: Partial<Pick>) => {
+    const next = { ...picks(), [id]: { ...(picks()[id] ?? { on: false, model: "" }), ...change } };
+    setPicks(next); savePreference("eviq.ensemble.agents", next);
+  };
+  async function scanAgents() {
+    setScanning(true); setScanIssue("");
+    try {
+      const list = await invoke<Found[]>("ensemble_scan");
+      setFound(list);
+      for (const item of list) if (!picks()[item.id] && item.status === "ready") pickAgent(item.id, { on: true });
+    } catch (err) { setScanIssue(String(err)); }
+    finally { setScanning(false); }
+  }
+  /** The agents Eviq may hand jobs to, as the core reads them; null while Ensemble is off. */
+  const ensembleSpec = () => {
+    if (!ensembleOn()) return null;
+    const ready = (id: string) => !found() || found()!.some(item => item.id === id && item.status === "ready");
+    const list = Object.entries(picks()).filter(([id, pick]) => pick.on && ready(id)).map(([id, pick]) => ({ id, model: pick.model || null }));
+    return list.length ? JSON.stringify(list) : null;
+  };
+  /** One entry per connected provider and address. */
+  const sources = () => profiles().filter((item, at, list) => list.findIndex(one => one.provider === item.provider && one.base === item.base) === at);
   const [version, setVersion] = createSignal("");
   void getVersion().then(setVersion).catch(() => {});
   /** Opens the connect dialog for one provider, filled in from what was used with it before. */
@@ -797,7 +856,7 @@ function App() {
     });
     pinned = true;
     follow(true);
-    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem(), mode: mode(), effort: effort() || null, look: currentLook() }); }
+    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem(), mode: mode(), effort: effort() || null, look: currentLook(), ensemble: ensembleSpec() }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
   }
 
@@ -936,7 +995,7 @@ function App() {
                     <Setting name="Queue a message while Eviq works"><Keys keys="Ctrl Enter" /></Setting>
                   </Group>
                 </> },
-                { id: "providers", group: "models", label: "Providers", icon: "plug", hint: "Where your models come from. Keys stay in the system keychain.", keywords: "model api key ollama anthropic openai openrouter deepseek gemini groq custom endpoint address connect", body: () => <>
+                { id: "providers", group: "models", label: "Providers", icon: "plug", hint: "Where your models come from. Keys stay in the system keychain.", keywords: "model api key ollama anthropic openai openrouter deepseek gemini groq custom endpoint address connect", body: () => { loadDirectory(); return <>
                   <Group title="Connected">
                     <For each={profiles()} fallback={<Setting name="No connected providers" hint="Connect one below. Local (Ollama) needs no key." />}>{item => {
                       const current = () => connected() && same(item, active());
@@ -949,15 +1008,71 @@ function App() {
                     }}</For>
                   </Group>
                   <Show when={providerIssue() && !connecting()}><p class="warning" role="alert">{providerIssue()}</p></Show>
-                  <Group title="Add a provider" action={<button type="button" onClick={() => setAllProviders(all => !all)}>{allProviders() ? "Show fewer" : `Show all ${presets.length}`}</button>}>
-                    <For each={allProviders() ? presets : presets.slice(0, 6)}>{preset =>
+                  <Group title="Popular">
+                    <For each={presets.slice(0, 6)}>{preset =>
+                      <Setting name={preset.name} hint={preset.hint}><button type="button" disabled={testing() || busy()} onClick={() => openConnect(preset)}><Icon name="plus" />Connect</button></Setting>
+                    }</For>
+                  </Group>
+                  <Group title={directory().length ? `All providers (${directory().length})` : "All providers"} action={<input type="search" class="group-search" aria-label="Search providers" placeholder="Search providers" spellcheck={false} value={providerQuery()} onInput={e => setProviderQuery(e.currentTarget.value)} />}>
+                    <For each={allProviders() || providerQuery().trim() ? listed() : listed().slice(0, 10)} fallback={<Setting name={directory().length ? "Nothing matches" : "Loading…"} hint={directory().length ? "Any other service works through Other OpenAI-compatible below." : undefined} />}>{item => {
+                      const preset = presetOf(item);
+                      return <Setting name={item.name} hint={preset.hint}><button type="button" disabled={testing() || busy()} onClick={() => openConnect(preset)}><Icon name="plus" />Connect</button></Setting>;
+                    }}</For>
+                    <Show when={!allProviders() && !providerQuery().trim() && listed().length > 10}>
+                      <Setting name={`${listed().length - 10} more providers`}><button type="button" onClick={() => setAllProviders(true)}>Show all</button></Setting>
+                    </Show>
+                  </Group>
+                  <Group title="Your own server">
+                    <For each={presets.filter(item => item.provider === "custom" && (!item.base || item.base.startsWith("http://")))}>{preset =>
                       <Setting name={preset.name} hint={preset.hint}><button type="button" disabled={testing() || busy()} onClick={() => openConnect(preset)}><Icon name="plus" />Connect</button></Setting>
                     }</For>
                   </Group>
                   {connectDialog()}
-                </> },
+                </>; } },
+                { id: "models", group: "models", label: "Models", icon: "spark", hint: "Choose which models appear in the model menu.", keywords: "model menu visible enable context window price cost reasoning", body: () => { loadDirectory(); return <>
+                  <label class="settings-search pane-search"><Icon name="search" /><input type="search" aria-label="Search models" placeholder="Search models" spellcheck={false} value={modelQuery()} onInput={e => setModelQuery(e.currentTarget.value)} /></label>
+                  <For each={sources()} fallback={<Group><Setting name="No connected providers" hint="Connect a provider in Providers; its models are listed here." /></Group>}>{source => {
+                    const [more, setMore] = createSignal(false);
+                    const all = () => {
+                      const words = modelQuery().trim().toLowerCase();
+                      const list = listingFor(source.provider, source.base)?.models ?? [{ id: source.model, name: source.model, context: 0, reasoning: false }];
+                      return list.filter(item => !words || `${item.name} ${item.id}`.toLowerCase().includes(words));
+                    };
+                    return <Show when={all().length}><Group title={where(source)} action={<span class="dim">{all().length} {all().length === 1 ? "model" : "models"}</span>}>
+                      <For each={more() || modelQuery().trim() ? all().slice(0, 300) : all().slice(0, 8)}>{item => {
+                        const entry: Profile = { provider: source.provider, base: source.base, model: item.id };
+                        const saved = () => profiles().some(one => same(one, entry));
+                        return <Setting name={item.name} hint={[item.id !== item.name ? item.id : "", describe(item)].filter(Boolean).join(" · ")}>
+                          <Toggle label={`Show ${item.name} in the model menu`} on={saved() || menuModels().some(one => same(one, entry))} disabled={saved()} set={on => pin(entry, on)} />
+                        </Setting>;
+                      }}</For>
+                      <Show when={!more() && !modelQuery().trim() && all().length > 8}><Setting name={`${all().length - 8} more models`}><button type="button" onClick={() => setMore(true)}>Show all</button></Setting></Show>
+                    </Group></Show>;
+                  }}</For>
+                </>; } },
                 { id: "mcp", group: "tools", label: "MCP servers", icon: "branch", hint: "Tools from other programs that Eviq can use.", keywords: "mcp tools servers import", body: () => <McpPanel project={project()} profile={ecosystem()} close={closePage} /> },
                 { id: "network", group: "tools", label: "Network", icon: "globe", hint: "What the commands Eviq runs may connect to.", keywords: "proxy offline domain egress internet", body: () => <NetworkPanel close={closePage} /> },
+                { id: "ensemble", group: "experimental", label: "Ensemble", icon: "team", hint: "Experimental. Eviq hands jobs to the other coding agents on this computer and reviews their work.", keywords: "claude code codex grok build pi opencode external agents cli orchestrate experimental", body: () => { if (!found() && !scanning()) void scanAgents(); return <>
+                  <Group>
+                    <Setting name="Use Ensemble" hint="Eviq splits a large task, gives each part to the agent best suited to it, reviews every agent's changes, and merges only what passes review."><Toggle label="Use Ensemble" on={ensembleOn()} set={on => { setEnsembleOn(on); savePreference("eviq.ensemble", on); }} /></Setting>
+                  </Group>
+                  <Group title="Agents on this computer" action={<button type="button" disabled={scanning()} onClick={() => void scanAgents()}>{scanning() ? "Checking…" : "Rescan"}</button>}>
+                    <For each={found()} fallback={<Setting name={scanning() ? "Looking for agents…" : "No scan yet"} />}>{item => {
+                      const pick = () => picks()[item.id] ?? { on: false, model: "" };
+                      return <Setting name={item.name} hint={agentState(item)}>
+                        <Show when={item.status === "ready" && item.models.length}>
+                          <Select<string> label={`${item.name} model`} value={pick().model} disabled={!ensembleOn()} options={[{ value: "", label: "Its default" }, ...item.models.map(one => ({ value: one, label: one }))]} onChange={model => pickAgent(item.id, { model })} />
+                        </Show>
+                        <Toggle label={`Let Eviq use ${item.name}`} on={item.status === "ready" && pick().on} disabled={item.status !== "ready" || !ensembleOn()} set={on => pickAgent(item.id, { on })} />
+                      </Setting>;
+                    }}</For>
+                  </Group>
+                  <Show when={scanIssue()}><p class="warning" role="alert">{scanIssue()}</p></Show>
+                  <Group title="Privacy">
+                    <Setting name="Where your code goes" hint="Each agent runs with its own account, outside Eviq's sandbox, in a private copy of your project. The job Eviq writes and the files it reads go to that agent's provider. Eviq's own key is never passed to it." />
+                    <Setting name="Approvals" hint="Agents edit files without asking but keep their own command rules. In Full access mode they run without their own prompts too." />
+                  </Group>
+                </>; } },
                 { id: "data", group: "data", label: "Data and privacy", icon: "lock", hint: "What Eviq keeps, and where.", keywords: "privacy keychain key reset sessions", body: () => <>
                   <Group title="On this computer">
                     <Setting name="Where your work is kept" hint="Sessions and checkpoints are files in Eviq's folder under your user data. Eviq has no account and no server of its own."><span class="dim">This computer</span></Setting>
@@ -1128,7 +1243,7 @@ function App() {
                       { label: "Default", hint: "Whatever the model normally uses", icon: "depth0", current: effort() === "", run: () => pickEffort("") },
                       ...efforts.map((item, at) => ({ label: item.label, hint: item.hint, icon: `depth${at + 1}` as IconName, current: effort() === item.value, run: () => pickEffort(item.value) })),
                     ] },
-                    ...profiles().filter(item => !same(item, active())).slice(0, 5).map(item => ({ label: item.model, hint: where(item), icon: "plug" as IconName, run: () => void useProfile(item) })),
+                    ...[...profiles(), ...menuModels().filter(one => !profiles().some(item => same(item, one)))].filter(item => !same(item, active())).slice(0, 8).map(item => ({ label: item.model, hint: where(item), icon: "plug" as IconName, run: () => void useProfile(item) })),
                     { label: "Add or change model", hint: "Providers, addresses and keys", icon: "sliders", run: () => openSettings("providers") },
                   ]}><span class="model-name">{model()}</span><Show when={effort()}><span class="model-depth">{depthName()}</span></Show><Icon name="chevron" /></Menu></div>
                 </Show>

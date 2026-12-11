@@ -70,3 +70,7 @@
 .dialog button.forget:hover:not(:disabled) { background: none; color: var(--ink); text-decoration: underline; }
 .setting-text code { font: 560 .82rem/1.4 var(--mono); }
 .mcp-note { margin: -14px 2px 26px; font-size: .78rem; }
+.settings-search.pane-search { margin: 0 0 22px; padding: 0 12px; background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.group-search { width: 200px; padding: 5px 10px; border: 1px solid var(--line); border-radius: var(--r-xs); background: var(--bg); color: var(--ink); font-size: .8rem; outline: none; }
+.group-search:focus { border-color: color-mix(in srgb, var(--ink) 30%, transparent); }
+.group-search::placeholder { color: var(--muted); opacity: 1; }
