@@ -388,8 +388,9 @@ input:not([type="checkbox"]):not([type="radio"]), textarea, select { transition:
 /* Sub-sessions hang under the session they were opened from. */
 .session-list .row.sub { margin-left: calc(var(--depth) * 12px); width: calc(100% - var(--depth) * 12px); color: var(--muted); }
 
-/* A side chat: a card of its own, visibly apart from the conversation. */
-.aside { display: grid; gap: 10px; padding: 12px 14px 14px; border-radius: 18px; background: var(--raised); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 5.1%, transparent); font-size: .86rem; animation: rise-in 260ms var(--ease) both; }
+/* The side chat, a tab beside the conversation. */
+.aside { display: grid; gap: 10px; align-content: start; padding: 4px 4px 10px; font-size: .86rem; }
+.aside .hint { margin: 0; font-size: .76rem; color: var(--dim); }
 .aside header { display: flex; align-items: center; gap: 7px; color: var(--muted); }
 .aside header b { color: var(--ink); font-weight: 560; }
 .aside header small { flex: 1; color: var(--dim); font-size: .76rem; }
@@ -402,3 +403,20 @@ input:not([type="checkbox"]):not([type="radio"]), textarea, select { transition:
 .aside-foot { display: flex; align-items: center; gap: 4px; }
 .aside-foot .copy { margin: 0 auto 0 -5px; }
 .aside-foot .quiet { margin: 0; padding: 5px 10px; font-size: .8rem; }
+
+/* Tabs in the panel beside the conversation. */
+.review { padding: 8px; gap: 8px; }
+.tabs { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.tab { display: inline-flex; align-items: center; min-width: 0; border-radius: 999px; color: var(--dim); transition: background var(--fast) var(--ease), color var(--fast) var(--ease); }
+.tab.on { background: var(--raised); color: var(--ink); }
+.tab button { margin: 0; border: 0; background: none; box-shadow: none; color: inherit; }
+.tab [role="tab"] { display: inline-flex; align-items: center; gap: 6px; padding: 5px 4px 5px 11px; font-size: .78rem; font-weight: 540; white-space: nowrap; }
+.tab .tab-shut { display: grid; place-items: center; width: 20px; height: 20px; margin-right: 4px; padding: 0; border-radius: 50%; opacity: 0; }
+.tab:hover .tab-shut, .tab.on .tab-shut, .tab-shut:focus-visible { opacity: .7; }
+.tab .tab-shut:hover { opacity: 1; background: color-mix(in srgb, var(--ink) 10%, transparent); }
+.tab .tab-shut .icon { width: 12px; height: 12px; rotate: 45deg; }
+.tabs-hide { margin-left: auto; }
+.tabs-hide .icon, .panel-show .icon { scale: -1 1; }
+.tab-body { display: flex; flex-direction: column; gap: 5px; min-height: 0; overflow-y: auto; animation: rise-in 220ms var(--ease) both; }
+.review .aside { animation: rise-in 220ms var(--ease) both; }
+.review .live-page .live-actions button { padding: 6px 11px; font-size: .8rem; }

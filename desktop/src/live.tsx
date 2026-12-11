@@ -10,10 +10,10 @@ type Control =
   | { action: "key"; key: string };
 type View = { mode: Mode; png: string | null };
 const labels: Record<Mode, string> = {
-  agent: "Agent can request control", paused: "Agent paused", manual: "You have control", stopped: "Display stopped",
+  agent: "Eviq has control", paused: "Eviq paused", manual: "You have control", stopped: "Display stopped",
 };
 
-export default function LivePanel(props: { project: string; session: string; busy: boolean; close: () => void }) {
+export default function LivePanel(props: { project: string; session: string; busy: boolean; close: () => void; tab?: boolean }) {
   const [mode, setMode] = createSignal<Mode>("stopped");
   const [image, setImage] = createSignal("");
   const [issue, setIssue] = createSignal("");
@@ -74,7 +74,7 @@ export default function LivePanel(props: { project: string; session: string; bus
     void send({ action: "key", key: event.key });
   }
 
-  return <Page id="live-heading" class="live-page" eyebrow="SANDBOXED DISPLAY" title="Live desktop" back={props.close} locked={starting()}>
+  const body = () => <>
     <p class="live-status" role="status"><span classList={{ online: mode() !== "stopped" }} />{labels[mode()]}</p>
     <Show when={issue()}><p class="issue" role="alert">{issue()}</p></Show>
     <Show when={image()} fallback={<p class="live-empty">Start an isolated display to see approved Computer Use actions here. No host windows, files, or pointer are shared.</p>}>
@@ -86,10 +86,10 @@ export default function LivePanel(props: { project: string; session: string; bus
     </Show>
     <div class="live-actions">
       <Show when={mode() === "stopped"} fallback={<>
-        <Show when={mode() === "agent"} fallback={<button onClick={() => void send({ action: "resume" })}>Return to agent</button>}>
-          <button onClick={() => void send({ action: "pause" })}>Pause agent</button>
+        <Show when={mode() === "agent"} fallback={<button onClick={() => void send({ action: "resume" })}>Hand back to Eviq</button>}>
+          <button onClick={() => void send({ action: "pause" })}>Pause Eviq</button>
         </Show>
-        <button disabled={mode() === "manual"} onClick={() => void send({ action: "take_over" })}>Take over</button>
+        <button disabled={mode() === "manual"} onClick={() => void send({ action: "take_over" })}>Take control</button>
         <button class="live-stop" onClick={() => void send({ action: "stop" })}>Stop display</button>
       </>}>
         <button class="primary" disabled={props.busy || starting()} onClick={() => void send({ action: "start" })}>
@@ -100,5 +100,8 @@ export default function LivePanel(props: { project: string; session: string; bus
     <p class="hint">{mode() === "manual" ? "Click or type in the preview. Press Escape to leave keyboard control."
       : mode() === "stopped" ? "Starts before the next agent turn. Preview frames aren't saved."
       : "Agent actions still require approval. Pause or take over blocks new actions; Stop ends the display immediately."}</p>
-  </Page>;
+  </>;
+  return <Show when={props.tab} fallback={<Page id="live-heading" class="live-page" eyebrow="SANDBOXED DISPLAY" title="Live desktop" back={props.close} locked={starting()}>{body()}</Page>}>
+    <div class="live-page">{body()}</div>
+  </Show>;
 }

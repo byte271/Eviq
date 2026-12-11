@@ -158,6 +158,12 @@ function App() {
   const [reply, setReply] = createSignal("");
   const [aside, setAside] = createSignal<Aside>();
   let asideBox: HTMLInputElement | undefined;
+  /** The panel beside the conversation holds tabs: the side chat, the changes, the agent's screen. */
+  type Tab = "side" | "changes" | "screen";
+  const [tab, setTab] = createSignal<Tab>();
+  const [screenOpen, setScreenOpen] = createSignal(false);
+  const [changesShut, setChangesShut] = createSignal(0);
+  const [panelShut, setPanelShut] = createSignal(false);
   const [steps, setSteps] = createSignal<Step[]>([]);
   const [diffs, setDiffs] = createSignal<Diff[]>([]);
   const [selectedDiff, setSelectedDiff] = createSignal(0);
@@ -288,6 +294,19 @@ function App() {
   const name = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
   const contextPercent = () => contextLimit() ? Math.min(100, Math.round(context() * 100 / contextLimit())) : 0;
   const activeDiff = () => diffs()[selectedDiff()];
+  const tabs = createMemo(() => [
+    ...(aside() ? [{ id: "side" as const, label: "Side chat", icon: "spark" as const }] : []),
+    ...(diffs().length > changesShut() ? [{ id: "changes" as const, label: "Changes", icon: "pencil" as const }] : []),
+    ...(screenOpen() && session() ? [{ id: "screen" as const, label: "Screen", icon: "screen" as const }] : []),
+  ]);
+  const shownTab = () => tabs().find(item => item.id === tab())?.id ?? tabs()[0]?.id;
+  const panel = () => tabs().length > 0 && !panelShut() && !page();
+  const openTab = (id: Tab) => { setPanelShut(false); setTab(id); };
+  const shutTab = (id: Tab) => {
+    if (id === "side") setAside(undefined);
+    if (id === "changes") setChangesShut(diffs().length);
+    if (id === "screen") setScreenOpen(false);
+  };
 
   createEffect(() => {
     const selected = provider();
@@ -535,7 +554,7 @@ function App() {
     setDraft(old => `${old ? `${old.trimEnd()}\n\n` : ""}${text.split("\n").map(line => `> ${line}`).join("\n")}\n\n`);
     fit(); composer?.focus();
   };
-  const openAside = (text = "") => { setAside({ quote: text, question: "", answer: "", asked: false, live: false }); queueMicrotask(() => asideBox?.focus()); };
+  const openAside = (text = "") => { openTab("side"); setAside({ quote: text, question: "", answer: "", asked: false, live: false }); queueMicrotask(() => asideBox?.focus()); };
   async function askAside() {
     const now = aside();
     const question = now?.question.trim();
@@ -678,7 +697,7 @@ function App() {
       </main>
     </Show>
     <Show when={screen() === "workspace"}>
-      <main classList={{ workspace: true, reviewing: diffs().length > 0, folded: folded() }}>
+      <main classList={{ workspace: true, reviewing: panel(), folded: folded() }}>
         <aside class="side" inert={folded()}>
           <div class="side-brand"><Logo small /></div>
           <button classList={{ row: true, nav: true, current: home() && !page() }} disabled={busy()} onClick={() => { setPage(undefined); clearTurn(); }}><Icon name="home" />Home</button>
@@ -745,6 +764,7 @@ function App() {
         </div>
         <section classList={{ chat: true, home: home() }} hidden={!!page() || !!captcha()}>
           <div class="chat-head">
+            <Show when={tabs().length > 0 && panelShut() && !page()}><button class="icon-button panel-show" aria-label="Show side panel" title="Show side panel" onClick={() => setPanelShut(false)}><Icon name="sidebar" /></button></Show>
             <button class="icon-button" aria-label={folded() ? "Show sidebar" : "Hide sidebar"} title={`${folded() ? "Show" : "Hide"} sidebar (Ctrl+B)`} aria-pressed={!folded()} onClick={fold}><Icon name="sidebar" /></button>
             <Show when={renaming() !== undefined} fallback={<h2 class="chat-title"><Show when={!home() && sessionTitle()}><button type="button" title="Rename" disabled={busy()} onClick={() => setRenaming(sessionTitle() ?? "")}><b>{sessionTitle()}</b><Show when={project()}><small>{project()!.split(/[\\/]/).filter(Boolean).at(-1)}</small></Show></button></Show></h2>}>
               <form class="rename" onSubmit={e => { e.preventDefault(); rename(true); }}>
@@ -768,7 +788,7 @@ function App() {
                 { label: "Appearance", hint: "Theme, light or dark", icon: "spark", run: () => setPage("appearance") },
                 { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setPage("network") },
                 { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setPage("timeline") },
-                { label: "Live desktop", hint: "Watch the isolated screen", icon: "screen", disabled: !session() || !!captcha(), run: () => setPage("live") },
+                { label: "Screen", hint: "Watch Eviq's display, or take control", icon: "screen", disabled: !session() || !!captcha(), run: () => { setPage(undefined); setScreenOpen(true); openTab("screen"); } },
                 { label: "MCP servers", hint: "Connect tools", icon: "plug", disabled: busy(), run: () => setPage("mcp") },
                 { label: "Work in my apps", hint: "Let Eviq use one open app", icon: "screen", disabled: busy() || !session(), run: () => setPage("apps") },
               ]} />
@@ -795,26 +815,6 @@ function App() {
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
               </Show>
-              <Show when={aside()}>{now =>
-                <section class="aside" aria-label="Side chat">
-                  <header><Icon name="spark" /><b>Side chat</b><small>Stays out of this conversation</small>
-                    <button type="button" class="icon-button" aria-label="Close side chat" title="Close" onClick={() => setAside(undefined)}><Icon name="plus" /></button></header>
-                  <Show when={now().quote}><blockquote>{now().quote}</blockquote></Show>
-                  <Show when={now().asked} fallback={
-                    <form onSubmit={e => { e.preventDefault(); void askAside(); }}>
-                      <input ref={asideBox} aria-label="Side question" placeholder={now().quote ? "Ask about this" : "Ask a quick question"} value={now().question} disabled={busy()}
-                        onInput={e => setAside(old => old && { ...old, question: e.currentTarget.value })} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setAside(undefined); } }} />
-                      <button type="submit" class="primary" disabled={busy() || !now().question.trim()}>Ask</button>
-                    </form>}>
-                    <p class="aside-q">{now().question}</p>
-                    <Show when={now().answer} fallback={<p class="shimmer">Thinking</p>}><Markdown text={now().answer} /></Show>
-                    <Show when={!now().live && !busy()}><div class="aside-foot">
-                      <Copy text={() => now().answer} />
-                      <button type="button" class="quiet" onClick={() => { setAside(old => old && { ...old, asked: false, question: "" }); queueMicrotask(() => asideBox?.focus()); }}>Ask another</button>
-                      <button type="button" class="quiet" onClick={() => { quote(now().answer); setAside(undefined); }}>Bring into chat</button>
-                    </div></Show>
-                  </Show>
-                </section>}</Show>
               <Show when={planned() && !busy()}>
                 <div class="plan-ready"><span>This is a plan. Nothing has been changed.</span><button type="button" class="quiet" onClick={() => { setPlanned(false); composer?.focus(); }}>Revise</button><button type="button" class="primary" onClick={runPlan}>Run this plan</button></div>
               </Show>
@@ -881,11 +881,45 @@ function App() {
             </Show>
           </div>
         </section>
-        <Show when={diffs().length > 0 && !page()}>
-          <aside class="review">
-            <div class="pane-heading"><span>DIFF REVIEW</span><span class="count">{diffs().length}</span></div>
-            <For each={diffs()}>{(diff, index) => <button classList={{ row: true, current: index() === selectedDiff() }} onClick={() => setSelectedDiff(index())}>{diff.path}</button>}</For>
-            <Show when={activeDiff()}>{diff => <pre class="diff"><For each={diffLines(diff().before, diff().after)}>{line => <span class={line[0] === "+" ? "added" : line[0] === "-" ? "removed" : ""}>{line}{"\n"}</span>}</For></pre>}</Show>
+        <Show when={panel()}>
+          <aside class="review" aria-label="Side panel">
+            <div class="tabs" role="tablist">
+              <For each={tabs()}>{item =>
+                <span classList={{ tab: true, on: shownTab() === item.id }}>
+                  <button type="button" role="tab" aria-selected={shownTab() === item.id} onClick={() => setTab(item.id)}><Icon name={item.icon} />{item.label}<Show when={item.id === "changes"}><span class="count">{diffs().length}</span></Show></button>
+                  <button type="button" class="tab-shut" aria-label={`Close ${item.label}`} title="Close" onClick={() => shutTab(item.id)}><Icon name="plus" /></button>
+                </span>}</For>
+              <button type="button" class="icon-button tabs-hide" aria-label="Hide side panel" title="Hide panel" onClick={() => setPanelShut(true)}><Icon name="sidebar" /></button>
+            </div>
+            <Switch>
+              <Match when={shownTab() === "side" && aside()}>{now =>
+                <section class="aside" role="tabpanel" aria-label="Side chat">
+                  <p class="hint">Answered from this conversation, and kept out of it.</p>
+                  <Show when={now().quote}><blockquote>{now().quote}</blockquote></Show>
+                  <Show when={now().asked} fallback={
+                    <form onSubmit={e => { e.preventDefault(); void askAside(); }}>
+                      <input ref={asideBox} aria-label="Side question" placeholder={now().quote ? "Ask about this" : "Ask a quick question"} value={now().question} disabled={busy()}
+                        onInput={e => setAside(old => old && { ...old, question: e.currentTarget.value })} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setAside(undefined); } }} />
+                      <button type="submit" class="primary" disabled={busy() || !now().question.trim()}>Ask</button>
+                    </form>}>
+                    <p class="aside-q">{now().question}</p>
+                    <Show when={now().answer} fallback={<p class="shimmer">Thinking</p>}><Markdown text={now().answer} /></Show>
+                    <Show when={!now().live && !busy()}><div class="aside-foot">
+                      <Copy text={() => now().answer} />
+                      <button type="button" class="quiet" onClick={() => { setAside(old => old && { ...old, asked: false, question: "" }); queueMicrotask(() => asideBox?.focus()); }}>Ask another</button>
+                      <button type="button" class="quiet" onClick={() => { quote(now().answer); setAside(undefined); }}>Bring into chat</button>
+                    </div></Show>
+                  </Show>
+                                </section>}</Match>
+              <Match when={shownTab() === "changes"}>
+                <div class="tab-body" role="tabpanel" aria-label="Changes">
+                  <For each={diffs()}>{(diff, index) => <button classList={{ row: true, current: index() === selectedDiff() }} onClick={() => setSelectedDiff(index())}>{diff.path}</button>}</For>
+                  <Show when={activeDiff()}>{diff => <pre class="diff"><For each={diffLines(diff().before, diff().after)}>{line => <span class={line[0] === "+" ? "added" : line[0] === "-" ? "removed" : ""}>{line}{"\n"}</span>}</For></pre>}</Show>
+                </div>
+              </Match>
+              <Match when={shownTab() === "screen" && session() && project() ? { id: session()!, project: project() } : undefined} keyed>{scope =>
+                <div class="tab-body" role="tabpanel" aria-label="Screen"><LivePanel tab project={scope.project} session={scope.id} busy={busy()} close={() => shutTab("screen")} /></div>}</Match>
+            </Switch>
           </aside>
         </Show>
       </main>
