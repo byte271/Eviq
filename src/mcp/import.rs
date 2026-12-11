@@ -25,6 +25,8 @@ enum Server {
     },
     Remote {
         url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transport: Option<&'static str>,
     },
 }
 
@@ -72,9 +74,8 @@ fn remote(value: &Value) -> Option<Server> {
         && url.username().is_empty()
         && url.password().is_none()
         && url.query().is_none()
-        && url.fragment().is_none()
-        && value["type"] != "sse")
-        .then(|| Server::Remote { url: url.into() })
+        && url.fragment().is_none())
+    .then(|| Server::Remote { url: url.into(), transport: (value["type"] == "sse").then_some("sse") })
 }
 
 fn parse(source: Source, raw: &[u8]) -> Result<(BTreeMap<String, Server>, Vec<String>)> {
@@ -187,7 +188,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "model='fixture'").unwrap();
         let defs = || {
-            parse(Source::Cursor, br#"{"mcpServers":{"demo":{"command":"tool"},"skip":{"type":"sse","url":"https://example.test/sse"}}}"#)
+            parse(Source::Cursor, br#"{"mcpServers":{"demo":{"command":"tool"},"legacy":{"type":"sse","url":"https://example.test/sse"},"skip":{"url":"file:///tmp/settings"}}}"#)
                 .unwrap()
         };
         let (servers, skipped) = defs();
@@ -197,6 +198,7 @@ mod tests {
         let cfg: crate::config::Config = toml::from_str(&previous).unwrap();
         assert_eq!(cfg.model.as_deref(), Some("fixture"));
         assert!(!cfg.mcp["demo"].trusted);
+        assert_eq!(cfg.mcp["legacy"].transport, Some(crate::mcp::RemoteTransport::Sse));
         assert!(save(dir.path(), defs().0).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), previous);
     }

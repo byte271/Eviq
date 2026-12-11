@@ -33,6 +33,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub command: String,
     pub url: Option<String>,
+    pub transport: Option<RemoteTransport>,
     pub oauth: Option<OAuthConfig>,
     #[serde(default)]
     pub args: Vec<String>,
@@ -46,6 +47,13 @@ pub struct ServerConfig {
     pub read_only: BTreeMap<String, bool>,
     #[serde(default)]
     pub disabled_tools: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RemoteTransport {
+    StreamableHttp,
+    Sse,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -83,7 +91,7 @@ impl Client {
             ensure!(cfg.command.is_empty() && cfg.args.is_empty() && cfg.env.is_empty(), "MCP URL cannot be combined with stdio settings");
             #[cfg(target_os = "linux")]
             {
-                let transport = http::Transport::new(url, name, session, cfg.oauth.as_ref()).await?;
+                let transport = http::Transport::new(url, name, session, cfg.oauth.as_ref(), cfg.transport).await?;
                 return Arc::new(Self { name: name.into(), transport: Transport::Http(Box::new(transport)), next: AtomicU64::new(1) })
                     .initialize()
                     .await;
@@ -94,7 +102,7 @@ impl Client {
                 bail!("remote MCP requires the managed Linux network broker");
             }
         }
-        ensure!(cfg.oauth.is_none(), "MCP OAuth requires a remote URL");
+        ensure!(cfg.oauth.is_none() && cfg.transport.is_none(), "MCP OAuth and remote transport settings require a URL");
         ensure!(!cfg.command.trim().is_empty(), "MCP server requires a command or URL");
         let mut command = server_command(name, cfg, root, session)?;
         let mut child = command
@@ -153,10 +161,15 @@ impl Client {
     }
 
     async fn initialize(self: Arc<Self>) -> Result<Arc<Self>> {
+        let protocol = match &self.transport {
+            Transport::Stdio(_) => PROTOCOL,
+            #[cfg(target_os = "linux")]
+            Transport::Http(http) => http.initial_protocol(),
+        };
         let initialized = self
             .request(
                 "initialize",
-                json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "eviq", "version": env!("CARGO_PKG_VERSION")}}),
+                json!({"protocolVersion": protocol, "capabilities": {}, "clientInfo": {"name": "eviq", "version": env!("CARGO_PKG_VERSION")}}),
                 Duration::from_secs(30),
             )
             .await?;

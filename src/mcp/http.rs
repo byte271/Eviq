@@ -6,8 +6,9 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 
+use super::RemoteTransport;
 use crate::network::{Destinations, HttpClient, http_client};
-use crate::sse::Parser;
+use crate::sse::{Event, Parser};
 
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
@@ -17,10 +18,47 @@ pub(super) struct Transport {
     session: Mutex<Option<HeaderValue>>,
     version: OnceLock<&'static str>,
     authorization: Option<HeaderValue>,
+    legacy: Option<tokio::sync::Mutex<Legacy>>,
+}
+
+struct Legacy {
+    endpoint: Url,
+    stream: EventStream,
+}
+
+struct EventStream {
+    response: reqwest::Response,
+    parser: Parser,
+    pending: std::collections::VecDeque<Event>,
+}
+
+impl EventStream {
+    async fn next(&mut self, bytes: &mut usize) -> Result<Event> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
+            let chunk = self
+                .response
+                .chunk()
+                .await
+                .map_err(reqwest::Error::without_url)?
+                .ok_or_else(|| anyhow::anyhow!("MCP event stream closed"))?;
+            *bytes += chunk.len();
+            ensure!(*bytes <= MAX_RESPONSE, "MCP event stream exceeded response budget");
+            self.pending.extend(self.parser.push(&chunk));
+        }
+    }
 }
 
 impl Transport {
-    pub(super) async fn new(url: &str, name: &str, session: &str, oauth: Option<&super::OAuthConfig>) -> Result<Self> {
+    pub(super) async fn new(
+        url: &str,
+        name: &str,
+        session: &str,
+        oauth: Option<&super::OAuthConfig>,
+        mode: Option<RemoteTransport>,
+    ) -> Result<Self> {
         let url = Url::parse(url).map_err(|_| anyhow::anyhow!("invalid MCP URL"))?;
         let loopback = url
             .host_str()
@@ -38,17 +76,49 @@ impl Transport {
         let http = http_client(builder(), &format!("mcp:{name}"), Some(session), Destinations::ConfiguredService).await?;
         let mut transport = Self::with_client(url, http);
         transport.authorization = authorization;
+        if mode == Some(RemoteTransport::Sse) {
+            transport.start_legacy().await?;
+        }
         Ok(transport)
     }
 
     fn with_client(url: Url, http: HttpClient) -> Self {
-        Self { http, url, session: Mutex::new(None), version: OnceLock::new(), authorization: None }
+        Self { http, url, session: Mutex::new(None), version: OnceLock::new(), authorization: None, legacy: None }
+    }
+
+    fn authorized(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(value) = &self.authorization { req.header(AUTHORIZATION, value.clone()) } else { req }
+    }
+
+    pub(super) fn initial_protocol(&self) -> &'static str {
+        if self.legacy.is_some() { "2024-11-05" } else { super::PROTOCOL }
+    }
+
+    async fn start_legacy(&mut self) -> Result<()> {
+        let response = self
+            .authorized(self.http.get(self.url.clone()).header("accept", "text/event-stream"))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        ensure!(response.status().is_success(), "MCP SSE connection failed ({})", response.status());
+        ensure!(media_type(&response).eq_ignore_ascii_case("text/event-stream"), "unexpected MCP SSE response type");
+        let mut stream = EventStream { response, parser: Parser::default(), pending: Default::default() };
+        let mut bytes = 0;
+        loop {
+            let event = stream.next(&mut bytes).await?;
+            if event.event == "endpoint" {
+                let endpoint = legacy_endpoint(&self.url, &event.data)?;
+                self.legacy = Some(tokio::sync::Mutex::new(Legacy { endpoint, stream }));
+                return Ok(());
+            }
+        }
     }
 
     pub(super) fn negotiate(&self, result: &Value) -> Result<()> {
         let version = match result["protocolVersion"].as_str() {
             Some(super::PROTOCOL) => super::PROTOCOL,
             Some("2025-03-26") => "2025-03-26",
+            Some("2024-11-05") if self.legacy.is_some() => "2024-11-05",
             _ => bail!("MCP server selected an unsupported protocol version"),
         };
         self.version.set(version).map_err(|_| anyhow::anyhow!("MCP protocol already negotiated"))
@@ -59,10 +129,22 @@ impl Transport {
     }
 
     async fn exchange(&self, msg: &Value, id: Option<u64>) -> Result<Value> {
-        let mut req = self.http.post(self.url.clone()).header("accept", "application/json, text/event-stream").json(msg);
-        if let Some(value) = &self.authorization {
-            req = req.header(AUTHORIZATION, value.clone());
+        if let Some(legacy) = &self.legacy {
+            let mut legacy = legacy.lock().await;
+            let response =
+                self.authorized(self.http.post(legacy.endpoint.clone()).json(msg)).send().await.map_err(reqwest::Error::without_url)?;
+            ensure!(response.status().is_success(), "MCP SSE POST failed ({})", response.status());
+            drop(response);
+            let Some(id) = id else { return Ok(Value::Null) };
+            let mut bytes = 0;
+            loop {
+                let event = legacy.stream.next(&mut bytes).await?;
+                if let Some(reply) = event_reply(event, id) {
+                    return result(reply, id);
+                }
+            }
         }
+        let mut req = self.authorized(self.http.post(self.url.clone()).header("accept", "application/json, text/event-stream").json(msg));
         if let Some(version) = self.version.get() {
             req = req.header("mcp-protocol-version", *version);
         }
@@ -87,8 +169,7 @@ impl Transport {
             ensure!(status == StatusCode::ACCEPTED, "MCP HTTP notification was not accepted");
             return Ok(Value::Null);
         };
-        let media = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let media = media.split(';').next().unwrap_or("").trim();
+        let media = media_type(&response);
         let streaming = media.eq_ignore_ascii_case("text/event-stream");
         ensure!(streaming || media.eq_ignore_ascii_case("application/json"), "unexpected MCP HTTP response type");
         let mut parser = Parser::default();
@@ -99,11 +180,7 @@ impl Transport {
             ensure!(size <= MAX_RESPONSE, "MCP HTTP response too large");
             if streaming {
                 for event in parser.push(&chunk) {
-                    if !matches!(event.event.as_str(), "" | "message") {
-                        continue;
-                    }
-                    let Ok(reply) = serde_json::from_str::<Value>(&event.data) else { continue };
-                    if reply["id"].as_u64() == Some(id) && reply.get("method").is_none() {
+                    if let Some(reply) = event_reply(event, id) {
                         return result(reply, id);
                     }
                 }
@@ -114,6 +191,30 @@ impl Transport {
         ensure!(!streaming, "MCP stream ended without a reply");
         result(serde_json::from_slice(&body)?, id)
     }
+}
+
+fn media_type(response: &reqwest::Response) -> &str {
+    response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim()
+}
+
+fn event_reply(event: Event, id: u64) -> Option<Value> {
+    if !matches!(event.event.as_str(), "" | "message") {
+        return None;
+    }
+    let reply: Value = serde_json::from_str(&event.data).ok()?;
+    (reply["id"].as_u64() == Some(id) && reply.get("method").is_none()).then_some(reply)
+}
+
+fn legacy_endpoint(base: &Url, next: &str) -> Result<Url> {
+    let endpoint = base.join(next).map_err(|_| anyhow::anyhow!("invalid MCP SSE endpoint"))?;
+    ensure!(
+        endpoint.origin() == base.origin()
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && endpoint.fragment().is_none(),
+        "MCP SSE endpoint must be on the original origin"
+    );
+    Ok(endpoint)
 }
 
 pub(super) fn builder() -> reqwest::ClientBuilder {
@@ -134,6 +235,68 @@ mod tests {
     use axum::{Json, Router, extract::State, http::HeaderMap, response::IntoResponse, routing::post};
     use serde_json::json;
     use std::{fs, sync::Arc};
+
+    #[tokio::test]
+    async fn legacy_sse_posts_on_the_original_origin_and_uses_event_replies() {
+        use axum::response::sse::{Event as SseEvent, Sse};
+        use axum::routing::get;
+        use futures_util::stream;
+
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Url = format!("http://{}/sse", listener.local_addr().unwrap()).parse().unwrap();
+        assert!(legacy_endpoint(&url, "https://different.example.test/messages").is_err());
+        let (send, receive) = tokio::sync::mpsc::channel::<Value>(4);
+        let receive = Arc::new(Mutex::new(Some(receive)));
+        let app = Router::new()
+            .route(
+                "/sse",
+                get(move || {
+                    let receive = receive.lock().unwrap().take().unwrap();
+                    async move {
+                        let endpoint = SseEvent::default().event("endpoint").data("/messages?session_id=fixture");
+                        let replies = stream::unfold(receive, |mut receiver| async {
+                            let reply = receiver.recv().await?;
+                            Some((
+                                Ok::<_, std::convert::Infallible>(SseEvent::default().event("message").data(reply.to_string())),
+                                receiver,
+                            ))
+                        });
+                        Sse::new(futures_util::StreamExt::chain(stream::once(async move { Ok(endpoint) }), replies))
+                    }
+                }),
+            )
+            .route(
+                "/messages",
+                post(move |uri: axum::http::Uri, Json(msg): Json<Value>| {
+                    let send = send.clone();
+                    async move {
+                        assert_eq!(uri.query(), Some("session_id=fixture"));
+                        let result = match msg["method"].as_str().unwrap() {
+                            "initialize" => json!({"protocolVersion":"2024-11-05"}),
+                            "notifications/initialized" => return StatusCode::ACCEPTED,
+                            "tools/list" => json!({"tools":[{"name":"legacy"}]}),
+                            _ => return StatusCode::BAD_REQUEST,
+                        };
+                        send.send(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).await.unwrap();
+                        StatusCode::ACCEPTED
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let network = temp.path().join("network");
+        let http = crate::network::http_client_at(builder(), "mcp:sse", None, Destinations::ConfiguredService, &network).await.unwrap();
+        let mut transport = Transport::with_client(url, http);
+        let limit = Duration::from_secs(2);
+        tokio::time::timeout(limit, transport.start_legacy()).await.unwrap().unwrap();
+        assert_eq!(transport.initial_protocol(), "2024-11-05");
+        let initialized = transport.post(&json!({"method":"initialize","id":1}), Some(1), limit).await.unwrap();
+        transport.negotiate(&initialized).unwrap();
+        transport.post(&json!({"method":"notifications/initialized"}), None, limit).await.unwrap();
+        let listed = transport.post(&json!({"method":"tools/list","id":2}), Some(2), limit).await.unwrap();
+        assert_eq!(listed["tools"][0]["name"], "legacy");
+        server.abort();
+    }
 
     #[tokio::test]
     async fn streamable_http_uses_the_broker_and_preserves_session_headers() {
