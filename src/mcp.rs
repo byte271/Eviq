@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "linux")]
 mod http;
+pub(crate) mod import;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;

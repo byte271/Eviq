@@ -195,6 +195,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<MemoryAction>,
     },
+    /// Preview or import MCP server definitions into your user configuration.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
     /// Manage skills installed in ~/.config/eviq/skills.
     Skill {
         #[command(subcommand)]
@@ -209,6 +214,18 @@ enum Command {
     Trust {
         #[command(subcommand)]
         action: Option<TrustAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Preview an explicit config file. Pass --apply only after reviewing its commands and URLs.
+    Import {
+        #[arg(value_enum)]
+        source: mcp::import::Source,
+        file: PathBuf,
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -465,6 +482,9 @@ fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::Mcp { action: McpAction::Import { source, file, apply } }) = &cli.command {
+        return mcp::import::run(*source, file, *apply);
+    }
     if let Some(Command::DesktopNetwork { update }) = &cli.command {
         #[cfg(target_os = "linux")]
         {

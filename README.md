@@ -107,6 +107,8 @@ disabled_tools = ["write_record"]
 
 Connections use Eviq's network rules. `disabled_tools` matches exact server tool names and also works for stdio servers. This transport accepts JSON and SSE responses to Streamable HTTP requests; it does not yet support legacy SSE endpoints or OAuth.
 
+To import MCP definitions, run `eviq mcp import <claude-code|cursor|codex|open-code> <file>` to preview an explicit config file. Review the commands, arguments and destinations, then rerun with `--apply` to add them to your user configuration. Import never starts a server or overwrites a name. Environment variables, headers, OAuth settings, and trust are not copied; review arguments and URL paths for any embedded credentials before applying.
+
 The limits of the sandbox, the browser, and desktop control are in [SECURITY.md](SECURITY.md).
 
 ## Move a session
