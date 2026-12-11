@@ -15,6 +15,7 @@ import { WorkGroup, type Work } from "./work";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
+import { Appearance, applyTheme } from "./theme";
 import "./style.css";
 import "./polish.css";
 import "./home.css";
@@ -126,7 +127,7 @@ function Copy(props: { text: () => string }) {
 function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
   /** The tool shown in the main area in place of the conversation; nothing opens as a popup. */
-  const [page, setPage] = createSignal<"network" | "mcp" | "skills" | "timeline" | "live" | "export" | "import" | "team" | "checkpoints" | "apps">();
+  const [page, setPage] = createSignal<"network" | "mcp" | "skills" | "timeline" | "live" | "export" | "import" | "team" | "checkpoints" | "apps" | "appearance">();
   const closePage = () => { setPage(undefined); queueMicrotask(() => composer?.focus()); };
   let pages: HTMLDivElement | undefined;
   const [activity, setActivity] = createSignal<Action[]>([]);
@@ -714,6 +715,7 @@ function App() {
           <Show when={captcha()}>{challenge => <CaptchaLive challenge={challenge()} />}</Show>
           <Show when={!captcha()}>
             <Switch>
+              <Match when={page() === "appearance"}><Appearance close={closePage} /></Match>
               <Match when={page() === "network"}><NetworkPanel close={closePage} /></Match>
               <Match when={page() === "skills"}><SkillLibrary project={project()} close={closePage} /></Match>
               <Match when={page() === "mcp"}><McpPanel project={project()} profile={ecosystem()} close={closePage} /></Match>
@@ -763,6 +765,7 @@ function App() {
                 ]} />
               </Show>
               <Menu label="Workspace" icon="more" align="right" items={[
+                { label: "Appearance", hint: "Theme, light or dark", icon: "spark", run: () => setPage("appearance") },
                 { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setPage("network") },
                 { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setPage("timeline") },
                 { label: "Live desktop", hint: "Watch the isolated screen", icon: "screen", disabled: !session() || !!captcha(), run: () => setPage("live") },
@@ -921,4 +924,5 @@ function diffLines(before: string, after: string) {
   ].slice(0, 1000);
 }
 
+applyTheme();
 render(() => <><ErrorBoundary fallback={(_, reset) => <ReportError retry={reset} />}><App /></ErrorBoundary><ContextMenu /></>, document.getElementById("root")!);

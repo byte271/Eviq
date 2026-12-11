@@ -1,9 +1,9 @@
 .skills-bar { display: flex; align-items: center; gap: 12px; margin: 4px 0 12px; }
 .skills-tabs { display: flex; flex: 1; flex-wrap: wrap; gap: 6px; }
 .skills-tabs button { margin: 0; padding: 5px 12px; border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--dim); font-size: .8rem; transition: background 140ms var(--ease), color 140ms var(--ease); }
-.skills-tabs button[aria-selected="true"] { background: #ffffff14; color: var(--ink); }
+.skills-tabs button[aria-selected="true"] { background: color-mix(in srgb, var(--ink) 7.8%, transparent); color: var(--ink); }
 .skills-tabs small { margin-left: 4px; opacity: .6; }
-.skills-bar input { width: 170px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; background: #ffffff08; color: inherit; font: inherit; font-size: .84rem; }
+.skills-bar input { width: 170px; padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; background: color-mix(in srgb, var(--ink) 3.1%, transparent); color: inherit; font: inherit; font-size: .84rem; }
 .skills-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .skills-list > li { display: flex; align-items: flex-start; gap: 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--raised); }
 .skill-text { display: flex; flex: 1; flex-direction: column; gap: 5px; min-width: 0; }

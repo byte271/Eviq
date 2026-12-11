@@ -4,7 +4,7 @@
 .live-status span { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .live-status .online { background: var(--ok); }
 .live-empty { padding: 16px 12px; border: 1px dashed var(--border); border-radius: var(--r-sm); }
-.live-preview { display: block; width: 100%; aspect-ratio: 8 / 5; border-radius: var(--r-sm); background: #000; }
+.live-preview { display: block; width: 100%; aspect-ratio: 8 / 5; border-radius: var(--r-sm); background: var(--bg); }
 .live-input { border: 0; padding: 0; overflow: hidden; cursor: crosshair; }
 .live-input:hover, .live-input:active { transform: none; }
 .live-input img { display: block; width: 100%; height: 100%; user-select: none; }

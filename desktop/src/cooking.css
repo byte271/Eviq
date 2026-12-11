@@ -3,7 +3,7 @@
 .mascot-turn { width: 100%; height: 100%; transform-origin: 41% 50%; }
 .mascot.flip .mascot-turn { transform: scaleX(-1); }
 .chef { display: block; width: 100%; height: 100%; overflow: visible; }
-.chef-shadow { fill: #000; opacity: .35; }
+.chef-shadow { fill: var(--bg); opacity: .35; }
 .chef-all, .chef-body, .chef-face, .chef-arm, .chef-pan, .wing, .foot, .chef-eye, .chef-hat { transform-box: fill-box; }
 .chef-all { transform-origin: 50% 100%; }
 .chef-body { transform-origin: 50% 100%; }
