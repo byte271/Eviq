@@ -395,7 +395,7 @@ impl Host for Confined {
             || tool == "computer"
             || input["network"] == true
             || input["git_write"] == true
-            || commands.iter().any(|command| crate::policy::installs(command))
+            || commands.iter().any(|command| crate::policy::installs(command) || crate::tools::writes_git(command))
         {
             return Approval::Deny(
                 "subagents cannot install software, use the network, write .git or control the computer; report what is needed instead"
@@ -409,12 +409,18 @@ impl Host for Confined {
 /// The permission mode of a subagent or race attempt. Read-only roles keep the parent's mode, so
 /// they never gain a permission the parent lacks. Writing roles work in a private copy: there they
 /// run without asking, but only while the OS sandbox confines their commands; without it they
-/// fall back to `guarded`, where every command that is not read-only is refused.
+/// fall back to `guarded`, where every command that is not read-only is refused. A `go` parent
+/// stays `go`: `auto` would allow deletes and publishes that `go` still asks about.
 pub(crate) fn worker_mode(parent: Mode, writes: bool) -> Mode {
-    match (writes, crate::sandbox::active()) {
+    worker_mode_in(parent, writes, crate::sandbox::active())
+}
+
+pub(crate) fn worker_mode_in(parent: Mode, writes: bool, sandbox: bool) -> Mode {
+    match (writes, sandbox) {
         (false, _) => parent,
-        (true, true) => Mode::Auto,
         (true, false) => Mode::Guarded,
+        (true, true) if parent == Mode::Go => Mode::Go,
+        (true, true) => Mode::Auto,
     }
 }
 
@@ -431,6 +437,15 @@ mod tests {
     use super::*;
     use crate::agent::tests::{Recorder, agent, script, tool};
     use crate::message::Block;
+
+    #[test]
+    fn a_go_parent_does_not_promote_its_writer() {
+        assert_eq!(worker_mode_in(Mode::Go, true, true), Mode::Go);
+        assert_eq!(worker_mode_in(Mode::Guarded, true, true), Mode::Auto);
+        assert_eq!(worker_mode_in(Mode::Go, true, false), Mode::Guarded);
+        assert_eq!(worker_mode_in(Mode::Go, false, true), Mode::Go);
+        assert!(matches!(Confined.approve("shell", "", &json!({"command": "git commit -m x"})), Approval::Deny(_)));
+    }
 
     #[test]
     fn compact_task_labels_fall_back_to_the_prompt() {

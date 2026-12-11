@@ -3,7 +3,12 @@
 ## Unreleased
 
 - **`go` mode.** Ordinary commands and workspace edits run inside the sandbox. Deletes, pushes,
-  installs, and network still ask. `full` remains the mode that turns the sandbox off.
+  installs, and network still ask. `full` remains the mode that turns the sandbox off. A `go`
+  parent does not hand its writing subagents a looser mode, and those subagents still cannot
+  write `.git`.
+- **Git writes.** A command that changes git history is treated as `git_write` even when the
+  model omits the flag, so the sandbox can record the commit and every mode except `go` and
+  `full` still asks.
 - **Commit messages.** `git commit` requires `-m`. API keys are masked, and lines that are a
   session id, a machine path, or a note that the project is English-only are removed. A `-F` file
   is read, scrubbed, and passed as `-m`.

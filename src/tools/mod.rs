@@ -12,6 +12,7 @@ mod readonly;
 mod repair;
 mod search;
 mod shell;
+pub(crate) use shell::writes_git;
 mod syntax;
 pub(crate) mod web;
 

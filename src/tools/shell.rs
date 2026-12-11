@@ -373,7 +373,7 @@ impl Tool for Shell {
             let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
-            let grant = Grant { network: a.network, git_write: a.git_write };
+            let grant = Grant { network: a.network, git_write: a.git_write || commands.iter().any(|command| writes_git(command)) };
             if a.background {
                 anyhow::ensure!(commands.len() == 1, "background uses command, not commands");
                 let command = &commands[0];
@@ -590,6 +590,63 @@ fn tokenize(cmd: &str) -> Option<Vec<Tok>> {
         out.push(Tok(start, end, value));
     }
     Some(out)
+}
+
+/// True when `cmd` invokes git for something other than inspection. The sandbox keeps `.git`
+/// read-only unless this is granted, and every mode except `go` and `full` asks first.
+pub(crate) fn writes_git(cmd: &str) -> bool {
+    let Some(tokens) = tokenize(cmd) else {
+        return cmd.contains("git");
+    };
+    tokens.iter().enumerate().any(|(i, tok)| {
+        let name = tok.2.rsplit('/').next().unwrap_or(tok.2.as_str());
+        if name != "git" || !starts_command(cmd, &tokens, i) {
+            return false;
+        }
+        match git_subcommand(&tokens[i..]) {
+            Some(at) => !git_inspection(&tokens[i + at].2),
+            None => true,
+        }
+    })
+}
+
+fn starts_command(cmd: &str, tokens: &[Tok], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let gap = &cmd[tokens[i - 1].1..tokens[i].0];
+    if gap.contains('\n') || gap.contains(';') {
+        return true;
+    }
+    match tokens[..i].iter().rev().find(|t| !(t.2.contains('=') && !t.2.starts_with('-'))) {
+        None => true,
+        Some(t) => matches!(t.2.as_str(), "&&" | "||" | "|" | "&" | ";"),
+    }
+}
+
+fn git_inspection(sub: &str) -> bool {
+    matches!(
+        sub,
+        "status"
+            | "diff"
+            | "log"
+            | "show"
+            | "rev-parse"
+            | "ls-files"
+            | "ls-tree"
+            | "blame"
+            | "describe"
+            | "shortlog"
+            | "grep"
+            | "rev-list"
+            | "reflog"
+            | "cat-file"
+            | "help"
+            | "version"
+            | "whatchanged"
+            | "name-rev"
+            | "var"
+    )
 }
 
 fn git_subcommand(tokens: &[Tok]) -> Option<usize> {
@@ -899,5 +956,7 @@ mod tests {
         assert!(from_file.starts_with("git commit -m "), "{from_file}");
         assert!(from_file.contains("fix parser") && !from_file.contains("abc") && !from_file.contains("/Users"), "{from_file}");
         assert!(scrub_git_commit("git commit -F -").unwrap_err().to_string().contains("needs -m"));
+        assert!(writes_git("git commit -m x") && writes_git("git status && git add src"));
+        assert!(!writes_git("git status") && !writes_git("git -C sub log --oneline") && !writes_git("echo git commit"));
     }
 }

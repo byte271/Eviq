@@ -434,6 +434,20 @@ impl Agent {
         }
     }
 
+    /// Policy for this call. A nested agent may not use a `go` allow to write `.git`: that grant
+    /// runs hooks outside the sandbox, so it becomes an ask and the confined host refuses it.
+    fn verdict(&self, name: &str, effect: Effect, input: &Value) -> Verdict {
+        let verdict = self.policy.check(name, effect, input);
+        if self.depth > 0
+            && name == "shell"
+            && matches!(verdict, Verdict::Allow)
+            && (input["git_write"] == true || crate::policy::shell_commands(input).iter().any(|command| crate::tools::writes_git(command)))
+        {
+            return Verdict::Ask;
+        }
+        verdict
+    }
+
     fn title(&self, name: &str, input: &Value) -> String {
         match self.tools.get(name) {
             Some(t) => t.title(input),
@@ -1833,7 +1847,7 @@ impl Agent {
                         let effect = self.effect(name, input);
                         let verdict = match self.guard(name, input, host).await {
                             Some(o) => Verdict::Deny(o.content),
-                            None => self.policy.check(name, effect, input),
+                            None => self.verdict(name, effect, input),
                         };
                         let allowed = match verdict {
                             Verdict::Allow => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
@@ -1891,7 +1905,7 @@ impl Agent {
                         let effect = self.effect(name, input);
                         let verdict = match self.guard(name, input, host).await {
                             Some(o) => Verdict::Deny(o.content),
-                            None => self.policy.check(name, effect, input),
+                            None => self.verdict(name, effect, input),
                         };
                         let allowed = match verdict {
                             Verdict::Allow => Ok(()),
@@ -1991,7 +2005,7 @@ impl Agent {
             host.event(Event::Call { id: id.clone(), tool: name.clone(), title: title.clone() });
             let verdict = match self.guard(name, input, host).await {
                 Some(o) => Verdict::Deny(o.content),
-                None => self.policy.check(name, effect, input),
+                None => self.verdict(name, effect, input),
             };
             let allowed = match verdict {
                 Verdict::Allow if name == "task" => self.ask_spawn(&title, input, host).map_or(Ok(()), Err),
