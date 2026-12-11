@@ -3065,7 +3065,7 @@ fn compact_spec(mut t: ToolSpec) -> ToolSpec {
         "edit" => "Replace one inclusive anchored line range in a file.",
         "write" => "Create a file, or rewrite one only after reading it fully.",
         "shell" => "Run a shell command; use background only for long-running servers.",
-        "recall" => "Search exact session records by words.",
+        "recall" => "Search session records with query, or page an exact saved result with tool_id and offset.",
         "tasks" => "Inspect or update persistent workspace tasks.",
         "task" => "Delegate one self-contained job to a subagent. `prompt` is all it sees.",
         _ => t.description.as_str(),
@@ -8453,6 +8453,8 @@ def get(self, key):
         let (name, input) = displayed_plain_action("ACTION: recall\nQUERY: exact constraint").unwrap();
         assert_eq!(name, "recall");
         assert_eq!(input["query"], "exact constraint");
+        let (_, page) = displayed_plain_action("ACTION: recall\nTOOL_ID: call_123\nOFFSET: 3000").unwrap();
+        assert_eq!(page, json!({"tool_id":"call_123", "offset":3000}));
 
         let (name, input) = displayed_plain_action("ACTION: tasks\nOP: status\nID: 1\nSTATUS: done").unwrap();
         assert_eq!(name, "tasks");

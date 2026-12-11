@@ -171,6 +171,10 @@ pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
         }
         if name == "recall" {
+            if let Some(id) = field("TOOL_ID:") {
+                let offset = field("OFFSET:").map(|offset| offset.parse::<u64>()).transpose().ok()?.unwrap_or(0);
+                return Some((name.into(), json!({"tool_id": id, "offset": offset})));
+            }
             return Some((name.into(), json!({"query": field("QUERY:")?})));
         }
         if name == "jobs" {
