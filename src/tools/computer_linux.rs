@@ -132,7 +132,7 @@ impl Computer {
 
 fn request(mut input: Value, apps: &std::collections::BTreeMap<String, std::path::PathBuf>) -> Result<Value> {
     let action = str_arg(&input, "action");
-    ensure!(matches!(action, "open" | "tree" | "invoke" | "batch" | "screenshot"), "unknown computer action");
+    ensure!(matches!(action, "open" | "tree" | "invoke" | "batch" | "marks" | "screenshot"), "unknown computer action");
     if action == "invoke" {
         ensure!(["name", "role", "operation"].iter().all(|key| !str_arg(&input, key).is_empty()), "invoke needs name, role and operation");
     } else if action == "batch" {
@@ -165,10 +165,11 @@ impl Tool for Computer {
     fn spec(&self) -> crate::message::ToolSpec {
         spec(
             "computer",
-            "Control an isolated Linux desktop with no network or workspace access. Open a configured app by alias, inspect its AT-SPI tree, invoke a unique element by exact name and role without moving the pointer, or take a screenshot. Use batch for up to 8 actions in one app; each action requires a tree postcondition, and the first failure stops the batch. Prefer files or the browser when suitable.",
+            "Control an isolated Linux desktop with no network or workspace access. Open a configured app by alias, inspect its AT-SPI tree, or invoke a unique element by exact name and role without moving the pointer. Use marks for a screenshot with numbered controls: subsequent calls attach only the changed pixel rectangle [left, top, right, bottom] unless full=true. Use screenshot for an unmarked full frame. Use batch for up to 8 actions in one app; each needs a tree postcondition and the first failure stops the batch.",
             json!({"type":"object","properties":{
-                "action":{"enum":["open","tree","invoke","batch","screenshot"]},
+                "action":{"enum":["open","tree","invoke","batch","marks","screenshot"]},
                 "app":{"type":"string"},"name":{"type":"string"},"role":{"type":"string"},
+                "full":{"type":"boolean","description":"Send a full marked frame instead of only the changed region"},
                 "operation":{"type":"string","description":"Exact accessibility action listed in the tree"},
                 "steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
                     "name":{"type":"string"},"role":{"type":"string"},"operation":{"type":"string"},
@@ -271,15 +272,33 @@ os.chmod("/tmp/fixture", 0o700)
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            let marks = json!({"action":"marks","app":"fixture"});
+            let frame = session.request(&marks).await.unwrap();
+            let details: Value =
+                serde_json::from_str(frame["text"].as_str().unwrap_or_default()).unwrap_or_else(|error| panic!("{error}: {frame}"));
+            assert_eq!(details["changed_region"], json!([0, 0, 1280, 800]));
+            assert_eq!(details["marks"][0]["name"], "Before");
+            let unchanged = session.request(&marks).await.unwrap();
+            assert!(unchanged.get("png").is_none(), "unchanged pixels should not be sent");
+            let click = json!({"action":"invoke","app":"fixture","name":"Before","role":"push button","operation":"click"});
+            let reply = session.request(&click).await.unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let changed = session.request(&marks).await.unwrap();
+            let details: Value =
+                serde_json::from_str(changed["text"].as_str().unwrap_or_default()).unwrap_or_else(|error| panic!("{error}: {changed}"));
+            assert_eq!(details["marks"][0]["name"], "After");
+            assert!(details["changed_region"].is_array() && details["changed_region"] != json!([0, 0, 1280, 800]), "{details}");
+            assert!(changed["png"].is_string());
             let batch = json!({"action":"batch","app":"fixture","steps":[
-                {"name":"Before","role":"push button","operation":"click","expect":{"name":"After","role":"push button","present":true}},
-                {"name":"After","role":"push button","operation":"click","expect":{"name":"After","role":"push button","present":true}},
-                {"name":"Before","role":"push button","operation":"click","expect":{"name":"After","role":"push button","present":true}}
+                {"name":"After","role":"push button","operation":"click","expect":{"name":"Before","role":"push button","present":true}},
+                {"name":"Before","role":"push button","operation":"click","expect":{"name":"Before","role":"push button","present":true}},
+                {"name":"After","role":"push button","operation":"click","expect":{"name":"Before","role":"push button","present":true}}
             ]});
             let reply = session.request(&batch).await.unwrap();
             assert!(reply["error"].as_str().is_some_and(|error| error.contains("Step 2 (1 verified)")), "{reply}");
             let reply = session.request(&tree).await.unwrap();
-            assert!(reply["text"].as_str().is_some_and(|text| text.contains("Before")), "{reply}");
+            assert!(reply["text"].as_str().is_some_and(|text| text.contains("After")), "{reply}");
             let response = session.request(&json!({"action":"screenshot"})).await.unwrap();
             assert!(response["png"].as_str().is_some_and(|image| image.starts_with("iVBOR")), "{response}");
         })
