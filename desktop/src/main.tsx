@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ErrorBoundary, For, Show, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
+import { outputLines } from "./tool-output";
 import "./style.css";
 import "./polish.css";
 
@@ -346,7 +347,15 @@ function App() {
               <Show when={!project()}><button onClick={() => void browse()}>Open a project <span>↗</span></button></Show></div>}>
               <For each={messages()}>{message => <article class={`message ${message.role}`}><span class="eyebrow">{message.role === "user" ? "YOU" : "EVIQ"}</span><Markdown text={message.text} /></article>}</For>
               <Show when={reply()}><article class="message assistant"><span class="eyebrow">EVIQ</span><Markdown text={reply()} /></article></Show>
-              <For each={steps()}>{step => <details class="step"><summary><span>{step.error ? "!" : "○"} {step.tool}</span>{step.title}</summary><pre>{step.content ?? "Running…"}</pre></details>}</For>
+              <For each={steps()}>{step => <details class="step"><summary><span>{step.error ? "!" : "○"} {step.tool}</span>{step.title}</summary>
+                <Show when={step.tool === "read" || step.tool === "edit"} fallback={<pre>{step.content ?? "Running…"}</pre>}>
+                  <pre class="numbered-output"><For each={outputLines(step.tool, step.content ?? "Running…")}>{line =>
+                    line.number
+                      ? <><span class="output-number" aria-hidden="true">{line.number}</span><code>{line.text || "\n"}</code></>
+                      : <span class="output-note">{line.text || "\n"}</span>
+                  }</For></pre>
+                </Show>
+              </details>}</For>
             </Show>
             <Show when={approval()}>{card => <ApprovalCard card={card()} decide={decision => void decide(decision)} />}</Show>
           </div>

@@ -138,6 +138,10 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .markdown code { font-family: var(--mono); color: var(--accent-hover); }
 .step summary { cursor: pointer; font-size: .83rem; font-weight: 630; }
 .step summary > span { color: var(--accent); margin-right: 8px; font: .73rem var(--mono); }
+.numbered-output { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 12px; }
+.numbered-output code { font: inherit; }
+.output-number { color: var(--dim); text-align: right; user-select: none; }
+.output-note { grid-column: 1 / -1; }
 .approval { border-color: #8a552f; background: #221a15; box-shadow: var(--shadow-2); }
 .approval > h3 { margin-top: 5px; }
 .approval dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; font-size: .84rem; }
