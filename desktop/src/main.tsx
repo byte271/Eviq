@@ -42,6 +42,12 @@ function Logo(props: { small?: boolean }) {
   </span>;
 }
 
+function PlusIcon() {
+  return <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+  </svg>;
+}
+
 function Markdown(props: { text: string }) {
   const html = createMemo(() => DOMPurify.sanitize(marked.parse(props.text, { async: false }), {
     FORBID_TAGS: ["a", "img", "form", "input", "button", "iframe", "style", "video", "audio"],
@@ -321,11 +327,11 @@ function App() {
           <button class="quiet" disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
         </header>
         <aside class="side">
-          <div class="pane-heading"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}>＋</button></div>
+          <div class="pane-heading"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}><PlusIcon /></button></div>
           <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path =>
             <button classList={{ row: true, current: path === project() }} title={path} disabled={busy()} onClick={() => pickProject(path)}>{name(path)}</button>
           }</For>
-          <div class="pane-heading session-header"><span>SESSIONS</span><button aria-label="New session" disabled={busy() || !project()} onClick={clearTurn}>＋</button></div>
+          <div class="pane-heading session-header"><span>SESSIONS</span><button aria-label="New session" disabled={busy() || !project()} onClick={clearTurn}><PlusIcon /></button></div>
           <For each={sessions()} fallback={<p class="hint">No saved sessions here yet.</p>}>{item => <button classList={{ row: true, current: item.id === session() }} disabled={busy()} onClick={() => void loadSession(item.id)}>{item.title || item.id}</button>}</For>
           <span class="sidebar-foot">{choice() && choice() !== "None of these" ? `Familiar with ${choice()}` : "Your work stays in view."}</span>
         </aside>
