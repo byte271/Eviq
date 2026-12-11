@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ErrorBoundary, For, Show, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
+import HostAccess from "./host";
 import { outputLines } from "./tool-output";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
@@ -123,6 +124,10 @@ function App() {
   const liveScope = createMemo(() => {
     const id = session();
     return showLive() && id && project() ? { id, project: project() } : undefined;
+  });
+  const hostScope = createMemo(() => {
+    const id = session();
+    return id && project() ? { id, project: project() } : undefined;
   });
   const [messages, setMessages] = createSignal<Message[]>([]);
   const [reply, setReply] = createSignal("");
@@ -375,6 +380,7 @@ function App() {
             <button class="quiet" onClick={() => setShowTimeline(true)}>Timeline</button>
             <button class="quiet" disabled={!session()} aria-expanded={showLive()} onClick={() => setShowLive(open => !open)}>Live desktop</button>
             <button class="quiet" disabled={busy()} onClick={() => setMcp(true)}>MCP</button>
+            <Show when={hostScope()} keyed>{scope => <HostAccess project={scope.project} session={scope.id} busy={busy()} />}</Show>
           </nav>
           <button class="quiet model-control" title={connected() ? model() : undefined} disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
         </header>

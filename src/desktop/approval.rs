@@ -26,7 +26,7 @@ pub(super) fn card(
     let command = match tool {
         "shell" => commands.join("\n"),
         "computer" if input["action"] == "batch" => serde_json::to_string_pretty(&input["steps"]).unwrap_or_default(),
-        "computer" if input["action"] == "invoke" => {
+        "computer" | "host_computer" if input["action"] == "invoke" => {
             format!(
                 "{} {} {:?}",
                 input["operation"].as_str().unwrap_or(""),
@@ -61,6 +61,10 @@ pub(super) fn card(
             input["action"].as_str().unwrap_or("an action"),
             input["app"].as_str().map_or_else(String::new, |app| format!(" for {app}"))
         ),
+        ("host_computer", _) if input["action"] == "tree" => {
+            "Read accessibility labels from the permitted real desktop app and share them with the selected model.".into()
+        }
+        ("host_computer", _) => "Invoke the listed accessibility action in the permitted real desktop app.".into(),
         ("browser", _) if input["action"] == "login" => "Fill the saved sign-in credentials in the browser.".into(),
         ("browser", _) => format!("Run the browser action: {}.", input["action"].as_str().unwrap_or("unspecified")),
         ("fetch", _) => "Download content from the supplied URL.".into(),
@@ -78,6 +82,7 @@ pub(super) fn card(
         ) => ("Critical", reason),
         (_, _, Some(reason)) => ("High", reason),
         ("browser", _, _) if input["action"] == "login" => ("High", "Uses saved credentials. Approval is required each time."),
+        ("host_computer", _, _) => ("High", "Real desktop access can disclose private data or change the permitted application."),
         ("shell" | "computer" | "task", _, _) => ("High", "Executes code or directs another agent or application to act."),
         ("read" | "find" | "grep" | "outline", Effect::Exec, _) => ("Medium", "Reads outside the workspace."),
         (_, Effect::Exec, _) => ("High", "Runs an external action or changes protected configuration."),

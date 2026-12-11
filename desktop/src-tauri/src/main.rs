@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod host;
+#[cfg(target_os = "linux")]
 mod live;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +44,8 @@ struct Desktop {
     allowances: Mutex<BTreeMap<(PathBuf, String), SessionAllowances>>,
     #[cfg(target_os = "linux")]
     live: live::Live,
+    #[cfg(target_os = "linux")]
+    host: host::Host,
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -155,6 +159,29 @@ fn core_sidecar() -> Result<Command, String> {
 
 fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+#[tauri::command]
+async fn host_desktop(app: AppHandle, project: String, session: String, pid: Option<u32>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let state = app.state::<Desktop>();
+        let Some(pid) = pid else {
+            let root = project_root(&project)?;
+            state.host.stop(&app, Some((&root, &session))).await;
+            return Ok(None);
+        };
+        let turn = state.turn.lock().await;
+        if turn.is_some() || !valid_session_id(&session) {
+            return Err("Select an idle session before enabling real desktop access.".into());
+        }
+        state.host.enable(&app, project_root(&project)?, session, pid).await.map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, project, session, pid);
+        Err("Real desktop accessibility is not available on this platform.".into())
+    }
 }
 
 #[tauri::command]
@@ -323,6 +350,13 @@ async fn send_prompt(
     let live_computer = live_scope.is_some();
     #[cfg(not(target_os = "linux"))]
     let live_computer = false;
+    #[cfg(target_os = "linux")]
+    let host_computer = match &session {
+        Some(id) => state.host.scoped_to(&root, id).await,
+        None => false,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let host_computer = false;
     connection.apply(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
@@ -331,8 +365,10 @@ async fn send_prompt(
         .spawn()
         .map_err(|_| "Could not start the bundled Eviq core.")?;
     let mut stdin = child.stdin.take().ok_or("Could not connect to the Eviq core input.")?;
-    let mut response = serde_json::to_vec(&json!({ "prompt": prompt, "allowances": allowances, "live_computer": live_computer }))
-        .map_err(|_| "Could not encode the prompt.")?;
+    let mut response = serde_json::to_vec(
+        &json!({ "prompt": prompt, "allowances": allowances, "live_computer": live_computer, "host_computer":host_computer }),
+    )
+    .map_err(|_| "Could not encode the prompt.")?;
     response.push(b'\n');
     stdin.write_all(&response).await.map_err(|_| "The Eviq core closed before receiving the prompt.")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("Could not read the Eviq core output.")?).lines();
@@ -364,6 +400,16 @@ async fn send_prompt(
                                 Some("session") => {
                                     current_session = event["id"].as_str().map(str::to_owned);
                                     let _ = app.emit("agent", event);
+                                }
+                                #[cfg(target_os = "linux")]
+                                Some("computer_host_request") if host_computer => {
+                                    let state = app.state::<Desktop>();
+                                    let reply = state.host.agent(&app, &root, session.as_deref().unwrap_or_default(), &event["input"]).await;
+                                    let mut frame = serde_json::to_vec(&reply).unwrap_or_default();
+                                    frame.push(b'\n');
+                                    if let Some(turn) = state.turn.lock().await.as_mut() {
+                                        let _ = turn.stdin.write_all(&frame).await;
+                                    }
                                 }
                                 #[cfg(target_os = "linux")]
                                 Some("computer_live_request") if live_computer => {
@@ -402,7 +448,11 @@ async fn respond(state: State<'_, Desktop>, decision: Value) -> Result<(), Strin
 }
 
 #[tauri::command]
-async fn stop(state: State<'_, Desktop>) -> Result<(), String> {
+async fn stop(app: AppHandle, state: State<'_, Desktop>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    state.host.stop(&app, None).await;
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
     let mut turn = state.turn.lock().await;
     if let Some(turn) = turn.as_mut() {
         #[cfg(target_os = "linux")]
@@ -471,6 +521,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             connect,
             live_desktop,
+            host_desktop,
             session_data,
             network_data,
             mcp_data,

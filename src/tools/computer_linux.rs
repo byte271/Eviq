@@ -263,6 +263,46 @@ impl Tool for Computer {
     }
 }
 
+#[derive(Default)]
+pub struct HostComputer(Mutex<()>);
+
+impl Tool for HostComputer {
+    fn spec(&self) -> crate::message::ToolSpec {
+        spec(
+            "host_computer",
+            "Inspect (tree) or invoke an exact name, role, and listed accessibility operation in the one user-selected real desktop application. Both actions require approval. Never moves the host pointer or captures screenshots.",
+            json!({"type":"object","properties":{
+                "action":{"enum":["tree","invoke"]},"name":{"type":"string"},
+                "role":{"type":"string"},"operation":{"type":"string"}
+            },"required":["action"]}),
+        )
+    }
+
+    fn effect(&self, _: &Value) -> Effect {
+        Effect::Exec
+    }
+
+    fn title(&self, input: &Value) -> String {
+        format!("real desktop accessibility {}", str_arg(input, "action"))
+    }
+
+    fn run<'a>(&'a self, input: Value, _: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
+        Box::pin(async move {
+            let _guard = self.0.lock().await;
+            let title = self.title(&input);
+            let response = tokio::task::spawn_blocking(move || {
+                crate::desktop::emit(&json!({"type":"computer_host_request","input":input}));
+                crate::desktop::read_frame(128 * 1024)
+            })
+            .await??;
+            Ok(match response["error"].as_str() {
+                Some(error) => Outcome::fail(crate::redact::redact(error)),
+                None => Outcome::ok(crate::redact::redact(str_arg(&response, "text")), title),
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

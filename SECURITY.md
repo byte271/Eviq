@@ -90,6 +90,12 @@ These are trusted: you, your user account, your config directory and the model e
   Desktop Live mode is explicitly started per session. Preview frames stay in memory; your clicks
   and typing go only to its isolated Xvfb display. Pausing or taking over blocks new agent actions.
   Stop kills the display, and closing its panel or switching sessions stops it as well.
+- Real app access is separate and off by default. On Linux, a native consent dialog grants one
+  running process in one desktop chat. The always-on-top indicator has a Stop button; minimizing
+  the window or leaving the chat revokes the grant. Each accessibility tree read or action still
+  requires approval. Labels can contain private data, may appear in session logs, and are sent to
+  the selected model. The tool does not capture the host screen or move the user's pointer.
+  Windows UIA and macOS AX are unavailable.
 - Eviq's browser runs outside the managed sandbox on macOS. Saved logins are stored unencrypted
   (mode 0600), like `~/.git-credentials`.
 - Snapshots are not a backup. They skip `.git`, ignored files and files over 16 MiB.

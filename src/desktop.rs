@@ -64,6 +64,8 @@ pub(crate) struct Prompt {
     allowances: Allowances,
     #[serde(default)]
     pub live_computer: bool,
+    #[serde(default)]
+    pub host_computer: bool,
 }
 
 impl Prompt {

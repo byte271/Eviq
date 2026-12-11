@@ -393,7 +393,7 @@ impl Host for Confined {
             );
         }
         if tool == "fetch"
-            || tool == "computer"
+            || matches!(tool, "computer" | "host_computer")
             || input["network"] == true
             || input["git_write"] == true
             || commands.iter().any(|command| crate::policy::installs(command) || crate::tools::writes_git(command))

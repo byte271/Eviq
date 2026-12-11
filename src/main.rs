@@ -1136,9 +1136,13 @@ async fn run(cli: Cli) -> Result<()> {
             agent.tools.remove("computer");
             agent.tools.add(tools::computer::Computer::live());
         }
+        #[cfg(target_os = "linux")]
+        if prompt.host_computer {
+            agent.tools.add(tools::computer::HostComputer::default());
+        }
         #[cfg(not(target_os = "linux"))]
-        if prompt.live_computer {
-            bail!("isolated live desktop is unavailable on this platform");
+        if prompt.live_computer || prompt.host_computer {
+            bail!("desktop control is unavailable on this platform");
         }
         let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
         agent.arm();

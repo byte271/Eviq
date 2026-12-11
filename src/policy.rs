@@ -56,7 +56,7 @@ impl Policy {
     }
 
     pub fn check(&self, tool: &str, effect: Effect, input: &Value) -> Verdict {
-        if tool == "computer" {
+        if matches!(tool, "computer" | "host_computer") {
             return if self.mode == Mode::Plan { Verdict::Deny("Plan mode does not allow computer control.".into()) } else { Verdict::Ask };
         }
         if tool == "shell" && shell_risk(input).is_some() {
@@ -146,7 +146,7 @@ impl Policy {
 
     /// Remembers an approval so equivalent calls stop asking for the rest of the session.
     pub fn remember(&mut self, tool: &str, effect: Effect, input: &Value) -> Option<String> {
-        if tool == "computer" {
+        if matches!(tool, "computer" | "host_computer") {
             return None;
         }
         match effect {
@@ -179,6 +179,12 @@ fn computer_control_is_never_automatic() {
         assert_eq!(policy.remember("computer", Effect::Exec, &input), None);
     }
     assert!(matches!(Policy::new(Mode::Plan, []).check("computer", Effect::Exec, &input), Verdict::Deny(_)));
+    for mode in [Mode::Ask, Mode::Guarded, Mode::Auto, Mode::Go, Mode::Full] {
+        let mut policy = Policy::new(mode, []);
+        assert_eq!(policy.check("host_computer", Effect::Exec, &input), Verdict::Ask);
+        assert_eq!(policy.remember("host_computer", Effect::Exec, &input), None);
+    }
+    assert!(matches!(Policy::new(Mode::Plan, []).check("host_computer", Effect::Exec, &input), Verdict::Deny(_)));
 }
 
 pub(crate) fn shell_rules(input: &Value) -> Option<Vec<String>> {
