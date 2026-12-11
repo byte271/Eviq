@@ -6,16 +6,24 @@
 
 /// True when every part of `cmd` is a command known to only read.
 pub fn is_read_only(cmd: &str) -> bool {
-    let Some(segments) = segments(cmd) else { return false };
+    let Some(segments) = segments(cmd, false) else { return false };
     !segments.is_empty() && segments.iter().all(|(_, words)| segment_reads(words))
 }
 
 pub(crate) fn command_words(cmd: &str) -> Option<Vec<Vec<String>>> {
-    segments(cmd).map(|segments| segments.into_iter().map(|(_, words)| words.into_iter().map(|word| word.text).collect()).collect())
+    segments(cmd, true)?
+        .into_iter()
+        .map(|(_, words)| {
+            if words.iter().find(|word| !word.text.contains('=')).is_some_and(|word| word.dynamic) {
+                return None;
+            }
+            Some(words.into_iter().map(|word| word.text).collect())
+        })
+        .collect()
 }
 
 pub(crate) fn command_segments(cmd: &str) -> Option<Vec<&str>> {
-    segments(cmd).map(|segments| segments.into_iter().map(|(source, _)| source).collect())
+    segments(cmd, false).map(|segments| segments.into_iter().map(|(source, _)| source).collect())
 }
 
 /// One shell word after quote removal. `dynamic` marks words whose value depends on expansion
@@ -30,7 +38,7 @@ struct Word {
 /// `None` when the command uses anything that could run code or write outside its arguments:
 /// command or process substitution, backgrounding, heredocs, unterminated quotes, environment
 /// prefixes, or output redirection anywhere but `/dev/null`.
-fn segments(cmd: &str) -> Option<Vec<(&str, Vec<Word>)>> {
+fn segments(cmd: &str, allow_output: bool) -> Option<Vec<(&str, Vec<Word>)>> {
     let (offsets, chars): (Vec<_>, Vec<_>) = cmd.char_indices().unzip();
     let mut out: Vec<Vec<Word>> = vec![Vec::new()];
     let mut sources = Vec::new();
@@ -42,26 +50,21 @@ fn segments(cmd: &str) -> Option<Vec<(&str, Vec<Word>)>> {
     let mut redirect: Option<char> = None;
     let mut i = 0;
 
-    fn end_word(
-        out: &mut [Vec<Word>],
-        word: &mut String,
-        in_word: &mut bool,
-        dynamic: &mut bool,
-        redirect: &mut Option<char>,
-    ) -> Option<()> {
-        if !*in_word {
-            return Some(());
-        }
-        let w = Word { text: std::mem::take(word), dynamic: std::mem::take(dynamic) };
-        *in_word = false;
-        match redirect.take() {
-            Some('>') if w.text == "/dev/null" && !w.dynamic => {}
-            Some('>') => return None,
-            Some(_) => {}
-            None => out.last_mut().unwrap().push(w),
-        }
-        Some(())
-    }
+    let end_word =
+        |out: &mut [Vec<Word>], word: &mut String, in_word: &mut bool, dynamic: &mut bool, redirect: &mut Option<char>| -> Option<()> {
+            if !*in_word {
+                return Some(());
+            }
+            let w = Word { text: std::mem::take(word), dynamic: std::mem::take(dynamic) };
+            *in_word = false;
+            match redirect.take() {
+                Some('>') if allow_output || (w.text == "/dev/null" && !w.dynamic) => {}
+                Some('>') => return None,
+                Some(_) => {}
+                None => out.last_mut().unwrap().push(w),
+            }
+            Some(())
+        };
 
     while i < chars.len() {
         let c = chars[i];
@@ -155,6 +158,7 @@ fn segments(cmd: &str) -> Option<Vec<(&str, Vec<Word>)>> {
                 i += 1;
             }
             '`' => return None,
+            '$' if matches!(next, Some('\'' | '"')) => return None,
             '$' if next == Some('(') => return None,
             '$' => {
                 in_word = true;

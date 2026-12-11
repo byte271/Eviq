@@ -219,6 +219,10 @@ pub(crate) fn shell_risk(input: &Value) -> Option<&'static str> {
 }
 
 fn command_risk(cmd: &str) -> Option<&'static str> {
+    command_risk_at(cmd, 0)
+}
+
+fn command_risk_at(cmd: &str, depth: usize) -> Option<&'static str> {
     fn program(word: &str) -> &str {
         word.rsplit('/').next().unwrap_or(word)
     }
@@ -228,59 +232,67 @@ fn command_risk(cmd: &str) -> Option<&'static str> {
     if REMOTE_SCRIPT.is_match(cmd) {
         return Some("Runs downloaded content as shell code without inspecting it first.");
     }
-    crate::tools::command_words(cmd)
-        .unwrap_or_else(|| {
-            cmd.split([';', '&', '|', '\n', '(', ')', '{', '}'])
-                .map(|piece| piece.split_whitespace().map(|word| word.trim_matches(['\'', '"', '`']).to_owned()).collect())
-                .collect()
-        })
-        .iter()
-        .find_map(|words| {
-            let i = words.iter().position(|word| {
-                !word.starts_with('-')
-                    && !word.contains('=')
-                    && !matches!(program(word), "sudo" | "doas" | "env" | "command" | "exec" | "time" | "nohup" | "then" | "do" | "if")
-            })?;
-            let name = program(&words[i]);
-            let args = &words[i + 1..];
-            let flag = |short: char, long: &str| {
-                args.iter()
-                    .take_while(|a| a.as_str() != "--")
-                    .any(|a| a == long || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(short)))
-            };
-            let outside = |a: &str| a.starts_with(['/', '~', '$']) || a.split('/').any(|part| part == "..");
-            match name {
-                "rm" if flag('r', "--recursive") || flag('R', "--recursive") || args.iter().any(|a| outside(a)) => {
-                    Some("Recursively or externally removes files that may not be recoverable from a workspace checkpoint.")
-                }
-                "shred" => Some("Overwrites files to make their contents unrecoverable."),
-                "shutdown" | "reboot" | "poweroff" | "halt" | "init" | "telinit" => {
-                    Some("Can stop or restart services or the operating system.")
-                }
-                "systemctl"
-                    if !args.iter().find(|a| !a.starts_with('-')).is_some_and(|a| {
-                        matches!(a.as_str(), "status" | "show" | "list-units" | "list-unit-files" | "is-active" | "is-enabled")
-                    }) =>
+    let Some(words) = crate::tools::command_words(cmd) else {
+        return Some("Uses shell syntax whose effects cannot be determined before execution.");
+    };
+    words.iter().find_map(|words| {
+        let i = words.iter().position(|word| {
+            !word.starts_with('-')
+                && !word.contains('=')
+                && !matches!(program(word), "sudo" | "doas" | "env" | "command" | "exec" | "time" | "nohup" | "then" | "do" | "if")
+        })?;
+        let name = program(&words[i]);
+        let args = &words[i + 1..];
+        let flag = |short: char, long: &str| {
+            args.iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == long || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains(short)))
+        };
+        let outside = |a: &str| a.starts_with(['/', '~', '$']) || a.split('/').any(|part| part == "..");
+        match name {
+            "bash" | "sh" | "dash" | "zsh" | "ksh" | "ash" => {
+                let nested =
+                    args.windows(2).find(|pair| pair[0].starts_with('-') && !pair[0].starts_with("--") && pair[0][1..].contains('c'));
+                if depth < 4
+                    && let Some(pair) = nested
+                    && let Some(risk) = command_risk_at(&pair[1], depth + 1)
                 {
-                    Some("Changes system services or system state.")
+                    return Some(risk);
                 }
-                "docker" | "podman" if args.iter().any(|a| matches!(a.as_str(), "rm" | "rmi" | "prune" | "down" | "kill")) => {
-                    Some("Can remove containers, images, volumes, or stop running workloads.")
-                }
-                "dd" | "fdisk" | "sfdisk" | "parted" | "wipefs" | "mkswap" | "blkdiscard" | "mkfs" => {
-                    Some("Can overwrite disk data or change the partition table.")
-                }
-                _ if name.starts_with("mkfs.") => Some("Formats a filesystem, which can erase disk data."),
-                "git" if args.iter().any(|a| matches!(a.as_str(), "push" | "reset" | "clean" | "rebase" | "filter-branch")) => {
-                    Some("Can publish changes, remove files, or rewrite Git history.")
-                }
-                "git" => Some("Git can run programs configured by the repository, even when inspecting its state."),
-                "chmod" | "chown" | "chgrp" if flag('R', "--recursive") && args.iter().any(|a| outside(a)) => {
-                    Some("Recursively changes permissions or ownership outside the workspace.")
-                }
-                _ => None,
+                Some("Runs another shell, which can execute commands not visible at the top level.")
             }
-        })
+            "eval" | "source" | "." => Some("Executes shell code indirectly."),
+            "rm" if flag('r', "--recursive") || flag('R', "--recursive") || args.iter().any(|a| outside(a)) => {
+                Some("Recursively or externally removes files that may not be recoverable from a workspace checkpoint.")
+            }
+            "shred" => Some("Overwrites files to make their contents unrecoverable."),
+            "shutdown" | "reboot" | "poweroff" | "halt" | "init" | "telinit" => {
+                Some("Can stop or restart services or the operating system.")
+            }
+            "systemctl"
+                if !args.iter().find(|a| !a.starts_with('-')).is_some_and(|a| {
+                    matches!(a.as_str(), "status" | "show" | "list-units" | "list-unit-files" | "is-active" | "is-enabled")
+                }) =>
+            {
+                Some("Changes system services or system state.")
+            }
+            "docker" | "podman" if args.iter().any(|a| matches!(a.as_str(), "rm" | "rmi" | "prune" | "down" | "kill")) => {
+                Some("Can remove containers, images, volumes, or stop running workloads.")
+            }
+            "dd" | "fdisk" | "sfdisk" | "parted" | "wipefs" | "mkswap" | "blkdiscard" | "mkfs" => {
+                Some("Can overwrite disk data or change the partition table.")
+            }
+            _ if name.starts_with("mkfs.") => Some("Formats a filesystem, which can erase disk data."),
+            "git" if args.iter().any(|a| matches!(a.as_str(), "push" | "reset" | "clean" | "rebase" | "filter-branch")) => {
+                Some("Can publish changes, remove files, or rewrite Git history.")
+            }
+            "git" => Some("Git can run programs configured by the repository, even when inspecting its state."),
+            "chmod" | "chown" | "chgrp" if flag('R', "--recursive") && args.iter().any(|a| outside(a)) => {
+                Some("Recursively changes permissions or ownership outside the workspace.")
+            }
+            _ => None,
+        }
+    })
 }
 
 fn regex_lite_rm(lower: &str) -> bool {
@@ -439,6 +451,28 @@ mod tests {
                 assert_eq!(policy.remember("shell", Effect::Exec, &input), None);
             }
         }
+    }
+
+    #[test]
+    fn shell_indirection_requires_explicit_confirmation() {
+        for command in [
+            "sh -c 'rm -rf fixture'",
+            "bash -c 'sh -c \"rm -r fixture\"'",
+            "printf '%s' fixture | base64 -d | sh",
+            "eval 'echo fixture'",
+            "source fixture.sh",
+            "$(printf echo) fixture",
+            "r$''m -rf fixture",
+        ] {
+            let input = json!({"command": command});
+            assert!(shell_risk(&input).is_some(), "{command}");
+            for mode in [Mode::Go, Mode::Full] {
+                let mut policy = Policy::new(mode, [command.into()]);
+                assert_eq!(policy.check("shell", Effect::Exec, &input), Verdict::Ask, "{command}");
+                assert_eq!(policy.remember("shell", Effect::Exec, &input), None, "{command}");
+            }
+        }
+        assert!(shell_risk(&json!({"command": "printf '%s' 'sh -c' > fixture"})).is_none());
     }
 
     #[test]
