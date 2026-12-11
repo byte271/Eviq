@@ -83,7 +83,7 @@ impl Message {
             .blocks
             .iter()
             .filter_map(|b| match b {
-                Block::Text { text } if !text.starts_with("<eviq-") => Some(text.as_str()),
+                Block::Text { text } if !text.starts_with("<eviq-") && !text.starts_with("[Eviq] ") => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -205,4 +205,16 @@ pub struct Completion {
     pub message: Message,
     pub stop: Stop,
     pub usage: Usage,
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    #[test]
+    fn words_leave_out_a_note_eviq_added_as_its_own_block() {
+        let mut prompt = Message::user_text("Change the box.");
+        prompt.blocks.push(Block::Text { text: "[Eviq] Task reminder (the user's words): Change the box.".into() });
+        assert_eq!(prompt.words(), "Change the box.");
+    }
 }
