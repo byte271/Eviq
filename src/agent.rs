@@ -1,6 +1,6 @@
 //! The agent loop: compile → stream → approve → run tools → checkpoint, until the model is done.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::future::Future;
 use std::pin::Pin;
@@ -813,6 +813,21 @@ impl Agent {
         let mut completion_only = false;
         let mut fast_oracle_provider = None;
         let mut fast_oracle_checked = false;
+        let mut used_call_ids: HashSet<String> =
+            self.session.messages.iter().flat_map(Message::tool_uses).map(|(id, _, _)| id.to_owned()).collect();
+        let mut next_call_id = self.session.messages.len();
+        let mut reserve_call_id = |id: &mut String| {
+            if !id.is_empty() && used_call_ids.insert(id.clone()) {
+                return;
+            }
+            loop {
+                *id = format!("eviq-call-{next_call_id}");
+                next_call_id += 1;
+                if used_call_ids.insert(id.clone()) {
+                    break;
+                }
+            }
+        };
         for step in 0..self.settings.max_steps {
             crate::pressure::hold(&cancel).await;
             if self.settings.small_model && evidence == Evidence::CheckFailed && !fast_oracle_checked {
@@ -1139,6 +1154,15 @@ impl Agent {
                     text: format!("The model used the persistent `tasks` queue for {subagent_confusion} subagent-shaped call(s); running them as `task`."),
                 });
             }
+            for block in &mut message.blocks {
+                if let Block::ToolUse { id, .. } = block {
+                    let is_oracle = oracle_call.as_ref() == Some(id);
+                    reserve_call_id(id);
+                    if is_oracle {
+                        oracle_call = Some(id.clone());
+                    }
+                }
+            }
             let mut calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
             let text = message.text();
@@ -1152,7 +1176,8 @@ impl Agent {
                     host.event(Event::Notice {
                         text: format!("The model wrote a {name} call as text; running it as the first action.{repaired}"),
                     });
-                    let id = format!("eviq-text-{step}");
+                    let mut id = format!("eviq-text-{step}");
+                    reserve_call_id(&mut id);
                     message.blocks.insert(0, Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() });
                     calls.insert(0, (id, name, input));
                 }
@@ -1197,7 +1222,8 @@ impl Agent {
                 && let Some((path, Some(input))) = &pasted
             {
                 host.event(Event::Notice { text: format!("The model wrote code for {path} into its reply; applying it as an edit.") });
-                let id = format!("eviq-apply-{step}");
+                let mut id = format!("eviq-apply-{step}");
+                reserve_call_id(&mut id);
                 actuated_ids.insert(id.clone());
                 let name = if input.get("content").is_some() { "write" } else { "edit" };
                 message.blocks.push(Block::ToolUse { id: id.clone(), name: name.into(), input: input.clone() });
@@ -1210,7 +1236,8 @@ impl Agent {
                 && self.settings.check.as_deref().or(check_hint.as_deref()) == Some(command.as_str())
             {
                 host.event(Event::Notice { text: "The model wrote a shell command instead of calling shell; running it once.".into() });
-                let id = format!("eviq-shell-{step}");
+                let mut id = format!("eviq-shell-{step}");
+                reserve_call_id(&mut id);
                 let input = json!({"command": command});
                 message.blocks.push(Block::ToolUse { id: id.clone(), name: "shell".into(), input: input.clone() });
                 calls.push((id, "shell".into(), input));
@@ -6235,6 +6262,119 @@ pub(crate) mod tests {
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[tokio::test]
+    async fn long_session_keeps_tool_results_paired_through_failures_and_resume() {
+        const TURNS: usize = 500;
+        let dir = tempfile::tempdir().unwrap();
+        let mut turns = Vec::new();
+        for turn in 0..TURNS {
+            let calls = match turn {
+                1 => vec![
+                    tool("reused", "read", json!({"path": "a.txt"})),
+                    tool("reused", "read", json!("not JSON arguments")),
+                    tool("", "not_a_registered_tool", json!({})),
+                ],
+                2 => vec![tool("reused", "shell", json!({"command": "sleep 30", "timeout": 1}))],
+                3 => vec![tool("reused", "shell", json!({"command": "sleep 30"}))],
+                _ => vec![tool("reused", "read", json!({"path": "a.txt"}))],
+            };
+            turns.push(calls);
+            if turn != 3 {
+                turns.push(vec![Block::Text { text: format!("Observation {turn}.") }]);
+            }
+        }
+        let mut a = agent(dir.path(), turns);
+        a.parallel_task = None;
+        a.completion_proof = false;
+        a.settings.context = 16_000;
+        let path = a.session.path().unwrap();
+        let mut folded = false;
+        let mut rewritten = false;
+        for turn in 0..TURNS {
+            let mut host = Recorder::default();
+            let result = if turn == 3 {
+                struct Interrupt(Cancel, Recorder);
+                impl Host for Interrupt {
+                    fn event(&mut self, event: Event) {
+                        if matches!(&event, Event::Call { tool, .. } if tool == "shell") {
+                            self.0.fire();
+                        }
+                        self.1.event(event);
+                    }
+                    fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
+                        self.1.approve(tool, title, input)
+                    }
+                }
+                let mut interrupt = Interrupt(a.arm(), host);
+                let result = a.prompt("Observe the workspace, then report.", &mut interrupt).await;
+                host = interrupt.1;
+                result
+            } else {
+                a.arm();
+                a.prompt(&format!("What did you observe in turn {turn}?"), &mut host).await
+            };
+            let errors: Vec<_> = host
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Result { outcome, .. } if outcome.error => Some(outcome.content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match turn {
+                1 => {
+                    assert!(errors.iter().any(|e| e.contains("invalid arguments")), "{errors:?}");
+                    assert!(errors.iter().any(|e| e.contains("Unknown tool")), "{errors:?}");
+                }
+                2 => assert!(errors.iter().any(|e| e.contains("timed out after 1s")), "{errors:?}"),
+                3 => {
+                    assert!(result.unwrap_err().to_string().contains("interrupted"));
+                    assert!(errors.iter().any(|e| e.contains("cancelled")), "{errors:?}");
+                    continue;
+                }
+                _ => assert!(errors.is_empty(), "{errors:?}"),
+            }
+            result.unwrap_or_else(|err| panic!("turn {turn}: {err:#}"));
+            assert_eq!(a.session.messages.last().unwrap().text(), format!("Observation {turn}."));
+            folded |= host.events.iter().any(|e| matches!(e, Event::Context { fold, .. } if *fold > 0));
+            rewritten |= host.events.iter().any(|e| matches!(e, Event::Call { id, .. } if id.starts_with("eviq-call-")));
+
+            if turn == TURNS / 2 {
+                let pending = tool("crash-fixture", "read", json!({"path": "a.txt"}));
+                a.session.record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![pending] } }).unwrap();
+                let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+                std::io::Write::write_all(&mut file, b"{\"t\":\"msg\"").unwrap();
+                a.session = Session::open(&path).unwrap();
+                assert!(project(&a.session).iter().flat_map(|m| &m.blocks).any(
+                    |b| matches!(b, Block::ToolResult { id, content, is_error: true } if id == "crash-fixture" && content.starts_with("Interrupted:"))
+                ));
+            }
+        }
+        assert!(folded && rewritten);
+        assert_eq!(a.session.messages.iter().filter(|m| m.is_human_prompt()).count(), TURNS);
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), TURNS * 2 - 1);
+        for request in seen.iter() {
+            let mut used = HashSet::new();
+            let mut pending = HashSet::new();
+            for message in &request.messages {
+                for (id, _, _) in message.tool_uses() {
+                    assert!(!id.is_empty() && used.insert(id), "duplicate tool call id: {id:?}");
+                    pending.insert(id);
+                }
+                for block in &message.blocks {
+                    if let Block::ToolResult { id, .. } = block {
+                        assert!(pending.remove(id.as_str()), "unpaired tool result: {id}");
+                    }
+                }
+            }
+            assert!(pending.is_empty(), "unanswered calls: {pending:?}");
+        }
+        let replayed = Session::open(&path).unwrap();
+        assert_eq!(replayed.messages, a.session.messages);
+        assert_eq!(project(&replayed), project(&a.session));
     }
 
     #[tokio::test]
