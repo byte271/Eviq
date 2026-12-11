@@ -266,13 +266,73 @@ pub fn can_protect() -> bool {
 /// Makes `paths` read-only for this process and its children, in a new mount namespace.
 #[cfg(target_os = "linux")]
 fn make_read_only(paths: &[PathBuf], isolate_network: bool) -> std::io::Result<()> {
+    make_read_only_in(paths, isolate_network, None)
+}
+
+/// The name a sandboxed command is given for the session's offline network: the holder's process
+/// id and the identity of its network namespace, so a reused process id is never joined.
+#[cfg(target_os = "linux")]
+pub const SHARED_NET: &str = "EVIQ_SANDBOX_NET";
+
+/// Joins the offline network held by `tag`'s process instead of making a new one. `Ok(false)`
+/// means nothing was changed and the caller makes its own; an error means this process is half
+/// way in and must not run anything.
+#[cfg(target_os = "linux")]
+fn join_net(tag: &str) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let Some((pid, identity)) = tag.split_once(':') else { return Ok(false) };
+    let Ok(pid) = pid.parse::<i32>() else { return Ok(false) };
+    let (Ok(user), Ok(net)) = (std::fs::File::open(format!("/proc/{pid}/ns/user")), std::fs::File::open(format!("/proc/{pid}/ns/net")))
+    else {
+        return Ok(false);
+    };
+    // Checked on the descriptor that will be joined, not on a path that could change meanwhile.
+    let held = std::fs::read_link(format!("/proc/self/fd/{}", net.as_raw_fd()));
+    if held.ok().and_then(|link| link.to_str().map(|link| link == identity)) != Some(true) {
+        return Ok(false);
+    }
+    if unsafe { libc::setns(user.as_raw_fd(), libc::CLONE_NEWUSER) } != 0 {
+        return Ok(false);
+    }
+    if unsafe { libc::setns(net.as_raw_fd(), libc::CLONE_NEWNET) } != 0 || unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
+/// `eviq __sandbox-net`: holds one offline network (loopback only) for a session, so a server one
+/// sandboxed command starts can be reached by the next. It has no route anywhere else.
+#[cfg(target_os = "linux")]
+pub fn hold_net() -> ! {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let made = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == 0
+        && unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } == 0
+        && std::fs::write("/proc/self/setgroups", "deny").is_ok()
+        && std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1")).is_ok()
+        && std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).is_ok()
+        && crate::network::loopback_up().is_ok();
+    if !made {
+        std::process::exit(1);
+    }
+    println!("ready");
+    loop {
+        unsafe { libc::pause() };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn make_read_only_in(paths: &[PathBuf], isolate_network: bool, join: Option<&str>) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let paths: Vec<&PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink())).collect();
     let err = std::io::Error::last_os_error;
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let namespaces = libc::CLONE_NEWNS | if isolate_network { libc::CLONE_NEWNET } else { 0 };
-    let own_ns = uid == 0 && unsafe { libc::unshare(namespaces) } == 0;
+    let joined = match join.filter(|_| uid != 0 && isolate_network) {
+        Some(tag) => join_net(tag)?,
+        None => false,
+    };
+    let own_ns = joined || (uid == 0 && unsafe { libc::unshare(namespaces) } == 0);
     if !own_ns {
         if unsafe { libc::unshare(libc::CLONE_NEWUSER | namespaces) } != 0 {
             return Err(err());
@@ -361,7 +421,18 @@ pub fn enter(args: &[String]) -> ! {
             }
         }
     }
-    let enforcement = mount_linux(Path::new(root), protect, managed).and_then(|()| enforce_linux(Path::new(root), net, extra, false));
+    // Only an offline command joins the session's offline network. The name is not passed on.
+    let shared = std::env::var(SHARED_NET).ok().filter(|_| net == "0" && managed.is_none());
+    // SAFETY: this entry point is still single-threaded.
+    unsafe { std::env::remove_var(SHARED_NET) };
+    let enforcement = mount_linux(Path::new(root), protect, managed, shared.as_deref())
+        .map(|()| {
+            // Offline commands still get their own loopback, so a server they start can be checked.
+            if net == "0" {
+                let _ = crate::network::loopback_up();
+            }
+        })
+        .and_then(|()| enforce_linux(Path::new(root), net, extra, false));
     if let Err(e) = enforcement {
         eprintln!("[eviq] sandbox setup failed; refusing to run the command: {e:#}");
         std::process::exit(126);
@@ -381,7 +452,7 @@ pub fn enter(args: &[String]) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn mount_linux(root: &Path, protect: &str, managed: Option<(&Path, &Path)>) -> Result<()> {
+fn mount_linux(root: &Path, protect: &str, managed: Option<(&Path, &Path)>, shared: Option<&str>) -> Result<()> {
     anyhow::ensure!(root.is_absolute() && root.is_dir(), "sandbox root is not an absolute directory");
     anyhow::ensure!(matches!(protect, "all" | "config"), "invalid sandbox capabilities");
     let mut protected = protected(root, protect == "config");
@@ -392,14 +463,14 @@ fn mount_linux(root: &Path, protect: &str, managed: Option<(&Path, &Path)>) -> R
             protected.push(location.to_path_buf());
         }
     }
-    make_read_only(&protected, true).context("setting up sandbox namespaces")
+    make_read_only_in(&protected, true, shared).context("setting up sandbox namespaces")
 }
 
 #[cfg(target_os = "linux")]
 fn spawn_browser_pid_namespace(root: &Path, protect: &str, extra: Option<&Path>, cmd: &str, socket: &Path, data: &Path) -> Result<i32> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    mount_linux(root, protect, Some((socket, data)))?;
+    mount_linux(root, protect, Some((socket, data)), None)?;
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
     if pidfd == -1 {
         return Err(std::io::Error::last_os_error()).context("isolating browser processes");
@@ -462,6 +533,26 @@ fn mount_browser_proc() -> Result<()> {
     Ok(())
 }
 
+/// True when this process's network has loopback and no other interface.
+#[cfg(target_os = "linux")]
+fn only_loopback() -> bool {
+    // SAFETY: the list is read up to its zero terminator and freed once.
+    unsafe {
+        let list = libc::if_nameindex();
+        if list.is_null() {
+            return false;
+        }
+        let (mut at, mut seen, mut alone) = (list, 0, true);
+        while (*at).if_index != 0 {
+            seen += 1;
+            alone &= std::ffi::CStr::from_ptr((*at).if_name).to_bytes() == b"lo";
+            at = at.add(1);
+        }
+        libc::if_freenameindex(list);
+        seen == 1 && alone
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn enforce_linux(root: &Path, net: &str, extra: Option<&Path>, browser: bool) -> Result<()> {
     use landlock::{
@@ -474,7 +565,9 @@ fn enforce_linux(root: &Path, net: &str, extra: Option<&Path>, browser: bool) ->
     };
     let abi = if version >= ABI::V5 as libc::c_long { ABI::V5 } else { ABI::V3 };
     let mut rules = Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_all(abi))?;
-    if net == "0" {
+    // An offline command may use TCP only where loopback is the one interface there is: its own
+    // local server and nothing beyond. Anywhere else TCP stays denied outright.
+    if net == "0" && !only_loopback() {
         rules = rules.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?;
     }
     let mut rules = rules.create()?.add_rule(PathBeneath::new(PathFd::new("/")?, AccessFs::from_read(abi)))?;

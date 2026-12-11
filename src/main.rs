@@ -458,6 +458,14 @@ fn main() {
         sandbox::enter(&args[2..]);
     }
     #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__sandbox-net") {
+        sandbox::hold_net();
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__pass") {
+        tools::pass_main(&args[2..]);
+    }
+    #[cfg(target_os = "linux")]
     if args.get(1).is_some_and(|a| a == "__network-broker") {
         let result = match &args[2..] {
             [socket, data, origin] => network::serve(Path::new(socket), Path::new(data), origin),
@@ -1204,6 +1212,7 @@ async fn run(cli: Cli) -> Result<()> {
         agent.tools.add(tools::Appearance);
         subagent::observe(desktop::emit, desktop::notes);
         desktop::listen();
+        agent.ctx.jobs.pass_through();
         desktop::watch_services(agent.ctx.jobs.clone());
         let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
         agent.arm();

@@ -51,6 +51,8 @@ use crate::snapshot::Digest;
 pub use diag::test_command;
 pub(crate) use diag::{checker_at as diag_checker, new_errors, type_errors};
 pub use fs::line_delta;
+#[cfg(target_os = "linux")]
+pub use jobs::pass_main;
 pub use jobs::{Jobs, Service};
 pub use look::Appearance;
 pub use meta::{FOCUS_BUDGET, render_plan};

@@ -681,26 +681,33 @@ pub(crate) fn bridge(socket: &Path) -> Result<()> {
     })
 }
 
-pub(crate) fn run_isolated(socket: &Path, input: &str, shell: bool) -> Result<i32> {
+/// Brings up the loopback interface of a new network namespace, where it starts down. With it a
+/// sandboxed server can be reached from the same sandbox, and still from nowhere else.
+pub(crate) fn loopback_up() -> std::io::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     // SAFETY: socket is checked before becoming an owned descriptor; ifreq contains plain C data.
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
         if fd == -1 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(std::io::Error::last_os_error());
         }
         let fd = OwnedFd::from_raw_fd(fd);
         let mut ifr: libc::ifreq = std::mem::zeroed();
         ifr.ifr_name[0] = b'l' as libc::c_char;
         ifr.ifr_name[1] = b'o' as libc::c_char;
         if libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS, &mut ifr) == -1 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(std::io::Error::last_os_error());
         }
         ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
         if libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS, &mut ifr) == -1 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(std::io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+pub(crate) fn run_isolated(socket: &Path, input: &str, shell: bool) -> Result<i32> {
+    loopback_up()?;
     let mut bridge = crate::child_env::command(std::env::current_exe()?);
     bridge.arg("__network-bridge").arg(socket);
     let (_bridge, port) = Helper::launch(bridge)?;

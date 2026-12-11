@@ -206,6 +206,9 @@ pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             if job_field("KILL:").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1")) {
                 input.insert("kill".into(), json!(true));
             }
+            if job_field("KEEP:").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1")) {
+                input.insert("keep".into(), json!(true));
+            }
             if let Some(pattern) = job_field("PATTERN:") {
                 input.insert("pattern".into(), Value::String(pattern));
             }

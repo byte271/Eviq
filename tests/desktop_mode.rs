@@ -309,6 +309,76 @@ fn desktop_kept_server_is_reported_held_after_the_turn_and_stopped_on_request() 
     drop(stdin);
 }
 
+/// A server started inside the sandbox has its own network. The user still opens it on this
+/// machine's loopback, the sandboxed command can reach it too, and it stays up when left listening.
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_sandboxed_server_is_passed_through_to_this_machine() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("index.html"), "hello from the sandbox").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Something of the user's on this machine's loopback. The sandbox must not reach it.
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let private = host.local_addr().unwrap().port();
+    let script = serde_json::json!([
+        [{"type":"tool_use","id":"1","name":"shell","input":{
+            "command": format!("exec python3 -m http.server {port} --bind 127.0.0.1"), "background": true, "timeout": 2}}],
+        [{"type":"tool_use","id":"2","name":"shell","input":{
+            "command": format!("python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{port}/index.html').read().decode())\"")}}],
+        [{"type":"tool_use","id":"3","name":"shell","input":{
+            "command": format!("python3 -c \"import socket; socket.create_connection(('127.0.0.1', {private}), 2); print('reached the host')\"; python3 -c \"import socket; socket.create_connection(('1.1.1.1', 443), 2); print('reached the internet')\"; true")}}],
+        [{"type":"text","text":"The preview is up."}]
+    ]);
+    let path = dir.path().join("script.json");
+    fs::write(&path, serde_json::to_vec(&script).unwrap()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eviq"))
+        .args(["--print", "--desktop-json", "--mode", "auto", "--dir"])
+        .arg(&workspace)
+        .arg("--script")
+        .arg(path)
+        .env("EVIQ_CONFIG_DIR", dir.path().join("config"))
+        .env("EVIQ_DATA_DIR", dir.path().join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"prompt\":\"Start the preview.\"}\n").unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || serde_json::from_str::<serde_json::Value>(&lines.next()?.ok()?).ok();
+    let (mut inside, mut ended, mut job, mut escaped) = (false, false, None, false);
+    while let Some(event) = next() {
+        inside |=
+            event["type"] == "result" && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("hello from the sandbox"));
+        escaped |= event["type"] == "result" && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("reached the"));
+        ended |= event["type"] == "turn_end";
+        if ended && event["type"] == "services" {
+            let item = &event["items"][0];
+            if item["keep"] == true && item["reachable"] == true && item["ports"] == serde_json::json!([port]) {
+                job = item["id"].as_u64();
+                break;
+            }
+        }
+    }
+    assert!(inside, "a sandboxed command reaches the sandboxed server on loopback");
+    assert!(!escaped, "the sandbox reaches neither this machine's loopback nor the internet");
+    let job = job.expect("the server left listening is kept and reachable");
+    let mut page = String::new();
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    conn.write_all(b"GET /index.html HTTP/1.0\r\n\r\n").unwrap();
+    conn.read_to_string(&mut page).unwrap();
+    assert!(page.ends_with("hello from the sandbox"), "{page}");
+    stdin.write_all(format!("{{\"type\":\"stop_service\",\"id\":{job}}}\n").as_bytes()).unwrap();
+    while next().is_some() {}
+    assert!(child.wait().unwrap().success());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the port closes with the server");
+    drop(stdin);
+}
+
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     fs::read_dir(dir)
         .into_iter()

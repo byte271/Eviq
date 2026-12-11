@@ -314,7 +314,7 @@ impl Tool for Shell {
              `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
              Set `background: true` for servers, watchers and anything long-running: it returns after \
              `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Output is \
-             streamed while the process runs. A background job ends with your turn unless you also set \
+             streamed while the process runs. A background job ends with your turn unless it is still listening on a port or you set \
              `keep: true`. Set it only for something the user is meant to keep using after you finish, \
              such as the dev server or preview they asked you to start; leave it off for servers you \
              start only to test against. The user sees each kept job with its port and can stop it. Set `stop_on` to a precise regular expression for output \
@@ -392,7 +392,14 @@ impl Tool for Shell {
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(
-                    format!("{text}\n[job {id}: {state}; read more with `jobs`]"),
+                    format!(
+                        "{text}\n[job {id}: {state}; read more with `jobs`{}]",
+                        if a.keep {
+                            "; it stays up after this turn and the user can stop it"
+                        } else {
+                            "; when this turn ends it stays up only if it is listening on a port, so stop a server you needed just for a check with `jobs` and `kill: true`"
+                        }
+                    ),
                     format!("$ {} → job {id} {state}", short(command)),
                 ));
             }
@@ -698,6 +705,10 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> Result<tokio::proces
     #[cfg(target_os = "linux")]
     if crate::sandbox::active() && (grant.network || crate::sandbox::get().network) && !cx.session_id.is_empty() {
         c.env("EVIQ_MANAGED_NETWORK_SESSION", &cx.session_id);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(net) = cx.jobs.shared_net(false) {
+        c.env(crate::sandbox::SHARED_NET, net);
     }
     c.current_dir(&cx.root)
         .stdin(Stdio::null())
