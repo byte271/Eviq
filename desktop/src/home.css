@@ -447,3 +447,16 @@ input:not([type="checkbox"]):not([type="radio"]), textarea, select { transition:
 .held .shut .icon { rotate: 45deg; }
 .compose-actions .later { margin: 0; padding: 5px 10px; font-size: .78rem; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .tasks [data-status="active"] i { animation: none; } }
+
+/* What Eviq left running: a server and its port. */
+.live-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
+.port-chip { font-family: var(--mono); font-size: .74rem; }
+.service { display: grid; gap: 7px; padding: 11px 12px; border-radius: var(--r-md, 14px); background: var(--raised); font-size: .82rem; animation: rise-in 220ms var(--ease) both; }
+.service header { display: flex; align-items: center; gap: 9px; }
+.service header b { flex: 1; font-weight: 560; }
+.service header time { color: var(--dim); font: .72rem var(--mono); }
+.service code { font: .74rem var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.service small { color: var(--dim); font-size: .74rem; line-height: 1.35; }
+.service-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-left: -6px; }
+.service-actions .quiet { display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 5px 9px; font-size: .78rem; }
+.service-actions .danger { color: var(--bad, #ff8f7a); }

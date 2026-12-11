@@ -35,6 +35,8 @@ const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aid
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai";
 type Session = { id: string; title: string; parent?: string | null };
+/** Something Eviq started that is still running, such as a dev server, and the ports it listens on. */
+type Service = { holder: number; id: number; command: string; ports: number[]; keep: boolean; reachable: boolean; started: number };
 /** A side question: answered from the conversation and kept out of it. */
 type Aside = { quote: string; question: string; answer: string; asked: boolean; live: boolean };
 type Message = { role: "user" | "assistant" | "step" | "thought"; text: string; at?: number; end?: number };
@@ -43,6 +45,7 @@ type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
   | { type: "text"; text: string }
   | { type: "aside"; on: boolean }
+  | { type: "services"; holder: number; items: Omit<Service, "holder">[] }
   | { type: "thinking"; text: string }
   | { type: "response_start" }
   | { type: "response_final"; text: string | null }
@@ -160,7 +163,9 @@ function App() {
   const [aside, setAside] = createSignal<Aside>();
   let asideBox: HTMLInputElement | undefined;
   /** The panel beside the conversation holds tabs: the side chat, the changes, the agent's screen. */
-  type Tab = "side" | "changes" | "screen";
+  type Tab = "side" | "changes" | "screen" | "running";
+  const [services, setServices] = createSignal<Service[]>([]);
+  const [runningShut, setRunningShut] = createSignal(false);
   const [tab, setTab] = createSignal<Tab>();
   const [screenOpen, setScreenOpen] = createSignal(false);
   const [changesShut, setChangesShut] = createSignal(0);
@@ -302,6 +307,7 @@ function App() {
     ...(aside() ? [{ id: "side" as const, label: "Side chat", icon: "spark" as const }] : []),
     ...(diffs().length > changesShut() ? [{ id: "changes" as const, label: "Changes", icon: "pencil" as const }] : []),
     ...(screenOpen() && session() ? [{ id: "screen" as const, label: "Screen", icon: "screen" as const }] : []),
+    ...(services().length > 0 && !runningShut() ? [{ id: "running" as const, label: "Running", icon: "globe" as const }] : []),
   ]);
   const shownTab = () => tabs().find(item => item.id === tab())?.id ?? tabs()[0]?.id;
   const panel = () => tabs().length > 0 && !panelShut() && !page();
@@ -310,6 +316,7 @@ function App() {
     if (id === "side") setAside(undefined);
     if (id === "changes") setChangesShut(diffs().length);
     if (id === "screen") setScreenOpen(false);
+    if (id === "running") setRunningShut(true);
   };
 
   createEffect(() => {
@@ -453,6 +460,12 @@ function App() {
         });
         follow();
         break;
+      case "services": {
+        const fresh = event.items.filter(item => !services().some(old => old.holder === event.holder && old.id === item.id));
+        setServices(old => [...old.filter(item => item.holder !== event.holder), ...event.items.map(item => ({ ...item, holder: event.holder, started: Date.now() - item.started * 1000 }))]);
+        if (fresh.some(item => item.keep)) { setRunningShut(false); if (!tabs().some(item => item.id === tab())) setTab("running"); }
+        break;
+      }
       case "aside": setAside(old => old && { ...old, live: event.on }); break;
       case "text":
         if (aside()?.live) { setAside(old => old && { ...old, answer: old.answer + event.text }); break; }
@@ -797,6 +810,9 @@ function App() {
                   { label: "Token usage", hint: "What this session has used", icon: "gauge", run: () => void run("/usage") },
                 ]} />
               </Show>
+              <Show when={services().some(item => item.ports.length > 0)}>
+                <button type="button" class="quiet head-action port-chip" title="Still running. Click to see it or stop it." onClick={() => { setRunningShut(false); openTab("running"); }}><i class="live-dot" aria-hidden="true" />{services().flatMap(item => item.ports).join(", ")}</button>
+              </Show>
               <Show when={!home()}>
                 <Peek label="Tasks" icon="list" badge={tasks().length ? `${tasks().filter(task => task.status === "done").length}/${tasks().length}` : undefined}>
                   <TaskList tasks={tasks()} people={teamMembers().map(one => ({ name: person(one.member), role: one.member, doing: one.detail, working: one.state === "working" }))} />
@@ -856,6 +872,7 @@ function App() {
               <Show when={approval()}><p><b>Waiting for you</b>An action needs your approval above.</p></Show>
               <For each={steps().filter(step => step.content === undefined)}>{step => <p><b>Running <Elapsed since={step.at ?? Date.now()} /></b><code>{step.title}</code></p>}</For>
               <Show when={tasks().find(task => task.status === "active")}>{task => <p><b>Current task</b>{task().text}</p>}</Show>
+              <For each={services().filter(item => item.keep)}>{item => <p><b>In the background <Elapsed since={item.started} /></b>{item.ports.length ? `Port ${item.ports.join(", ")} is running` : <code>{item.command}</code>}</p>}</For>
               <Show when={queue().length > 0}><p><b>Held for later</b>{queue().length === 1 ? "1 message" : `${queue().length} messages`}</p></Show>
               <Show when={!approval() && !steps().some(step => step.content === undefined)}><p>{busy() ? "Thinking it over." : done() ? "All done. Tell me what's next." : "Nothing is running. Tell me what to build."}</p></Show>
             </Mascot>
@@ -924,7 +941,7 @@ function App() {
             <div class="tabs" role="tablist">
               <For each={tabs()}>{item =>
                 <span classList={{ tab: true, on: shownTab() === item.id }}>
-                  <button type="button" role="tab" aria-selected={shownTab() === item.id} onClick={() => setTab(item.id)}><Icon name={item.icon} />{item.label}<Show when={item.id === "changes"}><span class="count">{diffs().length}</span></Show></button>
+                  <button type="button" role="tab" aria-selected={shownTab() === item.id} onClick={() => setTab(item.id)}><Icon name={item.icon} />{item.label}<Show when={item.id === "changes"}><span class="count">{diffs().length}</span></Show><Show when={item.id === "running"}><span class="count">{services().length}</span></Show></button>
                   <button type="button" class="tab-shut" aria-label={`Close ${item.label}`} title="Close" onClick={() => shutTab(item.id)}><Icon name="plus" /></button>
                 </span>}</For>
               <button type="button" class="icon-button tabs-hide" aria-label="Hide side panel" title="Hide panel" onClick={() => setPanelShut(true)}><Icon name="sidebar" /></button>
@@ -953,6 +970,20 @@ function App() {
                 <div class="tab-body" role="tabpanel" aria-label="Changes">
                   <For each={diffs()}>{(diff, index) => <button classList={{ row: true, current: index() === selectedDiff() }} onClick={() => setSelectedDiff(index())}>{diff.path}</button>}</For>
                   <Show when={activeDiff()}>{diff => <pre class="diff"><For each={diffLines(diff().before, diff().after)}>{line => <span class={line[0] === "+" ? "added" : line[0] === "-" ? "removed" : ""}>{line}{"\n"}</span>}</For></pre>}</Show>
+                </div>
+              </Match>
+              <Match when={shownTab() === "running"}>
+                <div class="tab-body running" role="tabpanel" aria-label="Running">
+                  <For each={services()}>{item =>
+                    <article class="service">
+                      <header><i class="live-dot" aria-hidden="true" /><b>{item.ports.length ? `Port ${item.ports.join(", ")}` : "No port yet"}</b><Elapsed since={item.started} /></header>
+                      <code title={item.command}>{item.command}</code>
+                      <small>{!item.keep ? "Ends when Eviq finishes this task." : item.ports.length && !item.reachable ? "Kept running inside the sandbox. Your browser cannot reach it from outside." : "Kept running in the background until you stop it."}</small>
+                      <div class="service-actions">
+                        <For each={item.reachable ? item.ports : []}>{port => <button type="button" class="quiet" onClick={() => void invoke("open_service", { port }).catch(error => setNotice(String(error)))}><Icon name="globe" />Open {port}</button>}</For>
+                        <button type="button" class="quiet danger" onClick={() => void invoke("stop_service", { holder: item.holder, id: item.id }).catch(error => setNotice(String(error)))}><Icon name="stop" />Stop</button>
+                      </div>
+                    </article>}</For>
                 </div>
               </Match>
               <Match when={shownTab() === "screen" && session() && project() ? { id: session()!, project: project() } : undefined} keyed>{scope =>

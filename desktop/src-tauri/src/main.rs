@@ -45,6 +45,8 @@ struct Turn {
     stdin: ChildStdin,
     cancel: Option<oneshot::Sender<()>>,
     captcha: Option<u64>,
+    /// Names this core process in the `services` events it sends, during the turn and after.
+    holder: u64,
     #[cfg(target_os = "linux")]
     live_scope: Option<(PathBuf, String)>,
 }
@@ -54,6 +56,10 @@ struct Desktop {
     connection: Mutex<Option<Connection>>,
     turn: Mutex<Option<Turn>>,
     allowances: Mutex<BTreeMap<(PathBuf, String), SessionAllowances>>,
+    /// Core processes whose turn is over and that stay only to keep a server the agent left
+    /// running. Closing one's input ends it, and its servers with it.
+    holders: Mutex<BTreeMap<u64, ChildStdin>>,
+    next_holder: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "linux")]
     live: live::Live,
     #[cfg(target_os = "linux")]
@@ -473,10 +479,12 @@ async fn send_prompt(
     stdin.write_all(&response).await.map_err(|_| "The Eviq core closed before receiving the prompt.")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("Could not read the Eviq core output.")?).lines();
     let (cancel, mut cancelled) = oneshot::channel();
+    let holder = state.next_holder.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *turn = Some(Turn {
         stdin,
         cancel: Some(cancel),
         captcha: None,
+        holder,
         #[cfg(target_os = "linux")]
         live_scope,
     });
@@ -546,6 +554,12 @@ async fn send_prompt(
                                         let _ = turn.stdin.write_all(&frame).await;
                                     }
                                 }
+                                Some("services") => {
+                                    let mut event = event;
+                                    event["holder"] = json!(holder);
+                                    let _ = app.emit("agent", event);
+                                }
+                                Some("turn_end") => break "held",
                                 _ => { let _ = app.emit("agent", event); }
                             }
                         }
@@ -554,7 +568,27 @@ async fn send_prompt(
                 }
             }
         };
-        app.state::<Desktop>().turn.lock().await.take();
+        let turn = app.state::<Desktop>().turn.lock().await.take();
+        if finished == "held" {
+            // The turn is over, but this core keeps a server up. Free the turn and stay with it.
+            if let Some(turn) = turn {
+                app.state::<Desktop>().holders.lock().await.insert(holder, turn.stdin);
+            }
+            let _ = app.emit("agent", json!({ "type": "done" }));
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(mut event) = serde_json::from_str::<Value>(&line)
+                    && event["type"] == "services"
+                {
+                    event["holder"] = json!(holder);
+                    let _ = app.emit("agent", event);
+                }
+            }
+            app.state::<Desktop>().holders.lock().await.remove(&holder);
+            let _ = child.wait().await;
+            let _ = app.emit("agent", json!({ "type": "services", "holder": holder, "items": [] }));
+            return;
+        }
+        let _ = app.emit("agent", json!({ "type": "services", "holder": holder, "items": [] }));
         let _ = app.emit("agent", json!({ "type": finished }));
     });
     Ok(())
@@ -572,6 +606,28 @@ async fn steer(state: State<'_, Desktop>, member: Option<u32>, text: String) -> 
     let mut turn = state.turn.lock().await;
     let turn = turn.as_mut().ok_or("Eviq has already finished; send this as a new message.")?;
     turn.stdin.write_all(&line).await.map_err(|_| "The Eviq core stopped listening.".into())
+}
+
+/// Stops one background job. `holder` names the core process that owns it.
+#[tauri::command]
+async fn stop_service(state: State<'_, Desktop>, holder: u64, id: u64) -> Result<(), String> {
+    let mut line = serde_json::to_vec(&json!({"type": "stop_service", "id": id})).map_err(|_| "Invalid request.")?;
+    line.push(b'\n');
+    if let Some(stdin) = state.holders.lock().await.get_mut(&holder) {
+        return stdin.write_all(&line).await.map_err(|_| "That process has already stopped.".into());
+    }
+    match state.turn.lock().await.as_mut() {
+        Some(turn) if turn.holder == holder => turn.stdin.write_all(&line).await.map_err(|_| "That process has already stopped.".into()),
+        _ => Err("That process has already stopped.".into()),
+    }
+}
+
+/// Opens a local server Eviq started in the system browser. Only a port is accepted, so the
+/// address is always this machine.
+#[tauri::command]
+fn open_service(app: AppHandle, port: u16) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(format!("http://localhost:{port}"), None::<&str>).map_err(|_| "Could not open the browser.".into())
 }
 
 #[tauri::command]
@@ -688,6 +744,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             connect,
+            stop_service,
+            open_service,
             legacy_key_available,
             forget_key,
             live_desktop,
