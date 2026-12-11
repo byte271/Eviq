@@ -223,3 +223,11 @@ li[data-state="failed"] .team-dot { background: #e5484d; }
 .team-state { color: var(--dim); font-size: .72rem; text-transform: capitalize; }
 @keyframes team-pulse { 50% { transform: scale(1.5); opacity: .55; } }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+
+/* Choosing a real app for Eviq to work in. */
+.host-pick { flex-direction: column; align-items: stretch; width: min(380px, calc(100vw - 28px)); }
+.host-apps { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 280px; overflow-y: auto; }
+.host-apps button { width: 100%; display: block; text-align: left; padding: 9px 12px; border: 1px solid transparent; border-radius: 12px; background: transparent; }
+.host-apps button:hover:not(:disabled), .host-apps button:focus-visible { background: rgb(255 255 255 / 6%); border-color: var(--line, rgb(255 255 255 / 10%)); }
+.host-apps button span { margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.host-pick-foot { display: flex; align-items: center; gap: 10px; }

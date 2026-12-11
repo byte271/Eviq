@@ -10,6 +10,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, oneshot, watch};
 
+const HELPER: &str = concat!(include_str!("../../../src/tools/atspi.py"), "\n", include_str!("host_linux.py"));
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct Identity(PathBuf, String, u32);
 
@@ -62,14 +64,20 @@ impl Host {
         let (send, reply) = oneshot::channel();
         app.dialog()
             .message(format!(
-                "Allow Eviq to read accessibility labels and invoke actions in:\n{} (PID {pid})\n\n+                 Labels may contain private data and will be sent to the selected model. Actions may change the application. +                 Eviq will not move your pointer. Permission applies only to this process and chat.",
+                "Allow Eviq to work in this app?\n\n{} (PID {pid})\n\n\
+                 Eviq can read the app's labels and text, press its controls, and type into its fields. \
+                 What it reads may contain private data and is sent to the model you selected. \
+                 It works in the background: your pointer and keyboard stay yours. \
+                 Each action still asks you first. This applies to this app and this chat only.",
                 identity.0.display()
             ))
             .title("Allow real desktop access?")
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom("Allow this app".into(), "Cancel".into()))
             .parent(&window)
-            .show(move |allowed| { let _ = send.send(allowed); });
+            .show(move |allowed| {
+                let _ = send.send(allowed);
+            });
         if !reply.await.unwrap_or(false) {
             return Err("Real desktop access was not granted.".into());
         }
@@ -137,48 +145,84 @@ impl Host {
         tokio::select! {
             biased;
             _ = revoked.wait_for(|revoked| *revoked) => Err("Real desktop access was stopped.".into()),
-            output = tokio::time::timeout(Duration::from_secs(5), async {
-                let mut helper = Command::new("/usr/bin/python3");
-                let parent = std::process::id();
-                unsafe {
-                    helper.pre_exec(move || {
-                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::getppid() as u32 != parent {
-                            return Err(std::io::Error::other("desktop already exited"));
-                        }
-                        Ok(())
-                    });
-                }
-                let mut child = helper.args(["-I", "-u", "-c", include_str!("host_linux.py")])
-                    .env_remove("NO_AT_BRIDGE")
-                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-                    .kill_on_drop(true).spawn().map_err(|_| "Could not start the AT-SPI helper.")?;
-                let mut stdin = child.stdin.take().ok_or("Missing AT-SPI helper input.")?;
-                stdin.write_all(&bytes).await.map_err(|_| "Could not send the accessibility request.")?;
-                drop(stdin);
-                let output = child.wait_with_output().await.map_err(|_| "Could not read the accessibility reply.")?;
-                serde_json::from_slice(&output.stdout).map_err(|_| "AT-SPI is unavailable on this desktop.")
-            }) => output.map_err(|_| "The application did not answer its accessibility request in time.".to_string())?.map_err(str::to_owned),
+            output = tokio::time::timeout(Duration::from_secs(5), helper(&bytes)) => output.map_err(|_| "The application did not answer its accessibility request in time.".to_string())?.map_err(str::to_owned),
         }
+    }
+}
+
+async fn helper(bytes: &[u8]) -> Result<Value, &'static str> {
+    let mut helper = Command::new("/usr/bin/python3");
+    let parent = std::process::id();
+    unsafe {
+        helper.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::other("desktop already exited"));
+            }
+            Ok(())
+        });
+    }
+    let mut child = helper
+        .args(["-I", "-u", "-c", HELPER])
+        .env_remove("NO_AT_BRIDGE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Could not start the AT-SPI helper.")?;
+    let mut stdin = child.stdin.take().ok_or("Missing AT-SPI helper input.")?;
+    stdin.write_all(bytes).await.map_err(|_| "Could not send the accessibility request.")?;
+    drop(stdin);
+    let output = child.wait_with_output().await.map_err(|_| "Could not read the accessibility reply.")?;
+    serde_json::from_slice(&output.stdout).map_err(|_| "AT-SPI is unavailable on this desktop.")
+}
+
+/// Running applications the user could permit. Nothing here reaches the model.
+pub(super) async fn apps() -> Result<Value, String> {
+    let reply = tokio::time::timeout(Duration::from_secs(5), helper(b"{\"action\":\"apps\"}\n"))
+        .await
+        .map_err(|_| "The accessibility bus did not answer in time.")??;
+    match reply["error"].as_str() {
+        Some(error) => Err(error.to_owned()),
+        None => Ok(reply["apps"].clone()),
     }
 }
 
 fn agent_request(input: &Value, pid: u32, identity: &Identity) -> Result<Value, String> {
     let mut output = json!({"pid":pid,"identity":identity,"action":input["action"]});
-    match input["action"].as_str() {
-        Some("tree") => {}
-        Some("invoke") => {
-            for (key, max) in [("name", 160), ("role", 80), ("operation", 80)] {
-                let value = input[key]
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.chars().count() <= max)
-                    .ok_or("Invoke requires a name, role, and listed accessibility operation.")?;
-                output[key] = json!(value);
+    let text = |key: &str, max: usize, empty: bool| {
+        input[key].as_str().filter(|s| (empty || !s.is_empty()) && s.chars().count() <= max).map(Value::from)
+    };
+    let action = input["action"].as_str().unwrap_or_default();
+    match action {
+        "tree" => {
+            if let Some(query) = text("query", 80, false) {
+                output["query"] = query;
+            }
+            output["offset"] = json!(input["offset"].as_u64().unwrap_or(0).min(4096));
+        }
+        "invoke" | "type" | "set" | "read" => {
+            output["name"] = text("name", 160, true).ok_or("Name the element exactly as the tree lists it.")?;
+            output["role"] = text("role", 80, false).ok_or("Give the element's role from the tree.")?;
+            if let Some(nth) = input["nth"].as_u64().filter(|nth| *nth < 512) {
+                output["nth"] = json!(nth);
+            }
+            match action {
+                "invoke" => {
+                    output["operation"] = text("operation", 80, false).ok_or("Give an operation the tree lists for the element.")?
+                }
+                "type" => {
+                    output["text"] = text("text", 8192, true).ok_or("Give the text to enter, at most 8192 characters.")?;
+                    output["append"] = json!(input["append"] == true);
+                }
+                "set" => output["value"] = json!(input["value"].as_f64().ok_or("Give a numeric value.")?),
+                _ => {}
             }
         }
-        _ => return Err("Only tree and invoke are allowed on the real desktop.".into()),
+        _ => return Err("Only tree, invoke, type, set and read are allowed in a real application.".into()),
     }
     Ok(output)
 }
@@ -193,7 +237,14 @@ mod tests {
         let reply = agent_request(&json!({"action":"tree","pid":999}), 42, &identity).unwrap();
         assert_eq!(reply["pid"], 42);
         assert_eq!(reply["identity"], json!(identity));
-        for action in ["open", "screenshot", "click", "key", "batch", "invoke"] {
+        let typed = agent_request(
+            &json!({"action":"type","name":"","role":"text","text":"hi","pid":7,"identity":["/bin/sh","1",0]}),
+            42,
+            &identity,
+        )
+        .unwrap();
+        assert_eq!((typed["pid"].as_u64(), &typed["identity"], typed["text"].as_str()), (Some(42), &json!(identity), Some("hi")));
+        for action in ["open", "screenshot", "click", "key", "batch", "invoke", "type", "set", "apps", "marks"] {
             assert!(agent_request(&json!({"action": action}), 42, &identity).is_err());
         }
     }

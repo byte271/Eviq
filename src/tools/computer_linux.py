@@ -55,22 +55,10 @@ def matching(root, selector):
             if node.get_name() == selector["name"] and node.get_role_name() == selector["role"])
 
 
-def invoke(root, selector):
-    matches = list(matching(root, selector))
-    if len(matches) != 1:
-        raise ValueError("Expected exactly one element with that name and role")
-    interface = matches[0].get_action_iface()
-    if interface is None:
-        raise ValueError("Element does not expose accessibility actions")
-    operations = [i for i in range(min(interface.get_n_actions(), 8)) if interface.get_action_name(i) == selector["operation"]]
-    if len(operations) != 1 or not interface.do_action(operations[0]):
-        raise ValueError("The application did not accept the accessibility action")
-
-
 def batch(process, steps, pictures):
     for index, step in enumerate(steps):
         try:
-            invoke(application_root(process), step)
+            at_act(lambda: descendants(application_root(process)), {"action": "invoke", **step})
             expected = step["expect"]
             until = time.monotonic() + 1.0
             while (next(matching(application_root(process), expected), None) is not None) != expected["present"]:
@@ -206,18 +194,9 @@ def perform(request, pictures):
     if action == "marks":
         return marked_frame(alias, root, request.get("full") is True)
     if action == "tree":
-        controls = []
-        for node in descendants(root):
-            interface = node.get_action_iface()
-            operations = [] if interface is None else [
-                interface.get_action_name(i)[:80] for i in range(min(interface.get_n_actions(), 8))
-            ]
-            name, role = node.get_name() or "", node.get_role_name() or ""
-            if name or operations:
-                controls.append({"name": name[:160], "role": role[:80], "operations": operations})
-        return {"text": json.dumps(controls[:80], ensure_ascii=False)}
-    invoke(root, request)
-    return {"text": "Application accepted the accessibility action. Inspect the tree to verify its effect."}
+        offset = request.get("offset")
+        return {"text": at_describe(descendants(root), request.get("query"), offset if type(offset) is int and offset > 0 else 0)}
+    return {"text": at_act(lambda: descendants(root), request)}
 
 
 def manual_input(action, request):
@@ -266,7 +245,7 @@ def manual_input(action, request):
                 xtst.XTestFakeKeyEvent(display, shift, 0, 0)
     finally:
         xlib.XCloseDisplay(display)
-    return {}
+    return {"text": "Sent. Look at the screen or the tree to see what changed."}
 
 
 for line in sys.stdin:

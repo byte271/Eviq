@@ -30,19 +30,34 @@ def walk(root):
         nodes.extend(node.get_child_at_index(i) for i in range(count))
 
 
-def operations(node):
-    action = node.get_action_iface()
-    return [] if action is None else [
-        action.get_action_name(i) for i in range(min(action.get_n_actions(), 8))
-    ]
+def running():
+    """Applications on the accessibility bus that the user could permit."""
+    Atspi.init()
+    desktop = Atspi.get_desktop(0)
+    found = []
+    for index in range(min(desktop.get_child_count() if desktop else 0, 512)):
+        node = desktop.get_child_at_index(index)
+        try:
+            pid = node.get_process_id()
+            if pid <= 1 or pid == os.getppid() or os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue
+            windows = [node.get_child_at_index(i) for i in range(min(node.get_child_count(), 16))]
+            titles = [w.get_name() for w in windows if w is not None and w.get_name()]
+            if not titles:
+                continue
+            found.append({"pid": pid, "name": (node.get_name() or os.path.basename(os.readlink(f"/proc/{pid}/exe")))[:80],
+                          "window": titles[0][:120], "exe": os.readlink(f"/proc/{pid}/exe")})
+        except Exception:
+            continue
+    return {"apps": found[:64]}
 
 
 def perform(request):
     pid, expected, action = request["pid"], request["identity"], request["action"]
     if expected[2] != os.getuid() or identity(pid) != expected:
         raise ValueError("The permitted application changed or exited.")
-    if action not in ("tree", "invoke"):
-        raise ValueError("Only accessibility tree and named actions are available.")
+    if action not in ("tree", "invoke", "type", "set", "read"):
+        raise ValueError("That action is not available in a real application.")
     Atspi.init()
     desktop = Atspi.get_desktop(0)
     if desktop is None or desktop.get_child_count() > 512:
@@ -52,26 +67,23 @@ def perform(request):
     if len(roots) != 1:
         raise ValueError("The permitted process must expose exactly one AT-SPI application.")
     root = roots[0]
-    if action == "tree":
-        controls = []
+
+    def nodes():
         for node in walk(root):
-            name, role, actions = node.get_name() or "", node.get_role_name() or "", operations(node)
-            if name or actions:
-                controls.append({"name": name[:160], "role": role[:80], "operations": [a[:80] for a in actions]})
-        if identity(pid) != expected:
-            raise ValueError("The permitted application changed or exited.")
-        return {"text": json.dumps(controls[:80], ensure_ascii=False)}
-    matches = [node for node in walk(root) if node.get_name() == request["name"] and node.get_role_name() == request["role"]]
-    if len(matches) != 1 or matches[0].get_process_id() != pid or identity(pid) != expected:
-        raise ValueError("Expected exactly one matching control in the permitted process.")
-    node = matches[0]
-    indices = [i for i, name in enumerate(operations(node)) if name == request["operation"]]
-    if len(indices) != 1 or not node.get_action_iface().do_action(indices[0]):
-        raise ValueError("The permitted application did not accept that action.")
-    return {"text": "Application accepted the action. Inspect its tree to verify the result."}
+            if node.get_process_id() == pid:
+                yield node
+
+    if action == "tree":
+        text = at_describe(nodes(), request.get("query"), request.get("offset") or 0)
+    else:
+        text = at_act(nodes, request)
+    if identity(pid) != expected:
+        raise ValueError("The permitted application changed or exited.")
+    return {"text": text}
 
 
 try:
-    print(json.dumps(perform(json.loads(sys.stdin.readline()))))
+    request = json.loads(sys.stdin.readline())
+    print(json.dumps(running() if request.get("action") == "apps" else perform(request)))
 except Exception as error:
     print(json.dumps({"error": str(error)[:512]}))

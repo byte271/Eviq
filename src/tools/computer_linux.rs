@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use super::{Ctx, Effect, Outcome, Tool, spec, str_arg};
 
-const HELPER: &str = include_str!("computer_linux.py");
+const HELPER: &str = concat!(include_str!("atspi.py"), "\n", include_str!("computer_linux.py"));
 const PROGRAMS: &[&str] = &["/usr/bin/bwrap", "/usr/bin/dbus-run-session", "/usr/bin/xvfb-run", "/usr/bin/Xvfb", "/usr/bin/python3"];
 
 pub fn readiness() -> String {
@@ -160,12 +160,42 @@ pub(crate) async fn serve_live() -> Result<()> {
     }
 }
 
+/// Checks the element a model names, so the helper never sees a malformed selector.
+pub(crate) fn selector(input: &Value, action: &str) -> Result<()> {
+    let needs: &[&str] = match action {
+        "invoke" => &["role", "operation"],
+        "type" | "set" | "read" => &["role"],
+        _ => return Ok(()),
+    };
+    ensure!(input["name"].is_string(), "{action} needs the element's name from the tree (it may be empty)");
+    ensure!(needs.iter().all(|key| !str_arg(input, key).is_empty()), "{action} needs name, {}", needs.join(" and "));
+    ensure!(input["nth"].is_null() || input["nth"].as_u64().is_some(), "nth must be a whole number from the tree");
+    match action {
+        "type" => ensure!(input["text"].as_str().is_some_and(|text| text.len() <= 8192), "type needs text of at most 8192 bytes"),
+        "set" => ensure!(input["value"].is_number(), "set needs a numeric value"),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn request(mut input: Value, apps: &std::collections::BTreeMap<String, std::path::PathBuf>) -> Result<Value> {
     let action = str_arg(&input, "action");
-    ensure!(matches!(action, "open" | "tree" | "invoke" | "batch" | "marks" | "screenshot"), "unknown computer action");
-    if action == "invoke" {
-        ensure!(["name", "role", "operation"].iter().all(|key| !str_arg(&input, key).is_empty()), "invoke needs name, role and operation");
-    } else if action == "batch" {
+    ensure!(
+        matches!(action, "open" | "tree" | "invoke" | "type" | "set" | "read" | "batch" | "marks" | "screenshot" | "click" | "key"),
+        "unknown computer action"
+    );
+    selector(&input, action)?;
+    if action == "click" {
+        let inside = |key: &str, limit: i64| input[key].as_i64().is_some_and(|at| (0..limit).contains(&at));
+        ensure!(inside("x", 1280) && inside("y", 800), "click needs x and y inside the 1280×800 desktop");
+        return Ok(json!({"action":"live_click", "x":input["x"], "y":input["y"]}));
+    }
+    if action == "key" {
+        let key = str_arg(&input, "key");
+        ensure!(!key.is_empty() && key.chars().count() <= 16, "key needs one character or a key name such as Enter");
+        return Ok(json!({"action":"live_key", "key":key}));
+    }
+    if action == "batch" {
         let steps = input["steps"].as_array().filter(|steps| (1..=8).contains(&steps.len())).context("batch needs 1–8 steps")?;
         for step in steps {
             ensure!(
@@ -195,10 +225,13 @@ impl Tool for Computer {
     fn spec(&self) -> crate::message::ToolSpec {
         spec(
             "computer",
-            "Control an isolated Linux desktop with no network or workspace access. Open a configured app by alias, inspect its AT-SPI tree, or invoke a unique element by exact name and role without moving the pointer. Use marks for a screenshot with numbered controls: subsequent calls attach only the changed pixel rectangle [left, top, right, bottom] unless full=true. Use screenshot for an unmarked full frame. Use batch for up to 8 actions in one app; each needs a tree postcondition and the first failure stops the batch.",
+            "Control an isolated Linux desktop with no network or workspace access. Open a configured app by alias, then work through its accessibility tree: tree lists controls with their states, text and values (filter with query, page with offset); invoke runs a listed operation; type replaces the text of an editable field (append=true adds to it); set changes a slider or spin value; read returns an element's full text. Elements are named by exact name and role, plus nth when the tree shows one. Use batch for up to 8 invoke steps, each with a tree postcondition; the first failure stops it. Only when a control is missing from the tree, use marks or screenshot to see the screen, then click x,y and key (one character or Enter, Tab, Escape, Backspace, arrows). After marks, later calls attach only the changed rectangle unless full=true.",
             json!({"type":"object","properties":{
-                "action":{"enum":["open","tree","invoke","batch","marks","screenshot"]},
+                "action":{"enum":["open","tree","invoke","type","set","read","batch","marks","screenshot","click","key"]},
                 "app":{"type":"string"},"name":{"type":"string"},"role":{"type":"string"},
+                "nth":{"type":"integer","minimum":0},"query":{"type":"string"},"offset":{"type":"integer","minimum":0},
+                "text":{"type":"string"},"append":{"type":"boolean"},"value":{"type":"number"},
+                "x":{"type":"integer"},"y":{"type":"integer"},"key":{"type":"string"},
                 "full":{"type":"boolean","description":"Send a full marked frame instead of only the changed region"},
                 "operation":{"type":"string","description":"Exact accessibility action listed in the tree"},
                 "steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
@@ -219,6 +252,9 @@ impl Tool for Computer {
         let app = str_arg(input, "app");
         let detail = match action {
             "invoke" => format!(": {} {} {:?}", str_arg(input, "operation"), str_arg(input, "role"), str_arg(input, "name")),
+            "type" | "set" | "read" => format!(": {} {:?}", str_arg(input, "role"), str_arg(input, "name")),
+            "click" | "live_click" => format!(": {},{}", input["x"], input["y"]),
+            "key" | "live_key" => format!(": {}", str_arg(input, "key")),
             "batch" => format!(": {}", input["steps"]),
             _ => String::new(),
         };
@@ -270,10 +306,12 @@ impl Tool for HostComputer {
     fn spec(&self) -> crate::message::ToolSpec {
         spec(
             "host_computer",
-            "Inspect (tree) or invoke an exact name, role, and listed accessibility operation in the one user-selected real desktop application. Both actions require approval. Never moves the host pointer or captures screenshots.",
+            "Work in the one real desktop application the user granted for this chat, in the background, without moving their pointer, typing on their keyboard or taking screenshots. tree lists controls with states, text and values (filter with query, page with offset); invoke runs a listed operation; type replaces an editable field's text (append=true adds to it); set changes a slider or spin value; read returns an element's full text. Name elements by exact name and role, plus nth when the tree shows one. Every call asks the user first.",
             json!({"type":"object","properties":{
-                "action":{"enum":["tree","invoke"]},"name":{"type":"string"},
-                "role":{"type":"string"},"operation":{"type":"string"}
+                "action":{"enum":["tree","invoke","type","set","read"]},"name":{"type":"string"},
+                "role":{"type":"string"},"operation":{"type":"string"},
+                "nth":{"type":"integer","minimum":0},"query":{"type":"string"},"offset":{"type":"integer","minimum":0},
+                "text":{"type":"string"},"append":{"type":"boolean"},"value":{"type":"number"}
             },"required":["action"]}),
         )
     }
@@ -289,6 +327,9 @@ impl Tool for HostComputer {
     fn run<'a>(&'a self, input: Value, _: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let _guard = self.0.lock().await;
+            let action = str_arg(&input, "action").to_owned();
+            ensure!(matches!(action.as_str(), "tree" | "invoke" | "type" | "set" | "read"), "unknown host_computer action");
+            selector(&input, &action)?;
             let title = self.title(&input);
             let response = tokio::task::spawn_blocking(move || {
                 crate::desktop::emit(&json!({"type":"computer_host_request","input":input}));
@@ -341,7 +382,14 @@ window.move(50, 50)
 window.set_default_size(180, 60)
 button = Gtk.Button(label="Before")
 button.connect("clicked", lambda control: control.set_label("After" if control.get_label() == "Before" else "Before"))
-window.add(button)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+entry = Gtk.Entry()
+entry.get_accessible().set_name("Note")
+scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 10, 1)
+scale.get_accessible().set_name("Level")
+for child in (button, entry, scale):
+    box.add(child)
+window.add(box)
 window.show_all()
 Gtk.main()
 ''')
@@ -389,11 +437,29 @@ os.chmod("/tmp/fixture", 0o700)
             assert!(reply["pictures"][0].as_str().unwrap().starts_with("iVBOR"));
             let reply = session.request(&tree).await.unwrap();
             assert!(reply["text"].as_str().is_some_and(|text| text.contains("After")), "{reply}");
+            let reply = session.request(&json!({"action":"tree","app":"fixture","query":"note"})).await.unwrap();
+            assert!(reply["text"].as_str().is_some_and(|text| text.contains("editable") && !text.contains("push button")), "{reply}");
+            let field = json!({"app":"fixture","name":"Note","role":"text"});
+            let mut typed = field.clone();
+            typed["action"] = json!("type");
+            typed["text"] = json!("hello from Eviq");
+            let reply = session.request(&typed).await.unwrap();
+            assert_eq!(reply["text"], "Text entered.", "{reply}");
+            let mut read = field.clone();
+            read["action"] = json!("read");
+            assert_eq!(session.request(&read).await.unwrap()["text"], "hello from Eviq");
+            let level = json!({"action":"set","app":"fixture","name":"Level","role":"slider","value":7});
+            let reply = session.request(&level).await.unwrap();
+            assert!(reply["text"].as_str().is_some_and(|text| text.contains('7')), "{reply}");
+            let reply = session.request(&json!({"action":"set","app":"fixture","name":"Level","role":"slider","value":70})).await.unwrap();
+            assert!(reply["error"].as_str().is_some_and(|error| error.contains("between")), "{reply}");
+            let reply = session.request(&json!({"action":"read","app":"fixture","name":"Missing","role":"text"})).await.unwrap();
+            assert!(reply["error"].as_str().is_some_and(|error| error.contains("found 0")), "{reply}");
             let response = session.request(&json!({"action":"screenshot"})).await.unwrap();
             assert!(response["png"].as_str().is_some_and(|image| image.starts_with("iVBOR")), "{response}");
             let initial = session.request(&json!({"action":"live_frame"})).await.unwrap();
             assert!(initial["png"].as_str().is_some_and(|image| image.starts_with("iVBOR")), "{initial}");
-            let reply = session.request(&json!({"action":"live_click","x":120,"y":75})).await.unwrap();
+            let reply = session.request(&json!({"action":"live_click","x":120,"y":62})).await.unwrap();
             assert!(reply.get("error").is_none(), "{reply}");
             let reply = session.request(&json!({"action":"live_key","key":"F"})).await.unwrap();
             assert!(reply.get("error").is_none(), "{reply}");

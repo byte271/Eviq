@@ -236,6 +236,18 @@ async fn host_desktop(app: AppHandle, project: String, session: String, pid: Opt
 }
 
 #[tauri::command]
+async fn host_apps() -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        host::apps().await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Working in your real apps is not available on this platform yet.".into())
+    }
+}
+
+#[tauri::command]
 async fn live_desktop(state: State<'_, Desktop>, project: String, session: String, control: Value) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
@@ -666,6 +678,7 @@ fn main() {
             forget_key,
             live_desktop,
             host_desktop,
+            host_apps,
             session_data,
             project_info,
             network_data,

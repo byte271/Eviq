@@ -34,6 +34,18 @@ pub(super) fn card(
                 input["name"].as_str().unwrap_or("")
             )
         }
+        "computer" | "host_computer" if input["action"] == "type" => {
+            let text: String = input["text"].as_str().unwrap_or("").chars().take(400).collect();
+            format!("{} {:?}\n{text}", input["role"].as_str().unwrap_or(""), input["name"].as_str().unwrap_or(""))
+        }
+        "computer" | "host_computer" if input["action"] == "set" => {
+            format!("{} {:?} = {}", input["role"].as_str().unwrap_or(""), input["name"].as_str().unwrap_or(""), input["value"])
+        }
+        "computer" | "host_computer" if input["action"] == "read" => {
+            format!("{} {:?}", input["role"].as_str().unwrap_or(""), input["name"].as_str().unwrap_or(""))
+        }
+        "computer" if input["action"] == "click" => format!("click at {}, {}", input["x"], input["y"]),
+        "computer" if input["action"] == "key" => format!("key {}", input["key"].as_str().unwrap_or("")),
         _ => String::new(),
     };
     let files = input["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).chain(input["path"].as_str());
@@ -64,7 +76,12 @@ pub(super) fn card(
         ("host_computer", _) if input["action"] == "tree" => {
             "Read accessibility labels from the permitted real desktop app and share them with the selected model.".into()
         }
-        ("host_computer", _) => "Invoke the listed accessibility action in the permitted real desktop app.".into(),
+        ("host_computer", _) if input["action"] == "read" => {
+            "Read this element's text from the permitted real desktop app and share it with the selected model.".into()
+        }
+        ("host_computer", _) if input["action"] == "type" => "Enter this text into a field of the permitted real desktop app.".into(),
+        ("host_computer", _) if input["action"] == "set" => "Change this value in the permitted real desktop app.".into(),
+        ("host_computer", _) => "Press this control in the permitted real desktop app.".into(),
         ("browser", _) if input["action"] == "login" => "Fill the saved sign-in credentials in the browser.".into(),
         ("browser", _) => format!("Run the browser action: {}.", input["action"].as_str().unwrap_or("unspecified")),
         ("fetch", _) => "Download content from the supplied URL.".into(),
