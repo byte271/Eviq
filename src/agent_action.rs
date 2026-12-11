@@ -49,6 +49,10 @@ pub(super) fn control_line(line: &str) -> &str {
     line.strip_prefix('[').and_then(|x| x.strip_suffix(']')).map(str::trim).unwrap_or(line)
 }
 
+fn is_plain_tool(name: &str) -> bool {
+    matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs" | "web_search")
+}
+
 pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
     let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
@@ -64,7 +68,7 @@ pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
         } else {
             continue;
         };
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs") {
+        if !is_plain_tool(name) {
             continue;
         }
         let rest = &lines[i + 1..];
@@ -156,9 +160,7 @@ pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
                 let t = control_line(l);
                 t == "<<<"
                     || matches!(t, "NEW" | "NEW <<<" | "Cause" | "Trace")
-                    || t.strip_prefix("ACTION:").or_else(|| t.strip_prefix("ACTION ")).is_some_and(|name| {
-                        matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs")
-                    })
+                    || t.strip_prefix("ACTION:").or_else(|| t.strip_prefix("ACTION ")).is_some_and(|name| is_plain_tool(name.trim()))
                     || t.starts_with("Expectation:")
                     || t.starts_with("Requirements:")
                     || t.starts_with("Cause:")
@@ -169,6 +171,11 @@ pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             let new_end = explicit_end.or(recovered_end)?;
             let new = clean(&new_body[..new_end]);
             return Some((name.into(), json!({"path": path, "edits": [{"old": old, "new": new}]})));
+        }
+        if name == "web_search" {
+            let line = rest.iter().find(|line| !line.trim().is_empty())?;
+            let query = control_line(line).strip_prefix("QUERY:")?.trim();
+            return (!query.is_empty()).then(|| (name.into(), json!({"query": query})));
         }
         if name == "recall" {
             if let Some(id) = field("TOOL_ID:") {
@@ -308,9 +315,7 @@ pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
 pub(super) fn has_plain_action_marker(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim();
-        line.strip_prefix("ACTION:")
-            .or_else(|| line.strip_prefix("ACTION "))
-            .is_some_and(|name| matches!(name.trim(), "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs"))
+        line.strip_prefix("ACTION:").or_else(|| line.strip_prefix("ACTION ")).is_some_and(|name| is_plain_tool(name.trim()))
     })
 }
 
@@ -322,7 +327,7 @@ pub(crate) fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     for (i, line) in trimmed.lines().enumerate() {
         let Some(raw_name) = line.strip_prefix("Tool:") else { continue };
         let name = raw_name.trim().trim_matches('`');
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs") {
+        if !is_plain_tool(name) {
             continue;
         }
         let rest = trimmed.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
@@ -342,7 +347,7 @@ pub(crate) fn displayed_tool_call(text: &str) -> Option<(String, Value)> {
     let value: Value = serde_json::from_str(&completed).ok()?;
     let obj = value.as_object()?;
     if let Some(name) = obj.get("name").or_else(|| obj.get("tool")).and_then(Value::as_str) {
-        if !matches!(name, "read" | "write" | "edit" | "shell" | "grep" | "find" | "recall" | "tasks" | "jobs") {
+        if !is_plain_tool(name) {
             return None;
         }
         let input = obj.get("arguments").or_else(|| obj.get("input")).or_else(|| obj.get("parameters"))?;
