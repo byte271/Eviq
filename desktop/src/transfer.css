@@ -1,6 +1,6 @@
 .transfer-dialog { width: min(620px, calc(100vw - 36px)); }
 .transfer-dialog fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
-.transfer-dialog label { display: grid; gap: 6px; margin: 14px 0; font-size: .87rem; }
+.transfer-dialog :is(label, .transfer-field) { display: grid; gap: 6px; margin: 14px 0; font-size: .87rem; }
 .transfer-dialog .transfer-checkbox { display: flex; align-items: center; gap: 8px; }
 .transfer-dialog input { font-family: var(--mono); }
 .transfer-path, .transfer-copy { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

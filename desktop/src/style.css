@@ -93,8 +93,8 @@ h1, h2, h3, p { margin: 0; }
 .choice[data-order="13"] { animation-delay: 416ms; }.choice[data-order="14"] { animation-delay: 448ms; }
 .choice[data-order="15"] { animation-delay: 480ms; }.choice[data-order="16"] { animation-delay: 512ms; }
 .provider form, .modal { width: min(100%, 440px); display: grid; gap: 14px; padding: 24px; border: 1px solid var(--border); border-radius: 16px; background: var(--panel); box-shadow: var(--shadow-2); text-align: left; }
-.provider label { display: grid; gap: 6px; font-size: .85rem; font-weight: 650; }
-:is(input:not([type="checkbox"]), select, textarea) { width: 100%; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--ink); padding: 10px 12px; }
+.provider :is(label, .provider-field) { display: grid; gap: 6px; font-size: .85rem; font-weight: 650; }
+:is(input:not([type="checkbox"]), textarea) { width: 100%; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--ink); padding: 10px 12px; }
 input[type="checkbox"] { accent-color: var(--accent); }
 .hint, .setup .hint { color: var(--dim); font-size: .79rem; text-align: left; }
 .actions { display: flex; justify-content: end; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -107,7 +107,8 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .workspace { height: 100vh; display: grid; grid-template: 53px minmax(0, 1fr) / minmax(169px, .83fr) minmax(350px, 2.7fr) minmax(200px, 1.1fr); }
 .top { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; padding: 0 16px; border-bottom: 1px solid var(--border); background: #151515; }
 .top-label { font: .67rem var(--mono); color: var(--dim); letter-spacing: .13em; border-left: 1px solid var(--border); padding-left: 14px; }
-.top button { margin-left: auto; }
+.workspace-nav { display: flex; gap: 5px; }
+.model-control { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side, .review { padding: 14px 11px; min-width: 0; overflow-y: auto; background: var(--panel); display: flex; flex-direction: column; gap: 5px; }
 .side { border-right: 1px solid var(--border); }
 .review { border-left: 1px solid var(--border); }

@@ -17,7 +17,12 @@
 .network-mode, .network-policy > section { padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
 .network-policy { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .network-policy form { display: flex; flex-wrap: wrap; gap: 8px; }
-.workspace-dialog :is(input:not([type=checkbox]), select) { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--raised); color: var(--ink); }
+.workspace-dialog input:not([type=checkbox]) { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--raised); color: var(--ink); }
+.network-switch { display: inline-flex; gap: 8px; align-items: center; flex: none; min-width: 84px; background: transparent; border-color: transparent; }
+.switch-track { display: inline-flex; align-items: center; width: 36px; height: 20px; border-radius: 20px; border: 1px solid var(--muted); background: var(--bg); }
+.switch-track::before { content: ""; width: 14px; height: 14px; margin-left: 2px; border-radius: 50%; background: var(--muted); transition: transform var(--fast) var(--ease); }
+.network-switch[aria-checked="true"] .switch-track { border-color: var(--accent); background: var(--accent); }
+.network-switch[aria-checked="true"] .switch-track::before { background: var(--bg); transform: translateX(16px); }
 .network-policy input { flex: 1; width: 110px; }
 .network-rule { margin-top: 8px; }
 .network-rule code { flex: 1; overflow-wrap: anywhere; }

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { For, Show, createSignal, onMount } from "solid-js";
+import { Select } from "./select";
 import "./network.css";
 import "./transfer.css";
 
@@ -116,9 +117,10 @@ export default function Transfer(props: {
         <form onSubmit={event => { event.preventDefault(); void exportPackage(); }}>
           <p class="hint">Export the selected session as an encrypted .eviq package. Choose how much code to include.</p>
           <fieldset disabled={busy()}>
-            <label>Code to include<select value={code()} onChange={event => setCode(event.currentTarget.value as Code)}>
-              <option value="none">None — session only</option><option value="diff">Diff — changes since the task began</option><option value="full">Full — workspace code and snapshots</option>
-            </select></label>
+            <div class="transfer-field"><span>Code to include</span><Select<Code> label="Code to include" value={code()} onChange={setCode} disabled={busy()} options={[
+              { value: "none", label: "None — session only" }, { value: "diff", label: "Diff — changes since the task began" },
+              { value: "full", label: "Full — workspace code and snapshots" },
+            ]} /></div>
             <label class="transfer-checkbox"><input type="checkbox" checked={redact()} onChange={event => setRedact(event.currentTarget.checked)} /> Redact personal information</label>
             <p class="hint">Redaction replaces recognized personal identifiers. Recognized secrets are excluded or block export regardless of this setting.</p>
           </fieldset>

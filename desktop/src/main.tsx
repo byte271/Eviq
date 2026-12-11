@@ -4,6 +4,7 @@ import { ErrorBoundary, For, Show, createSignal, lazy, onCleanup, onMount } from
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import { outputLines } from "./tool-output";
+import { Select } from "./select";
 import type { Action } from "./timeline";
 import "./style.css";
 import "./polish.css";
@@ -318,11 +319,12 @@ function App() {
           <p>Use a local model or connect directly to your provider.</p>
         </div>
         <form onSubmit={e => { e.preventDefault(); void connect(); }}>
-          <label>Provider<select value={provider()} onChange={e => {
-            const selected = e.currentTarget.value as Provider;
+          <div class="provider-field"><span>Provider</span><Select<Provider> label="Provider" value={provider()} disabled={testing()} options={[
+            { value: "local", label: "Local · Ollama" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" },
+          ]} onChange={selected => {
             setProvider(selected); setKey(""); setProviderIssue("");
             setModel(selected === "local" ? "qwen3-coder" : selected === "anthropic" ? "claude-sonnet-4-6" : "gpt-5");
-          }}><option value="local">Local · Ollama</option><option value="anthropic">Anthropic</option><option value="openai">OpenAI</option></select></label>
+          }} /></div>
           <label>Model<input required value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
           <Show when={provider() !== "local"} fallback={<p class="hint">Tests the local model service at 127.0.0.1:11434.</p>}>
             <label>API key<input type="password" required value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
@@ -339,9 +341,11 @@ function App() {
     <Show when={screen() === "workspace"}>
       <main class="workspace">
         <header class="top"><Logo small /><span class="top-label">WORKSPACE</span>
-          <button class="quiet" onClick={() => setNetwork(true)}>Network</button>
-          <button class="quiet" onClick={() => setShowTimeline(true)}>Timeline</button>
-          <button class="quiet" disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
+          <nav class="workspace-nav" aria-label="Workspace tools">
+            <button class="quiet" onClick={() => setNetwork(true)}>Network</button>
+            <button class="quiet" onClick={() => setShowTimeline(true)}>Timeline</button>
+          </nav>
+          <button class="quiet model-control" title={connected() ? model() : undefined} disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
         </header>
         <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
         <Show when={showTimeline()}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={() => setShowTimeline(false)} /></Show>
@@ -358,7 +362,7 @@ function App() {
           }</For>
           <div class="pane-heading session-header"><span>SESSIONS</span><button aria-label="New session" disabled={busy() || !project()} onClick={clearTurn}><PlusIcon /></button></div>
           <For each={sessions()} fallback={<p class="hint">No saved sessions here yet.</p>}>{item => <button classList={{ row: true, current: item.id === session() }} disabled={busy()} onClick={() => void loadSession(item.id)}>{item.title || item.id}</button>}</For>
-          <div class="pane-heading session-header">WORKSPACE TRANSFER</div>
+          <div class="pane-heading session-header"><span>TRANSFER</span></div>
           <button class="row" disabled={busy() || !session()} onClick={() => setTransfer("export")}>Export workspace</button>
           <button class="row" disabled={busy()} onClick={() => setTransfer("import")}>Import workspace</button>
           <span class="sidebar-foot">{choice() && choice() !== "None of these" ? `Familiar with ${choice()}` : "Your work stays in view."}</span>

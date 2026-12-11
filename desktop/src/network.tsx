@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { Select } from "./select";
 import "./network.css";
 
 type Rule = "allow" | "deny";
@@ -62,13 +63,16 @@ export default function NetworkPanel(props: { close: () => void }) {
         <div><strong>{current().policy.offline ? "Offline for managed tools" : "Managed connections enabled"}</strong>
           <p class="hint">Offline blocks new proxy connections. Existing tunnels may finish. Model providers and unrestricted processes are not covered.</p></div>
         <button role="switch" aria-label="Offline for managed tools" aria-checked={current().policy.offline} disabled={writing()}
-          onClick={() => update(policy => ({ ...policy, offline: !policy.offline }))}>{current().policy.offline ? "On" : "Off"}</button>
+          class="network-switch" onClick={() => update(policy => ({ ...policy, offline: !policy.offline }))}>
+          <span class="switch-track" aria-hidden="true" /><span aria-hidden="true">{current().policy.offline ? "On" : "Off"}</span>
+        </button>
       </section>
       <div class="network-policy">
         <section><h3>Domain rules</h3><p class="hint">Use an exact host or *.example.com for subdomains.</p>
           <form onSubmit={event => { event.preventDefault(); update(policy => ({ ...policy, domains: { ...policy.domains, [domain().trim()]: rule() } })); }}>
             <input aria-label="Domain" value={domain()} onInput={e => setDomain(e.currentTarget.value)} placeholder="example.com" required />
-            <select aria-label="Rule action" value={rule()} onChange={e => setRule(e.currentTarget.value as Rule)}><option value="deny">Deny</option><option value="allow">Allow</option></select>
+            <Select<Rule> label="Rule action" value={rule()} onChange={setRule} disabled={writing()}
+              options={[{ value: "deny", label: "Deny" }, { value: "allow", label: "Allow" }]} />
             <button disabled={writing()}>Save rule</button>
           </form>
           <For each={Object.entries(current().policy.domains)}>{([host, action]) =>
@@ -79,9 +83,8 @@ export default function NetworkPanel(props: { close: () => void }) {
         </section>
         <section><h3>Upstream proxy</h3><p class="hint">If an upstream is set and cannot connect, Eviq blocks the connection instead of going direct.</p>
           <form onSubmit={event => { event.preventDefault(); const selected = kind(); update(policy => ({ ...policy, upstream: selected ? { kind: selected, address: address().trim() } : null })); }}>
-            <select aria-label="Upstream protocol" value={kind()} onChange={e => setKind(e.currentTarget.value as ReturnType<typeof kind>)}>
-              <option value="">No upstream</option><option value="http">HTTP CONNECT</option><option value="socks5">SOCKS5</option>
-            </select>
+            <Select<ReturnType<typeof kind>> label="Upstream protocol" value={kind()} onChange={setKind} disabled={writing()}
+              options={[{ value: "", label: "No upstream" }, { value: "http", label: "HTTP CONNECT" }, { value: "socks5", label: "SOCKS5" }]} />
             <Show when={kind()}><input aria-label="Upstream address" placeholder="127.0.0.1:1080" value={address()} onInput={e => setAddress(e.currentTarget.value)} required /></Show>
             <button disabled={writing()}>Save upstream</button>
           </form>
