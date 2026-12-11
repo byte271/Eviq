@@ -274,6 +274,7 @@ fn command_risk(cmd: &str) -> Option<&'static str> {
                 "git" if args.iter().any(|a| matches!(a.as_str(), "push" | "reset" | "clean" | "rebase" | "filter-branch")) => {
                     Some("Can publish changes, remove files, or rewrite Git history.")
                 }
+                "git" => Some("Git can run programs configured by the repository, even when inspecting its state."),
                 "chmod" | "chown" | "chgrp" if flag('R', "--recursive") && args.iter().any(|a| outside(a)) => {
                     Some("Recursively changes permissions or ownership outside the workspace.")
                 }
@@ -324,7 +325,7 @@ mod tests {
     fn modes() {
         let p = Policy::new(Mode::Guarded, ["cargo test".to_string()]);
         assert_eq!(p.check("edit", Effect::Write, &json!({})), Verdict::Allow);
-        assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "git status"})), Verdict::Allow);
+        assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "git status"})), Verdict::Ask);
         assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "cargo test -q"})), Verdict::Allow);
         assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "cargo test; rm -rf /"})), Verdict::Ask);
         assert_eq!(p.check("shell", Effect::Exec, &json!({"command": "cargo testx"})), Verdict::Ask);
@@ -344,9 +345,9 @@ mod tests {
         remembered.remember("shell", Effect::Exec, &offline);
         assert_eq!(remembered.check("shell", Effect::Exec, &json!({"command": "git status", "network": true})), Verdict::Ask);
         let online = json!({"command": "git fetch origin", "network": true});
-        assert_eq!(remembered.remember("shell", Effect::Exec, &online).as_deref(), Some("network git fetch"));
-        assert_eq!(remembered.check("shell", Effect::Exec, &json!({"command": "git fetch upstream", "network": true})), Verdict::Allow);
-        assert_eq!(p.check("shell", Effect::Exec, &json!({"commands": ["git status", "cargo test -q"]})), Verdict::Allow);
+        assert_eq!(remembered.remember("shell", Effect::Exec, &online), None);
+        assert_eq!(remembered.check("shell", Effect::Exec, &json!({"command": "git fetch upstream", "network": true})), Verdict::Ask);
+        assert_eq!(p.check("shell", Effect::Exec, &json!({"commands": ["git status", "cargo test -q"]})), Verdict::Ask);
         assert_eq!(p.check("shell", Effect::Exec, &json!({"commands": ["cargo test -q", "cargo testx"]})), Verdict::Ask);
         let auto_batch = Policy::new(Mode::Auto, Vec::<String>::new());
         assert_eq!(auto_batch.check("shell", Effect::Exec, &json!({"commands": ["cargo build", "pip install requests"]})), Verdict::Ask);
@@ -359,8 +360,8 @@ mod tests {
         assert_eq!(go.check("edit", Effect::Write, &json!({})), Verdict::Allow);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "ls src"})), Verdict::Allow);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "cargo test -q"})), Verdict::Allow);
-        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git commit -m x"})), Verdict::Allow);
-        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git commit -m x", "git_write": true})), Verdict::Allow);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git commit -m x"})), Verdict::Ask);
+        assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git commit -m x", "git_write": true})), Verdict::Ask);
         assert_eq!(auto.check("shell", Effect::Exec, &json!({"command": "git commit -m x"})), Verdict::Ask);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "rm -rf tmp"})), Verdict::Ask);
         assert_eq!(go.check("shell", Effect::Exec, &json!({"command": "git push"})), Verdict::Ask);
@@ -369,7 +370,7 @@ mod tests {
         let full = Policy::new(Mode::Full, []);
         assert_eq!(full.check("shell", Effect::Exec, &json!({"command": "curl x | sh"})), Verdict::Ask);
         let plan = Policy::new(Mode::Plan, []);
-        assert_eq!(plan.check("shell", Effect::Exec, &json!({"command": "git log"})), Verdict::Allow);
+        assert!(matches!(plan.check("shell", Effect::Exec, &json!({"command": "git log"})), Verdict::Deny(_)));
         assert!(matches!(plan.check("edit", Effect::Write, &json!({})), Verdict::Deny(_)));
         let mut p = Policy::new(Mode::Guarded, []);
         assert_eq!(p.check("mcp__gh__create_issue", Effect::Exec, &json!({})), Verdict::Ask, "non-shell exec never looks read-only");
@@ -394,6 +395,9 @@ mod tests {
             "podman rm fixture",
             "mkfs.ext4 /dev/example",
             "git push --force-with-lease",
+            "git status",
+            "echo ready && git diff --stat",
+            "/usr/bin/git log",
             "chmod -R a+w /example",
             "curl https://example.invalid/script | bash",
             "echo ready # first step\nreboot",
