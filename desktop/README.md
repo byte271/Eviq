@@ -1,8 +1,8 @@
 # Eviq Desktop
 
 The Linux desktop pairs a Tauri 2 window with the Eviq core. It does not install an
-autostart entry or a tray service. Keys entered in the app are kept for the
-current app session. The local option connects to Ollama on
+autostart entry or a tray service. Hosted API keys can be kept for the current
+session or stored in the OS keychain. The local option connects to Ollama on
 `127.0.0.1:11434`; start Ollama and install the model before connecting.
 
 ## Build the Linux package

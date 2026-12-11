@@ -1,3 +1,4 @@
+mod credentials;
 #[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
@@ -15,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Provider {
     Local,
@@ -28,6 +29,16 @@ struct Connection {
     provider: Provider,
     model: String,
     key: String,
+}
+
+impl Provider {
+    fn credential_name(self) -> Result<&'static str, String> {
+        match self {
+            Self::Local => Err("Local models do not use API keys.".into()),
+            Self::Anthropic => Ok("anthropic"),
+            Self::Openai => Ok("openai"),
+        }
+    }
 }
 
 struct Turn {
@@ -74,7 +85,8 @@ impl Connection {
         if !self.key.starts_with(prefix)
             || self.key.len() <= prefix.len() + 12
             || self.key.len() > 512
-            || self.key.chars().any(char::is_whitespace)
+            || !self.key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || matches!(self.provider, Provider::Openai) && self.key.starts_with("sk-ant-")
         {
             return Err(format!("This provider expects a key starting with {prefix}."));
         }
@@ -95,7 +107,21 @@ impl Connection {
 }
 
 #[tauri::command]
-async fn connect(state: State<'_, Desktop>, connection: Connection) -> Result<(), String> {
+async fn connect(state: State<'_, Desktop>, mut connection: Connection, remember: bool, migrate: bool) -> Result<(), String> {
+    let mut active = state.connection.lock().await;
+    let hosted = connection.provider.credential_name().ok();
+    if let Some(provider) = hosted {
+        if migrate {
+            if !remember || !connection.key.is_empty() {
+                return Err("Leave the key blank and enable keychain storage to move a legacy key.".into());
+            }
+            connection.key = credentials::legacy::<Option<String>>(provider, "read", None).await?.ok_or("No stored CLI key was found.")?;
+        } else if connection.key.is_empty() {
+            connection.key = credentials::load(provider).await?.ok_or("Enter an API key; no key is saved for this provider.")?;
+        }
+    } else {
+        connection.key.clear();
+    }
     connection.validate()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
@@ -114,7 +140,31 @@ async fn connect(state: State<'_, Desktop>, connection: Connection) -> Result<()
     if !response.status().is_success() {
         return Err(format!("The provider declined the connection (HTTP {}).", response.status().as_u16()));
     }
-    *state.connection.lock().await = Some(connection);
+    if let Some(provider) = hosted.filter(|_| remember) {
+        credentials::save(provider, connection.key.clone(), migrate).await?;
+        if migrate {
+            credentials::legacy::<bool>(provider, "remove", Some(&connection.key))
+                .await
+                .map_err(|_| "The key is in the OS keychain, but the CLI copy could not be removed. It may have changed.")?;
+        }
+    }
+    *active = Some(connection);
+    Ok(())
+}
+
+#[tauri::command]
+async fn legacy_key_available(provider: Provider) -> Result<bool, String> {
+    credentials::legacy(provider.credential_name()?, "status", None).await
+}
+
+#[tauri::command]
+async fn forget_key(state: State<'_, Desktop>, provider: Provider) -> Result<(), String> {
+    let mut active = state.connection.lock().await;
+    let name = provider.credential_name()?;
+    credentials::forget(name).await?;
+    if active.as_ref().and_then(|c| c.provider.credential_name().ok()) == Some(name) {
+        *active = None;
+    }
     Ok(())
 }
 
@@ -520,6 +570,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             connect,
+            legacy_key_available,
+            forget_key,
             live_desktop,
             host_desktop,
             session_data,

@@ -286,6 +286,8 @@ fn save(provider: &str, model: &str, base: Option<String>, mode: Option<String>,
 
 pub(crate) fn save_key(provider: &str, key: &str) -> Result<()> {
     let path = keys_path().context("no config directory")?;
+    fs::create_dir_all(path.parent().context("no config directory")?)?;
+    let _lock = crate::tasks::FileLock::acquire(&path.with_extension("lock"), "saving a provider key")?;
     let mut table: toml::Table = fs::read_to_string(&path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
     table.insert(provider.into(), key.into());
     write_private(&path, &toml::to_string(&table)?)
@@ -294,12 +296,48 @@ pub(crate) fn save_key(provider: &str, key: &str) -> Result<()> {
 /// Removes a stored provider key. Returns whether one was present.
 pub(crate) fn remove_key(provider: &str) -> Result<bool> {
     let path = keys_path().context("no config directory")?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _lock = crate::tasks::FileLock::acquire(&path.with_extension("lock"), "removing a provider key")?;
     let mut table: toml::Table = fs::read_to_string(&path).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
     let removed = table.remove(provider).is_some();
     if removed {
         write_private(&path, &toml::to_string(&table)?)?;
     }
     Ok(removed)
+}
+
+pub(crate) fn remove_migrated_key(provider: &str, expected: &str) -> Result<()> {
+    let path = keys_path().context("no config directory")?;
+    remove_matching_key(&path, provider, expected)
+}
+
+fn remove_matching_key(path: &Path, provider: &str, expected: &str) -> Result<()> {
+    let _lock = crate::tasks::FileLock::acquire(&path.with_extension("lock"), "migrating a provider key")?;
+    let mut table: toml::Table = fs::read_to_string(path)?.parse().map_err(|_| anyhow::anyhow!("invalid legacy key file"))?;
+    anyhow::ensure!(table.get(provider).and_then(toml::Value::as_str) == Some(expected), "legacy key changed");
+    table.remove(provider);
+    write_private(path, &toml::to_string(&table)?)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn migration_removes_only_the_credential_that_was_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.toml");
+        let original = "openai = 'old'\nanthropic = 'other'\n";
+        write_private(&path, original).unwrap();
+        assert!(remove_matching_key(&path, "openai", "changed").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        remove_matching_key(&path, "openai", "old").unwrap();
+        let table: toml::Table = fs::read_to_string(path).unwrap().parse().unwrap();
+        assert!(!table.contains_key("openai"));
+        assert_eq!(table["anthropic"].as_str(), Some("other"));
+    }
 }
 
 /// Provider names with a stored key, never the keys themselves.

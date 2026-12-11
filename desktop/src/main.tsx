@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ErrorBoundary, For, Show, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
+import { ErrorBoundary, For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import HostAccess from "./host";
@@ -114,6 +114,9 @@ function App() {
   const [provider, setProvider] = createSignal<Provider>(readPreference("eviq.provider", "local"));
   const [model, setModel] = createSignal(readPreference("eviq.model", "qwen3-coder"));
   const [key, setKey] = createSignal("");
+  const [rememberKey, setRememberKey] = createSignal(false);
+  const [legacyKey, setLegacyKey] = createSignal(false);
+  const [migrateKey, setMigrateKey] = createSignal(false);
   const [connected, setConnected] = createSignal(false);
   const [testing, setTesting] = createSignal(false);
   const [providerIssue, setProviderIssue] = createSignal("");
@@ -148,6 +151,18 @@ function App() {
   const name = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
   const contextPercent = () => contextLimit() ? Math.min(100, Math.round(context() * 100 / contextLimit())) : 0;
   const activeDiff = () => diffs()[selectedDiff()];
+
+  createEffect(() => {
+    const selected = provider();
+    setLegacyKey(false);
+    setMigrateKey(false);
+    if (screen() !== "provider" || selected === "local") return;
+    let current = true;
+    onCleanup(() => { current = false; });
+    void invoke<boolean>("legacy_key_available", { provider: selected }).then(available => {
+      if (current) setLegacyKey(available);
+    }).catch(() => {});
+  });
 
   async function listSessions(target: string) {
     if (!target) return;
@@ -270,12 +285,28 @@ function App() {
     setTesting(true);
     setProviderIssue("");
     try {
-      await invoke("connect", { connection: { provider: provider(), model: model().trim(), key: key() } });
+      await invoke("connect", {
+        connection: { provider: provider(), model: model().trim(), key: key() },
+        remember: rememberKey(),
+        migrate: migrateKey(),
+      });
       setConnected(true);
       savePreference("eviq.provider", provider());
       savePreference("eviq.model", model().trim());
       setKey("");
       finishSetup();
+    } catch (err) { setProviderIssue(String(err)); }
+    finally { setTesting(false); }
+  }
+
+  async function forgetKey() {
+    if (testing()) return;
+    setTesting(true);
+    setProviderIssue("");
+    try {
+      await invoke("forget_key", { provider: provider() });
+      setKey("");
+      if (provider() === readPreference("eviq.provider", "local")) setConnected(false);
     } catch (err) { setProviderIssue(String(err)); }
     finally { setTesting(false); }
   }
@@ -359,14 +390,23 @@ function App() {
             setProvider(selected); setKey(""); setProviderIssue("");
             setModel(selected === "local" ? "qwen3-coder" : selected === "anthropic" ? "claude-sonnet-4-6" : "gpt-5");
           }} /></div>
-          <label>Model<input required value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
+          <label>Model<input required disabled={testing()} value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
           <Show when={provider() !== "local"} fallback={<p class="hint">Tests the local model service at 127.0.0.1:11434.</p>}>
-            <label>API key<input type="password" required value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
-            <p class="hint">Used for this app session. The key isn't written to disk or included in reports.</p>
+            <label>API key<input type="password" disabled={testing() || migrateKey()} value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
+            <p class="hint">Leave blank to use the key saved for this provider. Keys are never saved in desktop preferences or included in reports.</p>
+            <label class="check"><input type="checkbox" checked={rememberKey()} disabled={testing()} onChange={e => {
+              setRememberKey(e.currentTarget.checked);
+              if (!e.currentTarget.checked) setMigrateKey(false);
+            }} /> Save this key in the OS keychain after testing</label>
+            <Show when={legacyKey()}>
+              <label class="check"><input type="checkbox" checked={migrateKey()} disabled={testing() || !rememberKey() || !!key()} onChange={e => setMigrateKey(e.currentTarget.checked)} /> Move the existing Eviq CLI key into the OS keychain</label>
+              <p class="hint">After testing and saving, Eviq removes this provider’s plaintext CLI key. The CLI will then need an environment key or a separate login.</p>
+            </Show>
+            <button type="button" disabled={testing()} onClick={() => void forgetKey()}>Forget saved key</button>
           </Show>
           <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
           <div class="actions">
-            <button type="button" onClick={finishSetup}>Set up later</button>
+            <button type="button" disabled={testing()} onClick={finishSetup}>Set up later</button>
             <button type="submit" class="primary" disabled={testing()}>{testing() ? "Testing…" : "Test & connect"} <span>→</span></button>
           </div>
         </form>

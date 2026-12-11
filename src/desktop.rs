@@ -50,6 +50,25 @@ pub(crate) async fn mcp(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn legacy_key() -> Result<()> {
+    use std::io::IsTerminal;
+
+    ensure!(!std::io::stdin().is_terminal() && !std::io::stdout().is_terminal(), "legacy key migration requires pipes");
+    let request = read_frame(8_192)?;
+    let provider = request["provider"].as_str().filter(|s| matches!(*s, "anthropic" | "openai")).context("unsupported provider")?;
+    match request["action"].as_str() {
+        Some("status") => emit(&crate::setup::stored_key(provider).is_some()),
+        Some("read") => emit(&crate::setup::stored_key(provider)),
+        Some("remove") => {
+            let key = request["key"].as_str().context("missing expected legacy key")?;
+            crate::setup::remove_migrated_key(provider, key)?;
+            emit(&true);
+        }
+        _ => anyhow::bail!("unknown legacy credential action"),
+    }
+    Ok(())
+}
+
 #[derive(Default, Deserialize)]
 struct Allowances {
     commands: BTreeSet<String>,

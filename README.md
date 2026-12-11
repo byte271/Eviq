@@ -83,6 +83,8 @@ Use `eviq --ecosystem claude-code` to select a project-instruction profile in th
 
 The Claude Code profile supports `/compact`, `/clear`, `/init`, and `/resume [ID]` and adds Alt+Enter for a new line. The Codex profile supports `/approvals` and `/model` and adds Ctrl+J for a new line. Desktop model switches still require an explicit connection test. OpenCode reads explicit relative Markdown files listed under `instructions` in a trusted `opencode.json`; it does not load URLs or globs.
 
+The desktop model form can save tested Anthropic and OpenAI keys in Linux Secret Service, Windows Credential Manager, or macOS Keychain. Uncheck the save option for a session-only key; no desktop plaintext file is used. The form offers to move an existing Eviq CLI key only with your consent. After that provider's key is verified in the keychain, its entry is removed from the CLI's `keys.toml`. The CLI does not read the desktop keychain; use an environment variable or a separate login if you still use the CLI.
+
 | | |
 |---|---|
 | `/undo` `/diff` `/rewind` | step back, see the change, restore a checkpoint |

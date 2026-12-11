@@ -139,6 +139,8 @@ enum Command {
     #[command(hide = true)]
     DesktopTransfer,
     #[command(hide = true)]
+    DesktopLegacyKey,
+    #[command(hide = true)]
     DesktopMcp,
     /// List or delete this workspace's sessions.
     #[command(alias = "sessions")]
@@ -496,6 +498,9 @@ fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if matches!(cli.command, Some(Command::DesktopLegacyKey)) {
+        return desktop::legacy_key();
+    }
     #[cfg(target_os = "linux")]
     if let Some(Command::Mcp { action: McpAction::Authorize { name } }) = &cli.command {
         return mcp::oauth::authorize(name).await;
