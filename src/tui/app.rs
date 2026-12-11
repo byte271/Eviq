@@ -1823,18 +1823,9 @@ impl App {
     // ---- drawing ----
 
     fn sync_title(&mut self) {
-        let label = self
-            .status
-            .name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.task.as_ref().and_then(|t| t.request.lines().next().map(str::trim)).filter(|s| !s.is_empty()))
-            .unwrap_or("new");
-        let mut end = label.len().min(48);
-        while end > 0 && !label.is_char_boundary(end) {
-            end -= 1;
-        }
-        let title = format!("eviq {}", &label[..end]);
+        let live = self.task.as_ref().and_then(|t| t.request.lines().next().map(str::trim)).filter(|s| !s.is_empty());
+        let label = live.unwrap_or(self.status.topic.trim());
+        let title = tab_title(&self.status.id, label);
         if self.shown_title.as_deref() == Some(title.as_str()) {
             return;
         }
@@ -2459,9 +2450,42 @@ impl App {
     }
 }
 
+/// Terminal tab title. The short id is the clock and process suffix of a session id
+/// (`20261211-002600-04ab` becomes `002600-04ab`), so two Eviq tabs are not the same.
+pub(crate) fn tab_title(id: &str, label: &str) -> String {
+    let short = short_session(id);
+    let label = if label.is_empty() { "new" } else { label };
+    let mut end = label.len().min(42);
+    while end > 0 && !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    match short.as_deref() {
+        Some(id) => format!("eviq {id} {}", &label[..end]),
+        None => format!("eviq {}", &label[..end]),
+    }
+}
+
+fn short_session(id: &str) -> Option<String> {
+    let parts: Vec<&str> = id.split('-').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        [.., clock, suffix] if !clock.is_empty() && !suffix.is_empty() && parts.len() >= 3 => Some(format!("{clock}-{suffix}")),
+        _ if id.len() > 12 => Some(id[id.len() - 8..].to_string()),
+        _ if !id.is_empty() => Some(id.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_titles_keep_a_short_session_id() {
+        assert_eq!(tab_title("20261211-002600-04ab", "fix the parser"), "eviq 002600-04ab fix the parser");
+        assert_eq!(tab_title("", ""), "eviq new");
+        let long = "x".repeat(80);
+        assert!(tab_title("20261211-002600-04ab", &long).chars().count() < 70);
+    }
 
     #[test]
     fn fuzzy_prefers_basenames_and_runs() {
@@ -2492,6 +2516,8 @@ mod tests {
                 model: "test".into(),
                 mode: "guarded".into(),
                 name: None,
+                id: String::new(),
+                topic: String::new(),
                 effort: None,
                 context: (0, 0),
                 computer: false,

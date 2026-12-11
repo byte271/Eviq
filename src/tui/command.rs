@@ -1196,15 +1196,17 @@ pub fn recover(agent: &mut Agent, log: &std::path::Path, io: &mut Io) {
         }
     };
     let when = timestamp(old.created);
-    let title: String = old.title().lines().next().unwrap_or("").chars().take(120).collect();
     let pending: Vec<String> = match old.messages.last() {
         Some(m) if m.role == crate::message::Role::Assistant => {
             m.tool_uses().map(|(_, name, input)| agent.tools.get(name).map_or_else(|| name.to_string(), |t| t.title(input))).collect()
         }
         _ => Vec::new(),
     };
-    let mut body =
-        format!("Eviq stopped without closing the session from {} (a crash, a power cut or a closed terminal):\n“{title}”", &when[..16]);
+    let mut body = format!(
+        "Eviq stopped without closing the session from {} (a crash, a power cut or a closed terminal):\n{}",
+        &when[..16],
+        old.resume_card()
+    );
     if !pending.is_empty() {
         body.push_str(&format!(
             "\nIt was in the middle of: {}. That may have run partly; Eviq checks its effects before repeating it.",

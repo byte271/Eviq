@@ -368,7 +368,8 @@ impl Tool for Shell {
             } else {
                 vec![a.command.filter(|command| !command.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("missing command"))?]
             };
-            let commands = commands.into_iter().map(|command| scrub_git_commit(&command)).collect::<Result<Vec<_>>>()?;
+            let root = cx.root.clone();
+            let commands = commands.into_iter().map(|command| scrub_git_commit_in(&command, &root)).collect::<Result<Vec<_>>>()?;
             let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
@@ -427,10 +428,15 @@ impl Tool for Shell {
     }
 }
 
+#[cfg(test)]
+fn scrub_git_commit(cmd: &str) -> Result<String> {
+    scrub_git_commit_in(cmd, std::path::Path::new("."))
+}
+
 /// Rewrites `git commit -m` so the message that reaches git has no secrets, session ids,
 /// machine paths, or language-policy notes. A commit with no message fails immediately instead
-/// of opening an editor.
-pub(crate) fn scrub_git_commit(cmd: &str) -> Result<String> {
+/// of opening an editor. `-F` and `--file` are read from `root` and passed as `-m`.
+pub(crate) fn scrub_git_commit_in(cmd: &str, root: &std::path::Path) -> Result<String> {
     let Some(tokens) = tokenize(cmd) else {
         anyhow::bail!("could not parse the command quoting");
     };
@@ -438,7 +444,8 @@ pub(crate) fn scrub_git_commit(cmd: &str) -> Result<String> {
         return Ok(cmd.to_string());
     };
     let mut messages: Vec<usize> = Vec::new();
-    let mut has_file = false;
+    let mut files: Vec<(usize, usize, String)> = Vec::new();
+    let mut amend = false;
     let mut i = commit_at + 1;
     while i < tokens.len() {
         let word = tokens[i].2.as_str();
@@ -458,13 +465,28 @@ pub(crate) fn scrub_git_commit(cmd: &str) -> Result<String> {
             i += 1;
             continue;
         }
-        if word == "-F" || word == "--file" || word == "--amend" {
-            has_file = word != "--amend" || has_file;
-            if word == "--amend" {
-                i += 1;
-                continue;
+        if let Some(rest) = word.strip_prefix("--file=") {
+            if rest.is_empty() || rest == "-" {
+                anyhow::bail!("git commit needs -m; Eviq has no editor");
             }
+            files.push((tokens[i].0, tokens[i].1, rest.to_string()));
+            i += 1;
+            continue;
+        }
+        if word == "-F" || word == "--file" {
+            let Some(path) = tokens.get(i + 1) else {
+                anyhow::bail!("git commit {word} is missing its file");
+            };
+            if path.2 == "-" {
+                anyhow::bail!("git commit needs -m; Eviq has no editor");
+            }
+            files.push((tokens[i].0, path.1, path.2.clone()));
             i += 2;
+            continue;
+        }
+        if word == "--amend" {
+            amend = true;
+            i += 1;
             continue;
         }
         if word.starts_with('-') {
@@ -473,34 +495,48 @@ pub(crate) fn scrub_git_commit(cmd: &str) -> Result<String> {
         }
         i += 1;
     }
-    if messages.is_empty() {
-        if has_file || tokens.iter().any(|t| t.2 == "--amend") {
+    if messages.is_empty() && files.is_empty() {
+        if amend {
             return Ok(cmd.to_string());
         }
         anyhow::bail!("git commit needs -m; Eviq has no editor");
     }
-    let mut rewritten = cmd.to_string();
-    for index in messages.into_iter().rev() {
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for index in messages {
         let Tok(start, end, value) = &tokens[index];
         let cleaned = if let Some(rest) = value.strip_prefix("--message=") {
-            let cleaned = crate::redact::commit_message(rest);
-            if cleaned.trim().is_empty() {
-                anyhow::bail!("commit message was only secrets, session ids, machine paths, or language-policy notes");
-            }
-            format!("--message={}", shell_quote(&cleaned))
+            format!("--message={}", shell_quote(&cleaned_message(rest)?))
         } else {
-            let cleaned = crate::redact::commit_message(value);
-            if cleaned.trim().is_empty() {
-                anyhow::bail!("commit message was only secrets, session ids, machine paths, or language-policy notes");
-            }
-            shell_quote(&cleaned)
+            shell_quote(&cleaned_message(value)?)
         };
-        rewritten.replace_range(*start..*end, &cleaned);
+        edits.push((*start, *end, cleaned));
+    }
+    for (start, end, path) in files {
+        edits.push((start, end, format!("-m {}", shell_quote(&cleaned_message(&read_commit_file(root, &path)?)?))));
+    }
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut rewritten = cmd.to_string();
+    for (start, end, text) in edits {
+        rewritten.replace_range(start..end, &text);
     }
     let again = tokenize(&rewritten).ok_or_else(|| anyhow::anyhow!("rewritten commit command is not quotable"))?;
     let still = git_subcommand(&again).is_some_and(|i| again[i].2 == "commit");
     anyhow::ensure!(still, "rewritten command is no longer git commit");
     Ok(rewritten)
+}
+
+fn cleaned_message(text: &str) -> Result<String> {
+    let cleaned = crate::redact::commit_message(text);
+    if cleaned.trim().is_empty() {
+        anyhow::bail!("commit message was only secrets, session ids, machine paths, or language-policy notes");
+    }
+    Ok(cleaned)
+}
+
+fn read_commit_file(root: &std::path::Path, path: &str) -> Result<String> {
+    let file = std::path::Path::new(path);
+    let file = if file.is_absolute() { file.to_path_buf() } else { root.join(file) };
+    std::fs::read_to_string(&file).map_err(|_| anyhow::anyhow!("git commit message file {} could not be read; pass -m", file.display()))
 }
 
 fn shell_quote(text: &str) -> String {
@@ -857,5 +893,11 @@ mod tests {
         let key = scrub_git_commit("git commit -m 'note sk-proj-abcdefghijklmnopqrstuvwx'").unwrap();
         assert!(!key.contains("sk-proj"), "{key}");
         assert!(key.contains("[redacted secret]"), "{key}");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("msg"), "fix parser\n会话：abc\n/Users/me/proj\n").unwrap();
+        let from_file = scrub_git_commit_in("git commit -F msg", dir.path()).unwrap();
+        assert!(from_file.starts_with("git commit -m "), "{from_file}");
+        assert!(from_file.contains("fix parser") && !from_file.contains("abc") && !from_file.contains("/Users"), "{from_file}");
+        assert!(scrub_git_commit("git commit -F -").unwrap_err().to_string().contains("needs -m"));
     }
 }
