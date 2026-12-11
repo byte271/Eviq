@@ -137,7 +137,7 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
     }) {
         prompt(agent, &text, io).await
     } else if let Some(cmd) = line.strip_prefix('/') {
-        match command(agent, cmd, io) {
+        match command(agent, cmd, io).await {
             Ok(true) => return ControlFlow::Break(()),
             r => r.map(drop),
         }
@@ -890,7 +890,7 @@ async fn chrome(agent: &mut Agent, what: &str, io: &mut Io) -> Result<()> {
 }
 
 /// Runs a slash command; true means quit.
-fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
+async fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
     let mut words = cmd.split_whitespace();
     let name = agent.settings.ecosystem.command(words.next().unwrap_or(""));
     let args: Vec<&str> = words.collect();
@@ -1094,15 +1094,18 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
         "model" => {
             let m = args.first().ok_or_else(|| anyhow!("usage: /model NAME"))?;
             std::sync::Arc::get_mut(&mut agent.provider).ok_or_else(|| anyhow!("the model is busy; try again in a moment"))?.set_model(m);
-            // Rebuild the runtime contract for the new model. Server facts are unavailable in this
-            // synchronous command path, so unknown local capabilities deliberately choose the safest
-            // compact/plain contract instead of retaining schemas from the previous model.
-            let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, None);
+            let capability = if agent.provider.is_local() { agent.provider.probe().await } else { None };
+            let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, capability.as_ref());
             let runtime =
                 crate::adaptive::RuntimeProfile::build(&fingerprint, agent.provider.default_max_tokens(), agent.settings.forced_small);
-            agent.settings.max_tokens = agent.settings.configured_max_tokens.unwrap_or(runtime.max_tokens);
+            agent.settings.max_tokens =
+                agent.settings.configured_max_tokens.unwrap_or(runtime.max_tokens).min(fingerprint.max_output.unwrap_or(u32::MAX));
             agent.settings.temperature = agent.settings.configured_temperature.or(runtime.temperature);
-            agent.settings.context = agent.settings.configured_context.unwrap_or(runtime.context);
+            agent.settings.context = agent
+                .settings
+                .configured_context
+                .unwrap_or(runtime.context)
+                .min(capability.as_ref().and_then(|c| c.context).unwrap_or(usize::MAX));
             agent.settings.max_steps = agent.settings.configured_max_steps.unwrap_or(runtime.max_steps);
             agent.settings.small_model = runtime.small_model;
             agent.settings.interface = runtime.interface;

@@ -76,6 +76,7 @@ pub struct Fingerprint {
     pub family: Family,
     pub local: bool,
     pub context: Option<usize>,
+    pub max_output: Option<u32>,
     pub native_tools: Option<bool>,
     /// Whether a live behavioral probe produced exactly one clean native tool call.
     pub behavioral_native_tools: Option<bool>,
@@ -173,6 +174,7 @@ impl Fingerprint {
             family,
             local,
             context: capability.and_then(|c| c.context).or_else(|| infer_context(&haystack, local)),
+            max_output: capability.and_then(|c| c.max_output),
             native_tools: capability
                 .and_then(|c| c.native_tools)
                 .or(if template.contains("tool") { Some(true) } else { None })
@@ -363,6 +365,15 @@ impl RuntimeProfile {
         {
             rationale.push("Hermes tool-use tuning with server-reported native tools and broad context".into());
             Interface::HybridCompact
+        } else if fp.native_tools == Some(true)
+            && !tools_behaviorally_rejected
+            && fp.coder
+            && fp.parameter_b.is_some_and(|p| p >= 20.0)
+            && fp.context.is_some_and(|c| c >= 8_192)
+            && !weak_quant
+        {
+            rationale.push("local coding model with server-reported native tools".into());
+            Interface::HybridCompact
         } else if very_narrow_context || weak_quant || tiny_params {
             rationale.push("narrow context, low quantization, or very small parameter count".into());
             Interface::PlainAction
@@ -380,14 +391,19 @@ impl RuntimeProfile {
 
         let compact = interface.compact();
         let full_context_cap = if matches!(fp.family, Family::Muse | Family::Gemini | Family::Moonshot) { 768_000 } else { 160_000 };
-        let context = if compact {
+        let context = if fp.local {
+            fp.context.unwrap_or(16_000).min(if compact { 32_768 } else { full_context_cap })
+        } else if compact {
             fp.context.map_or(16_000, |c| (c * 3 / 4).clamp(2_048, 16_000))
         } else if interface == Interface::NativeCompact {
             fp.context.map_or(96_000, |c| (c * 3 / 4).clamp(32_000, 96_000))
         } else {
             fp.context.map_or(120_000, |c| (c * 3 / 4).clamp(32_000, full_context_cap))
         };
-        let max_tokens = if compact {
+        let max_tokens = if fp.local {
+            let headroom = u32::try_from(context / 4).unwrap_or(u32::MAX).max(1);
+            fp.max_output.unwrap_or(provider_default_max_tokens).min(headroom)
+        } else if compact {
             512
         } else if interface == Interface::NativeCompact {
             provider_default_max_tokens.min(8_192)
@@ -405,7 +421,7 @@ impl RuntimeProfile {
         Self {
             interface,
             small_model: compact,
-            max_tokens: if fp.reasoning && !compact { max_tokens + 2_048 } else { max_tokens },
+            max_tokens: if fp.reasoning && !compact && !fp.local { max_tokens + 2_048 } else { max_tokens },
             temperature: compact.then_some(if fp.coder { 0.1 } else { 0.2 }),
             context,
             max_steps,
@@ -517,6 +533,7 @@ mod tests {
             family: Family::Generic,
             local: false,
             context: Some(200_000),
+            max_output: None,
             native_tools: Some(true),
             behavioral_native_tools: None,
             quantization: None,
@@ -582,6 +599,7 @@ mod tests {
             parameter_size: None,
             template: None,
             thinking: Some(true),
+            max_output: None,
         };
         let fp = Fingerprint::detect(&p, Some(&capability));
         let runtime = RuntimeProfile::build(&fp, 32_000, None);
@@ -602,6 +620,7 @@ mod tests {
             parameter_size: Some("7B".into()),
             template: Some("tools".into()),
             thinking: None,
+            max_output: None,
         };
         let fp = Fingerprint::detect(&p, Some(&capability));
         let runtime = RuntimeProfile::build(&fp, 4_096, None);
@@ -621,11 +640,32 @@ mod tests {
             parameter_size: Some("3B".into()),
             template: Some("tools".into()),
             thinking: None,
+            max_output: None,
         };
         let fp = Fingerprint::detect(&p, Some(&capability));
         let runtime = RuntimeProfile::build(&fp, 4_096, None);
         assert_eq!(fp.family, Family::Hermes);
         assert_eq!(runtime.interface, Interface::PlainAction);
+    }
+
+    #[test]
+    fn local_coding_model_uses_reported_context_and_output_with_compact_tools() {
+        let provider = openai("qwen3-coder-local", "http://localhost:18080/v1");
+        let mut facts = crate::provider::Capability {
+            context: Some(16_384),
+            max_output: Some(2_048),
+            parameter_size: Some("30.53B".into()),
+            native_tools: Some(true),
+            ..Default::default()
+        };
+        let profile =
+            |facts: &crate::provider::Capability| RuntimeProfile::build(&Fingerprint::detect(&provider, Some(facts)), 4_096, None);
+        let runtime = profile(&facts);
+        assert_eq!(runtime.interface, Interface::HybridCompact);
+        assert_eq!(runtime.context, 16_384);
+        assert_eq!(runtime.max_tokens, 2_048);
+        facts.max_output = None;
+        assert_eq!(profile(&facts).max_tokens, 4_096);
     }
 
     #[test]
@@ -639,6 +679,7 @@ mod tests {
             parameter_size: Some("32B".into()),
             template: Some("tools".into()),
             thinking: None,
+            max_output: None,
         };
         let fp = Fingerprint::detect(&p, Some(&capability));
         let runtime = RuntimeProfile::build(&fp, 4_096, None);

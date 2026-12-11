@@ -167,6 +167,68 @@ fn hosted_catalog_metadata_becomes_capability_facts() {
     assert_eq!(capability.family.as_deref(), Some("moonshotai"));
 }
 
+#[test]
+fn llama_metadata_distinguishes_slot_limit_and_training_context() {
+    let catalog = json!({"data":[{"id":"local","meta":{"n_ctx":65536,"n_ctx_train":262144,"n_params":30_532_122_624_u64}}]});
+    let facts = catalog_capability(&catalog, "local").unwrap();
+    assert_eq!(facts.context, Some(65536));
+    assert_eq!(facts.parameter_size.as_deref(), Some("30.53B"));
+    let props = json!({"model_alias":"local","default_generation_settings":{"n_ctx":16384,"params":{"n_predict":-1}},
+        "chat_template_caps":{"supports_tool_calls":true}});
+    assert!(llama_capability(&props, "other").is_none());
+    let facts = llama_capability(&props, "local").unwrap();
+    assert_eq!(facts.context, Some(16384));
+    assert_eq!(facts.native_tools, Some(true));
+    assert_eq!(facts.max_output, None);
+}
+
+#[test]
+fn ollama_metadata_respects_positive_configured_limits() {
+    let facts = ollama_capability(&json!({
+        "parameters": "num_ctx 8192\nnum_predict 2048\nstop other",
+        "model_info": {"qwen3.context_length":262144},
+        "capabilities":["completion","tools"]
+    }))
+    .unwrap();
+    assert_eq!(facts.context, Some(8192));
+    assert_eq!(facts.max_output, Some(2048));
+    assert_eq!(facts.native_tools, Some(true));
+}
+
+#[tokio::test]
+async fn local_probe_combines_authenticated_catalog_and_slot_metadata() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+    let app = Router::new()
+        .route("/v1/models", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer local-test");
+            Json(json!({"data":[{"id":"coder","max_completion_tokens":3072,"meta":{"n_ctx":65536,"n_params":30_532_122_624_u64}}]}))
+        }))
+        .route("/props", get(|| async {
+            Json(json!({"model_alias":"coder","default_generation_settings":{"n_ctx":16384},"chat_template_caps":{"supports_tool_calls":true}}))
+        }))
+        .route("/api/version", get(|| async { StatusCode::NOT_FOUND }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = Provider::OpenAi(OpenAi {
+        http: reqwest::Client::new(),
+        base,
+        key: Some("local-test".into()),
+        model: "coder".into(),
+        effort: None,
+    });
+    let cap = provider.probe().await.unwrap();
+    assert_eq!(cap.context, Some(16384));
+    assert_eq!(cap.max_output, Some(3072));
+    assert_eq!(cap.parameter_size.as_deref(), Some("30.53B"));
+    assert_eq!(cap.native_tools, Some(true));
+    server.abort();
+}
+
 #[tokio::test]
 async fn anthropic_stream_with_tool_call_and_retry() {
     let stream = sse(&[

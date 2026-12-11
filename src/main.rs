@@ -1074,10 +1074,10 @@ async fn run(cli: Cli) -> Result<()> {
     let settings = Settings {
         ecosystem: cli.ecosystem,
         system,
-        max_tokens: cfg.max_tokens.unwrap_or(runtime.max_tokens),
+        max_tokens: cfg.max_tokens.unwrap_or(runtime.max_tokens).min(capability.as_ref().and_then(|c| c.max_output).unwrap_or(u32::MAX)),
         thinking: cfg.thinking.filter(|&t| t > 0),
         temperature: cfg.temperature.or(runtime.temperature),
-        context: cfg.context.unwrap_or(runtime.context),
+        context: cfg.context.unwrap_or(runtime.context).min(capability.as_ref().and_then(|c| c.context).unwrap_or(usize::MAX)),
         max_steps: cfg.max_steps.unwrap_or(runtime.max_steps),
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),

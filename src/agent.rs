@@ -907,22 +907,31 @@ impl Agent {
             } else {
                 self.specs()
             };
-            let max_out = repair_output_budget.unwrap_or(self.settings.max_tokens);
+            let mut max_out = repair_output_budget.unwrap_or(self.settings.max_tokens);
+            if self.provider.is_local() {
+                max_out = output_budget(max_out.min(self.settings.max_tokens), compression_context);
+            }
             // Reserve system/tool-schema space and a bounded share for generation before deciding
-            // how much conversation can be sent. The reserve is only accounting pressure: the
-            // caller's requested output limit itself must pass through unchanged. The 90% target
-            // leaves margin for tokenizer differences; runtime calibration adapts the rest.
+            // how much conversation can be sent. The 90% target leaves margin for tokenizer
+            // differences; runtime calibration adapts the rest.
             let output_reserve = output_budget(max_out, compression_context);
             let input_real = (compression_context as f64 * 0.9 - output_reserve as f64).max(0.0);
-            let budget = (input_real / self.scale - context::fixed_tokens(&req_system, &req_tools) as f64).max(0.0) as usize;
+            let fixed = context::fixed_tokens(&req_system, &req_tools);
+            let budget = (input_real / self.scale - fixed as f64).max(0.0) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
                 self.session.record(r)?;
                 let tokens = context::size(&project(&self.session));
                 host.event(Event::Context { fold: self.session.fold, drop: self.session.drop, tokens });
             }
+            let messages = project(&self.session);
+            if self.provider.is_local() && (fixed + context::size(&messages)) as f64 * self.scale > input_real {
+                bail!(
+                    "The system instructions, tool schemas, and minimum conversation do not fit the local context window with output headroom."
+                );
+            }
             let req = Request {
                 system: req_system,
-                messages: project(&self.session),
+                messages,
                 tools: req_tools,
                 max_tokens: max_out,
                 thinking_budget: self.settings.thinking,
@@ -6225,14 +6234,13 @@ impl Agent {
     }
 }
 
-/// Whether a provider error says the request was larger than the model's context window.
-/// Output generation shares the same finite window as input. Reserve at most a quarter of a
-/// small allocation when compressing input, without lowering the caller's actual output cap.
+/// Output headroom when input and generation share the context window.
 fn output_budget(requested: u32, context: usize) -> u32 {
     let cap = (context / 4).min(u32::MAX as usize) as u32;
     requested.min(cap.max(256))
 }
 
+/// Whether a provider rejected the request because it exceeded its context window.
 fn overflowed(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}").to_lowercase();
     [

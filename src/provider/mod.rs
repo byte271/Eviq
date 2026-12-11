@@ -24,6 +24,7 @@ pub use script::Script;
 #[derive(Clone, Debug, Default)]
 pub struct Capability {
     pub context: Option<usize>,
+    pub max_output: Option<u32>,
     pub native_tools: Option<bool>,
     pub quantization: Option<String>,
     pub family: Option<String>,
@@ -290,15 +291,66 @@ fn wrong_protocol(e: &anyhow::Error) -> bool {
 
 fn catalog_capability(v: &serde_json::Value, model: &str) -> Option<Capability> {
     let item = v.get("data")?.as_array()?.iter().find(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(model))?;
-    let number = |keys: &[&str]| keys.iter().find_map(|key| item.get(*key).and_then(serde_json::Value::as_u64)).map(|n| n as usize);
     Some(Capability {
-        context: number(&["context_window", "context_length", "max_context_tokens", "max_input_tokens"]),
+        context: limit(item, &["/context_window", "/context_length", "/max_context_tokens", "/meta/n_ctx", "/max_input_tokens"]),
+        max_output: limit(item, &["/max_output_tokens", "/max_completion_tokens", "/max_tokens", "/meta/max_output_tokens"]),
         native_tools: item.get("supports_tools").and_then(serde_json::Value::as_bool),
         quantization: None,
         family: item.get("owned_by").and_then(serde_json::Value::as_str).map(str::to_string),
-        parameter_size: None,
+        parameter_size: item.pointer("/meta/n_params").and_then(serde_json::Value::as_u64).map(|n| format!("{:.2}B", n as f64 / 1e9)),
         template: None,
         thinking: item.get("supports_thinking").and_then(serde_json::Value::as_bool),
+    })
+}
+
+fn limit<T: TryFrom<u64>>(v: &serde_json::Value, paths: &[&str]) -> Option<T> {
+    paths.iter().find_map(|path| v.pointer(path)?.as_u64().filter(|&n| n > 0)?.try_into().ok())
+}
+
+fn llama_capability(v: &serde_json::Value, model: &str) -> Option<Capability> {
+    if v.get("model_alias")?.as_str()? != model {
+        return None;
+    }
+    let settings = v.get("default_generation_settings")?;
+    Some(Capability {
+        context: limit(settings, &["/n_ctx"]),
+        max_output: limit(settings, &["/params/n_predict", "/n_predict"]),
+        native_tools: v.pointer("/chat_template_caps/supports_tool_calls").and_then(serde_json::Value::as_bool),
+        template: v.get("chat_template").and_then(serde_json::Value::as_str).map(str::to_string),
+        ..Capability::default()
+    })
+}
+
+fn ollama_capability(v: &serde_json::Value) -> Option<Capability> {
+    if v.get("model_info").is_none() && v.get("capabilities").is_none() && v.get("details").is_none() {
+        return None;
+    }
+    let parameter = |name: &str| {
+        v.get("parameters")?.as_str()?.lines().find_map(|line| {
+            let (key, val) = line.trim().split_once(char::is_whitespace)?;
+            (key == name).then(|| val.trim().parse::<u32>().ok().filter(|&n| n > 0)).flatten()
+        })
+    };
+    let trained = v.get("model_info").and_then(serde_json::Value::as_object).and_then(|info| {
+        info.iter().filter(|(k, _)| k.ends_with(".context_length")).filter_map(|(_, value)| value.as_u64()?.try_into().ok()).min()
+    });
+    let configured = parameter("num_ctx").and_then(|n| usize::try_from(n).ok());
+    Some(Capability {
+        context: configured.into_iter().chain(trained).min(),
+        max_output: parameter("num_predict").or_else(|| limit(v, &["/max_output_tokens"])),
+        native_tools: v
+            .get("capabilities")
+            .and_then(serde_json::Value::as_array)
+            .map(|caps| caps.iter().any(|c| c.as_str() == Some("tools"))),
+        quantization: v.pointer("/details/quantization_level").and_then(serde_json::Value::as_str).map(str::to_string),
+        family: v
+            .pointer("/details/family")
+            .or_else(|| v.pointer("/model_info/general.architecture"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        parameter_size: v.pointer("/details/parameter_size").and_then(serde_json::Value::as_str).map(str::to_string),
+        template: v.get("template").and_then(serde_json::Value::as_str).map(str::to_string),
+        thinking: None,
     })
 }
 
@@ -443,49 +495,44 @@ impl Provider {
     /// facts; hosted catalogs sometimes expose context/tool facts through `/models` instead.
     pub async fn probe(&self) -> Option<Capability> {
         let Provider::OpenAi(p) = self else { return None };
-        if !self.is_local() {
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
-            let mut req = client.get(format!("{}/models", p.base.trim_end_matches('/')));
-            if let Some(key) = &p.key {
-                req = req.bearer_auth(key);
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
+        let fetch =
+            |req: reqwest::RequestBuilder| async { req.send().await.ok()?.error_for_status().ok()?.json::<serde_json::Value>().await.ok() };
+        let get = |url: String| {
+            let req = client.get(url);
+            match &p.key {
+                Some(key) => req.bearer_auth(key),
+                None => req,
             }
-            let v: serde_json::Value = req.send().await.ok()?.json().await.ok()?;
-            return catalog_capability(&v, &p.model);
+        };
+        let models = fetch(get(format!("{}/models", p.base.trim_end_matches('/'))));
+        if !self.is_local() {
+            return catalog_capability(&models.await?, &p.model);
         }
         let root = p.base.trim_end_matches('/').trim_end_matches("/v1");
-        let url = format!("{root}/api/show");
-        let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
+        let show = client.post(format!("{root}/api/show")).json(&serde_json::json!({"model": p.model, "verbose": true}));
+        let props = fetch(get(format!("{root}/props")));
+        let (models, props, show, version) = tokio::join!(models, props, fetch(show), fetch(get(format!("{root}/api/version"))));
         // Partial Ollama-compatibility layers may implement `/api/show` while still serving
         // OpenAI-shaped chat. Require the version endpoint before selecting the native wire format.
-        let native = match client.get(format!("{root}/api/version")).send().await {
-            Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_string)),
-            Err(_) => None,
-        };
-        let v: serde_json::Value =
-            client.post(url).json(&serde_json::json!({"model": p.model, "verbose": true})).send().await.ok()?.json().await.ok()?;
-        if native.is_some() {
+        let ollama = show.as_ref().and_then(ollama_capability);
+        if ollama.is_some() && version.as_ref().and_then(|v| v.get("version")).is_some_and(serde_json::Value::is_string) {
             mark_ollama_endpoint(&p.base);
         }
-        let mut context = None;
-        if let Some(info) = v.get("model_info").and_then(serde_json::Value::as_object) {
-            for (k, value) in info {
-                if k.ends_with(".context_length") {
-                    context = value.as_u64().map(|n| n as usize);
-                    break;
-                }
+        let catalog = models.as_ref().and_then(|v| catalog_capability(v, &p.model));
+        let native = props.as_ref().and_then(|v| llama_capability(v, &p.model)).or(ollama);
+        match (native, catalog) {
+            (Some(mut native), Some(catalog)) => {
+                native.context = native.context.or(catalog.context);
+                native.max_output = native.max_output.or(catalog.max_output);
+                native.native_tools = native.native_tools.or(catalog.native_tools);
+                native.family = native.family.or(catalog.family);
+                native.parameter_size = native.parameter_size.or(catalog.parameter_size);
+                native.thinking = native.thinking.or(catalog.thinking);
+                Some(native)
             }
+            (native, catalog) => native.or(catalog),
         }
-        let native_tools =
-            v.get("capabilities").and_then(serde_json::Value::as_array).map(|caps| caps.iter().any(|c| c.as_str() == Some("tools")));
-        let quantization = v.pointer("/details/quantization_level").and_then(serde_json::Value::as_str).map(str::to_string);
-        let family = v
-            .pointer("/details/family")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| v.pointer("/model_info/general.architecture").and_then(serde_json::Value::as_str))
-            .map(str::to_string);
-        let parameter_size = v.pointer("/details/parameter_size").and_then(serde_json::Value::as_str).map(str::to_string);
-        let template = v.get("template").and_then(serde_json::Value::as_str).map(str::to_string);
-        Some(Capability { context, native_tools, quantization, family, parameter_size, template, thinking: None })
     }
 
     /// Streams one completion. If the endpoint rejects this protocol's route before anything was
