@@ -50,7 +50,7 @@ pub async fn check(path: &Path) -> Option<String> {
 fn pyflakes() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS.get_or_init(|| {
-        std::process::Command::new("python3")
+        crate::child_env::command("python3")
             .args(["-c", "import pyflakes"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -78,7 +78,7 @@ async fn run(program: &str, args: &[&str], path: &Path) -> Option<String> {
     if !crate::doctor::on_path(program) {
         return None;
     }
-    let child = tokio::process::Command::new(program)
+    let child = crate::child_env::async_command(program)
         .args(args)
         .arg(path)
         .stdin(std::process::Stdio::null())

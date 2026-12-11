@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -96,7 +96,7 @@ impl Cdp {
         std::fs::create_dir_all(profile)?;
         let (chrome_reads, we_write) = pipe()?;
         let (we_read, chrome_writes) = pipe()?;
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::child_env::command(exe);
         cmd.args([
             "--headless=new",
             "--remote-debugging-pipe",
@@ -567,7 +567,8 @@ pub async fn install() -> Result<String> {
     let tmp = tempfile::tempdir_in(&dir)?;
     let archive = tmp.path().join("chrome.zip");
     std::fs::write(&archive, &zip)?;
-    let ok = Command::new("unzip").arg("-q").arg(&archive).arg("-d").arg(tmp.path()).status().map(|s| s.success()).unwrap_or(false);
+    let ok =
+        crate::child_env::command("unzip").arg("-q").arg(&archive).arg("-d").arg(tmp.path()).status().map(|s| s.success()).unwrap_or(false);
     if !ok {
         bail!("unpacking needs `unzip`; install it and try again");
     }
@@ -578,7 +579,7 @@ pub async fn install() -> Result<String> {
     }
     std::fs::rename(&unpacked, &dest)?;
     let exe = dest.join("chrome-headless-shell");
-    let out = Command::new(&exe).arg("--version").output().context("the downloaded Chrome does not run")?;
+    let out = crate::child_env::command(&exe).arg("--version").output().context("the downloaded Chrome does not run")?;
     Ok(format!("Installed Chrome for Testing {version}: {} ({})", exe.display(), String::from_utf8_lossy(&out.stdout).trim()))
 }
 

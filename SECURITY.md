@@ -62,6 +62,7 @@ These are trusted: you, your user account, your config directory and the model e
   build uses.
 - On Linux, sandboxed commands require Landlock with filesystem truncation protection (Linux 6.2+) and a private mount namespace. Blocking TCP also requires Linux 6.7+. Eviq refuses to run the command if the requested restrictions cannot be enforced. UDP and Unix sockets are not covered.
 - Windows has no sandbox yet. `full` mode turns off the sandbox and every approval.
+- Shells, checkers, hooks, MCP servers and desktop/browser tools do not inherit provider-key or common credential environment variables. MCP configuration can explicitly pass variables to its server. This is not isolation from credentials stored in files.
 - Built-in tools, hooks and MCP servers run as you, outside the sandbox, so configure only hooks and
   MCP servers you trust.
 - Watch mode takes a new `eviq!` comment in an uncommitted file as yours, so a program that writes

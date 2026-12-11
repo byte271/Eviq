@@ -112,18 +112,18 @@ pub fn command_blocking(root: &Path, cmd: &str, grant: Grant) -> Result<std::pro
         #[cfg(target_os = "linux")]
         {
             let (exe, protect) = linux_launcher(s, grant)?;
-            let mut c = std::process::Command::new(exe);
+            let mut c = crate::child_env::command(exe);
             c.arg("__sandbox").arg(root).arg(if net { "1" } else { "0" }).arg(protect).arg("").arg(cmd);
             return Ok(c);
         }
         #[cfg(target_os = "macos")]
         {
-            let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
+            let mut c = crate::child_env::command("/usr/bin/sandbox-exec");
             c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, None)).args(["bash", "-c", cmd]);
             return Ok(c);
         }
     }
-    let mut c = std::process::Command::new("bash");
+    let mut c = crate::child_env::command("bash");
     c.arg("-c").arg(cmd);
     Ok(c)
 }
@@ -139,7 +139,7 @@ pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant
         #[cfg(target_os = "linux")]
         {
             let (exe, protect) = linux_launcher(s, grant)?;
-            let mut c = tokio::process::Command::new(exe);
+            let mut c = crate::child_env::async_command(exe);
             let extra = extra
                 .map(Path::canonicalize)
                 .transpose()
@@ -150,12 +150,12 @@ pub fn command_with_writable(root: &Path, extra: Option<&Path>, cmd: &str, grant
         }
         #[cfg(target_os = "macos")]
         {
-            let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
+            let mut c = crate::child_env::async_command("/usr/bin/sandbox-exec");
             c.arg("-p").arg(seatbelt(root, net, grant.git_write, s.protect, extra)).args(["bash", "-c", cmd]);
             return Ok(c);
         }
     }
-    let mut c = tokio::process::Command::new("bash");
+    let mut c = crate::child_env::async_command("bash");
     c.arg("-c").arg(cmd);
     Ok(c)
 }
@@ -203,7 +203,7 @@ fn seatbelt(root: &Path, net: bool, git_write: bool, protect: bool, extra: Optio
 #[cfg(target_os = "linux")]
 pub fn can_protect() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    std::process::Command::new(exe)
+    crate::child_env::command(exe)
         .arg("__sandbox")
         .arg("--probe")
         .stdout(std::process::Stdio::null())
@@ -292,7 +292,7 @@ pub fn enter(args: &[String]) -> ! {
         eprintln!("[eviq] sandbox setup failed; refusing to run the command: {e:#}");
         std::process::exit(126);
     }
-    let err = std::process::Command::new("bash").arg("-c").arg(cmd).exec();
+    let err = crate::child_env::command("bash").arg("-c").arg(cmd).exec();
     eprintln!("[eviq] exec bash: {err}");
     std::process::exit(127);
 }

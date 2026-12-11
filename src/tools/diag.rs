@@ -115,7 +115,7 @@ pub(crate) fn new_errors(before: &[(String, String)], now: &[(String, String)]) 
 /// cannot run here; `Some(Err(()))` when it took too long.
 pub(crate) async fn type_errors(root: &std::path::Path, limit: std::time::Duration) -> Option<Result<Vec<(String, String)>, ()>> {
     let cmd = checker_at(root)?;
-    let run = tokio::process::Command::new("sh")
+    let run = crate::child_env::async_command("sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(root)

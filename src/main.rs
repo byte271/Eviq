@@ -8,6 +8,7 @@ mod brief;
 mod browser;
 mod cancel;
 mod chatgpt;
+mod child_env;
 mod claim;
 mod config;
 mod context;

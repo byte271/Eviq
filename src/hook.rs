@@ -62,7 +62,7 @@ impl Hook {
     /// Runs the hook in `root` with `input` on stdin, for at most a minute.
     pub async fn run(&self, root: &Path, input: &str, env: &[(&str, &str)], cancel: &Cancel) -> Ran {
         use tokio::io::AsyncWriteExt;
-        let spawned = tokio::process::Command::new("sh")
+        let spawned = crate::child_env::async_command("sh")
             .arg("-c")
             .arg(&self.run)
             .current_dir(root)

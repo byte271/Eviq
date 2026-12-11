@@ -14,7 +14,6 @@ use base64::Engine;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use super::{Ctx, Effect, Outcome, Tool, args, spec, str_arg};
 use crate::message::ToolSpec;
@@ -227,7 +226,7 @@ impl Os {
             _ if target.contains(['/', ':', '.']) => run("xdg-open", &[target]).await?,
             // A bare name is a program to start; it keeps running after this call.
             _ => {
-                Command::new(target)
+                crate::child_env::async_command(target)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -438,7 +437,7 @@ impl Os {
 }
 
 async fn run(program: &str, argv: &[&str]) -> Result<String> {
-    let out = Command::new(program)
+    let out = crate::child_env::async_command(program)
         .args(argv)
         .kill_on_drop(true)
         .output()

@@ -46,7 +46,7 @@ pub struct Client {
 
 impl Client {
     pub async fn start(name: &str, cfg: &ServerConfig, root: &std::path::Path) -> Result<Arc<Self>> {
-        let mut child = tokio::process::Command::new(&cfg.command)
+        let mut child = crate::child_env::async_command(&cfg.command)
             .args(&cfg.args)
             .envs(&cfg.env)
             .current_dir(root)
