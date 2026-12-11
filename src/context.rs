@@ -432,6 +432,15 @@ pub fn size(msgs: &[Message]) -> usize {
     msgs.iter().map(|m| MESSAGE_WIRE + message_tokens(m)).sum()
 }
 
+pub(crate) fn compact_history(s: &mut Session) -> anyhow::Result<bool> {
+    let at = s.messages.len().saturating_sub(KEEP_RAW);
+    if at <= s.fold {
+        return Ok(false);
+    }
+    s.record(Record::Fold { at })?;
+    Ok(true)
+}
+
 /// The next boundary move needed to fit `budget` tokens, if any. Apply it and call again.
 pub fn rebalance(s: &Session, budget: usize) -> Option<Record> {
     if size(&project(s)) <= budget {
@@ -483,6 +492,18 @@ mod tests {
         assert!(matches!(&msgs[1].blocks[0], Block::Image { data, .. } if data == "c"));
     }
     use serde_json::json;
+
+    #[test]
+    fn manual_compaction_keeps_the_transcript_and_recent_context() {
+        let mut s = session(10, 2048);
+        let old_len = s.messages.len();
+        let old_size = size(&project(&s));
+        assert!(compact_history(&mut s).unwrap());
+        assert_eq!(s.messages.len(), old_len);
+        assert_eq!(s.fold, old_len - KEEP_RAW);
+        assert!(size(&project(&s)) < old_size);
+        assert!(!compact_history(&mut s).unwrap());
+    }
 
     fn session(turns: usize, result_size: usize) -> Session {
         let mut s = Session::ephemeral();

@@ -81,6 +81,8 @@ Inside a session, `/help` lists every command. `/help COMMAND` explains one.
 
 Use `eviq --ecosystem claude-code` to select a project-instruction profile in the terminal. Desktop uses the agent choice made during setup. The profiles are `claude-code`, `codex`, `cursor`, `open-code`, and `gemini-cli`; other desktop choices use Eviq defaults. Profile-specific files load only after you trust the workspace with `eviq trust add`. Eviq gives `EVIQ.md` priority. Cursor also reads unconditional `alwaysApply: true` rules. These profiles do not run another agent's configuration or change what Eviq is allowed to do.
 
+The Claude Code profile supports `/compact`, `/clear`, `/init`, and `/resume [ID]` and adds Alt+Enter for a new line. The Codex profile supports `/approvals` and `/model` and adds Ctrl+J for a new line. Desktop model switches still require an explicit connection test. OpenCode reads explicit relative Markdown files listed under `instructions` in a trusted `opencode.json`; it does not load URLs or globs.
+
 | | |
 |---|---|
 | `/undo` `/diff` `/rewind` | step back, see the change, restore a checkpoint |

@@ -30,6 +30,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("plan", "show the checklist"),
     ("focus", "[+path] [-path]  files shown fresh on every request"),
     ("context", "context usage and fold state"),
+    ("compact", "fold older tool results without editing the transcript"),
     ("usage", "token usage for this session"),
     ("memory", "[rm N]  what Eviq remembers about you"),
     ("btw", "QUESTION  a side question that stays out of the conversation"),
@@ -128,7 +129,8 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
     } else if let Some(target) = arg(line, "/review") {
         review(agent, target, io).await
     } else if arg(line, "/init").is_some() {
-        prompt(agent, INIT, io).await
+        let setup = (agent.settings.ecosystem != crate::ecosystem::Ecosystem::Eviq).then(|| agent.settings.ecosystem.init_prompt());
+        prompt(agent, setup.as_deref().unwrap_or(INIT), io).await
     } else if let Some(text) = line.strip_prefix('/').and_then(|c| {
         let (name, rest) = c.split_once(char::is_whitespace).unwrap_or((c, ""));
         io.templates.iter().find(|t| t.name == name).map(|t| t.expand(rest))
@@ -1081,7 +1083,13 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                     ui.note(Tone::Warn, "Full access: no approvals and no sandbox. Every change is still rewindable.");
                 }
             }
-            ui.note(Tone::Info, format!("mode: {}", mode_name(agent.policy.mode)));
+            ui.note(
+                Tone::Info,
+                format!(
+                    "mode: {}",
+                    agent.settings.ecosystem.approval_label(agent.policy.mode).unwrap_or_else(|| mode_name(agent.policy.mode))
+                ),
+            );
         }
         "model" => {
             let m = args.first().ok_or_else(|| anyhow!("usage: /model NAME"))?;
@@ -1160,6 +1168,27 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                     s.drop
                 ),
             );
+        }
+        "compact" => {
+            let compacted = crate::context::compact_history(&mut agent.session)?;
+            ui.note(
+                Tone::Info,
+                if compacted { "Older messages folded; the transcript is unchanged." } else { "No older messages to fold." },
+            );
+        }
+        "resume" if agent.settings.ecosystem == crate::ecosystem::Ecosystem::ClaudeCode => {
+            let dir = agent.session.dir.as_ref().ok_or_else(|| anyhow!("this session is not persisted"))?;
+            let live = crate::session::live_ids(dir);
+            let path = crate::session::list(dir)
+                .into_iter()
+                .find(|path| {
+                    path.file_stem()
+                        .and_then(|id| id.to_str())
+                        .is_some_and(|id| !live.iter().any(|other| other == id) && args.first().is_none_or(|requested| id == *requested))
+                })
+                .ok_or_else(|| anyhow!("no matching closed session in this workspace"))?;
+            agent.switch_session(crate::session::Session::open(&path)?);
+            ui.send(ToUi::Replay(super::replay(agent)));
         }
         "usage" => ui.note(Tone::Info, crate::ui::usage_line(&agent.session.usage)),
         "computer" => {

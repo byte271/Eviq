@@ -478,6 +478,9 @@ fn command_detail(topic: &str) -> Option<&'static str> {
         ),
         "diff" => Some("Usage: /diff [N]\n\nShows file changes since checkpoint N. Without N, uses the latest prompt checkpoint."),
         "plan" => Some("Usage: /plan\n\nShows the current checklist Eviq is working through."),
+        "compact" => {
+            Some("Usage: /compact\n\nFolds older tool results in the model context. The full transcript and recent messages are unchanged.")
+        }
         "focus" => Some(
             "Usage: /focus, /focus +path, or /focus -path\n\nFocused files are shown fresh on every model request. Add paths with + and remove them with -; /focus alone lists the set.",
         ),
@@ -492,10 +495,14 @@ fn command_detail(topic: &str) -> Option<&'static str> {
         "main" => {
             Some("Usage: /main\n\nAsks the main model the question the scout just answered, when you want the stronger model's answer too.")
         }
-        "init" => Some("Usage: /init\n\nAsks Eviq to inspect the repository and write EVIQ.md, the project instructions file."),
+        "init" => {
+            Some("Usage: /init\n\nAsks Eviq to inspect the repository and write project instructions for the current ecosystem profile.")
+        }
         "mouse" => Some("Usage: /mouse\n\nToggles mouse text selection. f2 does the same."),
         "pause" => Some("Usage: /pause\n\nPauses Eviq and freezes its commands. ctrl+r resumes."),
-        "resume" => Some("Usage: /resume\n\nContinues after a pause. ctrl+r also resumes."),
+        "resume" => Some(
+            "Usage: /resume [ID]\n\nContinues after a pause. In the Claude Code profile, opens a closed session in this workspace when Eviq is not paused. ctrl+r also resumes after a pause.",
+        ),
         "new" => Some("Usage: /new\n\nStarts a fresh conversation in the same workspace. The previous session remains resumable."),
         "exit" => Some("Usage: /exit\n\nQuits Eviq. /quit and /q are aliases."),
         "keys" => Some(
@@ -1224,7 +1231,8 @@ impl App {
             "/mouse" => self.toggle_mouse(),
             "/pause" if !crate::pressure::paused() => self.toggle_pause(),
             "/resume" if crate::pressure::paused() => self.toggle_pause(),
-            "/pause" | "/resume" => {}
+            "/pause" => {}
+            "/resume" if self.status.ecosystem != crate::ecosystem::Ecosystem::ClaudeCode => {}
             "/exit" | "/quit" | "/q" => self.quit = true,
             _ => return false,
         }
@@ -2204,8 +2212,11 @@ impl App {
             "guarded" => p.accent,
             _ => p.muted,
         };
-        let mut spans =
-            vec![Span::raw(" "), Span::styled(s.mode.clone(), p.bold(mode_color)), Span::styled(format!("  {}", s.model), p.muted())];
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(s.mode_label.map_or_else(|| s.mode.clone(), str::to_owned), p.bold(mode_color)),
+            Span::styled(format!("  {}", s.model), p.muted()),
+        ];
         let (used, budget) = s.context;
         let ctx = match (used.saturating_mul(100)).checked_div(budget) {
             None => "  ctx —".to_string(),
@@ -2516,6 +2527,8 @@ mod tests {
             status: Status {
                 model: "test".into(),
                 mode: "guarded".into(),
+                mode_label: None,
+                ecosystem: Default::default(),
                 name: None,
                 id: String::new(),
                 topic: String::new(),

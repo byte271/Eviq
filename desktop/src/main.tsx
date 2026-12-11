@@ -5,6 +5,7 @@ import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import { outputLines } from "./tool-output";
 import { Select } from "./select";
+import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
 import "./style.css";
 import "./polish.css";
@@ -15,10 +16,6 @@ const Timeline = lazy(() => import("./timeline"));
 const Transfer = lazy(() => import("./transfer"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
-const ecosystems: ReadonlyMap<string, string> = new Map([
-  ["Claude Code", "claude-code"], ["Codex", "codex"], ["Cursor", "cursor"],
-  ["OpenCode", "open-code"], ["Gemini CLI", "gemini-cli"],
-]);
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai";
 type Session = { id: string; title: string };
@@ -33,6 +30,7 @@ type AgentEvent =
   | { type: "call"; id: string; tool: string; title: string }
   | { type: "result"; id: string; outcome: { content: string; summary: string; error: boolean; diff?: Diff } }
   | { type: "context"; tokens: number }
+  | { type: "notice"; text: string }
   | { type: "usage"; usage: { input: number; cache_read: number; cache_write: number } }
   | { type: "action"; action: Action }
   | ({ type: "approval" } & Approval)
@@ -107,6 +105,7 @@ function App() {
   const [transfer, setTransfer] = createSignal<"export" | "import">();
   const [activity, setActivity] = createSignal<Action[]>([]);
   const [choice, setChoice] = createSignal(readPreference("eviq.agent", ""));
+  const ecosystem = () => ecosystemFor(choice());
   const [provider, setProvider] = createSignal<Provider>(readPreference("eviq.provider", "local"));
   const [model, setModel] = createSignal(readPreference("eviq.model", "qwen3-coder"));
   const [key, setKey] = createSignal("");
@@ -130,6 +129,7 @@ function App() {
   const [done, setDone] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const [issue, setIssue] = createSignal("");
+  const [notice, setNotice] = createSignal("");
   let timeline: HTMLDivElement | undefined;
 
   const name = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
@@ -147,6 +147,7 @@ function App() {
   function clearTurn() {
     setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
     setApproval(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
+    setNotice("");
   }
 
   function pickProject(target: string) {
@@ -188,6 +189,7 @@ function App() {
     switch (event.type) {
       case "session": setSession(event.id); setContextLimit(event.context_limit); break;
       case "context": setContext(event.tokens); break;
+      case "notice": setNotice(event.text); break;
       case "action": setActivity(actions => [...actions, event.action]); break;
       case "usage": {
         const { input, cache_read, cache_write } = event.usage;
@@ -267,12 +269,27 @@ function App() {
 
   async function send() {
     if (busy() || !draft().trim()) return;
+    const prompt = draft().trim();
+    const command = workflowCommand(ecosystem(), prompt);
+    if (command) {
+      setDraft("");
+      switch (command.action) {
+        case "clear": clearTurn(); return;
+        case "resume": {
+          const found = command.id ? sessions().find(item => item.id === command.id) : sessions().find(item => item.id !== session());
+          if (found) await loadSession(found.id);
+          else setNotice("No matching previous session in this workspace.");
+          return;
+        }
+        case "approvals": setNotice(`${approvalLabel(ecosystem())}: Desktop asks before writes and non-read-only commands unless you allowed the same action for this session.`); return;
+        case "model": if (command.name) setModel(command.name); setScreen("provider"); return;
+      }
+    }
     if (!project()) { await browse(); return; }
     if (!connected()) { setScreen("provider"); return; }
-    const prompt = draft().trim();
-    setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false);
-    setMessages(old => [...old, { role: "user", text: prompt }]);
-    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystems.get(choice()) }); }
+    setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice("");
+    if (ecosystem() !== "claude-code" || prompt !== "/compact") setMessages(old => [...old, { role: "user", text: prompt }]);
+    try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem() }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
   }
 
@@ -396,9 +413,15 @@ function App() {
           <Show when={issue()}><p class="warning chat-warning" role="alert">{issue()}</p></Show>
           <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
             <textarea aria-label="Message for Eviq" placeholder="What should we work on?" rows={2} value={draft()} onInput={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
-              if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !busy()) { e.preventDefault(); void send(); }
+              const action = composerKey(ecosystem(), e);
+              if (action === "send" && !busy()) { e.preventDefault(); void send(); }
+              if (action === "newline") {
+                e.preventDefault();
+                e.currentTarget.setRangeText("\n", e.currentTarget.selectionStart, e.currentTarget.selectionEnd, "end");
+                setDraft(e.currentTarget.value);
+              }
             }} />
-            <div class="compose-actions"><span role="status">{busy() ? "Working… (._.)" : done() ? "Turn finished. (^_^)" : "Enter to send · Shift + Enter for a new line"}</span>
+            <div class="compose-actions"><span role="status">{busy() ? "Working… (._.)" : notice() || (done() ? "Turn finished. (^_^)" : `Enter to send · ${ecosystem() === "claude-code" ? "Alt + Enter" : ecosystem() === "codex" ? "Ctrl + J" : "Shift + Enter"} for a new line`)}</span>
               <Show when={busy()} fallback={<button class="primary" type="submit" disabled={!draft().trim()}>Send <span>↑</span></button>}>
                 <button type="button" onClick={() => void invoke("stop")}>Stop <span>■</span></button>
               </Show>

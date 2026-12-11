@@ -83,6 +83,8 @@ pub enum FromUi {
 pub struct Status {
     pub model: String,
     pub mode: String,
+    pub mode_label: Option<&'static str>,
+    pub ecosystem: crate::ecosystem::Ecosystem,
     pub name: Option<String>,
     /// Session id, so a terminal tab can be told apart from another Eviq.
     pub id: String,
@@ -228,6 +230,8 @@ pub fn status(agent: &Agent) -> Status {
     Status {
         model: agent.provider.label(),
         mode: command::mode_name(agent.policy.mode).into(),
+        mode_label: agent.settings.ecosystem.approval_label(agent.policy.mode),
+        ecosystem: agent.settings.ecosystem,
         name: s.name.clone(),
         id: s.id.clone(),
         topic: s.title().lines().next().unwrap_or("").trim().to_string(),

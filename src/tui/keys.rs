@@ -215,6 +215,15 @@ impl KeyMap {
         Ok(Self { binds })
     }
 
+    pub(crate) fn for_ecosystem(ecosystem: crate::ecosystem::Ecosystem, custom: &BTreeMap<String, Vec<String>>) -> Result<Self> {
+        let mut profile = BTreeMap::new();
+        if let Some(keys) = ecosystem.newline() {
+            profile.insert(Action::Newline.name().into(), keys.iter().map(|key| (*key).into()).collect());
+        }
+        profile.extend(custom.clone());
+        Self::new(&profile)
+    }
+
     pub fn is(&self, a: Action, e: &KeyEvent) -> bool {
         self.binds.get(&a).is_some_and(|(_, keys)| keys.iter().any(|k| k.matches(e)))
     }
@@ -263,5 +272,14 @@ mod tests {
         assert!(km.is(Action::Panel, &ev(KeyCode::Char('b'), KeyModifiers::CONTROL)), "untouched actions keep defaults");
         custom.insert("sendnow".to_string(), vec!["x".to_string()]);
         assert!(KeyMap::new(&custom).is_err());
+    }
+
+    #[test]
+    fn profile_newline_respects_explicit_user_keybindings() {
+        use crate::ecosystem::Ecosystem;
+        let explicit = BTreeMap::from([("newline".into(), vec!["ctrl+n".into()])]);
+        assert_eq!(KeyMap::for_ecosystem(Ecosystem::ClaudeCode, &BTreeMap::new()).unwrap().label(Action::Newline), "alt+enter");
+        assert_eq!(KeyMap::for_ecosystem(Ecosystem::Codex, &BTreeMap::new()).unwrap().label(Action::Newline), "ctrl+j");
+        assert_eq!(KeyMap::for_ecosystem(Ecosystem::ClaudeCode, &explicit).unwrap().label(Action::Newline), "ctrl+n");
     }
 }

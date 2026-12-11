@@ -970,7 +970,7 @@ async fn run(cli: Cli) -> Result<()> {
     let small_model = runtime.small_model;
     eprintln!("eviq: adaptive runtime: {}", runtime.describe(&fingerprint));
     let interactive = !cli.print && cli.script.is_none() && !matches!(cli.command, Some(Command::Prompt));
-    let keys = tui::keys::KeyMap::new(&cfg.key_map()).context("config [keys]")?;
+    let keys = tui::keys::KeyMap::for_ecosystem(cli.ecosystem, &cfg.key_map()).context("config [keys]")?;
     let trusted = trust::decide(&root, interactive);
     let found = skill::available(&root, config::config_dir().as_deref(), trusted)?;
     let custom = cfg.custom_prompt()?;
@@ -1093,7 +1093,28 @@ async fn run(cli: Cli) -> Result<()> {
         let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
         agent.arm();
         let start = agent.session.messages.len();
-        agent.prompt(&prompt.text, &mut host).await?;
+        match (cli.ecosystem, prompt.text.trim()) {
+            (ecosystem::Ecosystem::ClaudeCode, "/compact") => {
+                let compacted = context::compact_history(&mut agent.session)?;
+                agent::Host::event(
+                    &mut host,
+                    agent::Event::Notice {
+                        text: if compacted { "Older messages folded; the transcript is unchanged." } else { "No older messages to fold." }
+                            .into(),
+                    },
+                );
+                agent::Host::event(
+                    &mut host,
+                    agent::Event::Context {
+                        fold: agent.session.fold,
+                        drop: agent.session.drop,
+                        tokens: context::size(&context::project(&agent.session)),
+                    },
+                );
+            }
+            (profile, "/init") if profile != ecosystem::Ecosystem::Eviq => agent.prompt(&profile.init_prompt(), &mut host).await?,
+            _ => agent.prompt(&prompt.text, &mut host).await?,
+        };
         host.finish(agent.session.messages.get(start..).unwrap_or_default());
         return Ok(());
     }
