@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { Icon } from "./icons";
+import { menuAt } from "./context";
 import Page from "./page";
 import Markdown from "./markdown";
 
@@ -61,7 +62,11 @@ export function TeamPanel(props: { plan: Plan; members: Member[]; busy: boolean;
       <For each={props.plan.members}>{name => {
         const state = () => latest(name)?.state ?? (props.busy ? "waiting" : "skipped");
         return <li data-state={state()}>
-          <button type="button" disabled={!latest(name)} title={latest(name) ? `Open ${person(name)}'s session` : `${person(name)} has not started`} onClick={() => { const run = latest(name); if (run) props.open(run.id); }}>
+          <button type="button" disabled={!latest(name)} title={latest(name) ? `Open ${person(name)}'s session` : `${person(name)} has not started`} onClick={() => { const run = latest(name); if (run) props.open(run.id); }}
+            onContextMenu={e => { const run = latest(name); menuAt(e, run ? [
+              { label: `Open ${person(name)}'s session`, icon: "chevron", run: () => props.open(run.id) },
+              { label: "Copy latest step", icon: "copy", disabled: !run.detail, run: () => void navigator.clipboard?.writeText(run.detail ?? "") },
+            ] : []); }}>
             <Face role={name} />
             <Who role={name} />
             <span class="team-detail"><Show when={runs(name) > 1}>Round {runs(name)}: </Show>{latest(name)?.detail || (state() === "waiting" ? "Waiting for its turn" : state() === "working" ? "Starting…" : state() === "skipped" ? "Did not run" : "")}</span>

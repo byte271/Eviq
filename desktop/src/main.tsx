@@ -7,6 +7,7 @@ import { Logo } from "./brand";
 import { Mascot, kitchenState } from "./cooking";
 import { Menu } from "./menu";
 import HostAccess from "./host";
+import { ContextMenu, menuAt } from "./context";
 import Page from "./page";
 import { Icon } from "./icons";
 import type { Step } from "./step";
@@ -649,11 +650,22 @@ function App() {
           <div class="pane-heading session-header"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}><Icon name="plus" /></button></div>
           <div class="side-scroll">
             <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path => <>
-              <button classList={{ row: true, project: true, open: path === project() }} title={path} disabled={busy()} onClick={() => pickProject(path)}><Icon name="folder" /><span>{name(path)}</span></button>
+              <button classList={{ row: true, project: true, open: path === project() }} title={path} disabled={busy()} onClick={() => pickProject(path)}
+                onContextMenu={e => menuAt(e, [
+                  { label: "Open", icon: "folder", disabled: busy() || path === project(), run: () => pickProject(path) },
+                  { label: "New session here", icon: "plus", disabled: busy(), run: () => { if (path !== project()) pickProject(path); setPage(undefined); clearTurn(); composer?.focus(); } },
+                  { label: "Copy path", icon: "copy", run: () => void navigator.clipboard?.writeText(path) },
+                ])}><Icon name="folder" /><span>{name(path)}</span></button>
               <Show when={path === project()}>
                 <div class="session-list">
                   <For each={shownSessions()} fallback={<p class="hint">{query().trim() ? "No sessions match." : "No saved sessions here yet."}</p>}>{item =>
-                    <button classList={{ row: true, current: item.id === session() }} title={item.title || item.id} disabled={busy()} onClick={() => { setPage(undefined); void loadSession(item.id); }}>{item.title || item.id}</button>
+                    <button classList={{ row: true, current: item.id === session() }} title={item.title || item.id} disabled={busy()} onClick={() => { setPage(undefined); void loadSession(item.id); }}
+                      onContextMenu={e => menuAt(e, [
+                        { label: "Open", icon: "chevron", disabled: busy() || item.id === session(), run: () => { setPage(undefined); void loadSession(item.id); } },
+                        { label: "Rename", icon: "pencil", disabled: busy(), run: () => { setPage(undefined); void Promise.resolve(item.id === session() || loadSession(item.id)).then(() => setRenaming(item.title ?? "")); } },
+                        { label: "Export chat", icon: "export", disabled: busy(), run: () => void Promise.resolve(item.id === session() || loadSession(item.id)).then(() => setPage("export")) },
+                        { label: "Copy session ID", icon: "copy", run: () => void navigator.clipboard?.writeText(item.id) },
+                      ])}>{item.title || item.id}</button>
                   }</For>
                 </div>
               </Show>
@@ -734,7 +746,10 @@ function App() {
                 const now = block();
                 return now.role === "work"
                   ? <WorkGroup items={(block() as { items: Work[] }).items} live={busy() && !reply() && index === blocks().length - 1} />
-                  : <article class={`message ${now.role}`}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /><Show when={now.role === "assistant"}><Copy text={() => (block() as { text: string }).text} /></Show></article>;
+                  : <article class={`message ${now.role}`} onContextMenu={e => { if (!window.getSelection()?.toString().trim() && !(e.target as HTMLElement).closest("pre")) menuAt(e, [
+                      { label: now.role === "user" ? "Copy message" : "Copy reply", icon: "copy", run: () => void navigator.clipboard?.writeText((block() as { text: string }).text) },
+                      ...(now.role === "user" ? [{ label: "Edit and resend", icon: "pencil" as const, disabled: busy(), run: () => { setDraft((block() as { text: string }).text); fit(); composer?.focus(); } }] : []),
+                    ]); }}><span class="sr-only">{now.role === "user" ? "You" : "Eviq"}</span><Markdown text={(block() as { text: string }).text} /><Show when={now.role === "assistant"}><Copy text={() => (block() as { text: string }).text} /></Show></article>;
               }}</Index>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
@@ -843,4 +858,4 @@ function diffLines(before: string, after: string) {
   ].slice(0, 1000);
 }
 
-render(() => <ErrorBoundary fallback={(_, reset) => <ReportError retry={reset} />}><App /></ErrorBoundary>, document.getElementById("root")!);
+render(() => <><ErrorBoundary fallback={(_, reset) => <ReportError retry={reset} />}><App /></ErrorBoundary><ContextMenu /></>, document.getElementById("root")!);

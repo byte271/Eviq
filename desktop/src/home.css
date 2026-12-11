@@ -163,7 +163,7 @@ button.link:hover:not(:disabled) { background: none; color: var(--accent); }
 .menu { position: relative; }
 .menu-trigger.labelled { width: auto; display: flex; gap: 6px; padding: 0 9px; font-size: .8rem; font-weight: 540; }
 .menu.open .menu-trigger { background: #ffffff12; color: var(--ink); }
-.menu-pop { position: absolute; z-index: 20; top: calc(100% + 8px); left: 0; display: flex; flex-direction: column; min-width: 236px; padding: 6px; border: 1px solid #ffffff1a; border-radius: var(--r-lg); background: #242221d9; backdrop-filter: blur(24px) saturate(1.5); box-shadow: 0 24px 60px #000000a6, 0 2px 8px #00000059; transform-origin: 16px -8px; opacity: 0; scale: .6; pointer-events: none; transition: opacity 140ms var(--ease), scale 180ms var(--ease); }
+.menu-pop { position: absolute; z-index: 20; top: calc(100% + 8px); left: 0; display: flex; flex-direction: column; min-width: 236px; padding: 6px; border: 1px solid #ffffff1a; border-radius: var(--r-lg); background: #1c1c1ee6; backdrop-filter: blur(24px) saturate(1.5); box-shadow: 0 24px 60px #000000a6, 0 2px 8px #00000059; transform-origin: 16px -8px; opacity: 0; scale: .6; pointer-events: none; transition: opacity 140ms var(--ease), scale 180ms var(--ease); }
 .menu-pop::before { content: ""; position: absolute; inset: -10px 0 100% 0; }
 .menu.right .menu-pop { left: auto; right: 0; transform-origin: calc(100% - 16px) -8px; }
 .menu.open .menu-pop { opacity: 1; scale: 1; pointer-events: auto; transition: opacity 160ms var(--ease), scale 340ms var(--spring); }
@@ -361,3 +361,25 @@ body, .shell { background: #000; }
 .plan-ready span { flex: 1; }
 .plan-ready button { margin: 0; padding: 6px 14px; border-radius: 999px; }
 @supports (corner-shape: round) { .send, .icon-button, .team-face, .team-dot, .switch-track, .switch-track::before, .live-status span, .chat-title button, .plan-toggle, .plan-ready button, .tag, .risk, .skills-tabs button, .skills-bar input, .team-line li { corner-shape: round; } }
+
+/* Pointer: a rounded arrow of our own. It fills white over anything that can be pressed. */
+:root { --cursor: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2228%22 height=%2228%22 viewBox=%220 0 28 28%22%3E%3Cpath d=%22M6.2 4.6c-.1-1 1-1.7 1.900-1.100l14.300 10.300c1 .7.5 2.2-.7 2.300l-5.6.4-3.100 5c-.6 1-2.100.8-2.400-.4z%22 fill=%22%230b0b0c%22 stroke=%22%23fff%22 stroke-width=%221.6%22 stroke-linejoin=%22round%22/%3E%3C/svg%3E") 6 4, default; --cursor-press: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2228%22 height=%2228%22 viewBox=%220 0 28 28%22%3E%3Cpath d=%22M6.2 4.6c-.1-1 1-1.7 1.900-1.100l14.300 10.300c1 .7.5 2.2-.7 2.300l-5.6.4-3.100 5c-.6 1-2.100.8-2.400-.4z%22 fill=%22%23fff%22 stroke=%22%230b0b0c%22 stroke-width=%221.6%22 stroke-linejoin=%22round%22/%3E%3C/svg%3E") 6 4, pointer; }
+html, body, button:disabled { cursor: var(--cursor); }
+button, summary, [role^="menuitem"], a, .select-options li, label.check { cursor: var(--cursor-press); }
+input:not([type="checkbox"]):not([type="radio"]), textarea, .markdown, .thought pre, .step-body pre { cursor: text; }
+button:disabled { cursor: var(--cursor); }
+
+/* The menu a right-click opens. */
+.context-pop { position: fixed; z-index: 60; min-width: 190px; opacity: 0; scale: .92; transform-origin: top left; transition: opacity 140ms var(--ease), scale 200ms var(--spring, var(--ease)); pointer-events: auto; visibility: visible; }
+.context-pop.shown { opacity: 1; scale: 1; }
+.context-pop::before { display: none; }
+
+/* Fields: the edge warms on hover, a ring grows in on focus, a wrong value shakes once, a saved one flashes green. */
+input:not([type="checkbox"]):not([type="radio"]), textarea, select { transition: border-color var(--normal) var(--ease), box-shadow var(--normal) var(--ease), background var(--normal) var(--ease); }
+:is(.provider, .page, .modal) input:not([type="checkbox"]):not([type="radio"]):hover:not(:disabled) { border-color: #3a3a3e; }
+:is(.provider, .page, .modal) input:not([type="checkbox"]):not([type="radio"]):focus-visible { outline: none; border-color: #6e6e73; box-shadow: 0 0 0 4px #ffffff14; }
+:is(.provider, .page, .modal) input:user-invalid, .field-wrong { border-color: var(--remove) !important; box-shadow: 0 0 0 4px #ff9f9a1f !important; animation: field-shake 320ms var(--ease); }
+.field-saved { border-color: var(--ok) !important; box-shadow: 0 0 0 4px #7fd6971f !important; }
+.warning[role="alert"], .hint { animation: rise-in 240ms var(--ease) both; }
+@keyframes field-shake { 20% { translate: -5px; } 45% { translate: 4px; } 70% { translate: -2px; } }
+@media (prefers-reduced-motion: reduce) { .context-pop { transition: none; } :is(input, .field-wrong) { animation: none !important; } }
