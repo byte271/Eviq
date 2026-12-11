@@ -105,6 +105,12 @@ pub(crate) fn unsuccessful_count(out: &str) -> Option<usize> {
     (count > 0).then_some(count)
 }
 
+pub(crate) fn pytest_reported_failures(out: &str) -> bool {
+    static FAILED: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^=+ [1-9][0-9]* failed(?:, [0-9]+ [a-z]+)* in [0-9.]+s =+$").unwrap());
+    out.lines().next_back().is_some_and(|line| line.starts_with("[exit 1, ")) && out.lines().any(|line| FAILED.is_match(line.trim()))
+}
+
 /// Machine-actionable failures in common test output, compacted for small models.
 fn first_failure(out: &str) -> Option<String> {
     let lines: Vec<&str> = out.lines().collect();
@@ -335,6 +341,13 @@ mod tests {
 
     fn say(text: &str) -> Block {
         Block::Text { text: text.into() }
+    }
+
+    #[test]
+    fn pytest_assertion_failures_are_distinct_from_execution_errors() {
+        assert!(super::pytest_reported_failures("======== 17 failed, 3 passed in 0.08s ========\n\n[exit 1, 0.4s]"));
+        assert!(!super::pytest_reported_failures("pytest: command not found\n[exit 127, 0.1s]"));
+        assert!(!super::pytest_reported_failures("======== 1 error in 0.03s ========\n[exit 2, 0.2s]"));
     }
 
     #[tokio::test]

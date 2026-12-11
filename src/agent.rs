@@ -1834,6 +1834,9 @@ impl Agent {
             None
         };
         if let Some(verification_cmd) = verification_cmd {
+            if self.settings.small_model && o.error && shell_commands.len() == 1 && crate::proof::pytest_reported_failures(&o.content) {
+                self.small_unverified_paths.clear();
+            }
             let mut brief = self.brief.lock().unwrap();
             if *mutated_before_check {
                 brief.record_check_after_mutation(verification_cmd, !o.error, &o.content);
@@ -7902,6 +7905,27 @@ def get(self, key):
         a.roles.clear();
         a.prompt("create b.txt containing exactly two", &mut Recorder::default()).await.unwrap();
         assert_eq!(std::fs::read_to_string(a.root().join("b.txt")).unwrap(), "two");
+    }
+
+    #[tokio::test]
+    async fn small_model_can_correct_a_change_after_pytest_reports_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed_check = r#"python3 -c 'print("======== 17 failed, 3 passed in 0.08s ========"); raise SystemExit(1)' pytest"#;
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("w1", "write", json!({"path": "solution.txt", "content": "wrong"}))],
+                vec![tool("s1", "shell", json!({"command": failed_check}))],
+                vec![tool("w2", "write", json!({"path": "solution.txt", "content": "correct"}))],
+                vec![Block::Text { text: "Changed the solution; the correction is not yet verified.".into() }],
+                vec![Block::Text { text: "I could not run the tests again because the runner is unavailable.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.roles.clear();
+        a.prompt("Fix the failing tests in solution.txt", &mut Recorder::default()).await.unwrap();
+        assert!(a.settings.check.is_none(), "an inferred verification command is not an adopted project check");
+        assert_eq!(std::fs::read_to_string(a.root().join("solution.txt")).unwrap(), "correct");
     }
 
     #[tokio::test]
