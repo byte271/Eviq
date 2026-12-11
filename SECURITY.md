@@ -69,8 +69,9 @@ These are trusted: you, your user account, your config directory and the model e
   `readOnlyHint`. In user configuration, set `[mcp.SERVER.read_only]` entries to `true` or `false`
   using exact remote tool names to override the hints for that trusted server. These classifications
   control approvals; they do not constrain what the server can execute.
-- Watch mode takes a new `eviq!` comment in an uncommitted file as yours, so a program that writes
-  one there can steer Eviq. `/watch off` or `watch = false` turns it off.
+- Watch mode requires explicit workspace trust. It takes a new `eviq!` comment in an uncommitted
+  file as yours, so a program that writes one there can still steer Eviq. `/watch off` or
+  `watch = false` turns it off.
 - Fencing untrusted content lowers the risk of prompt injection but does not remove it.
 - Computer use (`computer = true`) acts on your real desktop, outside the sandbox and the snapshots.
 - Eviq's browser runs outside the sandbox, as you, and can reach any site, including local ones.

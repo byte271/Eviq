@@ -74,8 +74,10 @@ pub struct Io {
 
 /// Starts watch mode for `root`, noting it for the status line.
 pub fn start_watch(root: &std::path::Path) -> Result<crate::watch::Watch, String> {
-    let locks = crate::config::data_dir().ok().map(|d| d.join("watch"));
-    let w = crate::watch::Watch::start(root.to_path_buf(), locks.as_deref());
+    let w = crate::watch::require_trust(root).and_then(|()| {
+        let locks = crate::config::data_dir().ok().map(|d| d.join("watch"));
+        crate::watch::Watch::start(root.to_path_buf(), locks.as_deref())
+    });
     super::WATCHING.store(w.is_ok(), std::sync::atomic::Ordering::SeqCst);
     w
 }
@@ -912,8 +914,13 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 ["off"] => false,
                 _ => bail!("usage: /watch [on|off]"),
             };
-            if on && io.watch.is_err() {
-                io.watch = start_watch(agent.root());
+            if on {
+                if let Err(why) = crate::watch::require_trust(agent.root()) {
+                    io.watch = Err(why);
+                    super::WATCHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                } else if io.watch.is_err() {
+                    io.watch = start_watch(agent.root());
+                }
             }
             match &mut io.watch {
                 Ok(w) => {
@@ -1282,6 +1289,13 @@ fn diff(agent: &Agent, n: Option<&str>, ui: &Bridge) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_start_rejects_an_untrusted_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let reason = start_watch(dir.path()).err().expect("watch must not start");
+        assert!(reason.contains("eviq trust add"));
+    }
 
     #[tokio::test]
     async fn team_command_merges_reviewed_work_and_can_be_undone() {

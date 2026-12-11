@@ -433,6 +433,15 @@ pub async fn run(
                 io.ui.send(ToUi::Status(status(&agent)));
             }
             Next::Due => {
+                if let Err(why) = crate::watch::require_trust(agent.root()) {
+                    found.clear();
+                    context.clear();
+                    WATCHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    io.ui.note(Tone::Warn, format!("Stopped watching for eviq comments: {why}"));
+                    io.watch = Err(why);
+                    io.ui.send(ToUi::Status(status(&agent)));
+                    continue;
+                }
                 let (asks, notes): (Vec<_>, Vec<_>) = found.drain(..).partition(|m| m.kind != crate::watch::Kind::Note);
                 context.extend(notes);
                 if asks.is_empty() {
