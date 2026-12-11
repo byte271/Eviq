@@ -120,7 +120,7 @@ pub(super) fn card(
     };
     json!({
         "type": "approval", "id": id, "title": format!("Review {tool}"), "command": command, "description": description,
-        "reason": input["reason"].as_str().unwrap_or("The agent requested this action to continue your task."),
+        "reason": input["reason"].as_str(),
         "risk": level, "risk_detail": detail, "files": files, "network": network,
         "preview": change.map(|change| change.lines), "remember": remember
     })

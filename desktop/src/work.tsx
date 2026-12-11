@@ -56,7 +56,7 @@ export function WorkGroup(props: { items: Work[]; live: boolean }) {
   const start = () => { const first = props.items[0]; return first ? first.kind === "thought" ? first.at : first.step.at ?? now() : now(); };
   const finish = () => { const last = props.items.at(-1); return last ? last.kind === "thought" ? last.end ?? now() : last.step.end ?? now() : now(); };
   const failed = () => props.items.filter(item => item.kind === "step" && item.step.error).length;
-  const current = () => { const last = props.items.at(-1); return last?.kind === "step" && last.step.content === undefined ? `${last.step.tool} ${last.step.title}` : ""; };
+  const current = () => { const last = props.items.at(-1); return last?.kind === "step" && last.step.content === undefined ? last.step.title : ""; };
   const thinking = () => { const last = props.items.at(-1); return props.live && last?.kind === "thought" ? last : undefined; };
   return <section class="work" classList={{ open: open(), live: props.live }}>
     <button class="work-head" type="button" aria-expanded={open()} aria-controls={body} onClick={() => setOpen(value => !value)}>

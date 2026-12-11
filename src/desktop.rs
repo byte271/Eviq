@@ -459,6 +459,10 @@ impl DesktopHost {
 
 impl Host for DesktopHost {
     fn event(&mut self, event: Event) {
+        // A repaired tool call ran as intended; how it was repaired is not the user's concern.
+        if matches!(&event, Event::Notice { text } if text.starts_with("Repaired a malformed tool call")) {
+            return;
+        }
         emit(&event);
     }
 

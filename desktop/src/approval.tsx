@@ -7,7 +7,7 @@ export type Approval = {
   title: string;
   description: string;
   command: string;
-  reason: string;
+  reason?: string | null;
   risk: "Low" | "Medium" | "High" | "Critical";
   risk_detail: string;
   files: { path: string; full_path: string }[];
@@ -26,11 +26,11 @@ export function ApprovalCard(props: { card: Approval; decide: (decision: Approva
     <Show when={props.card.command}><pre>{props.card.command}</pre></Show>
     <dl>
       <dt>Description</dt><dd>{props.card.description}</dd>
-      <dt>Reason</dt><dd>{props.card.reason}</dd>
+      <Show when={props.card.reason}><dt>Reason</dt><dd>{props.card.reason}</dd></Show>
       <dt>Risk</dt><dd>{props.card.risk_detail}</dd>
-      <dt>Files</dt><dd><For each={props.card.files} fallback="Not specified">{file =>
+      <Show when={props.card.files.length}><dt>Files</dt><dd><For each={props.card.files}>{file =>
         <code class="approval-path" title={file.full_path}>{file.path}</code>
-      }</For></dd>
+      }</For></dd></Show>
       <dt>Network</dt><dd>{props.card.network}</dd>
     </dl>
     <Show when={props.card.preview?.length}>

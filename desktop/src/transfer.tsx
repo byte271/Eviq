@@ -79,7 +79,7 @@ export default function Transfer(props: {
     }
   }
 
-  return <Page id="transfer-heading" class="transfer-page" eyebrow="WORKSPACE TRANSFER" title={props.mode === "export" ? "Export workspace" : "Import workspace"} back={props.close} locked={busy()}>
+  return <Page id="transfer-heading" class="transfer-page" eyebrow="ENCRYPTED TRANSFER" title={props.mode === "export" ? "Export chat" : "Import chat"} back={props.close} locked={busy()}>
     <Show when={error()}><p class="issue" role="alert">{error()}</p></Show>
     <Show when={props.mode === "export"} fallback={
       <form onSubmit={event => { event.preventDefault(); void importPackage(false); }}>
