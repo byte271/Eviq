@@ -15,7 +15,13 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-window-state = "2"
-tokio = { version = "1", features = ["io-util", "macros", "process", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "time", "net"] }
+tokio-rustls = "0.26"
+rcgen = "0.14"
+ring = "0.17"
+if-addrs = "0.13"
+qrcode = { version = "0.14", default-features = false }
+base64 = "0.22"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }

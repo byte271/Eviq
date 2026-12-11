@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod credentials;
+mod remote;
 #[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
@@ -835,6 +836,7 @@ fn main() {
     }
     tauri::Builder::default()
         .manage(Desktop::default())
+        .manage(remote::Remote::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // The window reopens where it was left, at the size it had.
@@ -847,6 +849,11 @@ fn main() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            remote::addresses,
+            remote::pair,
+            remote::unpair,
+            remote::publish,
+            remote::confirm_phone,
             connect,
             stop_service,
             open_service,

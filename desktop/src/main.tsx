@@ -1,5 +1,6 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import { createRemote } from "./remote";
 import { listen } from "@tauri-apps/api/event";
 import { ErrorBoundary, For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { Portal, render } from "solid-js/web";
@@ -810,6 +811,58 @@ function App() {
     } catch (err) { setIssue(String(err)); }
   }
 
+  // Invalidate delayed actions on every turn, approval or session transition.
+  let phoneRevision = 0;
+  const phoneScope = createMemo(() => {
+    project(); session(); busy(); approval(); mode(); model(); connected(); failed();
+    return String(++phoneRevision);
+  });
+  const remote = createRemote({
+    project,
+    snapshot: () => {
+      let remaining = 90000;
+      const chat = messages().slice(-160).reverse().flatMap(item => {
+        if (remaining <= 0 || (item.role !== "user" && item.role !== "assistant")) return [];
+        const text = item.text.slice(-remaining);
+        remaining -= text.length;
+        return [{ role: item.role, text }];
+      }).reverse();
+      const card = approval();
+      const approvalFits = card && JSON.stringify(card).length < 48000;
+      return {
+        scope: phoneScope(), project: name(project()), session: session() ?? "", title: sessionTitle().slice(0, 160),
+        sessions: sessions().slice(0, 100).map(s => ({ id: s.id, title: (s.title || s.id).slice(0, 120) })),
+        model: model(), mode: mode(), busy: busy(), chat, reply: reply().slice(-48000),
+        steps: steps().slice(-24).map(s => ({ title: s.title.slice(0, 240), done: s.content !== undefined, error: !!s.error })),
+        approval: approvalFits ? card : null,
+        issue: failed() ? "Check Eviq on your computer." : !connected() ? "Connect a model on your computer." :
+          card && !approvalFits ? "Review this large request on your computer." :
+          captcha() ? "Complete verification on your computer." : issue().slice(0, 600),
+      };
+    },
+    perform: async cmd => {
+      if (cmd.scope !== phoneScope() || failed()) throw "The conversation changed. Try again.";
+      if (cmd.type === "stop" && busy()) return invoke<void>("stop");
+      if (approval() && (cmd.type === "deny" || cmd.type === "once")) return decide(cmd.type);
+      const text = typeof cmd.text === "string" ? cmd.text.trim() : "";
+      if (busy()) {
+        if (cmd.type !== "steer" || !text || approval() || new TextEncoder().encode(text).length > 12000)
+          throw "Wait for the current step to finish.";
+        await invoke("steer", { member: null, text });
+        setMessages(old => [...old, { role: "user", text }]);
+        follow();
+        return;
+      }
+      if (cmd.type === "new") return clearTurn();
+      if (cmd.type === "open" && sessions().some(s => s.id === text)) return loadSession(text);
+      if (cmd.type !== "send" || !text || text.startsWith("/")) throw "Send a message without a slash command.";
+      if (!connected()) throw "Connect a model on your computer.";
+      if (mode() === "full") throw "Switch off Full access on your computer first.";
+      await send(text);
+      if (issue()) throw issue();
+    },
+  });
+
   return <Show when={!failed()} fallback={<ReportError retry={() => { setFailed(false); setIssue(""); }} />}>
     <Show when={screen() === "welcome"}>
       <main class="setup welcome">
@@ -957,6 +1010,7 @@ function App() {
                   {connectDialog()}
                 </> },
                 { id: "mcp", group: "tools", label: "MCP servers", icon: "branch", hint: "Tools from other programs that Eviq can use.", keywords: "mcp tools servers import", body: () => <McpPanel project={project()} profile={ecosystem()} close={closePage} /> },
+                { id: "remote", group: "tools", label: "Remote", icon: "screen", hint: "Control this project from your iPhone.", keywords: "iphone ios qr pair mobile tailscale", body: () => <remote.Panel /> },
                 { id: "network", group: "tools", label: "Network", icon: "globe", hint: "What the commands Eviq runs may connect to.", keywords: "proxy offline domain egress internet", body: () => <NetworkPanel close={closePage} /> },
                 { id: "data", group: "data", label: "Data and privacy", icon: "lock", hint: "What Eviq keeps, and where.", keywords: "privacy keychain key reset sessions", body: () => <>
                   <Group title="On this computer">
@@ -1009,6 +1063,7 @@ function App() {
               </form>
             </Show>
             <nav class="workspace-nav" aria-label="Workspace tools">
+              <Show when={remote.active()}><button class="quiet head-action" onClick={() => openSettings("remote")}>Remote on</button></Show>
               <Show when={contextLimit()}><span class="context" title={`${context()} tokens in active context`}>Context <b>{contextPercent()}%</b></span></Show>
               <Show when={session()}>
                 <Menu label="Session" icon="clock" align="right" disabled={busy()} items={[
