@@ -66,6 +66,83 @@ struct Job {
     started: Instant,
     status: Option<ExitStatus>,
     stopped: Arc<AtomicBool>,
+    /// Whether the agent asked for this to stay up after its turn, for the user to use.
+    keep: bool,
+}
+
+/// A running job as the user sees it: what it is, and the ports it is listening on.
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub struct Service {
+    pub id: usize,
+    pub command: String,
+    pub ports: Vec<u16>,
+    pub keep: bool,
+    /// Whether the ports are on this machine's own network, rather than inside the sandbox's.
+    pub reachable: bool,
+    pub started: u64,
+}
+
+/// TCP ports the processes of group `pgid` listen on, and whether they share our network.
+#[cfg(target_os = "linux")]
+fn listening(pgid: i32) -> (Vec<u16>, bool) {
+    use std::collections::BTreeSet;
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        // Fields after the parenthesised command name: state, parent, process group.
+        let group = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').nth(2)).and_then(|g| g.parse::<i32>().ok());
+        if group == Some(pgid) {
+            pids.push(pid);
+        }
+    }
+    let mut ports = BTreeSet::new();
+    let own = std::fs::read_link("/proc/self/ns/net").ok();
+    let mut reachable = true;
+    for pid in pids {
+        let sockets: BTreeSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter_map(|link| link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_owned))
+            .collect();
+        if sockets.is_empty() {
+            continue;
+        }
+        let net = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok();
+        for table in ["tcp", "tcp6"] {
+            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else { continue };
+            for line in text.lines().skip(1) {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                // 0A is TCP_LISTEN; the local address is `hex-ip:hex-port`, the inode is field 9.
+                if fields.len() > 9
+                    && fields[3] == "0A"
+                    && sockets.contains(fields[9])
+                    && let Some(port) = fields[1].rsplit_once(':').and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
+                {
+                    ports.insert(port);
+                    reachable &= net == own;
+                }
+            }
+        }
+    }
+    (ports.into_iter().collect(), reachable)
+}
+
+/// Elsewhere the ports are read from what the server printed, such as `http://localhost:8000`.
+#[cfg(not(target_os = "linux"))]
+fn listening(_: i32) -> (Vec<u16>, bool) {
+    (Vec::new(), true)
+}
+
+fn printed_ports(output: &str) -> Vec<u16> {
+    static URL: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})\b").unwrap());
+    let mut ports: Vec<u16> = URL.captures_iter(output).filter_map(|found| found[1].parse().ok()).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 impl Job {
@@ -108,6 +185,46 @@ pub struct Jobs {
 impl Jobs {
     pub fn any_running(&self) -> bool {
         self.list.lock().unwrap().iter_mut().any(|j| j.poll().is_none())
+    }
+
+    /// Marks job `id` to stay up after the turn that started it.
+    pub fn keep(&self, id: usize) {
+        if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
+            job.keep = true;
+        }
+    }
+
+    pub fn kept_running(&self) -> bool {
+        self.list.lock().unwrap().iter_mut().any(|j| j.keep && j.poll().is_none())
+    }
+
+    /// Stops every job the agent did not ask to keep.
+    pub fn end_turn(&self) {
+        for job in self.list.lock().unwrap().iter_mut().filter(|j| !j.keep) {
+            job.kill();
+        }
+    }
+
+    pub fn kill(&self, id: usize) {
+        if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
+            job.kill();
+        }
+    }
+
+    /// The jobs still running, with the ports each listens on.
+    pub fn services(&self) -> Vec<Service> {
+        let mut list = self.list.lock().unwrap();
+        list.iter_mut()
+            .filter_map(|j| (j.poll().is_none() && j.pgid.is_some()).then_some(j))
+            .map(|j| {
+                let (mut ports, mut reachable) = listening(j.pgid.unwrap_or_default());
+                if ports.is_empty() && cfg!(not(target_os = "linux")) {
+                    ports = printed_ports(&j.out.lock().unwrap().since(0).0);
+                    reachable = true;
+                }
+                Service { id: j.id, command: j.command.clone(), ports, keep: j.keep, reachable, started: j.started.elapsed().as_secs() }
+            })
+            .collect()
     }
 
     pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant, stop: Option<(Regex, String)>) -> Result<usize> {
@@ -158,7 +275,18 @@ impl Jobs {
         }
         let mut list = self.list.lock().unwrap();
         let id = list.last().map_or(1, |j| j.id + 1);
-        list.push(Job { id, command: cmd.to_string(), child, pgid, out, read: 0, started: Instant::now(), status: None, stopped });
+        list.push(Job {
+            id,
+            command: cmd.to_string(),
+            child,
+            pgid,
+            out,
+            read: 0,
+            started: Instant::now(),
+            status: None,
+            stopped,
+            keep: false,
+        });
         Ok(id)
     }
 
@@ -183,7 +311,8 @@ impl Jobs {
         let mut out = String::new();
         for j in list.iter_mut() {
             let state = j.state();
-            let _ = writeln!(out, "job {}  {state}  $ {}", j.id, j.command);
+            let kept = if j.keep { "  kept after the turn" } else { "" };
+            let _ = writeln!(out, "job {}  {state}{kept}  $ {}", j.id, j.command);
         }
         out
     }
@@ -318,6 +447,41 @@ impl Tool for JobsTool {
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_kept_server_reports_its_port_and_outlives_the_turn_until_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = cx.jobs.start(&cx, &format!("exec python3 -m http.server {port} --bind 127.0.0.1"), Default::default(), None).unwrap();
+        let other = cx.jobs.start(&cx, "sleep 30", Default::default(), None).unwrap();
+        cx.jobs.keep(server);
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = cx.jobs.services();
+            if found.iter().any(|s| s.id == server && s.ports == [port]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let service = found.iter().find(|s| s.id == server).unwrap();
+        assert_eq!((service.ports.as_slice(), service.keep, service.reachable), (&[port][..], true, true));
+        assert!(found.iter().any(|s| s.id == other && s.ports.is_empty() && !s.keep));
+
+        cx.jobs.end_turn();
+        cx.jobs.wait(other, Duration::from_secs(2), &cx).await;
+        assert!(cx.jobs.kept_running(), "the kept server survives the end of the turn");
+        assert_eq!(cx.jobs.services().iter().map(|s| s.id).collect::<Vec<_>>(), [server]);
+        cx.jobs.kill(server);
+        cx.jobs.wait(server, Duration::from_secs(2), &cx).await;
+        assert!(!cx.jobs.kept_running() && cx.jobs.services().is_empty());
+    }
+
+    #[test]
+    fn ports_are_read_from_what_a_server_printed() {
+        assert_eq!(printed_ports("Local: http://localhost:5173/\nListening on 0.0.0.0:8000 and [::]:8000, pid 12"), [5173, 8000]);
+    }
 
     #[tokio::test]
     async fn background_jobs_stream_and_die() {

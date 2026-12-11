@@ -293,6 +293,9 @@ pub(super) fn displayed_plain_action(text: &str) -> Option<(String, Value)> {
             if shell_field("BACKGROUND:").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1")) {
                 input.insert("background".into(), json!(true));
             }
+            if shell_field("KEEP:").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1")) {
+                input.insert("keep".into(), json!(true));
+            }
             return Some((name.into(), Value::Object(input)));
         }
     }

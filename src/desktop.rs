@@ -40,6 +40,46 @@ pub(crate) fn read_frame(limit: usize) -> Result<Value> {
 type Frames = std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>;
 static FRAMES: std::sync::OnceLock<Frames> = std::sync::OnceLock::new();
 static NOTES: std::sync::Mutex<Vec<(Option<usize>, String)>> = std::sync::Mutex::new(Vec::new());
+static JOBS: std::sync::OnceLock<std::sync::Arc<crate::tools::Jobs>> = std::sync::OnceLock::new();
+static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the desktop app which background jobs are running and on which ports, whenever that
+/// changes, so the user can see them and stop one.
+pub(crate) fn watch_services(jobs: std::sync::Arc<crate::tools::Jobs>) {
+    if JOBS.set(jobs.clone()).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut last = Vec::new();
+        loop {
+            let now = jobs.services();
+            let same = now.len() == last.len()
+                && now.iter().zip(&last).all(|(a, b): (&crate::tools::Service, &crate::tools::Service)| {
+                    (a.id, &a.ports, a.keep, a.reachable) == (b.id, &b.ports, b.keep, b.reachable)
+                });
+            if !same {
+                emit(&json!({ "type": "services", "items": now }));
+                last = now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        }
+    });
+}
+
+/// After the turn: jobs the agent asked to keep stay up, owned by this process, until the user
+/// stops them or the app goes away. Everything else it started ends here.
+pub(crate) async fn hold_services(jobs: &crate::tools::Jobs) {
+    jobs.end_turn();
+    if !jobs.kept_running() {
+        return;
+    }
+    emit(&json!({ "type": "turn_end" }));
+    while jobs.kept_running() && !CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    emit(&json!({ "type": "services", "items": jobs.services() }));
+}
+
 /// The largest frame any reader accepts once a turn is running.
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -78,6 +118,15 @@ pub(crate) fn listen() {
     }
     std::thread::spawn(move || {
         while let Ok(frame) = read_line(FRAME_LIMIT) {
+            if frame.len() < 256
+                && let Ok(value) = serde_json::from_slice::<Value>(&frame)
+                && value["type"] == "stop_service"
+            {
+                if let (Some(jobs), Some(id)) = (JOBS.get(), value["id"].as_u64()) {
+                    jobs.kill(id as usize);
+                }
+                continue;
+            }
             match note(&frame) {
                 Some(note) => {
                     let mut notes = NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -89,6 +138,7 @@ pub(crate) fn listen() {
                 None => {}
             }
         }
+        CLOSED.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 }
 

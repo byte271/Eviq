@@ -1203,6 +1203,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         subagent::observe(desktop::emit, desktop::notes);
         desktop::listen();
+        desktop::watch_services(agent.ctx.jobs.clone());
         let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
         agent.arm();
         let start = agent.session.messages.len();
@@ -1245,6 +1246,7 @@ async fn run(cli: Cli) -> Result<()> {
         };
         desktop::undelivered();
         host.finish(agent.session.messages.get(start..).unwrap_or_default());
+        desktop::hold_services(&agent.ctx.jobs).await;
         return Ok(());
     }
     if cli.print {

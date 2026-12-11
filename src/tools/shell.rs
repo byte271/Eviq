@@ -200,6 +200,8 @@ struct ShellArgs {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    keep: bool,
+    #[serde(default)]
     network: bool,
     #[serde(default)]
     git_write: bool,
@@ -312,7 +314,10 @@ impl Tool for Shell {
              `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
              Set `background: true` for servers, watchers and anything long-running: it returns after \
              `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Output is \
-             streamed while the process runs. Set `stop_on` to a precise regular expression for output \
+             streamed while the process runs. A background job ends with your turn unless you also set \
+             `keep: true`. Set it only for something the user is meant to keep using after you finish, \
+             such as the dev server or preview they asked you to start; leave it off for servers you \
+             start only to test against. The user sees each kept job with its port and can stop it. Set `stop_on` to a precise regular expression for output \
              that proves the run cannot succeed (for example a compiler's exact error marker): the whole \
              process group is killed as soon as it appears, instead of waiting for the timeout. Anchors \
              and word boundaries wait for enough following output to make the boundary stable, so a \
@@ -335,6 +340,7 @@ impl Tool for Shell {
                     "commands": {"type": "array", "items": {"type": "string"}, "maxItems": 8, "description": "Independent commands to run concurrently"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
                     "background": {"type": "boolean"},
+                    "keep": {"type": "boolean", "description": "With background: stay up after this turn for the user"},
                     "network": {"type": "boolean"},
                     "git_write": {"type": "boolean"},
                     "stop_on": {"type": "string", "description": "Regex that kills the process group as soon as streamed output matches"}
@@ -380,6 +386,9 @@ impl Tool for Shell {
                 anyhow::ensure!(commands.len() == 1, "background uses command, not commands");
                 let command = &commands[0];
                 let id = cx.jobs.start(cx, command, grant, stop)?;
+                if a.keep {
+                    cx.jobs.keep(id);
+                }
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(

@@ -50,7 +50,7 @@ use crate::snapshot::Digest;
 pub use diag::test_command;
 pub(crate) use diag::{checker_at as diag_checker, new_errors, type_errors};
 pub use fs::line_delta;
-pub use jobs::Jobs;
+pub use jobs::{Jobs, Service};
 pub use meta::{FOCUS_BUDGET, render_plan};
 pub(crate) use outline::pattern as outline_pattern;
 pub use patch::{apply_update_text, patch_paths, patch_text};

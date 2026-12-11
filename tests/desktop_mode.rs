@@ -248,6 +248,67 @@ fn desktop_side_question_is_answered_and_left_out_of_the_conversation() {
     assert!(!log().contains("What was that?"));
 }
 
+/// The agent starts a server and asks to keep it. The core reports its port, ends the turn, stays
+/// to hold the server, and stops it when the user says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_kept_server_is_reported_held_after_the_turn_and_stopped_on_request() {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let script = serde_json::json!([
+        [{"type":"tool_use","id":"1","name":"shell","input":{
+            "command": format!("exec python3 -m http.server {port} --bind 127.0.0.1"), "background": true, "keep": true, "timeout": 1}}],
+        [{"type":"tool_use","id":"2","name":"shell","input":{"command":"sleep 600","background":true,"timeout":1}}],
+        [{"type":"text","text":"The preview is up."}]
+    ]);
+    let path = dir.path().join("script.json");
+    fs::write(&path, serde_json::to_vec(&script).unwrap()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eviq"))
+        .args(["--print", "--desktop-json", "--mode", "full", "--dir"])
+        .arg(&workspace)
+        .arg("--script")
+        .arg(path)
+        .env("EVIQ_CONFIG_DIR", dir.path().join("config"))
+        .env("EVIQ_DATA_DIR", dir.path().join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"prompt\":\"Start the preview.\"}\n").unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || serde_json::from_str::<serde_json::Value>(&lines.next()?.ok()?).ok();
+    let (mut seen, mut ended, mut job) = (false, false, 0);
+    while let Some(event) = next() {
+        if event["type"] == "services" {
+            let items = event["items"].as_array().unwrap();
+            if let Some(kept) = items.iter().find(|item| item["keep"] == true && item["ports"] == serde_json::json!([port])) {
+                seen = true;
+                job = kept["id"].as_u64().unwrap();
+                eprintln!("reachable from the host: {}", kept["reachable"]);
+            }
+            // Once the turn is over only the kept server is left; the other job ended with it.
+            if ended && seen && items.len() == 1 {
+                break;
+            }
+        }
+        ended |= event["type"] == "turn_end";
+    }
+    assert!(seen && ended, "the kept server's port is reported and the core stays after the turn");
+    stdin.write_all(format!("{{\"type\":\"stop_service\",\"id\":{job}}}\n").as_bytes()).unwrap();
+    let mut last = serde_json::Value::Null;
+    while let Some(event) = next() {
+        last = event;
+    }
+    assert_eq!(last["items"], serde_json::json!([]), "stopping it empties the list");
+    assert!(child.wait().unwrap().success());
+    drop(stdin);
+}
+
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     fs::read_dir(dir)
         .into_iter()
