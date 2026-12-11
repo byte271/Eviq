@@ -21,14 +21,14 @@ pub(crate) struct DesktopHost {
     small: bool,
 }
 
-fn emit(event: &impl serde::Serialize) {
+pub(crate) fn emit(event: &impl serde::Serialize) {
     let mut out = std::io::stdout().lock();
     let _ = serde_json::to_writer(&mut out, event);
     let _ = out.write_all(b"\n");
     let _ = out.flush();
 }
 
-fn read_frame(limit: usize) -> Result<Value> {
+pub(crate) fn read_frame(limit: usize) -> Result<Value> {
     let mut stdin = std::io::stdin().lock();
     let mut frame = Vec::new();
     loop {
@@ -62,6 +62,8 @@ pub(crate) struct Prompt {
     pub text: String,
     #[serde(default)]
     allowances: Allowances,
+    #[serde(default)]
+    pub live_computer: bool,
 }
 
 impl Prompt {

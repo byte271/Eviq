@@ -87,6 +87,9 @@ These are trusted: you, your user account, your config directory and the model e
   the user's `[computer_apps]` may be launched. There is no fallback to the host desktop.
   Picture mode (`computer_picture = true`) saves isolated screenshots in private session logs and
   includes them in timeline exports. Review timeline exports before sharing; images are not redacted.
+  Desktop Live mode is explicitly started per session. Preview frames stay in memory; your clicks
+  and typing go only to its isolated Xvfb display. Pausing or taking over blocks new agent actions.
+  Stop kills the display, and closing its panel or switching sessions stops it as well.
 - Eviq's browser runs outside the managed sandbox on macOS. Saved logins are stored unencrypted
   (mode 0600), like `~/.git-credentials`.
 - Snapshots are not a backup. They skip `.git`, ignored files and files over 16 MiB.

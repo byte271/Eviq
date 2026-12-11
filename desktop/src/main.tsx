@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ErrorBoundary, For, Show, createSignal, lazy, onCleanup, onMount } from "solid-js";
+import { ErrorBoundary, For, Show, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import { outputLines } from "./tool-output";
@@ -15,6 +15,7 @@ const NetworkPanel = lazy(() => import("./network"));
 const McpPanel = lazy(() => import("./mcp"));
 const Timeline = lazy(() => import("./timeline"));
 const Transfer = lazy(() => import("./transfer"));
+const LivePanel = lazy(() => import("./live"));
 
 const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aider", "Cline", "Roo Code", "Copilot", "Windsurf", "Goose", "Crush", "Kilo", "Amp", "Zed", "None of these", "Surprise me"];
 type Screen = "welcome" | "agents" | "provider" | "workspace";
@@ -104,6 +105,7 @@ function App() {
   const [network, setNetwork] = createSignal(false);
   const [mcp, setMcp] = createSignal(false);
   const [showTimeline, setShowTimeline] = createSignal(false);
+  const [showLive, setShowLive] = createSignal(false);
   const [transfer, setTransfer] = createSignal<"export" | "import">();
   const [activity, setActivity] = createSignal<Action[]>([]);
   const [choice, setChoice] = createSignal(readPreference("eviq.agent", ""));
@@ -118,6 +120,10 @@ function App() {
   const [project, setProject] = createSignal(projects()[0] ?? "");
   const [sessions, setSessions] = createSignal<Session[]>([]);
   const [session, setSession] = createSignal<string>();
+  const liveScope = createMemo(() => {
+    const id = session();
+    return showLive() && id && project() ? { id, project: project() } : undefined;
+  });
   const [messages, setMessages] = createSignal<Message[]>([]);
   const [reply, setReply] = createSignal("");
   const [steps, setSteps] = createSignal<Step[]>([]);
@@ -367,6 +373,7 @@ function App() {
           <nav class="workspace-nav" aria-label="Workspace tools">
             <button class="quiet" onClick={() => setNetwork(true)}>Network</button>
             <button class="quiet" onClick={() => setShowTimeline(true)}>Timeline</button>
+            <button class="quiet" disabled={!session()} aria-expanded={showLive()} onClick={() => setShowLive(open => !open)}>Live desktop</button>
             <button class="quiet" disabled={busy()} onClick={() => setMcp(true)}>MCP</button>
           </nav>
           <button class="quiet model-control" title={connected() ? model() : undefined} disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
@@ -374,6 +381,9 @@ function App() {
         <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
         <Show when={mcp()}><McpPanel project={project()} profile={ecosystem()} close={() => setMcp(false)} /></Show>
         <Show when={showTimeline()}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={() => setShowTimeline(false)} /></Show>
+        <Show when={liveScope()} keyed>{scope =>
+          <LivePanel project={scope.project} session={scope.id} busy={busy()} close={() => setShowLive(false)} />
+        }</Show>
         <Show when={transfer()} keyed>{mode => <Transfer mode={mode} project={project()} session={session()} close={() => setTransfer(undefined)}
           restored={(target, id) => {
             setTransfer(undefined);

@@ -464,6 +464,15 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "__reaper") {
         reaper::run();
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__desktop-live") {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("live desktop runtime");
+        if let Err(error) = rt.block_on(tools::computer::serve_live()) {
+            eprintln!("[eviq] live desktop: {error:#}");
+            std::process::exit(126);
+        }
+        return;
+    }
     drop(args);
     ui::init_color();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
@@ -1122,6 +1131,15 @@ async fn run(cli: Cli) -> Result<()> {
             bail!("empty prompt");
         }
         prompt.apply_allowances(&mut agent.policy);
+        #[cfg(target_os = "linux")]
+        if prompt.live_computer {
+            agent.tools.remove("computer");
+            agent.tools.add(tools::computer::Computer::live());
+        }
+        #[cfg(not(target_os = "linux"))]
+        if prompt.live_computer {
+            bail!("isolated live desktop is unavailable on this platform");
+        }
         let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
         agent.arm();
         let start = agent.session.messages.len();

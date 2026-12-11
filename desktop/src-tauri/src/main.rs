@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod live;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -28,6 +31,8 @@ struct Connection {
 struct Turn {
     stdin: ChildStdin,
     cancel: Option<oneshot::Sender<()>>,
+    #[cfg(target_os = "linux")]
+    live_scope: Option<(PathBuf, String)>,
 }
 
 #[derive(Default)]
@@ -35,6 +40,8 @@ struct Desktop {
     connection: Mutex<Option<Connection>>,
     turn: Mutex<Option<Turn>>,
     allowances: Mutex<BTreeMap<(PathBuf, String), SessionAllowances>>,
+    #[cfg(target_os = "linux")]
+    live: live::Live,
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -116,10 +123,16 @@ fn project_root(root: &str) -> Result<PathBuf, String> {
 }
 
 fn core(root: &Path) -> Result<Command, String> {
+    let mut command = core_sidecar()?;
+    command.arg("--dir").arg(root);
+    Ok(command)
+}
+
+fn core_sidecar() -> Result<Command, String> {
     let mut bin = std::env::current_exe().map_err(|_| "Could not locate the desktop executable.")?;
     bin.set_file_name(if cfg!(windows) { "eviq-core.exe" } else { "eviq-core" });
     let mut command = Command::new(bin);
-    command.arg("--dir").arg(root).env("NO_COLOR", "1").kill_on_drop(true);
+    command.env("NO_COLOR", "1").kill_on_drop(true);
     #[cfg(target_os = "linux")]
     {
         let parent = std::process::id();
@@ -138,6 +151,29 @@ fn core(root: &Path) -> Result<Command, String> {
         }
     }
     Ok(command)
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+#[tauri::command]
+async fn live_desktop(state: State<'_, Desktop>, project: String, session: String, control: Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let root = project_root(&project)?;
+        if !valid_session_id(&session) {
+            return Err("Select a session before starting a live desktop.".into());
+        }
+        let control = serde_json::from_value(control).map_err(|_| "Invalid live desktop control.")?;
+        let view = state.live.control(root, session, control).await?;
+        serde_json::to_value(view).map_err(|_| "Could not encode live desktop state.".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, project, session, control);
+        Err("The isolated live desktop is currently available only on Linux.".into())
+    }
 }
 
 #[tauri::command]
@@ -268,7 +304,7 @@ async fn send_prompt(
         command.arg("--ecosystem").arg(ecosystem);
     }
     if let Some(id) = &session {
-        if id.is_empty() || id.len() > 80 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        if !valid_session_id(id) {
             return Err("Invalid session ID.".into());
         }
         command.arg("--resume").arg(id);
@@ -278,6 +314,15 @@ async fn send_prompt(
     } else {
         SessionAllowances::default()
     };
+    #[cfg(target_os = "linux")]
+    let live_scope = match &session {
+        Some(id) if state.live.scoped_to(&root, id).await => Some((root.clone(), id.clone())),
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    let live_computer = live_scope.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let live_computer = false;
     connection.apply(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
@@ -286,13 +331,18 @@ async fn send_prompt(
         .spawn()
         .map_err(|_| "Could not start the bundled Eviq core.")?;
     let mut stdin = child.stdin.take().ok_or("Could not connect to the Eviq core input.")?;
-    let mut response =
-        serde_json::to_vec(&json!({ "prompt": prompt, "allowances": allowances })).map_err(|_| "Could not encode the prompt.")?;
+    let mut response = serde_json::to_vec(&json!({ "prompt": prompt, "allowances": allowances, "live_computer": live_computer }))
+        .map_err(|_| "Could not encode the prompt.")?;
     response.push(b'\n');
     stdin.write_all(&response).await.map_err(|_| "The Eviq core closed before receiving the prompt.")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("Could not read the Eviq core output.")?).lines();
     let (cancel, mut cancelled) = oneshot::channel();
-    *turn = Some(Turn { stdin, cancel: Some(cancel) });
+    *turn = Some(Turn {
+        stdin,
+        cancel: Some(cancel),
+        #[cfg(target_os = "linux")]
+        live_scope,
+    });
     drop(turn);
     tauri::async_runtime::spawn(async move {
         let mut current_session = None;
@@ -314,6 +364,16 @@ async fn send_prompt(
                                 Some("session") => {
                                     current_session = event["id"].as_str().map(str::to_owned);
                                     let _ = app.emit("agent", event);
+                                }
+                                #[cfg(target_os = "linux")]
+                                Some("computer_live_request") if live_computer => {
+                                    let state = app.state::<Desktop>();
+                                    let reply = state.live.agent(&root, session.as_deref().unwrap_or_default(), event["input"].clone()).await;
+                                    let mut frame = serde_json::to_vec(&reply).unwrap_or_default();
+                                    frame.push(b'\n');
+                                    if let Some(turn) = state.turn.lock().await.as_mut() {
+                                        let _ = turn.stdin.write_all(&frame).await;
+                                    }
                                 }
                                 _ => { let _ = app.emit("agent", event); }
                             }
@@ -344,8 +404,14 @@ async fn respond(state: State<'_, Desktop>, decision: Value) -> Result<(), Strin
 #[tauri::command]
 async fn stop(state: State<'_, Desktop>) -> Result<(), String> {
     let mut turn = state.turn.lock().await;
-    if let Some(cancel) = turn.as_mut().and_then(|turn| turn.cancel.take()) {
-        let _ = cancel.send(());
+    if let Some(turn) = turn.as_mut() {
+        #[cfg(target_os = "linux")]
+        if let Some((root, session)) = &turn.live_scope {
+            state.live.stop(root, session).await;
+        }
+        if let Some(cancel) = turn.cancel.take() {
+            let _ = cancel.send(());
+        }
     }
     Ok(())
 }
@@ -404,6 +470,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             connect,
+            live_desktop,
             session_data,
             network_data,
             mcp_data,

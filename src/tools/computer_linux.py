@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import json
 import os
 import subprocess
@@ -182,6 +183,10 @@ def changed_bounds(previous, frame, width, height):
 
 def perform(request, pictures):
     action = request["action"]
+    if action == "live_frame":
+        return {"png": picture()}
+    if action in ("live_click", "live_key"):
+        return manual_input(action, request)
     if action == "screenshot":
         _, png = capture().save_to_bufferv("png", [], [])
         return {"text": "Isolated desktop screenshot (1280×800).", "png": base64.b64encode(png).decode()}
@@ -213,6 +218,55 @@ def perform(request, pictures):
         return {"text": json.dumps(controls[:80], ensure_ascii=False)}
     invoke(root, request)
     return {"text": "Application accepted the accessibility action. Inspect the tree to verify its effect."}
+
+
+def manual_input(action, request):
+    c_int, c_ulong, c_pointer = ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p
+    xlib = ctypes.CDLL("libX11.so.6")
+    xtst = ctypes.CDLL("libXtst.so.6")
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XOpenDisplay.restype = c_pointer
+    xlib.XCloseDisplay.argtypes = [c_pointer]
+    xtst.XTestFakeMotionEvent.argtypes = [c_pointer, c_int, c_int, c_int, c_ulong]
+    xtst.XTestFakeButtonEvent.argtypes = [c_pointer, ctypes.c_uint, c_int, c_ulong]
+    xtst.XTestFakeKeyEvent.argtypes = [c_pointer, ctypes.c_uint, c_int, c_ulong]
+    display = xlib.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("Cannot open the isolated Xvfb display")
+    try:
+        if action == "live_click":
+            x, y = request.get("x"), request.get("y")
+            if type(x) is not int or type(y) is not int or not (0 <= x < 1280 and 0 <= y < 800):
+                raise ValueError("Pointer is outside the isolated desktop")
+            xtst.XTestFakeMotionEvent(display, 0, x, y, 0)
+            xtst.XTestFakeButtonEvent(display, 1, 1, 0)
+            xtst.XTestFakeButtonEvent(display, 1, 0, 0)
+        else:
+            key = request.get("key")
+            if not isinstance(key, str):
+                raise ValueError("Missing keyboard input")
+            named = {
+                "Enter": "Return", "Tab": "Tab", "Escape": "Escape", "Backspace": "BackSpace",
+                "ArrowLeft": "Left", "ArrowRight": "Right", "ArrowUp": "Up", "ArrowDown": "Down",
+                "Home": "Home", "End": "End", "Delete": "Delete", "PageUp": "Page_Up", "PageDown": "Page_Down",
+            }
+            symbol = Gdk.keyval_from_name(named[key]) if key in named else Gdk.unicode_to_keyval(ord(key)) if len(key) == 1 else 0
+            found, keys = Gdk.Keymap.get_for_display(Gdk.Display.get_default()).get_entries_for_keyval(symbol)
+            entry = next((item for item in keys or [] if item.group == 0 and item.level in (0, 1)), None) if found else None
+            if entry is None:
+                raise ValueError("Key is not available in the isolated display layout")
+            xlib.XKeysymToKeycode.argtypes = [c_pointer, c_ulong]
+            xlib.XKeysymToKeycode.restype = ctypes.c_ubyte
+            shift = xlib.XKeysymToKeycode(display, Gdk.keyval_from_name("Shift_L"))
+            if entry.level == 1:
+                xtst.XTestFakeKeyEvent(display, shift, 1, 0)
+            xtst.XTestFakeKeyEvent(display, entry.keycode, 1, 0)
+            xtst.XTestFakeKeyEvent(display, entry.keycode, 0, 0)
+            if entry.level == 1:
+                xtst.XTestFakeKeyEvent(display, shift, 0, 0)
+    finally:
+        xlib.XCloseDisplay(display)
+    return {}
 
 
 for line in sys.stdin:

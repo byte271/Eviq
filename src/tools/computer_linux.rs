@@ -122,11 +122,41 @@ impl Session {
 
 pub struct Computer {
     session: Mutex<Option<(String, Session)>>,
+    live: bool,
 }
 
 impl Computer {
     pub fn new() -> Self {
-        Self { session: Mutex::new(None) }
+        Self { session: Mutex::new(None), live: false }
+    }
+
+    pub fn live() -> Self {
+        Self { live: true, ..Self::new() }
+    }
+}
+
+pub(crate) async fn serve_live() -> Result<()> {
+    let cfg = crate::config::Config::load()?;
+    let mut session = Session::start()?;
+    loop {
+        let Ok(frame) = tokio::task::spawn_blocking(|| crate::desktop::read_frame(32_768)).await? else { return Ok(()) };
+        let input = match frame["kind"].as_str() {
+            Some("agent") => request(frame["input"].clone(), &cfg.computer_apps).map(|mut input| {
+                input["picture"] = json!(cfg.computer_picture == Some(true));
+                input
+            }),
+            Some("frame") => Ok(json!({"action":"live_frame"})),
+            Some("click") => Ok(json!({"action":"live_click", "x":frame["x"], "y":frame["y"]})),
+            Some("key") => Ok(json!({"action":"live_key", "key":frame["key"]})),
+            _ => Err(anyhow::anyhow!("unknown live desktop request")),
+        };
+        let response = match input {
+            Ok(input) => {
+                tokio::time::timeout(Duration::from_secs(15), session.request(&input)).await.context("live desktop timed out")??
+            }
+            Err(error) => json!({"error": error.to_string()}),
+        };
+        crate::desktop::emit(&response);
     }
 }
 
@@ -200,17 +230,28 @@ impl Tool for Computer {
             let cfg = crate::config::Config::load()?;
             let mut input = request(input, &cfg.computer_apps)?;
             input["picture"] = json!(cfg.computer_picture == Some(true));
-            let mut slot = self.session.lock().await;
-            let mut session = match slot.take() {
-                Some((id, session)) if id == cx.session_id => session,
-                _ => Session::start()?,
+            let response = if self.live {
+                let _transaction = self.session.lock().await;
+                let request = json!({"type":"computer_live_request", "input":input});
+                tokio::task::spawn_blocking(move || {
+                    crate::desktop::emit(&request);
+                    crate::desktop::read_frame(8 * 1024 * 1024)
+                })
+                .await??
+            } else {
+                let mut slot = self.session.lock().await;
+                let mut session = match slot.take() {
+                    Some((id, session)) if id == cx.session_id => session,
+                    _ => Session::start()?,
+                };
+                let response = tokio::select! {
+                    biased;
+                    _ = cx.cancel.fired() => anyhow::bail!("computer session stopped"),
+                    result = tokio::time::timeout(Duration::from_secs(15), session.request(&input)) => result.context("isolated desktop timed out")??,
+                };
+                *slot = Some((cx.session_id.clone(), session));
+                response
             };
-            let response = tokio::select! {
-                biased;
-                _ = cx.cancel.fired() => anyhow::bail!("computer session stopped"),
-                result = tokio::time::timeout(Duration::from_secs(15), session.request(&input)) => result.context("isolated desktop timed out")??,
-            };
-            *slot = Some((cx.session_id.clone(), session));
             let mut result = match response["error"].as_str() {
                 Some(error) => Outcome::fail(crate::redact::redact(error)),
                 None => Outcome::ok(crate::redact::redact(response["text"].as_str().unwrap_or_default()), self.title(&input)),
@@ -232,6 +273,8 @@ mod tests {
             json!({"action":"open","app":"unlisted","executable":"/usr/bin/bash"}),
             json!({"action":"tree","app":"unlisted"}),
             json!({"action":"real"}),
+            json!({"action":"live_click","x":0,"y":0}),
+            json!({"action":"live_key","key":"Tab"}),
             json!({"action":"invoke","app":"unlisted"}),
         ] {
             assert!(request(call, &Default::default()).is_err());
@@ -254,6 +297,8 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 window = Gtk.Window(title="Isolated fixture")
+window.move(50, 50)
+window.set_default_size(180, 60)
 button = Gtk.Button(label="Before")
 button.connect("clicked", lambda control: control.set_label("After" if control.get_label() == "Before" else "Before"))
 window.add(button)
@@ -306,6 +351,17 @@ os.chmod("/tmp/fixture", 0o700)
             assert!(reply["text"].as_str().is_some_and(|text| text.contains("After")), "{reply}");
             let response = session.request(&json!({"action":"screenshot"})).await.unwrap();
             assert!(response["png"].as_str().is_some_and(|image| image.starts_with("iVBOR")), "{response}");
+            let initial = session.request(&json!({"action":"live_frame"})).await.unwrap();
+            assert!(initial["png"].as_str().is_some_and(|image| image.starts_with("iVBOR")), "{initial}");
+            let reply = session.request(&json!({"action":"live_click","x":120,"y":75})).await.unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            let reply = session.request(&json!({"action":"live_key","key":"F"})).await.unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let reply = session.request(&tree).await.unwrap();
+            assert!(reply["text"].as_str().is_some_and(|text| text.contains("Before")), "{reply}");
+            let changed = session.request(&json!({"action":"live_frame"})).await.unwrap();
+            assert_ne!(initial["png"], changed["png"]);
         })
         .await
         .unwrap();
