@@ -118,11 +118,10 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .side { border-right: 1px solid var(--border); }
 .review { border-left: 1px solid var(--border); }
 .pane-heading { display: flex; align-items: center; justify-content: space-between; min-height: 25px; gap: 4px; margin: 0 4px 5px; }
-.pane-heading > span:first-child, .sidebar-foot { font: 650 .68rem var(--mono); color: var(--muted); letter-spacing: .11em; }
+.pane-heading > span:first-child { font: 650 .68rem var(--mono); color: var(--muted); letter-spacing: .11em; }
 .pane-heading button { line-height: 1; padding: 4px 7px; }
 .side .hint { margin: 0 4px; }
 .session-header { margin-top: 20px; }
-.sidebar-foot { margin: auto 4px 3px; padding-top: 12px; letter-spacing: 0; }
 .row { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; box-shadow: none; border-color: transparent; background: transparent; }
 .row.current { background: var(--accent-quiet); border-color: #604330; color: var(--accent-hover); }
 .chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; }

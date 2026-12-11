@@ -3,13 +3,18 @@ import { listen } from "@tauri-apps/api/event";
 import { ErrorBoundary, For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
+import { Logo } from "./brand";
+import { Mascot, kitchenState } from "./cooking";
+import { Menu } from "./menu";
 import HostAccess from "./host";
-import { outputLines } from "./tool-output";
+import { Icon } from "./icons";
+import { StepCard, type Step } from "./step";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
 import "./style.css";
 import "./polish.css";
+import "./home.css";
 
 const Markdown = lazy(() => import("./markdown"));
 const NetworkPanel = lazy(() => import("./network"));
@@ -23,9 +28,8 @@ const agents = ["Claude Code", "Codex", "Cursor", "OpenCode", "Gemini CLI", "Aid
 type Screen = "welcome" | "agents" | "provider" | "workspace";
 type Provider = "local" | "anthropic" | "openai";
 type Session = { id: string; title: string };
-type Message = { role: "user" | "assistant"; text: string };
+type Message = { role: "user" | "assistant" | "step"; text: string };
 type Diff = { path: string; before: string; after: string };
-type Step = { id: string; tool: string; title: string; content?: string; summary?: string; error?: boolean };
 type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
   | { type: "text"; text: string }
@@ -49,19 +53,6 @@ function readPreference<T,>(key: string, fallback: T): T {
 
 function savePreference(key: string, value: unknown) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage can be disabled */ }
-}
-
-function Logo(props: { small?: boolean }) {
-  return <span class={`brand ${props.small ? "small" : ""}`}>
-    <svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M9 9h18v4H13v3h11v4H13v3h14v4H9z" fill="currentColor" /><path d="M27 7v4h4V7zm0 18v4h4v-4z" fill="currentColor" /></svg>
-    <span>Eviq</span>
-  </span>;
-}
-
-function PlusIcon() {
-  return <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
-    <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-  </svg>;
 }
 
 function ReportError(props: { retry: () => void }) {
@@ -151,7 +142,89 @@ function App() {
   const [failed, setFailed] = createSignal(false);
   const [issue, setIssue] = createSignal("");
   const [notice, setNotice] = createSignal("");
+  const [query, setQuery] = createSignal("");
+  const [info, setInfo] = createSignal<{ branch: string | null; isolated: boolean }>({ branch: null, isolated: false });
+  const [sentPulse, setSentPulse] = createSignal(false);
   let timeline: HTMLDivElement | undefined;
+  let dock: HTMLDivElement | undefined;
+  let composer: HTMLTextAreaElement | undefined;
+  let pinned = true;
+
+  const calm = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const home = () => messages().length === 0 && !busy() && !session();
+  const shownSessions = createMemo(() => {
+    const words = query().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return sessions().filter(item => words.every(word => (item.title || item.id).toLowerCase().includes(word)));
+  });
+  const sessionTitle = () => sessions().find(item => item.id === session())?.title
+    || messages().find(message => message.role === "user")?.text.split("\n")[0]
+    || (project() ? name(project()) : "Your workspace");
+  const [folded, setFolded] = createSignal(readPreference("eviq.sidebar.folded", false));
+  const fold = () => { setFolded(value => !value); savePreference("eviq.sidebar.folded", folded()); };
+  const kitchen = () => !busy() && !done() ? undefined : kitchenState({
+    approval: !!approval(), done: done() && !busy(), failed: !busy() && !!issue(), streaming: !!reply(),
+    running: steps().filter(step => step.content === undefined).at(-1)?.tool, started: steps().length > 0,
+  });
+
+  function follow(force = false) {
+    requestAnimationFrame(() => {
+      if (timeline && (force || pinned)) timeline.scrollTo({ top: timeline.scrollHeight, behavior: force && !calm() ? "smooth" : "auto" });
+    });
+  }
+
+  function fit() {
+    if (!composer) return;
+    composer.style.height = "auto";
+    composer.style.height = `${Math.min(composer.scrollHeight, 220)}px`;
+  }
+
+  function glide(change: () => void) {
+    const before = dock?.getBoundingClientRect().top;
+    change();
+    if (!dock || before === undefined || calm()) return;
+    const moved = before - dock.getBoundingClientRect().top;
+    if (Math.abs(moved) > 1) dock.animate([{ transform: `translateY(${moved}px)` }, { transform: "none" }], { duration: 460, easing: "cubic-bezier(.2,.8,.2,1)" });
+  }
+
+  function liftDraft(text: string) {
+    if (!composer || calm()) return;
+    const box = composer.getBoundingClientRect();
+    const ghost = document.createElement("div");
+    ghost.className = "send-ghost";
+    ghost.textContent = text;
+    Object.assign(ghost.style, { left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, maxHeight: `${box.height}px` });
+    document.body.append(ghost);
+    ghost.animate([{ opacity: .9, transform: "none" }, { opacity: 0, transform: "translateY(-34px)" }], { duration: 260, easing: "cubic-bezier(.3,0,.7,1)" }).finished.finally(() => ghost.remove());
+  }
+
+  async function attach() {
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({ multiple: true, defaultPath: project(), title: "Attach files from this project" });
+      const root = project().replace(/[\\/]+$/, "");
+      const inside = (Array.isArray(picked) ? picked : picked ? [picked] : [])
+        .filter(path => path.startsWith(root) && /[\\/]/.test(path.charAt(root.length)))
+        .map(path => `@${path.slice(root.length + 1).replaceAll("\\", "/")}`);
+      if (picked && inside.length === 0) { setNotice("Attach files from inside the open project."); return; }
+      if (inside.length) {
+        setDraft(text => `${text}${text && !/\s$/.test(text) ? " " : ""}${inside.join(" ")} `);
+        setNotice("");
+        composer?.focus();
+        requestAnimationFrame(fit);
+      }
+    } catch (err) { setIssue(String(err)); }
+  }
+
+  createEffect(() => {
+    const target = project();
+    setInfo({ branch: null, isolated: false });
+    if (!target || screen() !== "workspace") return;
+    let current = true;
+    onCleanup(() => { current = false; });
+    void invoke<{ branch: string | null; isolated: boolean }>("project_info", { project: target }).then(found => {
+      if (current) setInfo(found);
+    }).catch(() => {});
+  });
 
   const name = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
   const contextPercent = () => contextLimit() ? Math.min(100, Math.round(context() * 100 / contextLimit())) : 0;
@@ -178,9 +251,11 @@ function App() {
   }
 
   function clearTurn() {
-    setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
-    setApproval(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
-    setNotice("");
+    glide(() => {
+      setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
+      setApproval(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
+      setNotice("");
+    });
   }
 
   function pickProject(target: string) {
@@ -214,6 +289,8 @@ function App() {
       if (target === project() && id === session() && !busy()) {
         setMessages(history.messages);
         setActivity(history.actions);
+        pinned = true;
+        follow();
       }
     } catch (err) { setIssue(String(err)); }
   }
@@ -239,14 +316,16 @@ function App() {
           const text = event.text;
           setMessages(old => [...old, { role: "assistant", text }]);
         }
-        requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
+        follow();
         break;
       case "text":
         setReply(old => old + event.text);
-        requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
+        follow();
         break;
       case "call":
         setSteps(old => [...old, { id: event.id, tool: event.tool, title: event.title }]);
+        setMessages(old => [...old, { role: "step", text: event.id }]);
+        follow();
         break;
       case "result": {
         setSteps(old => old.map(step => step.id === event.id ? { ...step, ...event.outcome } : step));
@@ -256,7 +335,7 @@ function App() {
       }
       case "approval":
         setApproval(event);
-        requestAnimationFrame(() => { if (timeline) timeline.scrollTop = timeline.scrollHeight; });
+        follow(true);
         break;
       case "error":
       case "done":
@@ -267,6 +346,11 @@ function App() {
   }
 
   onMount(() => {
+    const keys = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b" && screen() === "workspace") { e.preventDefault(); fold(); }
+    };
+    window.addEventListener("keydown", keys);
+    onCleanup(() => window.removeEventListener("keydown", keys));
     let live = true;
     let detach: (() => void) | undefined;
     void listen<AgentEvent>("agent", event => agentEvent(event.payload)).then(unlisten => {
@@ -339,8 +423,15 @@ function App() {
     }
     if (!project()) { await browse(); return; }
     if (!connected()) { setScreen("provider"); return; }
-    setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice("");
-    if (ecosystem() !== "claude-code" || prompt !== "/compact") setMessages(old => [...old, { role: "user", text: prompt }]);
+    liftDraft(prompt);
+    setSentPulse(true);
+    glide(() => {
+      setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice("");
+      if (ecosystem() !== "claude-code" || prompt !== "/compact") setMessages(old => [...old, { role: "user", text: prompt }]);
+      fit();
+    });
+    pinned = true;
+    follow(true);
     try { await invoke("send_prompt", { project: project(), session: session(), prompt, ecosystem: ecosystem() }); }
     catch (err) { setBusy(false); setIssue(String(err)); }
   }
@@ -413,6 +504,7 @@ function App() {
             <button type="button" disabled={testing()} onClick={() => void forgetKey()}>Forget saved key</button>
           </Show>
           <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
+          <p class="hint">Shortcuts and commands follow {choice() && choice() !== "None of these" ? choice() : "Eviq defaults"}. <button type="button" class="link" disabled={testing()} onClick={() => setScreen("agents")}>Change</button></p>
           <div class="actions">
             <button type="button" disabled={testing()} onClick={finishSetup}>Set up later</button>
             <button type="submit" class="primary" disabled={testing()}>{testing() ? "Testing…" : "Test & connect"} <span>→</span></button>
@@ -421,17 +513,7 @@ function App() {
       </main>
     </Show>
     <Show when={screen() === "workspace"}>
-      <main class="workspace">
-        <header class="top"><Logo small /><span class="top-label">WORKSPACE</span>
-          <nav class="workspace-nav" aria-label="Workspace tools">
-            <button class="quiet" onClick={() => setNetwork(true)}>Network</button>
-            <button class="quiet" onClick={() => setShowTimeline(true)}>Timeline</button>
-            <button class="quiet" disabled={!session() || !!captcha()} aria-expanded={showLive()} onClick={() => setShowLive(open => !open)}>Live desktop</button>
-            <button class="quiet" disabled={busy()} onClick={() => setMcp(true)}>MCP</button>
-            <Show when={hostScope()} keyed>{scope => <HostAccess project={scope.project} session={scope.id} busy={busy()} />}</Show>
-          </nav>
-          <button class="quiet model-control" title={connected() ? model() : undefined} disabled={busy()} onClick={() => setScreen("provider")}>{connected() ? model() : "Connect model"} <span>↗</span></button>
-        </header>
+      <main classList={{ workspace: true, reviewing: diffs().length > 0, folded: folded() }}>
         <Show when={network()}><NetworkPanel close={() => setNetwork(false)} /></Show>
         <Show when={mcp()}><McpPanel project={project()} profile={ecosystem()} close={() => setMcp(false)} /></Show>
         <Show when={showTimeline()}><Timeline actions={activity()} project={project()} session={session()} busy={busy()} close={() => setShowTimeline(false)} /></Show>
@@ -445,65 +527,92 @@ function App() {
             pickProject(target);
             void loadSession(id);
           }} />}</Show>
-        <aside class="side">
-          <div class="pane-heading"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}><PlusIcon /></button></div>
-          <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path =>
-            <button classList={{ row: true, current: path === project() }} title={path} disabled={busy()} onClick={() => pickProject(path)}>{name(path)}</button>
-          }</For>
-          <div class="pane-heading session-header"><span>SESSIONS</span><button aria-label="New session" disabled={busy() || !project()} onClick={clearTurn}><PlusIcon /></button></div>
-          <For each={sessions()} fallback={<p class="hint">No saved sessions here yet.</p>}>{item => <button classList={{ row: true, current: item.id === session() }} disabled={busy()} onClick={() => void loadSession(item.id)}>{item.title || item.id}</button>}</For>
-          <div class="pane-heading session-header"><span>TRANSFER</span></div>
-          <button class="row" disabled={busy() || !session()} onClick={() => setTransfer("export")}>Export workspace</button>
-          <button class="row" disabled={busy()} onClick={() => setTransfer("import")}>Import workspace</button>
-          <span class="sidebar-foot">{choice() && choice() !== "None of these" ? `Familiar with ${choice()}` : "Your work stays in view."}</span>
-        </aside>
-        <section class="chat">
-          <div class="chat-head">
-            <h2>{project() ? name(project()) : "Your workspace"}</h2>
-            <span class="context" title={`${context()} tokens in active context`}>Context <b>{contextLimit() ? `${contextPercent()}%` : "—"}</b></span>
-          </div>
-          <div class="timeline" ref={timeline}>
-            <Show when={messages().length > 0} fallback={<div class="empty"><span class="reaction" aria-hidden="true">(^_^)/</span><h2>Make something good.</h2><p>{project() ? "Ask a question or describe what you want to build." : "Open a project and give the agent a starting point."}</p>
-              <Show when={!project()}><button onClick={() => void browse()}>Open a project <span>↗</span></button></Show></div>}>
-              <For each={messages()}>{message => <article class={`message ${message.role}`}><span class="eyebrow">{message.role === "user" ? "YOU" : "EVIQ"}</span><Markdown text={message.text} /></article>}</For>
-              <Show when={reply()}><article class="message assistant"><span class="eyebrow">EVIQ</span><Markdown text={reply()} /></article></Show>
-              <For each={steps()}>{step => <details class="step"><summary><span>{step.error ? "!" : "○"} {step.tool}</span>{step.title}</summary>
-                <Show when={step.tool === "read" || step.tool === "edit"} fallback={<pre>{step.content ?? "Running…"}</pre>}>
-                  <pre class="numbered-output"><For each={outputLines(step.tool, step.content ?? "Running…")}>{line =>
-                    line.number
-                      ? <><span class="output-number" aria-hidden="true">{line.number}</span><code>{line.text || "\n"}</code></>
-                      : <span class="output-note">{line.text || "\n"}</span>
-                  }</For></pre>
-                </Show>
-              </details>}</For>
-            </Show>
-            <Show when={approval()}>{card => <ApprovalCard card={card()} decide={decision => void decide(decision)} />}</Show>
-          </div>
-          <Show when={issue()}><p class="warning chat-warning" role="alert">{issue()}</p></Show>
-          <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
-            <textarea aria-label="Message for Eviq" placeholder="What should we work on?" rows={2} value={draft()} onInput={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
-              const action = composerKey(ecosystem(), e);
-              if (action === "send" && !busy()) { e.preventDefault(); void send(); }
-              if (action === "newline") {
-                e.preventDefault();
-                e.currentTarget.setRangeText("\n", e.currentTarget.selectionStart, e.currentTarget.selectionEnd, "end");
-                setDraft(e.currentTarget.value);
-              }
-            }} />
-            <div class="compose-actions"><span role="status">{busy() ? "Working… (._.)" : notice() || (done() ? "Turn finished. (^_^)" : `Enter to send · ${ecosystem() === "claude-code" ? "Alt + Enter" : ecosystem() === "codex" ? "Ctrl + J" : "Shift + Enter"} for a new line`)}</span>
-              <Show when={busy()} fallback={<button class="primary" type="submit" disabled={!draft().trim()}>Send <span>↑</span></button>}>
-                <button type="button" onClick={() => void invoke("stop")}>Stop <span>■</span></button>
+        <aside class="side" inert={folded()}>
+          <div class="side-brand"><Logo small /></div>
+          <button classList={{ row: true, nav: true, current: home() }} disabled={busy()} onClick={clearTurn}><Icon name="home" />Home</button>
+          <label class="side-search"><Icon name="search" /><input type="search" aria-label="Search sessions" placeholder="Search sessions" value={query()} onInput={e => setQuery(e.currentTarget.value)} spellcheck={false} /></label>
+          <button class="row nav" disabled={busy() || !project()} onClick={() => { clearTurn(); composer?.focus(); }}><Icon name="plus" />New session</button>
+          <div class="pane-heading session-header"><span>PROJECTS</span><button aria-label="Open project" disabled={busy()} onClick={() => void browse()}><Icon name="plus" /></button></div>
+          <div class="side-scroll">
+            <For each={projects()} fallback={<p class="hint">Open a folder to start.</p>}>{path => <>
+              <button classList={{ row: true, project: true, open: path === project() }} title={path} disabled={busy()} onClick={() => pickProject(path)}><Icon name="folder" /><span>{name(path)}</span></button>
+              <Show when={path === project()}>
+                <div class="session-list">
+                  <For each={shownSessions()} fallback={<p class="hint">{query().trim() ? "No sessions match." : "No saved sessions here yet."}</p>}>{item =>
+                    <button classList={{ row: true, current: item.id === session() }} title={item.title || item.id} disabled={busy()} onClick={() => void loadSession(item.id)}>{item.title || item.id}</button>
+                  }</For>
+                </div>
               </Show>
+            </>}</For>
+          </div>
+        </aside>
+        <section classList={{ chat: true, home: home() }}>
+          <div class="chat-head">
+            <button class="icon-button" aria-label={folded() ? "Show sidebar" : "Hide sidebar"} title={`${folded() ? "Show" : "Hide"} sidebar (Ctrl+B)`} aria-pressed={!folded()} onClick={fold}><Icon name="sidebar" /></button>
+            <h2>{home() ? "" : sessionTitle()}</h2>
+            <nav class="workspace-nav" aria-label="Workspace tools">
+              <Show when={contextLimit()}><span class="context" title={`${context()} tokens in active context`}>Context <b>{contextPercent()}%</b></span></Show>
+              <Menu label="Workspace" icon="more" align="right" items={[
+                { label: "Network", hint: "Connections and rules", icon: "globe", run: () => setNetwork(true) },
+                { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setShowTimeline(true) },
+                { label: showLive() ? "Hide live desktop" : "Live desktop", hint: "Watch the isolated screen", icon: "screen", disabled: !session() || !!captcha(), run: () => setShowLive(open => !open) },
+                { label: "MCP servers", hint: "Connect tools", icon: "plug", disabled: busy(), run: () => setMcp(true) },
+                { label: "Export workspace", hint: "Pack this session as .eviq", icon: "export", disabled: busy() || !session(), run: () => setTransfer("export") },
+                { label: "Import workspace", hint: "Open a .eviq file", icon: "import", disabled: busy(), run: () => setTransfer("import") },
+              ]} />
+              <Show when={hostScope()} keyed>{scope => <HostAccess project={scope.project} session={scope.id} busy={busy()} />}</Show>
+            </nav>
+          </div>
+          <div class="watermark" aria-hidden="true">eviq</div>
+          <div class="timeline" ref={timeline} onScroll={() => { if (timeline) pinned = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80; }}>
+            <div class="thread">
+              <For each={messages()}>{message => message.role === "step"
+                ? <Show when={steps().find(step => step.id === message.text)}>{step => <StepCard step={step()} />}</Show>
+                : <article class={`message ${message.role}`}><span class="sr-only">{message.role === "user" ? "You" : "Eviq"}</span><Markdown text={message.text} /></article>}</For>
+              <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
+              <Show when={approval()}>{card => <div class="reveal"><div><ApprovalCard card={card()} decide={decision => void decide(decision)} /></div></div>}</Show>
             </div>
-          </form>
+          </div>
+          <div class="dock" ref={dock}>
+            <Show when={home()}><p class="home-lead">{project() ? "What should we work on?" : "Open a project to begin."}</p></Show>
+            <Show when={issue()}><p class="warning chat-warning" role="alert">{issue()}</p></Show>
+            <Mascot state={kitchen()} typing={!!draft()} />
+            <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
+              <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
+                const action = composerKey(ecosystem(), e);
+                if (action === "send" && !busy()) { e.preventDefault(); void send(); }
+                if (action === "newline") {
+                  e.preventDefault();
+                  e.currentTarget.setRangeText("\n", e.currentTarget.selectionStart, e.currentTarget.selectionEnd, "end");
+                  setDraft(e.currentTarget.value); fit();
+                }
+              }} />
+              <div class="compose-actions">
+                <button type="button" class="icon-button" aria-label="Attach files from this project" title="Attach files from this project" disabled={!project()} onClick={() => void attach()}><Icon name="plus" /></button>
+                <button type="button" class="quiet model-control" title={connected() ? `${model()} — change model` : "Connect a model"} disabled={busy()} onClick={() => setScreen("provider")}><span class="model-name">{connected() ? model() : "Connect model"}</span><Icon name="chevron" /></button>
+                <span class="compose-hint" role="status">{notice() || (busy() ? "" : `${ecosystem() === "claude-code" ? "Alt + Enter" : ecosystem() === "codex" ? "Ctrl + J" : "Shift + Enter"} for a new line`)}</span>
+                <Show when={busy()} fallback={<button class="send" classList={{ sent: sentPulse() }} type="submit" aria-label="Send" disabled={!draft().trim()} onAnimationEnd={() => setSentPulse(false)}><Icon name="send" /></button>}>
+                  <button class="send stop" type="button" aria-label="Stop" onClick={() => void invoke("stop")}><Icon name="stop" /></button>
+                </Show>
+              </div>
+            </form>
+            <Show when={project()} fallback={<div class="meta"><button class="quiet" onClick={() => void browse()}><Icon name="folder" />Open a project</button></div>}>
+              <div class="meta">
+                <span title="Project"><Icon name="folder" />{name(project())}</span>
+                <span title={info().isolated ? "Agent tools run in an isolated environment" : "Agent tools run on this computer"}><Icon name="shield" />{info().isolated ? "Isolated" : "Local"}</span>
+                <Show when={info().branch}><span title="Git branch"><Icon name="branch" />{info().branch}</span></Show>
+                <span class="meta-path" title={project()}>{project()}</span>
+              </div>
+            </Show>
+          </div>
         </section>
-        <aside class="review">
-          <div class="pane-heading"><span>DIFF REVIEW</span><span class="count">{diffs().length}</span></div>
-          <Show when={diffs().length > 0} fallback={<div class="review-empty"><span>±</span><p>File changes will appear here.</p></div>}>
+        <Show when={diffs().length > 0}>
+          <aside class="review">
+            <div class="pane-heading"><span>DIFF REVIEW</span><span class="count">{diffs().length}</span></div>
             <For each={diffs()}>{(diff, index) => <button classList={{ row: true, current: index() === selectedDiff() }} onClick={() => setSelectedDiff(index())}>{diff.path}</button>}</For>
             <Show when={activeDiff()}>{diff => <pre class="diff"><For each={diffLines(diff().before, diff().after)}>{line => <span class={line[0] === "+" ? "added" : line[0] === "-" ? "removed" : ""}>{line}{"\n"}</span>}</For></pre>}</Show>
-          </Show>
-        </aside>
+          </aside>
+        </Show>
       </main>
     </Show>
   </Show>;

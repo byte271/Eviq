@@ -26,7 +26,7 @@
 .empty, .review-empty { gap: var(--space-3); }
 .empty h2 { font-size: var(--text-xl); }
 .empty p, .review-empty p, .step summary { font-size: var(--text-sm); }
-.compose-actions > span, .context, .count, .sidebar-foot { font-size: var(--text-xs); }
+.compose-actions > span, .context, .count { font-size: var(--text-xs); }
 .chat-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-lg); }
 .chat-head .context { flex-shrink: 0; }
 .pane-heading button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; }

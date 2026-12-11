@@ -558,6 +558,19 @@ async fn stop(app: AppHandle, state: State<'_, Desktop>) -> Result<(), String> {
     Ok(())
 }
 
+/// The checked-out branch, read from `.git/HEAD` without running git.
+fn branch(root: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
+    let name = head.trim().strip_prefix("ref: refs/heads/")?;
+    (!name.is_empty() && name.len() <= 200 && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
+
+#[tauri::command]
+async fn project_info(project: String) -> Result<Value, String> {
+    let root = project_root(&project)?;
+    Ok(serde_json::json!({ "branch": branch(&root), "isolated": cfg!(target_os = "linux") }))
+}
+
 #[tauri::command]
 fn report_issue(app: AppHandle, version: bool, platform: bool, error: bool) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -617,6 +630,7 @@ fn main() {
             live_desktop,
             host_desktop,
             session_data,
+            project_info,
             network_data,
             mcp_data,
             workspace_transfer,
