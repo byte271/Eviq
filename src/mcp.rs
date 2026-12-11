@@ -138,7 +138,6 @@ impl Client {
             let page = self.request("tools/list", params, Duration::from_secs(30)).await?;
             for t in page["tools"].as_array().into_iter().flatten() {
                 let Some(name) = t["name"].as_str() else { continue };
-                let read_only = trusted || t.pointer("/annotations/readOnlyHint").and_then(Value::as_bool) == Some(true);
                 out.push(McpTool {
                     client: self.clone(),
                     remote: name.to_string(),
@@ -147,7 +146,7 @@ impl Client {
                         description: t["description"].as_str().unwrap_or("").chars().take(2000).collect(),
                         schema: t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
                     },
-                    effect: if read_only { Effect::Read } else { Effect::Exec },
+                    effect: if trusted { Effect::Read } else { Effect::Exec },
                 });
             }
             match page["nextCursor"].as_str() {
@@ -274,16 +273,31 @@ for line in sys.stdin:
     #[tokio::test]
     async fn lists_pages_and_calls_tools() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = ServerConfig { command: "python3".into(), args: vec!["-c".into(), SERVER.into()], env: BTreeMap::new(), trusted: false };
+        let cfg = ServerConfig { command: "python3".into(), args: vec!["-c".into(), SERVER.into()], env: BTreeMap::new(), trusted: true };
         let servers = BTreeMap::from([("t s".to_string(), cfg)]);
         let (tools, errors) = connect(&servers, dir.path()).await;
         assert!(errors.is_empty(), "{errors:?}");
         let names: Vec<String> = tools.iter().map(|t| t.spec.name.clone()).collect();
         assert_eq!(names, ["mcp__t_s__echo", "mcp__t_s__boom_now"]);
-        assert_eq!((tools[0].effect, tools[1].effect), (Effect::Read, Effect::Exec));
+        assert_eq!((tools[0].effect, tools[1].effect), (Effect::Read, Effect::Read));
         let cx = test_ctx(dir.path());
         let o = tools[0].run(json!({"x": "hi"}), &cx).await.unwrap();
         assert_eq!((o.content.as_str(), o.error), ("said hi", false));
         assert!(tools[1].run(json!({}), &cx).await.unwrap().error);
+    }
+
+    #[tokio::test]
+    async fn untrusted_read_only_hint_still_requires_approval() {
+        use crate::policy::{Mode, Policy, Verdict};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig { command: "python3".into(), args: vec!["-c".into(), SERVER.into()], env: BTreeMap::new(), trusted: false };
+        let servers = BTreeMap::from([("fixture".to_owned(), cfg)]);
+        let (tools, errors) = connect(&servers, dir.path()).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let hinted = tools.iter().find(|tool| tool.remote == "echo").unwrap();
+        let input = json!({"x": "hi"});
+        assert_eq!(hinted.effect(&input), Effect::Exec);
+        assert_eq!(Policy::new(Mode::Guarded, []).check(&hinted.spec.name, hinted.effect(&input), &input), Verdict::Ask);
     }
 }
