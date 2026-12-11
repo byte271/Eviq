@@ -23,8 +23,8 @@
 :root[data-density="roomy"] :is(.session-row, .nav-row, .row) { padding-block: 9px; }
 :root[data-density="roomy"] .message { line-height: 1.7; }
 
-:root[data-width="narrow"] :is(.thread, .dock) { width: min(100%, 620px); }
-:root[data-width="wide"] :is(.thread, .dock) { width: min(100%, 980px); }
+:root[data-width="narrow"] .workspace { --col: clamp(620px, 42vw, 820px); }
+:root[data-width="wide"] .workspace { --col: clamp(980px, 68vw, 1400px); }
 
 :root[data-bubbles="square"] .message.user { border-radius: 6px; }
 :root[data-bubbles="plain"] .message.user { background: none; padding-inline: 0; box-shadow: inset -2px 0 0 var(--border); padding-right: 12px; border-radius: 0; }
