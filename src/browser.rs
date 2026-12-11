@@ -374,6 +374,46 @@ impl Browser {
         Ok((v["title"].as_str().unwrap_or("").to_string(), url, crate::redact::redact(&md)))
     }
 
+    fn accessibility_nodes(&self) -> Result<Vec<Value>> {
+        let mut tree = self.call("Accessibility.getFullAXTree", json!({}))?;
+        let nodes = tree["nodes"].as_array_mut().context("Chrome returned no accessibility tree")?;
+        Ok(std::mem::take(nodes))
+    }
+
+    pub fn accessibility(&self) -> Result<String> {
+        let nodes: Vec<_> = self
+            .accessibility_nodes()?
+            .into_iter()
+            .filter(|node| node["ignored"] == false && node["backendDOMNodeId"].is_u64())
+            .filter_map(|node| {
+                let name = node["name"]["value"].as_str().filter(|name| !name.is_empty())?;
+                let role = node["role"]["value"].as_str()?;
+                Some(json!({"name": crate::tools::clip(name, 200), "role": role}))
+            })
+            .take(100)
+            .collect();
+        Ok(crate::redact::redact(&serde_json::to_string(&nodes)?))
+    }
+
+    pub fn click_accessible(&self, name: &str, role: &str) -> Result<()> {
+        let id = accessible_target(&self.accessibility_nodes()?, name, role)?;
+        let target = json!({"backendNodeId": id});
+        self.call("DOM.scrollIntoViewIfNeeded", target.clone())?;
+        let box_model = self.call("DOM.getBoxModel", target)?;
+        let quad = box_model["model"]["content"].as_array().filter(|quad| quad.len() == 8).context("element has no content box")?;
+        let (x, y) = quad
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .try_fold((0.0, 0.0), |(x, y), point| Some((x + point[0].as_f64()?, y + point[1].as_f64()?)))
+            .context("invalid element content box")?;
+        let (x, y) = (x / 4.0, y / 4.0);
+        let hit =
+            self.call("DOM.getNodeForLocation", json!({"x": x.round() as i64, "y": y.round() as i64, "ignorePointerEventsNone": false}))?;
+        anyhow::ensure!(hit["backendNodeId"] == id, "the element center does not hit the selected control; use a fresh browser snapshot");
+        self.click_at(x, y)
+    }
+
     fn center(&self, r: u64) -> Result<(f64, f64)> {
         let js = format!(
             "(() => {{ const el = document.querySelector('[data-eviq-ref=\"{r}\"]'); if (!el) return null; \
@@ -387,6 +427,10 @@ impl Browser {
 
     pub fn click(&self, r: u64) -> Result<()> {
         let (x, y) = self.center(r)?;
+        self.click_at(x, y)
+    }
+
+    fn click_at(&self, x: f64, y: f64) -> Result<()> {
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
             self.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}))?;
         }
@@ -649,9 +693,30 @@ pub async fn install() -> Result<String> {
     Ok(format!("Installed Chrome for Testing {version}: {} ({})", exe.display(), String::from_utf8_lossy(&out.stdout).trim()))
 }
 
+fn accessible_target(nodes: &[Value], name: &str, role: &str) -> Result<u64> {
+    let mut targets = nodes
+        .iter()
+        .filter(|node| {
+            node["ignored"] == false && node["name"]["value"].as_str() == Some(name) && node["role"]["value"].as_str() == Some(role)
+        })
+        .filter_map(|node| node["backendDOMNodeId"].as_u64());
+    let id = targets.next().context("no element with that exact accessible name and role")?;
+    anyhow::ensure!(targets.next().is_none(), "multiple elements share that accessible name and role; use a browser ref");
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_browser_actions_require_a_unique_exposed_dom_node() {
+        let button = json!({"ignored":false,"backendDOMNodeId":8,"name":{"value":"Save"},"role":{"value":"button"}});
+        let hidden = json!({"ignored":true,"backendDOMNodeId":9,"name":{"value":"Save"},"role":{"value":"button"}});
+        assert_eq!(accessible_target(&[button.clone(), hidden], "Save", "button").unwrap(), 8);
+        assert!(accessible_target(&[button.clone(), button], "Save", "button").is_err());
+        assert!(accessible_target(&[], "Save", "button").is_err());
+    }
 
     #[test]
     fn logins_match_sites_and_subdomains() {
@@ -701,10 +766,15 @@ mod tests {
             println!("{title}\n{md}");
             assert!(md.contains("[#1 input: email]"), "{md}");
             b.type_text(1, "ada@example.com", true)?;
+            assert!(b.accessibility()?.contains("Go"));
             b.click(3)?;
             let (_, _, after) = b.snapshot()?;
             assert!(after.contains("Welcome ada@example.com"), "{after}");
             assert!(!b.screenshot()?.is_empty());
+            b.open(&format!("file://{}", page.display()))?;
+            b.click_accessible("Go", "button")?;
+            let (_, _, after) = b.snapshot()?;
+            assert!(after.contains("Welcome") && !after.contains("button: Go"), "{after}");
             Ok(())
         })
         .unwrap();

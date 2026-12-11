@@ -211,6 +211,7 @@ pub fn rule(tool: &str, input: &Value) -> String {
         "apply_patch" | "revert" => format!("{tool} {}", input["paths"]),
         "browser" => match input.get("action").and_then(Value::as_str).unwrap_or("") {
             "open" => format!("browser open {}", host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
+            "click_named" => format!("browser click_named {}", serde_json::json!([input["name"], input["role"]])),
             action => format!("browser {action}"),
         },
         _ => tool.to_string(),
