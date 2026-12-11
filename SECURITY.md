@@ -65,6 +65,10 @@ These are trusted: you, your user account, your config directory and the model e
 - Shells, checkers, hooks, MCP servers and desktop/browser tools inherit only selected runtime and toolchain variables by default. Use `tool_env_allow = ["VARIABLE_NAME"]` in your user config to pass additional names; configured provider keys and recognized credentials remain blocked. MCP configuration can explicitly pass variables to its server. This is not isolation from credentials stored in files.
 - Built-in tools, hooks and MCP servers run as you, outside the sandbox, so configure only hooks and
   MCP servers you trust.
+- MCP tools default to execution-capable. For a server marked `trusted = true`, Eviq honors each tool's
+  `readOnlyHint`. In user configuration, set `[mcp.SERVER.read_only]` entries to `true` or `false`
+  using exact remote tool names to override the hints for that trusted server. These classifications
+  control approvals; they do not constrain what the server can execute.
 - Watch mode takes a new `eviq!` comment in an uncommitted file as yours, so a program that writes
   one there can steer Eviq. `/watch off` or `watch = false` turns it off.
 - Fencing untrusted content lowers the risk of prompt injection but does not remove it.

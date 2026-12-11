@@ -29,9 +29,12 @@ pub struct ServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Treat every tool of this server as read-only (no approval in guarded mode).
+    /// Honor read-only hints from this server.
     #[serde(default)]
     pub trusted: bool,
+    /// Overrides the hint for exact remote tool names on a trusted server.
+    #[serde(default)]
+    pub read_only: BTreeMap<String, bool>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -130,7 +133,7 @@ impl Client {
         }
     }
 
-    pub async fn tools(self: &Arc<Self>, trusted: bool) -> Result<Vec<McpTool>> {
+    pub async fn tools(self: &Arc<Self>, cfg: &ServerConfig) -> Result<Vec<McpTool>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -138,6 +141,8 @@ impl Client {
             let page = self.request("tools/list", params, Duration::from_secs(30)).await?;
             for t in page["tools"].as_array().into_iter().flatten() {
                 let Some(name) = t["name"].as_str() else { continue };
+                let read_only =
+                    cfg.trusted && cfg.read_only.get(name).copied().unwrap_or(t["annotations"]["readOnlyHint"].as_bool() == Some(true));
                 out.push(McpTool {
                     client: self.clone(),
                     remote: name.to_string(),
@@ -146,7 +151,7 @@ impl Client {
                         description: t["description"].as_str().unwrap_or("").chars().take(2000).collect(),
                         schema: t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
                     },
-                    effect: if trusted { Effect::Read } else { Effect::Exec },
+                    effect: if read_only { Effect::Read } else { Effect::Exec },
                 });
             }
             match page["nextCursor"].as_str() {
@@ -233,7 +238,7 @@ pub async fn connect(servers: &BTreeMap<String, ServerConfig>, root: &std::path:
         let r = async {
             let c =
                 tokio::time::timeout(Duration::from_secs(15), Client::start(name, cfg, root)).await.map_err(|_| anyhow!("timed out"))??;
-            c.tools(cfg.trusted).await
+            c.tools(cfg).await
         }
         .await;
         (name, r)
@@ -273,13 +278,19 @@ for line in sys.stdin:
     #[tokio::test]
     async fn lists_pages_and_calls_tools() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = ServerConfig { command: "python3".into(), args: vec!["-c".into(), SERVER.into()], env: BTreeMap::new(), trusted: true };
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec!["-c".into(), SERVER.into()],
+            env: BTreeMap::new(),
+            trusted: true,
+            read_only: BTreeMap::new(),
+        };
         let servers = BTreeMap::from([("t s".to_string(), cfg)]);
         let (tools, errors) = connect(&servers, dir.path()).await;
         assert!(errors.is_empty(), "{errors:?}");
         let names: Vec<String> = tools.iter().map(|t| t.spec.name.clone()).collect();
         assert_eq!(names, ["mcp__t_s__echo", "mcp__t_s__boom_now"]);
-        assert_eq!((tools[0].effect, tools[1].effect), (Effect::Read, Effect::Read));
+        assert_eq!((tools[0].effect, tools[1].effect), (Effect::Read, Effect::Exec));
         let cx = test_ctx(dir.path());
         let o = tools[0].run(json!({"x": "hi"}), &cx).await.unwrap();
         assert_eq!((o.content.as_str(), o.error), ("said hi", false));
@@ -291,7 +302,13 @@ for line in sys.stdin:
         use crate::policy::{Mode, Policy, Verdict};
 
         let dir = tempfile::tempdir().unwrap();
-        let cfg = ServerConfig { command: "python3".into(), args: vec!["-c".into(), SERVER.into()], env: BTreeMap::new(), trusted: false };
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec!["-c".into(), SERVER.into()],
+            env: BTreeMap::new(),
+            trusted: false,
+            read_only: BTreeMap::from([("echo".into(), true)]),
+        };
         let servers = BTreeMap::from([("fixture".to_owned(), cfg)]);
         let (tools, errors) = connect(&servers, dir.path()).await;
         assert!(errors.is_empty(), "{errors:?}");
@@ -299,5 +316,24 @@ for line in sys.stdin:
         let input = json!({"x": "hi"});
         assert_eq!(hinted.effect(&input), Effect::Exec);
         assert_eq!(Policy::new(Mode::Guarded, []).check(&hinted.spec.name, hinted.effect(&input), &input), Verdict::Ask);
+    }
+
+    #[tokio::test]
+    async fn user_overrides_apply_to_exact_remote_tool_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: ServerConfig = toml::from_str(
+            r#"
+command = "python3"
+trusted = true
+[read_only]
+echo = false
+"boom.now" = true
+"#,
+        )
+        .unwrap();
+        cfg.args = vec!["-c".into(), SERVER.into()];
+        let (tools, errors) = connect(&BTreeMap::from([("fixture".into(), cfg)]), dir.path()).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((tools[0].effect, tools[1].effect), (Effect::Exec, Effect::Read));
     }
 }
