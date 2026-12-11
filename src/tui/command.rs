@@ -33,6 +33,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("compact", "fold older tool results without editing the transcript"),
     ("usage", "token usage for this session"),
     ("memory", "[rm N]  what Eviq remembers about you"),
+    ("skills", "[adopt|reject SOURCE NAME]  every skill on this machine, by the tool that installed it"),
     ("btw", "QUESTION  a side question that stays out of the conversation"),
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
     ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
@@ -897,6 +898,35 @@ async fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
     let ui = &io.ui;
     match name {
         "exit" | "quit" | "q" => return Ok(true),
+        "skills" => {
+            let config = crate::config::config_dir().ok_or_else(|| anyhow!("no config directory"))?;
+            match args.as_slice() {
+                [] => {
+                    let entries = crate::skill::library(agent.root(), Some(&config), crate::trust::is_trusted(agent.root()))?;
+                    let body = format!(
+                        "{}\nUse a skill from another tool with /skills adopt SOURCE NAME. It stays where it is; nothing is copied.",
+                        crate::skill::library_text(&entries)
+                    );
+                    ui.send(ToUi::Panel { title: "Skill library".into(), body, mono: true, open: true });
+                }
+                ["adopt", source, name] => {
+                    let dir = crate::skill::Source::parse(source)?.root().ok_or_else(|| anyhow!("no home directory"))?.join(name);
+                    let report = crate::skill::audit(&dir)?;
+                    let force = report.risk() != "low";
+                    if force && !ui.confirm(&format!("Adopt {name} despite {} risk?", report.risk()), &report.markdown(name)) {
+                        ui.note(Tone::Info, "Not adopted.");
+                        return Ok(false);
+                    }
+                    crate::skill::adopt(source, name, &config, force)?;
+                    ui.note(Tone::Good, format!("Adopted {name} from {source}. It stays where it is and loads in new sessions."));
+                }
+                ["reject", source, name] => {
+                    crate::skill::reject(source, name, &config)?;
+                    ui.note(Tone::Good, format!("Rejected {name} from {source}. New sessions will not load it."));
+                }
+                _ => bail!("usage: /skills [adopt|reject SOURCE NAME]"),
+            }
+        }
         "memory" => {
             let m = agent.memory.as_ref().ok_or_else(|| anyhow!("memory is unavailable: no config directory"))?;
             match args.as_slice() {

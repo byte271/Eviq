@@ -142,6 +142,8 @@ enum Command {
     DesktopLegacyKey,
     #[command(hide = true)]
     DesktopMcp,
+    #[command(hide = true)]
+    DesktopSkills,
     /// List or delete this workspace's sessions.
     #[command(alias = "sessions")]
     Session {
@@ -369,6 +371,21 @@ enum SkillAction {
     },
     /// Stop reading a skill source. Earlier allow and deny decisions stay recorded.
     Disable { source: String },
+    /// Show every skill on this machine by the tool that installed it, and whether Eviq uses it.
+    Library {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Use one skill from another tool where it is, without copying or reinstalling it.
+    Adopt {
+        source: String,
+        name: String,
+        /// Adopt even when the audit finds more than low risk. The audit is still printed.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop using one skill from another tool. The skill itself is left alone.
+    Reject { source: String, name: String },
     /// Remove an installed skill.
     #[command(alias = "remove")]
     Rm { name: String },
@@ -526,6 +543,10 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     let root = workspace(cli.dir.as_deref())?;
+    if matches!(cli.command, Some(Command::DesktopSkills)) {
+        desktop::emit(&skill::manage(&root, &desktop::read_frame(8_192)?)?);
+        return Ok(());
+    }
     if matches!(cli.command, Some(Command::DesktopMcp)) {
         return desktop::mcp(&root).await;
     }
@@ -639,6 +660,29 @@ async fn run(cli: Cli) -> Result<()> {
                 } else {
                     println!("{source} was not enabled");
                 }
+            }
+            SkillAction::Library { json } => {
+                let entries = skill::library(&root, config::config_dir().as_deref(), trust::is_trusted(&root))?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    print!("{}", skill::library_text(&entries));
+                }
+            }
+            SkillAction::Adopt { source, name, yes } => {
+                let config = config::config_dir().context("no config directory")?;
+                let dir = skill::Source::parse(source)?.root().context("no home directory")?.join(name);
+                if let Ok(report) = skill::audit(&dir)
+                    && report.risk() != "low"
+                {
+                    print!("{}", report.markdown(name));
+                }
+                skill::adopt(source, name, &config, *yes).map_err(|why| anyhow::anyhow!("{why}; pass --yes to adopt it anyway"))?;
+                println!("adopted {name} from {source}; it stays where it is and loads in new sessions");
+            }
+            SkillAction::Reject { source, name } => {
+                skill::reject(source, name, &config::config_dir().context("no config directory")?)?;
+                println!("rejected {name} from {source}");
             }
             SkillAction::Rm { name } => skill::remove(name, &dest)?,
         }

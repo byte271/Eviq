@@ -445,6 +445,9 @@ fn command_detail(topic: &str) -> Option<&'static str> {
         "fork" => Some(
             "Usage: /fork [N]\n\nContinues the conversation in a new session branched at checkpoint N, or at the current state when N is omitted. Use it to explore an alternative without losing this session.",
         ),
+        "skills" => Some(
+            "Usage: /skills, /skills adopt SOURCE NAME, or /skills reject SOURCE NAME\n\nThe skill library lists every skill on this machine by the tool that installed it: Eviq, Claude Code, Codex, Cursor, OpenCode, Gemini CLI and ~/.agents. Adopting a skill uses it where it is, with no copy or reinstall, after a static audit. If the skill changes later, it stops loading until you adopt it again.",
+        ),
         "memory" => Some(
             "Usage: /memory, or /memory rm N\n\nShows durable memories Eviq keeps about you and removes one by number. Memories are user-visible and editable; importing data from another agent must be an explicit user-approved action.",
         ),
