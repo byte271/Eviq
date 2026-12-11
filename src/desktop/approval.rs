@@ -25,6 +25,7 @@ pub(super) fn card(
     let commands = crate::policy::shell_commands(input);
     let command = match tool {
         "shell" => commands.join("\n"),
+        "web_search" => input["query"].as_str().unwrap_or_default().to_string(),
         "computer" if input["action"] == "batch" => serde_json::to_string_pretty(&input["steps"]).unwrap_or_default(),
         "computer" | "host_computer" if input["action"] == "invoke" => {
             format!(
@@ -85,6 +86,7 @@ pub(super) fn card(
         ("browser", _) if input["action"] == "login" => "Fill the saved sign-in credentials in the browser.".into(),
         ("browser", _) => format!("Run the browser action: {}.", input["action"].as_str().unwrap_or("unspecified")),
         ("fetch", _) => "Download content from the supplied URL.".into(),
+        ("web_search", _) => "Send this query to the configured search service.".into(),
         _ => format!("Run the {tool} tool."),
     };
     let (level, detail) = match (tool, effect, risk) {
@@ -106,7 +108,9 @@ pub(super) fn card(
         (_, Effect::Write, _) => ("Medium", "Changes workspace files."),
         (_, Effect::Read, _) => ("Low", "Inspects data without changing files."),
     };
-    let network = if let Some(url) = input["url"].as_str() {
+    let network = if tool == "web_search" {
+        "Connects to the search service and may open up to three result pages.".into()
+    } else if let Some(url) = input["url"].as_str() {
         match input["fallback_url"].as_str().filter(|_| tool == "browser") {
             Some(fallback) => format!("{url} (alternative after verification timeout: {fallback})"),
             None => url.into(),
@@ -196,6 +200,21 @@ fn edit_preview(root: &Path, input: &Value, small: bool) -> Option<EditPreview> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_review_shows_the_query_and_network_access() {
+        let review = card(
+            1,
+            "web_search",
+            &json!({"query": "Swift release notes"}),
+            Effect::Exec,
+            Workspace { root: Path::new("."), small: true },
+            None,
+            false,
+        );
+        assert_eq!(review["command"], "Swift release notes");
+        assert!(review["network"].as_str().unwrap().contains("search service"));
+    }
 
     #[test]
     fn proposed_edit_describes_and_previews_the_actual_change() {
