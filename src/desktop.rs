@@ -37,7 +37,13 @@ pub(crate) fn read_frame(limit: usize) -> Result<Value> {
     }
 }
 
-pub(crate) fn read_input_frame(limit: usize) -> Result<Value> {
+type Frames = std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>;
+static FRAMES: std::sync::OnceLock<Frames> = std::sync::OnceLock::new();
+static NOTES: std::sync::Mutex<Vec<(Option<usize>, String)>> = std::sync::Mutex::new(Vec::new());
+/// The largest frame any reader accepts once a turn is running.
+const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+
+fn read_line(limit: usize) -> Result<Vec<u8>> {
     let mut stdin = std::io::stdin().lock();
     let mut frame = Vec::new();
     loop {
@@ -47,9 +53,73 @@ pub(crate) fn read_input_frame(limit: usize) -> Result<Value> {
         frame.extend_from_slice(&buffer[..n]);
         stdin.consume(n);
         if frame.ends_with(b"\n") {
-            return Ok(serde_json::from_slice(&frame)?);
+            return Ok(frame);
         }
     }
+}
+
+/// A note the user typed for the lead agent (`None`) or one team member while a turn runs.
+fn note(frame: &[u8]) -> Option<(Option<usize>, String)> {
+    if frame.len() > 16_384 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(frame).ok()?;
+    let text = value["text"].as_str().map(str::trim).filter(|text| !text.is_empty())?;
+    (value["type"] == "steer").then(|| (value["member"].as_u64().map(|id| id as usize), text.to_owned()))
+}
+
+/// Reads the desktop app's frames on a thread from here on, so a note typed mid-turn arrives
+/// while the agent works instead of waiting for the next approval. Replies to requests still
+/// reach `read_frame` in order.
+pub(crate) fn listen() {
+    let (send, receive) = std::sync::mpsc::channel();
+    if FRAMES.set(std::sync::Mutex::new(receive)).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        while let Ok(frame) = read_line(FRAME_LIMIT) {
+            match note(&frame) {
+                Some(note) => {
+                    let mut notes = NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if notes.len() < 64 {
+                        notes.push(note);
+                    }
+                }
+                None if send.send(frame).is_err() => break,
+                None => {}
+            }
+        }
+    });
+}
+
+/// Takes the notes waiting for the lead agent (`None`) or for one team member.
+pub(crate) fn notes(member: Option<usize>) -> Vec<String> {
+    let mut notes = NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (mine, rest) = std::mem::take(&mut *notes).into_iter().partition(|(to, _)| *to == member);
+    *notes = rest;
+    mine.into_iter().map(|(_, text)| text).collect()
+}
+
+/// Tells the desktop app which notes nobody read before the turn ended, so it can hand them back
+/// instead of losing them.
+pub(crate) fn undelivered() {
+    let notes = std::mem::take(&mut *NOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    if !notes.is_empty() {
+        let notes: Vec<_> = notes.into_iter().map(|(member, text)| json!({ "member": member, "text": text })).collect();
+        emit(&json!({ "type": "undelivered", "notes": notes }));
+    }
+}
+
+pub(crate) fn read_input_frame(limit: usize) -> Result<Value> {
+    let frame = match FRAMES.get() {
+        Some(frames) => {
+            let frame = frames.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv().context("the desktop app closed")?;
+            ensure!(frame.len() <= limit, "missing or oversized desktop frame");
+            frame
+        }
+        None => read_line(limit)?,
+    };
+    Ok(serde_json::from_slice(&frame)?)
 }
 
 pub(crate) async fn mcp(root: &Path) -> Result<()> {
@@ -349,6 +419,10 @@ impl Host for DesktopHost {
             Approval::Once => Ok(()),
             _ => Err("The desktop user did not approve this high-risk command.".into()),
         }
+    }
+
+    fn steer(&mut self) -> Vec<String> {
+        notes(None)
     }
 }
 

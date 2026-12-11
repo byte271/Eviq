@@ -67,6 +67,18 @@ fn frame(
     resume: Option<&str>,
     prompt: &str,
 ) -> Vec<serde_json::Value> {
+    frame_with_notes(dir, script, mode, resume, prompt, &[])
+}
+
+/// Like `frame`, with notes the user typed while the turn ran.
+fn frame_with_notes(
+    dir: &std::path::Path,
+    script: Option<serde_json::Value>,
+    mode: &str,
+    resume: Option<&str>,
+    prompt: &str,
+    notes: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
     let workspace = dir.join("workspace");
     fs::create_dir_all(&workspace).unwrap();
     let path = dir.join("script.json");
@@ -86,6 +98,10 @@ fn frame(
         .unwrap();
     let mut line = serde_json::to_vec(&serde_json::json!({ "prompt": prompt })).unwrap();
     line.push(b'\n');
+    for note in notes {
+        line.extend(serde_json::to_vec(note).unwrap());
+        line.push(b'\n');
+    }
     child.stdin.take().unwrap().write_all(&line).unwrap();
     let output = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
@@ -153,5 +169,36 @@ fn desktop_team_reports_each_member_and_merges_the_work() {
     assert!(events.iter().any(|event| event["type"] == "team"
         && event["state"] == "working"
         && event["detail"].as_str().is_some_and(|d| d.starts_with("write"))));
+    assert!(dir.path().join("workspace/team.txt").exists());
+}
+
+#[test]
+fn desktop_team_member_shows_its_session_and_reads_a_note_sent_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = serde_json::json!([
+        [{"type":"text","text":"Explored: create team.txt."}],
+        [{"type":"tool_use","id":"1","name":"write","input":{"path":"team.txt","content":"done\n"}}],
+        [{"type":"text","text":"Implemented team.txt."}],
+        [{"type":"text","text":"Verification passed."}],
+        [{"type":"text","text":"Tests passed."}],
+        [{"type":"text","text":"The change is correct.\nVERDICT: approve"}]
+    ]);
+    let notes = [
+        serde_json::json!({"type":"steer","member":1,"text":"Keep the file to one line."}),
+        serde_json::json!({"type":"steer","member":99,"text":"Nobody reads this."}),
+    ];
+    let events = frame_with_notes(dir.path(), Some(script), "ask", None, "/team Create team.txt", &notes);
+    let log = |id: u64, kind: &str| -> Vec<&serde_json::Value> {
+        events.iter().filter(|event| event["type"] == "team_log" && event["id"] == id && event["kind"] == kind).collect()
+    };
+    assert!(log(0, "brief")[0]["text"].as_str().unwrap().contains("Create team.txt"), "{events:?}");
+    assert!(log(0, "report")[0]["text"].as_str().unwrap().contains("Explored"));
+    let call = log(1, "call")[0];
+    assert!(call["text"].as_str().unwrap().starts_with("write"), "{call}");
+    assert!(log(1, "result").iter().any(|result| result["call"] == call["call"] && result["ok"] == true));
+    assert_eq!(log(1, "user")[0]["text"], "Keep the file to one line.");
+    assert!(log(0, "user").is_empty(), "a note for one member must not reach another");
+    let lost = events.iter().find(|event| event["type"] == "undelivered").expect("unread notes are handed back");
+    assert_eq!(lost["notes"], serde_json::json!([{"member": 99, "text": "Nobody reads this."}]));
     assert!(dir.path().join("workspace/team.txt").exists());
 }

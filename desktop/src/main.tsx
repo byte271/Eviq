@@ -17,7 +17,7 @@ import "./polish.css";
 import "./home.css";
 
 const Markdown = lazy(() => import("./markdown"));
-import { TeamDialog, TeamPanel, type Member, type Plan } from "./team";
+import { MemberSession, TeamDialog, TeamPanel, fullName, logged, person, type Entry, type Member, type Plan } from "./team";
 const NetworkPanel = lazy(() => import("./network"));
 const McpPanel = lazy(() => import("./mcp"));
 const SkillLibrary = lazy(() => import("./skills"));
@@ -45,6 +45,8 @@ type AgentEvent =
   | { type: "checkpoints"; items: Checkpoint[] }
   | ({ type: "team_plan" } & Plan)
   | ({ type: "team" } & Member)
+  | ({ type: "team_log" } & Entry)
+  | { type: "undelivered"; notes: { member: number | null; text: string }[] }
   | { type: "usage"; usage: { input: number; cache_read: number; cache_write: number } }
   | { type: "action"; action: Action }
   | ({ type: "captcha_start" } & import("./captcha").Captcha)
@@ -177,6 +179,9 @@ function App() {
   const [teamPlan, setTeamPlan] = createSignal<Plan>();
   const [teamMembers, setTeamMembers] = createSignal<Member[]>([]);
   const [pickTeam, setPickTeam] = createSignal(false);
+  const [teamLog, setTeamLog] = createSignal<Entry[]>([]);
+  const [openMember, setOpenMember] = createSignal<number>();
+  const member = () => teamMembers().find(item => item.id === openMember());
   let reload: { prompt: string | null } | undefined;
   let quiet = false;
   const [confirmFull, setConfirmFull] = createSignal(false);
@@ -275,7 +280,7 @@ function App() {
   function clearTurn() {
     glide(() => {
       setSession(undefined); setMessages([]); setReply(""); setSteps([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
-      setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
+      setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
       setNotice("");
     });
   }
@@ -336,7 +341,12 @@ function App() {
       case "notice": setNotice(event.text); break;
       case "reload": reload = event; break;
       case "checkpoints": setCheckpoints(event.items); break;
-      case "team_plan": setTeamPlan(event); setTeamMembers([]); follow(); break;
+      case "team_plan": setTeamPlan(event); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); follow(); break;
+      case "undelivered":
+        if (!draft()) { setDraft(event.notes.map(note => note.text).join("\n")); fit(); }
+        setNotice("Eviq finished before reading your note. It is back in the box.");
+        break;
+      case "team_log": setTeamLog(old => logged(old, event)); if (openMember() === event.id) follow(); break;
       case "team": setTeamMembers(old => old.some(item => item.id === event.id) ? old.map(item => item.id === event.id ? event : item) : [...old, event]); break;
       case "captcha_start": setShowLive(false); setCaptcha(event); break;
       case "captcha_frame": setCaptcha(old => old && { ...old, png: event.png }); break;
@@ -379,6 +389,7 @@ function App() {
       case "done":
       case "cancelled":
         if (event.type === "error") setFailed(true);
+        setTeamLog(old => old.map(item => item.pending ? { ...item, pending: false, lost: true } : item));
         setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project());
         if (reload) { void refresh(reload.prompt); reload = undefined; }
         break;
@@ -451,8 +462,24 @@ function App() {
     catch (err) { quiet = false; setBusy(false); setIssue(String(err)); }
   }
 
+  /** While Eviq works, what you type goes to it, or to the team member you have open, at its next step. */
+  async function interject() {
+    const text = draft().trim();
+    const to = member();
+    if (!text) return;
+    if (to && to.state !== "working") { setNotice(`${person(to.member)} has finished. Go back to tell Eviq instead.`); return; }
+    try {
+      await invoke("steer", { member: to?.id ?? null, text });
+      setDraft(""); fit(); setNotice("");
+      if (to) setTeamLog(old => [...old, { id: to.id, kind: "user", text, pending: true }]);
+      else setMessages(old => [...old, { role: "user", text }]);
+      pinned = true; follow();
+    } catch (error) { setNotice(String(error)); }
+  }
+
   async function send() {
-    if (busy() || !draft().trim()) return;
+    if (busy()) { await interject(); return; }
+    if (!draft().trim()) return;
     const prompt = draft().trim();
     if (session() && !prompt.includes("\n") && sessionCommands.has(prompt.split(/\s+/)[0])) { setDraft(""); fit(); await run(prompt); return; }
     const command = workflowCommand(ecosystem(), prompt);
@@ -475,7 +502,7 @@ function App() {
     liftDraft(prompt);
     setSentPulse(true);
     glide(() => {
-      setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice(""); setTeamPlan(undefined); setTeamMembers([]);
+      setDraft(""); setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice(""); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined);
       if (ecosystem() !== "claude-code" || prompt !== "/compact") setMessages(old => [...old, { role: "user", text: prompt }]);
       fit();
     });
@@ -627,11 +654,14 @@ function App() {
           <div class="watermark" aria-hidden="true">eviq</div>
           <div class="timeline" ref={timeline} onScroll={() => { if (timeline) pinned = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80; }}>
             <div class="thread">
+              <Show when={member()}>{open => <MemberSession member={open()} log={teamLog()} back={() => setOpenMember(undefined)} />}</Show>
+              <Show when={!member()}>
               <For each={messages()}>{message => message.role === "step"
                 ? <Show when={steps().find(step => step.id === message.text)}>{step => <StepCard step={step()} />}</Show>
                 : <article class={`message ${message.role}`}><span class="sr-only">{message.role === "user" ? "You" : "Eviq"}</span><Markdown text={message.text} /></article>}</For>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
-              <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} />}</Show>
+              <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
+              </Show>
               <Show when={approval()}>{card => <div class="reveal"><div><ApprovalCard card={card()} decide={decision => void decide(decision)} /></div></div>}</Show>
             </div>
           </div>
@@ -640,9 +670,9 @@ function App() {
             <Show when={issue()}><p class="warning chat-warning" role="alert">{issue()}</p></Show>
             <Mascot state={kitchen()} typing={!!draft()} />
             <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
-              <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
+              <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : member() && busy() ? (member()!.state === "working" ? `Tell ${person(member()!.member)} something while it works` : `${fullName(member()!.member)} has finished`) : busy() ? "Tell Eviq something while it works" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
                 const action = composerKey(ecosystem(), e);
-                if (action === "send" && !busy()) { e.preventDefault(); void send(); }
+                if (action === "send") { e.preventDefault(); void send(); }
                 if (action === "newline") {
                   e.preventDefault();
                   e.currentTarget.setRangeText("\n", e.currentTarget.selectionStart, e.currentTarget.selectionEnd, "end");
@@ -662,6 +692,7 @@ function App() {
                   run: () => item.value === "full" && mode() !== "full" ? setConfirmFull(true) : pickMode(item.value),
                 }))}><span classList={{ "mode-name": true, full: mode() === "full" }}>{modes.find(item => item.value === mode())!.label}</span></Menu>
                 <span class="compose-hint" role="status">{notice() || (busy() ? "" : `${ecosystem() === "claude-code" ? "Alt + Enter" : ecosystem() === "codex" ? "Ctrl + J" : "Shift + Enter"} for a new line`)}</span>
+                <Show when={busy() && draft().trim()}><button class="send" type="submit" aria-label="Send note"><Icon name="send" /></button></Show>
                 <Show when={busy()} fallback={<button class="send" classList={{ sent: sentPulse() }} type="submit" aria-label="Send" disabled={!draft().trim()} onAnimationEnd={() => setSentPulse(false)}><Icon name="send" /></button>}>
                   <button class="send stop" type="button" aria-label="Stop" onClick={() => void invoke("stop")}><Icon name="stop" /></button>
                 </Show>

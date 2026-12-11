@@ -231,6 +231,7 @@ impl Agent {
         });
         let id = MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         activity(id, &role.name, "working", "");
+        said(id, "brief", &brief, Value::Null);
         let result = if sub.store.is_some() {
             sub.prompt(&brief, &mut Watched { id, role: role.name.clone(), host: Confined }).await
         } else {
@@ -263,6 +264,7 @@ impl Agent {
             activity(id, &role.name, "failed", "finished without a report");
             bail!("{} finished without a report", role.name);
         }
+        said(id, "report", &report, Value::Null);
         activity(id, &role.name, "done", &crate::redact::redact(&report));
         Ok(report)
     }
@@ -377,18 +379,36 @@ impl Agent {
     }
 }
 
-static OBSERVER: std::sync::OnceLock<fn(&Value)> = std::sync::OnceLock::new();
+type Notes = fn(Option<usize>) -> Vec<String>;
+type Observer = (fn(&Value), Notes);
+static OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
 static MEMBERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Sends subagent activity to a front end that shows it. Subagents stay silent without one.
-pub(crate) fn observe(observer: fn(&Value)) {
-    let _ = OBSERVER.set(observer);
+/// Lets a front end watch team members work and hand each one notes from the user.
+pub(crate) fn observe(observer: fn(&Value), notes: Notes) {
+    let _ = OBSERVER.set((observer, notes));
+}
+
+fn first_line(text: &str, limit: usize) -> String {
+    text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").chars().take(limit).collect()
 }
 
 fn activity(id: usize, role: &str, state: &str, detail: &str) {
-    if let Some(observer) = OBSERVER.get() {
-        let detail = detail.lines().find(|line| !line.trim().is_empty()).unwrap_or("").chars().take(160).collect::<String>();
-        observer(&serde_json::json!({ "type": "team", "id": id, "member": role, "state": state, "detail": detail }));
+    if let Some((observer, _)) = OBSERVER.get() {
+        observer(&serde_json::json!({ "type": "team", "id": id, "member": role, "state": state, "detail": first_line(detail, 160) }));
+    }
+}
+
+/// One entry of a member's own conversation: its brief, what it said, each step and result,
+/// and notes the user sent it. Text is redacted and capped before it leaves the core.
+fn said(id: usize, kind: &str, text: &str, extra: Value) {
+    if let Some((observer, _)) = OBSERVER.get() {
+        let text: String = crate::redact::redact(text).chars().take(6000).collect();
+        let mut entry = serde_json::json!({ "type": "team_log", "id": id, "kind": kind, "text": text });
+        if let (Some(entry), Value::Object(extra)) = (entry.as_object_mut(), extra) {
+            entry.extend(extra);
+        }
+        observer(&entry);
     }
 }
 
@@ -401,8 +421,19 @@ struct Watched<H> {
 
 impl<H: Host> Host for Watched<H> {
     fn event(&mut self, event: Event) {
-        if let Event::Call { tool, title, .. } = &event {
-            activity(self.id, &self.role, "working", &crate::redact::redact(&format!("{tool} {title}")));
+        match &event {
+            Event::Text { text } => said(self.id, "text", text, Value::Null),
+            Event::Call { id, tool, title } => {
+                let line = crate::redact::redact(&format!("{tool} {title}"));
+                activity(self.id, &self.role, "working", &line);
+                said(self.id, "call", &first_line(&line, 300), serde_json::json!({ "call": id, "tool": tool }));
+            }
+            Event::Result { id, outcome, .. } => {
+                let shown: String = outcome.content.chars().take(1200).collect();
+                said(self.id, "result", &shown, serde_json::json!({ "call": id, "ok": !outcome.error }));
+            }
+            Event::Notice { text } => said(self.id, "notice", text, Value::Null),
+            _ => {}
         }
         self.host.event(event);
     }
@@ -421,8 +452,16 @@ impl<H: Host> Host for Watched<H> {
     fn ask(&mut self, questions: &[crate::agent::Question]) -> Option<Vec<String>> {
         self.host.ask(questions)
     }
+    /// Notes the user sent to this member join its conversation at its next step.
     fn steer(&mut self) -> Vec<String> {
-        self.host.steer()
+        let mut lines = self.host.steer();
+        if let Some((_, notes)) = OBSERVER.get() {
+            lines.extend(notes(Some(self.id)));
+        }
+        for line in &lines {
+            said(self.id, "user", line, Value::Null);
+        }
+        lines
     }
 }
 

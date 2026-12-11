@@ -560,6 +560,20 @@ async fn send_prompt(
     Ok(())
 }
 
+/// Hands a note typed while the agent works to the lead agent, or to one team member.
+#[tauri::command]
+async fn steer(state: State<'_, Desktop>, member: Option<u32>, text: String) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 8_000 {
+        return Err("A note must be between 1 and 8000 bytes.".into());
+    }
+    let mut line = serde_json::to_vec(&json!({"type": "steer", "member": member, "text": text})).map_err(|_| "Invalid note.")?;
+    line.push(b'\n');
+    let mut turn = state.turn.lock().await;
+    let turn = turn.as_mut().ok_or("Eviq has already finished; send this as a new message.")?;
+    turn.stdin.write_all(&line).await.map_err(|_| "The Eviq core stopped listening.".into())
+}
+
 #[tauri::command]
 async fn respond(state: State<'_, Desktop>, decision: Value) -> Result<(), String> {
     let mut line = serde_json::to_vec(&decision).map_err(|_| "Invalid response.")?;
@@ -688,6 +702,7 @@ fn main() {
             send_prompt,
             captcha_input,
             respond,
+            steer,
             stop,
             report_issue
         ])

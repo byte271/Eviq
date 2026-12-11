@@ -1201,7 +1201,8 @@ async fn run(cli: Cli) -> Result<()> {
         if prompt.live_computer || prompt.host_computer {
             bail!("desktop control is unavailable on this platform");
         }
-        subagent::observe(desktop::emit);
+        subagent::observe(desktop::emit, desktop::notes);
+        desktop::listen();
         let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
         agent.arm();
         let start = agent.session.messages.len();
@@ -1233,6 +1234,7 @@ async fn run(cli: Cli) -> Result<()> {
             (profile, "/init") if profile != ecosystem::Ecosystem::Eviq => agent.prompt(&profile.init_prompt(), &mut host).await?,
             _ => agent.prompt(&prompt.text, &mut host).await?,
         };
+        desktop::undelivered();
         host.finish(agent.session.messages.get(start..).unwrap_or_default());
         return Ok(());
     }
