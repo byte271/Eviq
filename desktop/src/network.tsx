@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { Select } from "./select";
+import { Group, Setting } from "./settings";
 import Page from "./page";
 import "./network.css";
 
@@ -55,7 +56,7 @@ export default function NetworkPanel(props: { close: () => void }) {
   }
   return <Page id="network-heading" eyebrow="TOOL EGRESS" title="Network manager" back={props.close}>
     <Show when={error()}><p class="issue" role="alert">{error()}</p></Show>
-    <Show when={data()?.supported === false}><p class="hint">Managed networking and the offline guarantee are not available on this platform.</p></Show>
+    <Show when={data()?.supported === false}><Group><Setting name="Managed networking" hint="Domain rules, an upstream proxy and an offline switch for the commands Eviq runs. Not available on this platform yet."><span class="dim">Unavailable</span></Setting></Group></Show>
     <Show when={supported()}>{current => <>
       <section class="network-mode">
         <div><strong>{current().policy.offline ? "Offline for managed tools" : "Managed connections enabled"}</strong>

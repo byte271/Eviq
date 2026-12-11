@@ -1,7 +1,8 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ErrorBoundary, For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
-import { render } from "solid-js/web";
+import { Portal, render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
 import { Logo } from "./brand";
 import { Mascot, kitchenState } from "./cooking";
@@ -10,8 +11,8 @@ import { Menu } from "./menu";
 import HostAccess from "./host";
 import { ContextMenu, menuAt, selection } from "./context";
 import Page from "./page";
-import Settings, { Setting, Toggle } from "./settings";
-import { attention, chime } from "./notify";
+import Settings, { Group, Keys, Setting, Toggle } from "./settings";
+import { attention, chime, type Moment } from "./notify";
 import { Icon, type IconName } from "./icons";
 import type { Step } from "./step";
 import { WorkGroup, type Work } from "./work";
@@ -42,9 +43,30 @@ type Provider = "local" | "anthropic" | "openai" | "custom";
 type Profile = { provider: Provider; model: string; base: string };
 const same = (a: Profile, b: Profile) => a.provider === b.provider && a.model === b.model && a.base === b.base;
 const providerNames: Record<Provider, string> = { local: "Local (Ollama)", anthropic: "Anthropic", openai: "OpenAI", custom: "Custom" };
-const where = (profile: Profile) => profile.provider === "custom" ? profile.base.replace(/^https?:\/\//, "") : providerNames[profile.provider];
+const where = (profile: Profile) => profile.provider === "custom" ? presets.find(item => item.base && item.base === profile.base)?.name ?? profile.base.replace(/^https?:\/\//, "") : providerNames[profile.provider];
 /** Services that speak the OpenAI chat API, offered as suggestions for a custom address. */
-const endpoints = ["https://openrouter.ai/api/v1", "https://api.deepseek.com/v1", "https://api.groq.com/openai/v1", "https://api.mistral.ai/v1", "https://api.x.ai/v1", "https://api.together.xyz/v1", "https://api.fireworks.ai/inference/v1", "https://api.cerebras.ai/v1", "https://generativelanguage.googleapis.com/v1beta/openai", "https://api.moonshot.ai/v1", "https://integrate.api.nvidia.com/v1", "https://router.huggingface.co/v1", "http://127.0.0.1:1234/v1", "http://127.0.0.1:8080/v1"];
+type Preset = { name: string; hint: string; provider: Provider; base?: string; model?: string };
+/** Providers offered in Settings. The first six are shown before "Show all". */
+const presets: Preset[] = [
+  { name: "Local (Ollama)", hint: "Runs on this computer. Nothing leaves it.", provider: "local", model: "qwen3-coder" },
+  { name: "Anthropic", hint: "Claude models, with your API key", provider: "anthropic", model: "claude-sonnet-4-6" },
+  { name: "OpenAI", hint: "GPT models, with your API key", provider: "openai", model: "gpt-5" },
+  { name: "OpenRouter", hint: "Hundreds of models through one key", provider: "custom", base: "https://openrouter.ai/api/v1" },
+  { name: "DeepSeek", hint: "DeepSeek models, with your API key", provider: "custom", base: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { name: "LM Studio", hint: "A model server on this computer", provider: "custom", base: "http://127.0.0.1:1234/v1" },
+  { name: "Google Gemini", hint: "Gemini through its OpenAI-compatible API", provider: "custom", base: "https://generativelanguage.googleapis.com/v1beta/openai" },
+  { name: "Groq", hint: "Fast open models, with your API key", provider: "custom", base: "https://api.groq.com/openai/v1" },
+  { name: "Mistral", hint: "Mistral and Codestral models", provider: "custom", base: "https://api.mistral.ai/v1" },
+  { name: "xAI", hint: "Grok models, with your API key", provider: "custom", base: "https://api.x.ai/v1" },
+  { name: "Together AI", hint: "Open models, with your API key", provider: "custom", base: "https://api.together.xyz/v1" },
+  { name: "Fireworks AI", hint: "Open models, with your API key", provider: "custom", base: "https://api.fireworks.ai/inference/v1" },
+  { name: "Cerebras", hint: "Fast open models, with your API key", provider: "custom", base: "https://api.cerebras.ai/v1" },
+  { name: "Moonshot AI", hint: "Kimi models, with your API key", provider: "custom", base: "https://api.moonshot.ai/v1" },
+  { name: "NVIDIA NIM", hint: "Models hosted by NVIDIA", provider: "custom", base: "https://integrate.api.nvidia.com/v1" },
+  { name: "Hugging Face", hint: "Inference providers through one token", provider: "custom", base: "https://router.huggingface.co/v1" },
+  { name: "llama.cpp server", hint: "A model server on this computer", provider: "custom", base: "http://127.0.0.1:8080/v1" },
+  { name: "Other OpenAI-compatible", hint: "Any server that speaks the OpenAI chat API, at an address you enter", provider: "custom", base: "" },
+];
 /** A saved session as the core returns it: prompts, replies, and the tool calls between them. */
 type Saved = { role: "user" | "assistant"; text: string } | ({ role: "step" } & Step);
 const replayed = (saved: Saved[]): Message[] => saved.map(item => item.role === "step" ? { role: "step", text: item.id } : item);
@@ -151,7 +173,7 @@ function App() {
   const [screen, setScreen] = createSignal<Screen>(readPreference("eviq.onboarded", false) ? "workspace" : "welcome");
   /** The tool shown in the main area in place of the conversation; nothing opens as a popup. */
   const [page, setPage] = createSignal<"network" | "mcp" | "skills" | "timeline" | "live" | "export" | "import" | "team" | "checkpoints" | "apps" | "appearance" | "settings">();
-  const [settingsAt, setSettingsAt] = createSignal("model");
+  const [settingsAt, setSettingsAt] = createSignal("general");
   const openSettings = (at: string) => { setSettingsAt(at); setPage("settings"); };
   const closePage = () => { setPage(undefined); queueMicrotask(() => composer?.focus()); };
   let pages: HTMLDivElement | undefined;
@@ -164,10 +186,11 @@ function App() {
   const [active, setActive] = createSignal<Profile>({ provider: provider(), model: model(), base: base() });
   // A connection made before connections were listed is still the first one in the list.
   const [profiles, setProfiles] = createSignal<Profile[]>(readPreference("eviq.profiles", readPreference("eviq.connected", false) ? [active()] : []));
-  const [sound, setSound] = createSignal(readPreference("eviq.sound", false));
+  const [sounds, setSounds] = createSignal<Record<Moment, boolean>>(readPreference("eviq.sounds", { done: readPreference("eviq.sound", false), approval: readPreference("eviq.sound", false), error: false }));
+  const hear = (moment: Moment, on: boolean) => { setSounds(old => ({ ...old, [moment]: on })); savePreference("eviq.sounds", sounds()); if (on) chime(moment); };
   const [flash, setFlash] = createSignal(readPreference("eviq.flash", true));
   /** Tells someone who has looked away that a turn ended or is waiting on them. */
-  const nudge = (done: boolean) => { if (sound()) chime(done); if (flash()) attention(); };
+  const nudge = (moment: Moment) => { if (sounds()[moment]) chime(moment); if (flash()) attention(); };
   const [key, setKey] = createSignal("");
   const [rememberKey, setRememberKey] = createSignal(false);
   const [legacyKey, setLegacyKey] = createSignal(false);
@@ -527,14 +550,14 @@ function App() {
       }
       case "approval":
         setApproval(event);
-        nudge(false);
+        nudge("approval");
         follow(true);
         break;
       case "error":
       case "done":
       case "cancelled":
         if (event.type === "error") setFailed(true);
-        if (event.type !== "cancelled" && !quiet) nudge(event.type === "done");
+        if (event.type !== "cancelled" && !quiet) nudge(event.type === "done" ? "done" : "error");
         setTeamLog(old => old.map(item => item.pending ? { ...item, pending: false, lost: true } : item));
         setPlanned(event.type === "done" && !quiet && mode() === "plan");
         setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project());
@@ -580,19 +603,19 @@ function App() {
     : Promise.resolve();
 
   /** The fields that name a model and how to reach it, shared by first-run setup and Settings. */
-  const providerFields = () => <>
-          <div class="provider-field"><span>Provider</span><Select<Provider> label="Provider" value={provider()} disabled={testing()} options={[
+  const providerFields = (pick = true) => <>
+          <Show when={pick}><div class="provider-field"><span>Provider</span><Select<Provider> label="Provider" value={provider()} disabled={testing()} options={[
             { value: "local", label: "Local (Ollama)" }, { value: "anthropic", label: "Anthropic" }, { value: "openai", label: "OpenAI" }, { value: "custom", label: "Custom (OpenAI-compatible)" },
           ]} onChange={selected => {
             setProvider(selected); setKey(""); setProviderIssue("");
             setModel(selected === "local" ? "qwen3-coder" : selected === "anthropic" ? "claude-sonnet-4-6" : selected === "openai" ? "gpt-5" : "");
-          }} /></div>
+          }} /></div></Show>
           <Show when={provider() === "custom"}>
             <label>API address<input required type="url" list="eviq-services" disabled={testing()} value={base()} onInput={e => setBase(e.currentTarget.value)} placeholder="https://openrouter.ai/api/v1" spellcheck={false} /></label>
-            <datalist id="eviq-services"><For each={endpoints}>{address => <option value={address} />}</For></datalist>
+            <datalist id="eviq-services"><For each={presets.filter(item => item.base)}>{item => <option value={item.base}>{item.name}</option>}</For></datalist>
             <p class="hint">Any server that speaks the OpenAI chat API, such as OpenRouter, LM Studio, vLLM or llama.cpp. Plain http is accepted only for this computer or a private network address.</p>
           </Show>
-          <label>Model<input required disabled={testing()} value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
+          <label>Model<input required disabled={testing()} placeholder={provider() === "custom" ? "The model ID the provider lists" : undefined} value={model()} onInput={e => setModel(e.currentTarget.value)} spellcheck={false} /></label>
           <Show when={provider() !== "local"} fallback={<p class="hint">Tests the local model service at 127.0.0.1:11434.</p>}>
             <label>API key<input type="password" disabled={testing() || migrateKey()} value={key()} onInput={e => setKey(e.currentTarget.value)} autocomplete="off" spellcheck={false} /></label>
             <p class="hint">{provider() === "custom" ? "Leave blank if the server needs no key, or to use the key saved for this address. " : "Leave blank to use the key saved for this provider. "}Keys are never saved in desktop preferences or included in reports.</p>
@@ -604,7 +627,7 @@ function App() {
               <label class="check"><input type="checkbox" checked={migrateKey()} disabled={testing() || !rememberKey() || !!key()} onChange={e => setMigrateKey(e.currentTarget.checked)} /> Move the existing Eviq CLI key into the OS keychain</label>
               <p class="hint">After testing and saving, Eviq removes this provider’s plaintext CLI key. The CLI will then need an environment key or a separate login.</p>
             </Show>
-            <button type="button" disabled={testing()} onClick={() => void forgetKey()}>Forget saved key</button>
+            <button type="button" class="forget" disabled={testing()} onClick={() => void forgetKey()}>Forget saved key</button>
           </Show>
   </>;
 
@@ -633,6 +656,35 @@ function App() {
     finally { setTesting(false); }
   }
 
+  const [connecting, setConnecting] = createSignal<Preset>();
+  const [allProviders, setAllProviders] = createSignal(false);
+  const [version, setVersion] = createSignal("");
+  void getVersion().then(setVersion).catch(() => {});
+  /** Opens the connect dialog for one provider, filled in from what was used with it before. */
+  function openConnect(preset: Preset) {
+    if (testing() || busy()) return;
+    const base = preset.base ?? "";
+    setProvider(preset.provider); setBase(base);
+    setModel(profiles().find(item => item.provider === preset.provider && item.base === base)?.model ?? preset.model ?? "");
+    setKey(""); setRememberKey(preset.provider !== "local"); setMigrateKey(false); setProviderIssue("");
+    setConnecting(preset);
+  }
+  const shutConnect = () => { if (testing()) return; setConnecting(); setProviderIssue(""); setKey(""); setProvider(active().provider); setModel(active().model); setBase(active().base); };
+  const connectDialog = () => <Portal><Show when={connecting()}>{preset =>
+    <div class="dialog-scrim provider" onPointerDown={e => { if (e.target === e.currentTarget) shutConnect(); }}>
+      <form class="dialog" role="dialog" aria-modal="true" aria-labelledby="connect-title"
+        ref={el => queueMicrotask(() => el.querySelector<HTMLInputElement>("input:not([disabled]):not([type=checkbox])")?.focus())}
+        onKeyDown={e => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); e.stopPropagation(); shutConnect(); } }}
+        onSubmit={e => { e.preventDefault(); void connect().then(() => { if (!providerIssue()) setConnecting(); }); }}>
+        <header><h2 id="connect-title">Connect {preset().name}</h2><button type="button" aria-label="Close" disabled={testing()} onClick={shutConnect}>×</button></header>
+        <p class="hint">{preset().hint}.</p>
+        {providerFields(false)}
+        <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
+        <div class="actions"><button type="button" disabled={testing()} onClick={shutConnect}>Cancel</button><button type="submit" class="primary" disabled={testing()}>{testing() ? "Testing…" : "Connect"}</button></div>
+      </form>
+    </div>
+  }</Show></Portal>;
+
   /** Switches to a saved connection, using the key the keychain holds for it. */
   async function useProfile(profile: Profile) {
     if (testing() || busy()) return;
@@ -643,7 +695,7 @@ function App() {
     setRememberKey(false);
     setMigrateKey(false);
     await connect();
-    if (providerIssue()) openSettings("model");
+    if (providerIssue()) openSettings("providers");
   }
 
   function dropProfile(profile: Profile) {
@@ -807,7 +859,7 @@ function App() {
       </main>
     </Show>
     <Show when={screen() === "workspace"}>
-      <main classList={{ workspace: true, reviewing: panel(), folded: folded() }}>
+      <main classList={{ workspace: true, reviewing: panel(), folded: folded(), "settings-open": page() === "settings" }}>
         <aside class="side" inert={folded()}>
           <div class="side-brand"><Logo small /></div>
           <button classList={{ row: true, nav: true, current: home() && !page() }} disabled={busy()} onClick={() => { setPage(undefined); clearTurn(); }}><Icon name="home" />Home</button>
@@ -844,62 +896,80 @@ function App() {
           <Show when={captcha()}>{challenge => <CaptchaLive challenge={challenge()} />}</Show>
           <Show when={!captcha()}>
             <Switch>
-              <Match when={page() === "appearance"}><Appearance close={closePage} /></Match>
               <Match when={page() === "settings"}><Settings at={settingsAt()} pick={setSettingsAt} close={closePage} sections={[
-                { id: "model", label: "Model", icon: "plug", body: () => <div class="provider settings-model">
-<p classList={{ "settings-state": true, on: connected() }}><i />{connected() ? `Connected to ${active().model} · ${where(active())}` : "No model connected"}</p>
-                  <form onSubmit={e => { e.preventDefault(); void connect(); }}>
-                    {providerFields()}
-                    <Show when={providerIssue()}><p class="warning" role="alert">{providerIssue()}</p></Show>
-                    <div class="actions"><button type="submit" class="primary" disabled={testing() || busy()}>{testing() ? "Testing…" : "Test & connect"}</button></div>
-                  </form>
-                  <Show when={profiles().length > 1 || profiles().some(item => !connected() || !same(item, active()))}>
-                    <h3>Saved connections</h3>
-                    <ul class="profiles"><For each={profiles()}>{item => {
+                { id: "general", group: "app", label: "General", icon: "sliders", hint: "How Eviq works with you by default.", keywords: "permission mode ask plan guarded go auto full thinking depth effort", body: () => <>
+                  <Group title="Working">
+                    <Setting name="Permission mode" hint={modes.find(item => item.value === mode())?.hint}>
+                      <Select<Mode> label="Permission mode" value={mode()} options={modes.map(item => ({ value: item.value, label: item.label }))} onChange={pickMode} />
+                    </Setting>
+                    <Setting name="Thinking depth" hint="How hard the model reasons before it answers. Deeper is slower and uses more tokens.">
+                      <Select<Effort | ""> label="Thinking depth" value={effort()} options={[{ value: "", label: "Default" }, ...efforts.map(item => ({ value: item.value, label: item.label }))]} onChange={pickEffort} />
+                    </Setting>
+                  </Group>
+                  <Group title="Keys and commands">
+                    <Setting name="Work like" hint="Keys and slash commands follow the agent you already know.">
+                      <Select<string> label="Work like" value={choice() || "None of these"} options={agents.filter(agent => agent !== "Surprise me").map(agent => ({ value: agent, label: agent === "None of these" ? "Eviq defaults" : agent }))} onChange={picked => { setChoice(picked); savePreference("eviq.agent", picked); }} />
+                    </Setting>
+                  </Group>
+                </> },
+                { id: "appearance", group: "app", label: "Appearance", icon: "spark", hint: "Theme, size and the small details.", keywords: "theme dark light colour color zoom text size density width corners input motion animation mascot", body: () => <Appearance close={closePage} /> },
+                { id: "notifications", group: "app", label: "Notifications", icon: "bell", hint: "Know when Eviq finishes or needs you.", keywords: "sound chime taskbar flash alert", body: () => <>
+                  <Group title="Sounds">
+                    <Setting name="Task finished" hint="A rising chime when Eviq is done."><Toggle label="Sound when a task finishes" on={sounds().done} set={on => hear("done", on)} /></Setting>
+                    <Setting name="Approval needed" hint="Two notes when Eviq waits for your yes or no."><Toggle label="Sound when approval is needed" on={sounds().approval} set={on => hear("approval", on)} /></Setting>
+                    <Setting name="Errors" hint="A falling chime when a task stops on an error."><Toggle label="Sound on errors" on={sounds().error} set={on => hear("error", on)} /></Setting>
+                  </Group>
+                  <Group title="Window">
+                    <Setting name="Flash the taskbar" hint="While you are in another app, Eviq's taskbar button flashes when it finishes or needs you."><Toggle label="Flash the taskbar" on={flash()} set={on => { setFlash(on); savePreference("eviq.flash", on); }} /></Setting>
+                  </Group>
+                </> },
+                { id: "shortcuts", group: "app", label: "Shortcuts", icon: "list", hint: "Keys that work across the app.", keywords: "keyboard keys hotkeys", body: () => <>
+                  <Group title="Everywhere">
+                    <Setting name="Show or hide the sidebar"><Keys keys="Ctrl B" /></Setting>
+                    <Setting name="Zoom in"><Keys keys="Ctrl +" /></Setting>
+                    <Setting name="Zoom out"><Keys keys="Ctrl −" /></Setting>
+                    <Setting name="Actual size"><Keys keys="Ctrl 0" /></Setting>
+                    <Setting name="Leave a page or Settings"><Keys keys="Esc" /></Setting>
+                  </Group>
+                  <Group title="In the input box">
+                    <Setting name="Switch to Plan and back"><Keys keys="Shift Tab" /></Setting>
+                    <Setting name="Queue a message while Eviq works"><Keys keys="Ctrl Enter" /></Setting>
+                  </Group>
+                </> },
+                { id: "providers", group: "models", label: "Providers", icon: "plug", hint: "Where your models come from. Keys stay in the system keychain.", keywords: "model api key ollama anthropic openai openrouter deepseek gemini groq custom endpoint address connect", body: () => <>
+                  <Group title="Connected">
+                    <For each={profiles()} fallback={<Setting name="No connected providers" hint="Connect one below. Local (Ollama) needs no key." />}>{item => {
                       const current = () => connected() && same(item, active());
-                      return <li classList={{ current: current() }}>
-                        <div><b>{item.model}</b><small>{where(item)}</small></div>
-                        <Show when={!current()} fallback={<span class="dim">In use</span>}>
+                      return <Setting name={item.model} hint={where(item)}>
+                        <Show when={!current()} fallback={<span class="badge">In use</span>}>
                           <button type="button" disabled={testing() || busy()} onClick={() => void useProfile(item)}>Use</button>
                           <button type="button" class="quiet" title="Remove from this list. A saved key stays in the keychain until you forget it." disabled={testing()} onClick={() => dropProfile(item)}>Remove</button>
                         </Show>
-                      </li>;
-                    }}</For></ul>
-                  </Show>
-                </div> },
-                { id: "behaviour", label: "Behaviour", icon: "shield", body: () => <>
-                  <Setting name="Permission mode" hint={modes.find(item => item.value === mode())?.hint}>
-                    <Select<Mode> label="Permission mode" value={mode()} options={modes.map(item => ({ value: item.value, label: item.label }))} onChange={pickMode} />
-                  </Setting>
-                  <Setting name="Thinking depth" hint="How hard the model reasons before it answers. Deeper is slower and uses more tokens.">
-                    <Select<Effort | ""> label="Thinking depth" value={effort()} options={[{ value: "", label: "Default" }, ...efforts.map(item => ({ value: item.value, label: item.label }))]} onChange={pickEffort} />
-                  </Setting>
-                  <Setting name="Shortcuts and commands" hint="Keys and slash commands follow the agent you already know.">
-                    <Select<string> label="Shortcuts and commands" value={choice() || "None of these"} options={agents.filter(agent => agent !== "Surprise me").map(agent => ({ value: agent, label: agent === "None of these" ? "Eviq defaults" : agent }))} onChange={picked => { setChoice(picked); savePreference("eviq.agent", picked); }} />
-                  </Setting>
+                      </Setting>;
+                    }}</For>
+                  </Group>
+                  <Show when={providerIssue() && !connecting()}><p class="warning" role="alert">{providerIssue()}</p></Show>
+                  <Group title="Add a provider" action={<button type="button" onClick={() => setAllProviders(all => !all)}>{allProviders() ? "Show fewer" : `Show all ${presets.length}`}</button>}>
+                    <For each={allProviders() ? presets : presets.slice(0, 6)}>{preset =>
+                      <Setting name={preset.name} hint={preset.hint}><button type="button" disabled={testing() || busy()} onClick={() => openConnect(preset)}><Icon name="plus" />Connect</button></Setting>
+                    }</For>
+                  </Group>
+                  {connectDialog()}
                 </> },
-                { id: "notifications", label: "Notifications", icon: "bell", body: () => <>
-                  <Setting name="Play a sound" hint="A short chime when a task finishes or Eviq needs your approval.">
-                    <Toggle label="Play a sound" on={sound()} set={on => { setSound(on); savePreference("eviq.sound", on); if (on) chime(true); }} />
-                  </Setting>
-                  <Setting name="Flash the taskbar" hint="Draws attention to Eviq's window when it finishes or waits on you while you are in another app.">
-                    <Toggle label="Flash the taskbar" on={flash()} set={on => { setFlash(on); savePreference("eviq.flash", on); }} />
-                  </Setting>
+                { id: "mcp", group: "tools", label: "MCP servers", icon: "branch", hint: "Tools from other programs that Eviq can use.", keywords: "mcp tools servers import", body: () => <McpPanel project={project()} profile={ecosystem()} close={closePage} /> },
+                { id: "network", group: "tools", label: "Network", icon: "globe", hint: "What the commands Eviq runs may connect to.", keywords: "proxy offline domain egress internet", body: () => <NetworkPanel close={closePage} /> },
+                { id: "data", group: "data", label: "Data and privacy", icon: "lock", hint: "What Eviq keeps, and where.", keywords: "privacy keychain key reset sessions", body: () => <>
+                  <Group title="On this computer">
+                    <Setting name="Where your work is kept" hint="Sessions and checkpoints are files in Eviq's folder under your user data. Eviq has no account and no server of its own."><span class="dim">This computer</span></Setting>
+                    <Setting name="Saved API key" hint="The key for the provider in use is kept in the system keychain, never in a file."><button type="button" disabled={testing() || provider() === "local"} onClick={() => void forgetKey()}>Forget key</button></Setting>
+                  </Group>
+                  <Group title="Start over">
+                    <Setting name="Reset preferences" hint="Clears this app's preferences and shows the first-run setup again. Sessions and projects are kept."><button type="button" class="danger" disabled={busy()} onClick={() => { Object.keys(localStorage).filter(name => name.startsWith("eviq.")).forEach(name => localStorage.removeItem(name)); location.reload(); }}>Reset</button></Setting>
+                  </Group>
                 </> },
-                { id: "appearance", label: "Appearance", icon: "spark", body: () => <Appearance close={closePage} /> },
-                { id: "network", label: "Network", icon: "globe", body: () => <NetworkPanel close={closePage} /> },
-                { id: "mcp", label: "MCP servers", icon: "plug", body: () => <McpPanel project={project()} profile={ecosystem()} close={closePage} /> },
-                { id: "data", label: "Data and privacy", icon: "lock", body: () => <>
-                  <Setting name="Where your work is kept" hint="Sessions and checkpoints are files on this computer, in Eviq's folder under your user data. Eviq has no account and no server of its own.">
-                    <span class="dim">On this computer</span>
-                  </Setting>
-                  <Setting name="Saved API key" hint="Kept in the operating system's keychain, never in a file.">
-                    <button type="button" disabled={testing() || provider() === "local"} onClick={() => void forgetKey()}>Forget saved key</button>
-                  </Setting>
-                  <Setting name="Start over" hint="Clears this app's preferences and shows the first-run setup again. Sessions and projects are not deleted.">
-                    <button type="button" class="danger" disabled={busy()} onClick={() => { Object.keys(localStorage).filter(name => name.startsWith("eviq.")).forEach(name => localStorage.removeItem(name)); location.reload(); }}>Reset preferences</button>
-                  </Setting>
-                </> },
+                { id: "about", group: "data", label: "About", icon: "book", hint: "Version and build.", keywords: "version", body: () => <Group>
+                  <Setting name="Eviq Desktop" hint="Desktop app for macOS, Windows and Linux."><span class="dim">{version() ? `Version ${version()}` : ""}</span></Setting>
+                </Group> },
               ]} /></Match>
               <Match when={page() === "network"}><NetworkPanel close={closePage} /></Match>
               <Match when={page() === "skills"}><SkillLibrary project={project()} close={closePage} /></Match>
@@ -959,7 +1029,7 @@ function App() {
                 </Peek>
               </Show>
               <Menu label="Workspace" icon="more" align="right" items={[
-                { label: "Settings", hint: "Model, behaviour, appearance, tools", icon: "sliders", run: () => openSettings("model") },
+                { label: "Settings", hint: "Model, behaviour, appearance, tools", icon: "sliders", run: () => openSettings("general") },
                 { label: "Timeline", hint: "Every step of this session", icon: "clock", run: () => setPage("timeline") },
                 { label: "Screen", hint: "Watch Eviq's display, or take control", icon: "screen", disabled: !session() || !!captcha(), run: () => { setPage(undefined); setScreenOpen(true); openTab("screen"); } },
                 { label: "Work in my apps", hint: "Let Eviq use one open app", icon: "screen", disabled: busy() || !session(), run: () => setPage("apps") },
@@ -1059,7 +1129,7 @@ function App() {
                       ...efforts.map((item, at) => ({ label: item.label, hint: item.hint, icon: `depth${at + 1}` as IconName, current: effort() === item.value, run: () => pickEffort(item.value) })),
                     ] },
                     ...profiles().filter(item => !same(item, active())).slice(0, 5).map(item => ({ label: item.model, hint: where(item), icon: "plug" as IconName, run: () => void useProfile(item) })),
-                    { label: "Add or change model", hint: "Providers, addresses and keys", icon: "sliders", run: () => openSettings("model") },
+                    { label: "Add or change model", hint: "Providers, addresses and keys", icon: "sliders", run: () => openSettings("providers") },
                   ]}><span class="model-name">{model()}</span><Show when={effort()}><span class="model-depth">{depthName()}</span></Show><Icon name="chevron" /></Menu></div>
                 </Show>
                 <button type="button" class="icon-button" aria-label="Start a team of agents" title={mode() === "plan" ? "A team changes files; leave plan mode first" : "Start a team of agents"} disabled={busy() || !project() || mode() === "plan"} onClick={() => connected() ? setPage("team") : setScreen("provider")}><Icon name="team" /></button>

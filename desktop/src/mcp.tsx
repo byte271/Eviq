@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { For, Show, createSignal, onMount } from "solid-js";
 import { Select } from "./select";
 import "./network.css";
+import { Group, Setting, Toggle } from "./settings";
 import Page from "./page";
 import "./mcp.css";
 
@@ -34,38 +35,32 @@ export default function McpPanel(props: { project: string; profile?: string; clo
   onMount(() => void act(refresh));
 
   return <Page id="mcp-heading" class="mcp-page" eyebrow="INTEGRATIONS" title="MCP servers" back={props.close}>
-    <p class="hint">Only test servers you recognize. A test starts a local command or connects to a remote endpoint and lists its tools.</p>
     <Show when={error()}><p class="issue" role="alert">{error()}</p></Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
-    <Show when={servers()} fallback={<p class="hint">{busy() ? "Loading servers…" : "Server list unavailable."}</p>}>{list =>
-      <For each={list()} fallback={<p class="hint">No MCP servers configured.</p>}>{server =>
-        <section class="mcp-server">
-          <div class="mcp-row"><div><h3>{server.name}</h3><span class="hint">{server.remote ? "Remote HTTP" : "Local command"}</span></div>
+    <Group title="Servers">
+      <Show when={servers()} fallback={<Setting name={busy() ? "Loading servers…" : "Server list unavailable"} />}>{list =>
+        <For each={list()} fallback={<Setting name="No MCP servers yet" hint="Import a configuration below. Nothing starts until you test it." />}>{server => <>
+          <Setting name={server.name} hint={server.remote ? "Remote HTTP" : "Local command"}>
             <button disabled={busy()} onClick={() => void act(async () => {
               const result = await request<{ tools: string[] }>({ action: "test", name: server.name });
               setTools(current => ({ ...current, [server.name]: result.tools }));
               setNotice(`Connected to ${server.name}. Found ${result.tools.length} tools.`);
             })}>Test connection</button>
-          </div>
-          <label><input type="checkbox" disabled={busy()} checked={server.trusted} onChange={event => {
-            const trusted = event.currentTarget.checked;
-            event.currentTarget.checked = server.trusted;
-            void act(async () => { await request({ action: "trust", name: server.name, trusted }); await refresh(); });
-          }} /> Honor this server’s read-only hints</label>
+          </Setting>
+          <Setting name="Honor read-only hints" hint={`Trust the tools ${server.name} marks as read-only.`}>
+            <Toggle label={`Honor ${server.name}'s read-only hints`} on={server.trusted} disabled={busy()} set={trusted => void act(async () => { await request({ action: "trust", name: server.name, trusted }); await refresh(); })} />
+          </Setting>
           <For each={[...new Set([...(Object.hasOwn(tools(), server.name) ? tools()[server.name] : []), ...server.disabled])]}>{tool =>
-            <label class="mcp-tool"><input type="checkbox" disabled={busy()} checked={!server.disabled.includes(tool)} onChange={event => {
-              const enabled = event.currentTarget.checked;
-              event.currentTarget.checked = !server.disabled.includes(tool);
-              void act(async () => { await request({ action: "tool", name: server.name, tool, enabled }); await refresh(); });
-            }} /> <code>{tool}</code></label>
+            <Setting name={<code>{tool}</code>} hint={`Tool from ${server.name}`}>
+              <Toggle label={`Use ${tool}`} on={!server.disabled.includes(tool)} disabled={busy()} set={enabled => void act(async () => { await request({ action: "tool", name: server.name, tool, enabled }); await refresh(); })} />
+            </Setting>
           }</For>
-        </section>
-      }</For>
-    }</Show>
-    <section>
-      <h3>Import MCP configuration</h3>
-      <p class="hint">Review the commands, arguments and destinations before adding them. Credentials in environment variables and headers, OAuth settings, and trust are not imported.</p>
-      <div class="mcp-row">
+        </>}</For>
+      }</Show>
+    </Group>
+    <p class="hint mcp-note">Only test servers you recognize. A test starts a local command or connects to a remote endpoint and lists its tools.</p>
+    <Group title="Import">
+      <Setting name="Import a configuration" hint="Review commands, arguments and destinations before adding them. Keys in environment variables and headers, OAuth settings and trust are not imported.">
         <Select<Source> label="Configuration format" value={source()} options={sources} disabled={busy()}
           onChange={value => { setSource(value); setFile(""); setPreview(undefined); }} />
         <button disabled={busy()} onClick={() => void act(async () => {
@@ -74,19 +69,21 @@ export default function McpPanel(props: { project: string; profile?: string; clo
           if (typeof picked !== "string") return;
           setFile(picked); setPreview(undefined);
           setPreview(await request<Preview>({ action: "import", source: source(), file: picked }));
-        })}>Choose config…</button>
-      </div>
+        })}>Choose file…</button>
+      </Setting>
       <Show when={preview()}>{review => <>
-        <For each={Object.entries(review().servers)} fallback={<p class="hint">No supported definitions found.</p>}>{([name, def]) =>
-          <div class="mcp-definition"><strong>{name}</strong><code>{def.url ?? JSON.stringify([def.command, ...(def.args ?? [])])}</code></div>
+        <For each={Object.entries(review().servers)} fallback={<Setting name="No supported definitions found" />}>{([name, def]) =>
+          <Setting name={name} hint={<code>{def.url ?? JSON.stringify([def.command, ...(def.args ?? [])])}</code>} />
         }</For>
-        <Show when={review().skipped.length}><p class="hint">Skipped: {review().skipped.join(", ")}</p></Show>
-        <button disabled={busy() || !Object.keys(review().servers).length} onClick={() => void act(async () => {
-          const result = await request<{ imported: number }>({ action: "import", source: source(), file: file(), digest: review().digest });
-          setPreview(undefined); await refresh();
-          setNotice(`Imported ${result.imported} server definitions. No server was started.`);
-        })}>Import reviewed servers</button>
+        <Show when={review().skipped.length}><Setting name="Skipped" hint={review().skipped.join(", ")} /></Show>
+        <Setting name="Add these servers" hint="No server is started.">
+          <button class="primary" disabled={busy() || !Object.keys(review().servers).length} onClick={() => void act(async () => {
+            const result = await request<{ imported: number }>({ action: "import", source: source(), file: file(), digest: review().digest });
+            setPreview(undefined); await refresh();
+            setNotice(`Imported ${result.imported} server definitions. No server was started.`);
+          })}>Import</button>
+        </Setting>
       </>}</Show>
-    </section>
+    </Group>
   </Page>;
 }

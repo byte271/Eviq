@@ -2,12 +2,15 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 let audio: AudioContext | undefined;
 
-/** A short two-note chime, made here so no sound file ships and nothing is fetched. */
-export function chime(rising: boolean) {
+export type Moment = "done" | "approval" | "error";
+const tunes: Record<Moment, number[]> = { done: [660, 880], approval: [880, 880], error: [520, 390] };
+
+/** A short tone for each moment: rising when done, repeated when waiting, falling on an error. */
+export function chime(moment: Moment) {
   try {
     audio ??= new AudioContext();
     const start = audio.currentTime;
-    (rising ? [660, 880] : [880, 660]).forEach((pitch, at) => {
+    tunes[moment].forEach((pitch, at) => {
       const tone = audio!.createOscillator();
       const level = audio!.createGain();
       const from = start + at * 0.13;

@@ -1,6 +1,7 @@
-import { For, createSignal } from "solid-js";
+import { createSignal } from "solid-js";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import Page from "./page";
+import { Select } from "./select";
+import { Group, Setting, Toggle } from "./settings";
 
 const themes = ["mono", "ember", "graphite", "paper", "forest", "violet"] as const;
 const schemes = ["system", "dark", "light"] as const;
@@ -74,13 +75,17 @@ function applyZoom() {
   document.documentElement.style.setProperty("--zoom", String(windowScale()));
   try { void getCurrentWebview().setZoom(windowScale()).catch(() => {}); } catch { /* no native window, as in a browser preview */ }
 }
-/** Steps the zoom in (1), out (-1), or back to 100% (0). */
-export function zoomBy(step: -1 | 0 | 1) {
-  const at = zooms.indexOf(zoom());
-  const next = step === 0 ? 1 : zooms[Math.max(0, Math.min(zooms.length - 1, at + step))];
+/** Sets the zoom to one of the steps. */
+export function zoomTo(next: number) {
+  if (!zooms.includes(next)) return;
   setZoom(next);
   try { localStorage.setItem("eviq.zoom", String(next)); } catch { /* storage can be disabled */ }
   applyZoom();
+}
+/** Steps the zoom in (1), out (-1), or back to 100% (0). */
+export function zoomBy(step: -1 | 0 | 1) {
+  const at = zooms.indexOf(zoom());
+  zoomTo(step === 0 ? 1 : zooms[Math.max(0, Math.min(zooms.length - 1, at + step))]);
 }
 
 /** Puts the chosen theme on the document. Called once at start and after every change. */
@@ -101,29 +106,54 @@ system.addEventListener("change", applyTheme);
 
 const keep = (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* storage can be disabled */ } applyTheme(); };
 const title = (name: string) => name[0].toUpperCase() + name.slice(1);
+/** Background and accent of each theme, for the small preview beside its name. */
+const swatches: Record<Theme, Record<"dark" | "light", [string, string]>> = {
+  mono: { dark: ["#000000", "#f5f5f7"], light: ["#ffffff", "#1d1d1f"] },
+  ember: { dark: ["#100d0b", "#f08a4b"], light: ["#fbf8f4", "#a84513"] },
+  graphite: { dark: ["#0e1013", "#6ea8ff"], light: ["#f5f6f8", "#1f64d6"] },
+  paper: { dark: ["#15130f", "#d9c29a"], light: ["#f6f1e7", "#7a5c2e"] },
+  forest: { dark: ["#0b100d", "#6fcf97"], light: ["#f3f7f3", "#1f7a48"] },
+  violet: { dark: ["#0e0c14", "#a78bfa"], light: ["#f7f5fc", "#6a45d6"] },
+};
+const names: Record<string, string> = { calm: "Reduced", off: "Off", full: "Full", line: "Underline", plain: "No bubble" };
 
-export function Appearance(props: { close: () => void }) {
-  const shown = () => (scheme() === "system" ? (system.matches ? "light" : "dark") : scheme());
-  return <Page id="appearance-title" eyebrow="Settings" title="Appearance" back={props.close} class="appearance">
-    <h3>Mode</h3>
-    <div class="segmented" role="group" aria-label="Light or dark">
-      <For each={schemes}>{name => <button type="button" aria-pressed={scheme() === name} onClick={() => { setScheme(name); keep("eviq.scheme", name); }}>{title(name)}</button>}</For>
-    </div>
-    <h3>Theme</h3>
-    <div class="themes">
-      <For each={themes}>{name =>
-        <button type="button" class="theme-card" aria-pressed={theme() === name} onClick={() => { setTheme(name); keep("eviq.theme", name); }}>
-          <i data-theme={name} data-scheme={shown()} aria-hidden="true"><b /><b /><u /></i>{title(name)}
-        </button>}</For>
-    </div>
-    <h3>Zoom</h3>
-    <div class="segmented zoom" role="group" aria-label="Zoom">
-      <button type="button" aria-label="Zoom out" title="Ctrl −" disabled={zoom() === zooms[0]} onClick={() => zoomBy(-1)}>−</button>
-      <button type="button" aria-label="Reset zoom" title="Ctrl 0" onClick={() => zoomBy(0)}>{Math.round(zoom() * 100)}%</button>
-      <button type="button" aria-label="Zoom in" title="Ctrl +" disabled={zoom() === zooms.at(-1)} onClick={() => zoomBy(1)}>+</button>
-    </div>
-    <h3>Your changes</h3>
-    <p class="look-note">{customized() ? `Changed by asking Eviq: ${Object.entries(look()).map(([key, value]) => `${key} ${value}`).join(", ")}.` : "Ask Eviq in a chat to change how it looks, for example \"make the input box square\" or \"bigger text\"."}</p>
-    <button type="button" class="quiet" disabled={!customized()} onClick={() => changeLook({ reset: true })}>Back to how Eviq ships</button>
-  </Page>;
+export function Appearance(_props: { close: () => void }) {
+  const shown = (): "dark" | "light" => (scheme() === "system" ? (system.matches ? "light" : "dark") : scheme() === "light" ? "light" : "dark");
+  const pick = (key: keyof typeof looks, name: string, hint: string) =>
+    <Setting name={name} hint={hint}>
+      <Select<string> label={name} value={look()[key] ?? looks[key][0]} options={looks[key].map(value => ({ value, label: names[value] ?? title(value) }))} onChange={value => changeLook({ [key]: value })} />
+    </Setting>;
+  return <>
+    <Group title="Theme">
+      <Setting name="Color scheme" hint="Follow the system, or stay light or dark.">
+        <Select<Scheme> label="Color scheme" value={scheme()} options={schemes.map(value => ({ value, label: title(value) }))} onChange={value => { setScheme(value); keep("eviq.scheme", value); }} />
+      </Setting>
+      <Setting name="Theme" hint="Colours for the whole app. Each theme has a light and a dark version.">
+        <span class="theme-swatch" aria-hidden="true"><i style={{ background: swatches[theme()][shown()][0] }} /><i style={{ background: swatches[theme()][shown()][1] }} /></span>
+        <Select<Theme> label="Theme" value={theme()} options={themes.map(value => ({ value, label: title(value) }))} onChange={value => { setTheme(value); keep("eviq.theme", value); }} />
+      </Setting>
+    </Group>
+    <Group title="Size and layout">
+      <Setting name="Zoom" hint="Makes text and controls larger across the app. Ctrl + and Ctrl − work anywhere.">
+        <Select<string> label="Zoom" value={String(zoom())} options={zooms.map(value => ({ value: String(value), label: `${Math.round(value * 100)}%` }))} onChange={value => zoomTo(Number(value))} />
+      </Setting>
+      {pick("text", "Text size", "Text, spacing and icons grow together.")}
+      {pick("density", "Density", "How much room there is between items.")}
+      {pick("width", "Conversation width", "Narrow lines are easier to read. Wide lines show more at once.")}
+    </Group>
+    <Group title="Details">
+      {pick("corners", "Corners", "The roundness of cards, buttons and fields.")}
+      {pick("composer", "Input box", "The shape of the box you type in.")}
+      {pick("bubbles", "Your messages", "How your own messages are drawn in the conversation.")}
+      {pick("motion", "Motion", "Reduce or turn off animations.")}
+      <Setting name="Mascot" hint="The penguin that keeps you company while Eviq works.">
+        <Toggle label="Mascot" on={(look().mascot ?? "on") === "on"} set={on => changeLook({ mascot: on ? "on" : "off" })} />
+      </Setting>
+    </Group>
+    <Group title="Changes made in a chat">
+      <Setting name="Reset appearance" hint={customized() ? `Eviq changed: ${Object.entries(look()).map(([key, value]) => `${key} ${value}`).join(", ")}.` : "You can also ask Eviq in a chat, for example \"make the input box square\" or \"bigger text\"."}>
+        <button type="button" disabled={!customized()} onClick={() => changeLook({ reset: true })}>Reset</button>
+      </Setting>
+    </Group>
+  </>;
 }
