@@ -87,8 +87,9 @@
 .step-body pre { margin: 0 12px 12px; max-height: 320px; overflow: auto; opacity: 0; transition: opacity var(--normal) var(--ease); }
 .step.open .step-body pre { opacity: 1; }
 
-.reveal { animation: unfold 380ms var(--ease) both; }
-.reveal > div { animation: unclip 0s 400ms both; }
+/* Open is the resting state, so the card still shows when animations are switched off. */
+.reveal { grid-template-rows: 1fr; animation: unfold 380ms var(--ease) backwards; }
+.reveal > div { overflow: visible; animation: clipped 400ms; }
 .reveal .approval { margin: 0; border-radius: var(--r-md); border-color: color-mix(in srgb, var(--ink) 24.2%, var(--bg)); background: color-mix(in srgb, var(--ink) 8.4%, var(--bg)); box-shadow: 0 10px 34px #0006; animation: none; }
 .approval .actions button { padding: 7px 13px; }
 
@@ -139,7 +140,7 @@
 @keyframes sent-in { from { opacity: 0; translate: 0 26px; scale: .97; } to { opacity: 1; translate: 0 0; scale: 1; } }
 @keyframes list-in { from { opacity: 0; translate: 0 -4px; } to { opacity: 1; translate: 0 0; } }
 @keyframes unfold { from { grid-template-rows: 0fr; opacity: 0; } to { grid-template-rows: 1fr; opacity: 1; } }
-@keyframes unclip { to { overflow: visible; } }
+@keyframes clipped { from, to { overflow: hidden; } }
 @keyframes send-pop { 0% { scale: .8; } 60% { scale: 1.08; } 100% { scale: 1; } }
 @keyframes pulse { 50% { opacity: .45; } }
 @keyframes review-in { from { opacity: 0; translate: 18px 0; } to { opacity: 1; translate: 0 0; } }
