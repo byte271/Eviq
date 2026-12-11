@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { type JSX, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import "./cooking.css";
 
 export type Kitchen = "thinking" | "looking" | "cooking" | "waiting" | "served" | "trouble";
@@ -89,7 +89,11 @@ export function Penguin() {
 const size = 46;
 
 /** The penguin that lives on the composer's top edge: it wanders while idle and cooks while Eviq works. */
-export function Mascot(props: { state?: Kitchen; typing: boolean }) {
+export function Mascot(props: { state?: Kitchen; typing: boolean; children?: JSX.Element }) {
+  const [said, setSaid] = createSignal(false);
+  const away = (event: PointerEvent) => { if (!track?.contains(event.target as Node)) setSaid(false); };
+  window.addEventListener("pointerdown", away);
+  onCleanup(() => window.removeEventListener("pointerdown", away));
   const [x, setX] = createSignal(10);
   const [act, setAct] = createSignal<Act>("stand");
   const [flip, setFlip] = createSignal(false);
@@ -110,6 +114,7 @@ export function Mascot(props: { state?: Kitchen; typing: boolean }) {
   function next() {
     clearTimeout(timer);
     if (props.state || calm()) return;
+    if (said()) { setAct("wave"); timer = window.setTimeout(next, 1500); return; }
     const room = Math.max(0, (track?.clientWidth ?? 0) - size - 10);
     const roll = Math.random();
     let wait = 2600 + Math.random() * 2400;
@@ -139,9 +144,12 @@ export function Mascot(props: { state?: Kitchen; typing: boolean }) {
   onCleanup(() => clearTimeout(timer));
 
   return <div class="mascot-track" ref={track}>
-    <div class="mascot" data-state={props.state ?? "idle"} data-act={props.state ? undefined : act()} classList={{ flip: flip() }}
+    <div class="mascot" role="button" tabindex="0" aria-label="What Eviq is doing" aria-expanded={said()}
+      onClick={() => setSaid(value => !value)} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSaid(value => !value); } if (e.key === "Escape" && said()) { e.stopPropagation(); setSaid(false); } }}
+      data-state={props.state ?? "idle"} data-act={props.state ? undefined : act()} classList={{ flip: flip() }}
       style={{ transform: `translateX(${x()}px)`, "transition-duration": `${span()}ms` }}>
       <div class="mascot-turn"><Penguin /></div>
+      <Show when={said()}><div class="bubble" role="status" onClick={e => e.stopPropagation()}>{props.children}</div></Show>
     </div>
     <span class="cooking-label" data-state={props.state ?? "idle"} role="status">{props.state ? labels[props.state] : ""}</span>
   </div>;

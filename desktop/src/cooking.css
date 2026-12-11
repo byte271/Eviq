@@ -115,3 +115,12 @@
 @keyframes twinkle { 50% { transform: scale(.4) rotate(45deg); opacity: .4; } }
 @keyframes panic { 0%, 100% { transform: translateX(-1px); } 50% { transform: translateX(1px); } }
 @keyframes smoke { from { opacity: .9; transform: translateY(0) scale(.7); } to { opacity: 0; transform: translateY(-12px) scale(1.5); } }
+
+/* Click the penguin and it says what is going on. */
+.mascot { pointer-events: auto; cursor: pointer; border-radius: 16px; outline-offset: 2px; }
+.bubble { position: absolute; left: 6px; bottom: calc(100% + 8px); z-index: 15; display: grid; gap: 8px; width: max-content; min-width: 170px; max-width: 320px; padding: 10px 13px; border-radius: 16px 16px 16px 5px; background: var(--raised); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 9%, transparent), 0 12px 32px #0006; color: var(--ink); font-size: .8rem; line-height: 1.35; cursor: default; transform-origin: 8px 100%; animation: bubble-in 260ms var(--spring) both; }
+.bubble p { display: grid; gap: 2px; margin: 0; }
+.bubble b { color: var(--dim); font-size: .68rem; font-weight: 560; }
+.bubble code { font: .76rem var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@keyframes bubble-in { from { opacity: 0; scale: .7; } to { opacity: 1; scale: 1; } }
+@media (prefers-reduced-motion: reduce) { .bubble { animation: none; } }
