@@ -7202,7 +7202,7 @@ pub(crate) mod tests {
             let outcome = a.call(tool, input).await;
             assert!(!outcome.content.contains("def external_fixture"), "{tool}: {}", outcome.content);
         }
-        let allowed = a.call_file_read("read", json!({"path":"alias.py"}), Some(Ok(outside))).await;
+        let allowed = a.call_file_read("read", json!({"path":"alias.py"}), Some(Ok(outside.canonicalize().unwrap()))).await;
         assert!(allowed.content.contains("def external_fixture"), "{}", allowed.content);
         assert!(a.ctx.writable("alias.py").is_err());
     }

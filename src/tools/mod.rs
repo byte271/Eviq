@@ -510,7 +510,7 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 #[cfg(test)]
 pub(crate) fn test_ctx(root: &Path) -> Ctx {
     Ctx {
-        root: root.to_path_buf(),
+        root: crate::snapshot::canonical_root(root),
         alias_root: None,
         session_id: String::new(),
         state: Arc::default(),

@@ -111,6 +111,7 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn new(root: PathBuf) -> Self {
+        let root = crate::snapshot::canonical_root(&root);
         Self { root, stats: HashMap::new(), marks: HashMap::new(), primed: false }
     }
 
@@ -180,6 +181,7 @@ impl Watch {
     /// Starts watching `root`, unless it is the home folder or another Eviq already watches it.
     /// `locks` is where the per-folder lock files live.
     pub fn start(root: PathBuf, locks: Option<&Path>) -> Result<Self, String> {
+        let root = crate::snapshot::canonical_root(&root);
         if root.parent().is_none() || dirs::home_dir().is_some_and(|h| h == root) {
             return Err("Eviq does not watch your home folder itself; start it in a project".into());
         }
@@ -302,6 +304,8 @@ pub fn summary(markers: &[Marker]) -> String {
 /// The message for the model: the markers, each with the code around it as the file is now.
 /// Markers no longer in their file are left out; `None` when none is left.
 pub fn prompt(root: &Path, markers: &[Marker]) -> Option<String> {
+    let root = crate::snapshot::canonical_root(root);
+    let root = root.as_path();
     let mut by_file: BTreeMap<&str, Vec<&Marker>> = BTreeMap::new();
     for m in markers {
         by_file.entry(m.path.as_str()).or_default().push(m);

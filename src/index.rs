@@ -538,6 +538,8 @@ impl Index {
 
     /// Brings the index in line with the workspace; returns how many files were re-read.
     pub fn refresh(&mut self, root: &Path) -> usize {
+        let root = crate::snapshot::canonical_root(root);
+        let root = root.as_path();
         let Ok(paths) = walk(root, root) else { return 0 };
         let present: HashSet<&String> = paths.iter().collect();
         let gone: Vec<String> = self.files.keys().filter(|p| !present.contains(p)).cloned().collect();

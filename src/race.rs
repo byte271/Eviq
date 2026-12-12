@@ -1332,8 +1332,9 @@ mod tests {
     #[tokio::test]
     async fn absolute_original_root_write_is_adopted_only_from_the_attempt_copy() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ws/harmony.mxl").to_string_lossy().into_owned();
-        let prompt = format!("Write the solution as {path}");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let path = ws.canonicalize().unwrap().join("harmony.mxl").to_string_lossy().into_owned();
         let main = crate::agent::tests::agent(
             dir.path(),
             vec![
@@ -1341,6 +1342,7 @@ mod tests {
                 vec![Block::Text { text: "Wrote the solution.".into() }],
             ],
         );
+        let prompt = format!("Write the solution as {path}");
         let attempts = run(&main, 1, &prompt, false, &Cancel::default(), &|_| {}).await.unwrap();
         let attempt = &attempts[0];
         assert!(attempt.error.is_none(), "{:?}", attempt.error);
@@ -1360,7 +1362,9 @@ mod tests {
     #[tokio::test]
     async fn adoption_conflict_names_the_original_workspace_and_path() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ws/harmony.mxl").to_string_lossy().into_owned();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let path = ws.canonicalize().unwrap().join("harmony.mxl").to_string_lossy().into_owned();
         let main = crate::agent::tests::agent(
             dir.path(),
             vec![
