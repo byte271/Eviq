@@ -199,13 +199,14 @@ fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
 impl Agent {
     pub(crate) async fn check(&self, cmd: &str, evidence: &mut Evidence, host: &mut dyn Host) -> String {
         let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
-        self.brief.lock().unwrap().record_check(cmd, !o.error, &o.content);
+        let ok = !o.error && !crate::brief::output_shows_failure(&o.content);
+        self.brief.lock().unwrap().record_check(cmd, ok, &o.content);
         host.event(Event::Notice { text: format!("check: {}", o.summary) });
-        *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
+        *evidence = if ok { Evidence::Clear } else { Evidence::CheckFailed };
         let missing = o.summary.contains("→ exit 127 ") || o.summary.contains("→ exit 126 ");
-        let status = match (o.error, missing) {
-            (false, _) => "passed.".into(),
-            (true, false) => {
+        let status = match (ok, missing) {
+            (true, _) => "passed.".into(),
+            (false, false) => {
                 let body = clip(&o.content, if self.settings.small_model { 2_000 } else { 12_000 });
                 match (self.settings.small_model, first_failure(&o.content)) {
                     (true, Some(first)) if first.contains("actual value produced") => {
@@ -220,7 +221,7 @@ Raw output:
                     _ => format!("failed:\n{body}"),
                 }
             }
-            (true, true) => format!(
+            (false, true) => format!(
                 "could not run: the shell could not find or execute its command. This is the environment, not the code: \
                  do not edit code for it; tell the user what is missing.\n{}",
                 clip(&o.content, 2_000)

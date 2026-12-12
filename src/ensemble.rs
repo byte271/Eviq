@@ -104,6 +104,7 @@ pub fn roles(spec: &str) -> Vec<Role> {
                 external: Some(External { id: entry.id, model }),
                 tools: None,
                 writes: true,
+                scratch: false,
                 steps: Vec::new(),
                 rounds: 0,
             })

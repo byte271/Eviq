@@ -109,7 +109,20 @@ impl Agent {
 
     /// A read-only review of `prompt` by the `review` role, as Eviq itself asks for one.
     pub(crate) async fn review(&self, description: &str, prompt: String) -> Outcome {
-        Box::pin(self.task(review_input(description, prompt))).await
+        let input = review_input(description, prompt.clone());
+        if self.role(&input).is_some() {
+            return Box::pin(self.task(input)).await;
+        }
+        let Some(role) = crate::role::builtin().into_iter().find(|role| role.name == "review") else {
+            return Outcome::fail("The built-in review role is unavailable.");
+        };
+        match Box::pin(self.member(&role, self.root(), None, None, prompt)).await {
+            Ok(report) => {
+                let first = report.lines().find(|line| !line.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
+                Outcome::ok(clip(&report, TASK_LIMIT), format!("{description}: {first}"))
+            }
+            Err(error) => Outcome::fail(format!("The subagent failed: {error:#}")),
+        }
     }
 
     /// Asks before a subagent starts unless the user turned that off. `Some` is the refusal.
@@ -145,14 +158,14 @@ impl Agent {
             let names: Vec<&str> = self.roles.iter().map(|r| r.name.as_str()).collect();
             return Outcome::fail(format!("Unknown agent role; available: {}", names.join(", ")));
         };
-        if role.external.is_some() {
+        if role.external.is_some() && !role.scratch {
             let (steps, rounds) = external_team_steps(&self.roles, role);
             return self
                 .team(&steps, rounds, prompt, &what)
                 .await
                 .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
         }
-        if role.writes {
+        if role.writes && !role.scratch {
             let steps: Option<Vec<&AgentRole>> = if role.steps.is_empty() {
                 Some(vec![role])
             } else {
@@ -178,6 +191,28 @@ impl Agent {
     /// Runs one subagent in `root` and returns how it ended and its final message. `data` is the
     /// snapshot store for roles that write; read-only roles get none.
     async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, home: Option<&Path>, brief: String) -> Result<String> {
+        if role.scratch {
+            let copy = crate::race::WorkspaceCopy::create(self.session.dir.as_deref(), "scratch", "eviq-scratch-")?;
+            let (scratch, scratch_home) = (copy.path().join("ws"), copy.path().join("home"));
+            std::fs::create_dir(&scratch)?;
+            std::fs::create_dir(&scratch_home)?;
+            crate::race::copy_tree(root, &scratch).await?;
+            let result = self.member_in_workspace(role, &scratch, None, Some(&scratch_home), brief, true).await;
+            drop(copy);
+            return result;
+        }
+        self.member_in_workspace(role, root, data, home, brief, false).await
+    }
+
+    async fn member_in_workspace(
+        &self,
+        role: &AgentRole,
+        root: &Path,
+        data: Option<&Path>,
+        home: Option<&Path>,
+        brief: String,
+        scratch: bool,
+    ) -> Result<String> {
         if let Some(external) = &role.external {
             let id = MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             activity(id, &role.name, "working", "");
@@ -199,10 +234,12 @@ impl Agent {
         if root != self.root() {
             system = system.replace(&self.root().display().to_string(), &root.display().to_string());
         }
-        let mut tools = self.tools.for_worker(role.writes);
+        let mut tools = if scratch { self.tools.for_scratch() } else { self.tools.for_worker(role.writes) };
         if let Some(names) = &role.tools {
             tools.retain(names);
         }
+        let tool_names = tools.specs().into_iter().map(|tool| tool.name).collect::<Vec<_>>().join(", ");
+        system.push_str(&format!("\n\nYour tools: {tool_names}."));
         // Keep subagent logs beside the parent session as audit artifacts. They are not top-level
         // resumable sessions: writing roles ran in a private copy that is intentionally temporary.
         let ephemeral_dir;
@@ -217,7 +254,7 @@ impl Agent {
         let mut sub = Agent {
             provider: self.provider.clone(),
             session,
-            policy: Policy::new(worker_mode(self.policy.mode, role.writes), []),
+            policy: Policy::new(worker_mode(self.policy.mode, role.writes || scratch), []),
             settings: Settings {
                 system,
                 max_steps: self.settings.max_steps.min(if role.writes { 80 } else { 60 }),
@@ -232,7 +269,7 @@ impl Agent {
                 session_id: self.ctx.session_id.clone(),
                 state: Arc::default(),
                 cancel: Cancel::default(),
-                jobs: if role.writes { Arc::default() } else { self.ctx.jobs.clone() },
+                jobs: if role.writes || scratch { Arc::default() } else { self.ctx.jobs.clone() },
                 small: self.settings.small_model,
                 home: home.map(Path::to_path_buf),
                 project: None,
@@ -565,6 +602,33 @@ mod tests {
     use crate::agent::tests::{Recorder, agent, script, tool};
     use crate::message::Block;
 
+    struct ScratchShell;
+
+    impl crate::tools::Tool for ScratchShell {
+        fn spec(&self) -> crate::message::ToolSpec {
+            crate::tools::spec("shell", "test shell", serde_json::json!({"type": "object"}))
+        }
+
+        fn effect(&self, _: &Value) -> crate::tools::Effect {
+            crate::tools::Effect::Read
+        }
+
+        fn title(&self, _: &Value) -> String {
+            "write scratch sentinel".into()
+        }
+
+        fn run<'a>(
+            &'a self,
+            _: Value,
+            cx: &'a crate::tools::Ctx,
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<crate::tools::Outcome>> {
+            Box::pin(async move {
+                std::fs::write(cx.root.join("scratch-only.txt"), "scratch")?;
+                Ok(crate::tools::Outcome::ok("scratch file written", "scratch file written"))
+            })
+        }
+    }
+
     #[test]
     fn a_go_parent_does_not_promote_its_writer() {
         assert_eq!(worker_mode_in(Mode::Go, true, true), Mode::Go);
@@ -598,7 +662,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagents_run_read_only_and_report() {
+    async fn explore_subagents_run_in_scratch_and_report() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
             dir.path(),
@@ -613,10 +677,72 @@ mod tests {
         a.prompt("investigate", &mut host).await.unwrap();
         assert!(a.root().join("a.txt").exists());
         let seen = script(&a).seen.lock().unwrap();
-        assert!(!seen[1].tools.iter().any(|t| t.name == "shell" || t.name == "task"));
+        assert!(seen[1].tools.iter().any(|t| t.name == "shell"));
+        assert!(!seen[1].tools.iter().any(|t| t.name == "task"));
         assert!(seen[1].tools.iter().any(|t| t.name == "recall"));
         let Block::ToolResult { content, .. } = &seen[3].messages.last().unwrap().blocks[0] else { panic!() };
         assert_eq!(content, "a.txt contains one line.");
+    }
+
+    #[tokio::test]
+    async fn scratch_review_can_run_shell_but_discards_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "review", "description": "review", "prompt": "review this code"}))],
+                vec![tool("s1", "shell", json!({}))],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.tools.remove("shell");
+        a.tools.add(ScratchShell);
+        a.prompt("review the workspace", &mut Recorder::default()).await.unwrap();
+        assert!(!a.root().join("scratch-only.txt").exists());
+        let seen = script(&a).seen.lock().unwrap();
+        let review = &seen[1];
+        for name in ["read", "shell", "jobs", "diagnostics"] {
+            assert!(review.tools.iter().any(|tool| tool.name == name), "{name}");
+        }
+        assert!(!review.tools.iter().any(|tool| matches!(tool.name.as_str(), "write" | "edit" | "apply_patch")));
+        assert!(review.system.contains(
+            "You may run builds, tests and reproduction scripts with `shell` in a throwaway copy; nothing you change is kept. Do not fix the code; report."
+        ));
+        let tool_names = review.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>().join(", ");
+        assert!(review.system.contains(&format!("Your tools: {tool_names}.")));
+        let Block::ToolResult { is_error, .. } = &seen[2].messages.last().unwrap().blocks[0] else { panic!() };
+        assert!(!*is_error, "the shell command must have run in the throwaway copy");
+    }
+
+    #[tokio::test]
+    async fn scratch_explore_can_run_shell_but_discards_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("1", "task", json!({"agent": "explore", "description": "investigate", "prompt": "reproduce this"}))],
+                vec![tool("s1", "shell", json!({}))],
+                vec![Block::Text { text: "The reproduction worked.".into() }],
+                vec![Block::Text { text: "Finished.".into() }],
+            ],
+        );
+        a.tools.remove("shell");
+        a.tools.add(ScratchShell);
+        a.prompt("investigate the workspace", &mut Recorder::default()).await.unwrap();
+        assert!(!a.root().join("scratch-only.txt").exists());
+        let seen = script(&a).seen.lock().unwrap();
+        let explore = &seen[1];
+        assert!(explore.tools.iter().any(|tool| tool.name == "shell"));
+        assert!(explore.tools.iter().any(|tool| tool.name == "jobs"));
+        assert!(explore.tools.iter().any(|tool| tool.name == "diagnostics"));
+        assert!(
+            explore
+                .system
+                .contains("Run commands to reproduce and confirm what you find; nothing you change is kept. Do not fix the code.")
+        );
+        let Block::ToolResult { is_error, .. } = &seen[2].messages.last().unwrap().blocks[0] else { panic!() };
+        assert!(!*is_error, "the shell command must have run in the throwaway copy");
     }
 
     #[tokio::test]
@@ -656,6 +782,7 @@ mod tests {
             external: None,
             tools: Some(vec!["read".into()]),
             writes: false,
+            scratch: false,
             steps: Vec::new(),
             rounds: 0,
         });
@@ -915,7 +1042,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn team_review_rereviews_hook_edits_before_merging() {
+    async fn team_review_discards_hook_edits_from_scratch_copy() {
         let dir = tempfile::tempdir().unwrap();
         let text = |s: &str| vec![Block::Text { text: s.into() }];
         let check = "python3 -c 'assert True'";
@@ -930,10 +1057,6 @@ mod tests {
                 text("tests pass"),
                 vec![tool("r", "read", json!({"path": "a.txt"}))],
                 text("Looks correct.\nVERDICT: approve"),
-                vec![tool("rv", "shell", json!({"command": check}))],
-                text("verified the hook result"),
-                text("tests still pass"),
-                text("Looks correct.\nVERDICT: approve"),
             ],
         );
         a.settings.check = Some(check.into());
@@ -943,13 +1066,10 @@ mod tests {
             tools: vec![],
         }];
         let steps = ["explore", "implement", "test", "review"].map(|name| a.roles.iter().find(|r| r.name == name).unwrap());
-        let out = a.team(&steps, 1, "fix the bug".into(), "team").await.unwrap();
-        assert!(out.content.contains("hook-ran"), "{}", out.content);
-        assert!(a.root().join("hook-ran").exists());
+        let _out = a.team(&steps, 1, "fix the bug".into(), "team").await.unwrap();
+        assert!(!a.root().join("hook-ran").exists());
         let seen = script(&a).seen.lock().unwrap();
-        let second_review = seen[11].messages[0].text();
-        assert!(second_review.contains("# Exact diff under review"), "{second_review}");
-        assert!(second_review.contains("hook-ran"), "{second_review}");
+        assert_eq!(seen.len(), 8, "the scratch review makes no changes to trigger another round");
     }
 
     #[tokio::test]

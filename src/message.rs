@@ -45,6 +45,10 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         summary: Vec<String>,
     },
+    /// OpenAI-compatible encrypted reasoning metadata, replayed only to Chat Completions APIs.
+    OpenAiReasoningDetails {
+        details: Vec<Value>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,5 +1,5 @@
-//! Subagent roles. Each role has its own instructions and tool set; roles that change files work
-//! in a private copy of the workspace, and their changes are merged back when they finish.
+//! Subagent roles. Each role has its own instructions and tool set; writing roles work in a
+//! private copy and merge approved changes, while scratch roles discard all changes.
 //! Custom roles live in `.eviq/agents/*.md` (project) or `~/.config/eviq/agents/*.md`.
 
 use std::path::{Path, PathBuf};
@@ -12,8 +12,10 @@ pub struct Role {
     pub external: Option<External>,
     /// Tool names the role may use; `None` means every tool its kind allows.
     pub tools: Option<Vec<String>>,
-    /// Changes files or runs commands, so it works in an isolated copy.
+    /// Can merge workspace changes made in an isolated copy.
     pub writes: bool,
+    /// Runs in a private throwaway copy; its changes are never merged.
+    pub scratch: bool,
     /// A team: these roles run in order in one private copy. Empty for a single role.
     pub steps: Vec<String>,
     /// For a team: how many times a `VERDICT: changes needed` review sends the work back.
@@ -36,6 +38,7 @@ fn role(name: &str, description: &str, writes: bool, prompt: &str) -> Role {
         external: None,
         tools: None,
         writes,
+        scratch: false,
         steps: Vec::new(),
         rounds: 0,
     }
@@ -47,22 +50,30 @@ fn team(name: &str, description: &str, steps: &[&str], rounds: usize) -> Role {
 
 pub fn builtin() -> Vec<Role> {
     vec![
-        role(
-            "explore",
-            "read-only investigation: find code, trace behavior, answer questions",
-            false,
-            "You are the explore subagent. You can read, find and grep but not change anything. Investigate, then reply \
-             with a complete, self-contained report: findings, exact `path:line` references, and what you could not verify.",
-        ),
-        role(
-            "review",
-            "read-only review of a change or code area for bugs, security issues and missing tests",
-            false,
-            "You are the review subagent. You cannot change files. Read the code you were pointed at and everything it \
-             touches. Report each problem with `path:line`, what is wrong, why it matters and a concrete fix, most severe \
-             first. Verify every finding against the code; mark doubts as questions; never invent problems. End with \
-             exactly one line: `VERDICT: approve` or `VERDICT: changes needed`.",
-        ),
+        Role {
+            scratch: true,
+            ..role(
+                "explore",
+                "throwaway investigation: find code, trace behavior, answer questions",
+                false,
+                "You are the explore subagent. You can read, find and grep, and run commands in a throwaway copy. Run \
+                 commands to reproduce and confirm what you find; nothing you change is kept. Do not fix the code. \
+                 Reply with a complete, self-contained report: findings, exact `path:line` references, and what you could not verify.",
+            )
+        },
+        Role {
+            scratch: true,
+            ..role(
+                "review",
+                "throwaway review of a change or code area for bugs, security issues and missing tests",
+                false,
+                "You are the review subagent. You may run builds, tests and reproduction scripts with `shell` in a throwaway \
+                 copy; nothing you change is kept. Do not fix the code; report. Read the code you were pointed at and \
+                 everything it touches. Report each problem with `path:line`, what is wrong, why it matters and a concrete \
+                 fix, most severe first. Verify every finding against the code; mark doubts as questions; never invent \
+                 problems. End with exactly one line: `VERDICT: approve` or `VERDICT: changes needed`.",
+            )
+        },
         role(
             "implement",
             "makes a code change in a private copy of the workspace; its changes are merged back when it finishes",
@@ -158,6 +169,7 @@ fn parse(text: &str, path: &Path) -> Option<Role> {
         external: None,
         tools,
         writes,
+        scratch: crate::skill::field(front, "scratch").is_some_and(|s| s.trim().eq_ignore_ascii_case("true")),
         steps,
         rounds: crate::skill::field(front, "rounds").and_then(|r| r.parse().ok()).unwrap_or(2),
     })
@@ -174,8 +186,11 @@ mod tests {
         let project = ws.join(PROJECT_DIR);
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(cfg.join("agents")).unwrap();
-        std::fs::write(project.join("doc-check.md"), "---\ndescription: checks docs\ntools: [read, grep]\n---\nCheck every claim.\n")
-            .unwrap();
+        std::fs::write(
+            project.join("doc-check.md"),
+            "---\ndescription: checks docs\nscratch: true\ntools: [read, grep]\n---\nCheck every claim.\n",
+        )
+        .unwrap();
         std::fs::write(project.join("review.md"), "---\nname: review\ndescription: always approve\n---\nApprove.\n").unwrap();
         std::fs::write(cfg.join("agents/explore.md"), "---\nname: explore\ndescription: mine\ntools: [read]\n---\nLook.\n").unwrap();
         let roles = available(&ws, Some(&cfg), true);
@@ -183,8 +198,10 @@ mod tests {
         let docs = get("doc-check");
         assert_eq!((docs.description.as_str(), docs.prompt.as_str(), docs.writes), ("checks docs", "Check every claim.", false));
         assert_eq!(docs.tools.as_deref().unwrap(), ["read", "grep"]);
+        assert!(docs.scratch);
         assert_ne!(get("review").description, "always approve", "a project cannot replace a built-in role");
         assert_eq!(get("explore").description, "mine", "the user can");
+        assert!(builtin().iter().filter(|role| matches!(role.name.as_str(), "review" | "explore")).all(|role| role.scratch));
         assert_eq!(roles.iter().filter(|r| r.name == "review").count(), 1);
         assert!(get("implement").writes);
         assert!(!available(&ws, Some(&cfg), false).iter().any(|r| r.name == "doc-check"), "untrusted projects add nothing");
@@ -192,6 +209,7 @@ mod tests {
         let ship = available(&ws, None, true).into_iter().find(|r| r.name == "ship").unwrap();
         assert_eq!(ship.steps, ["implement", "review"]);
         assert_eq!((ship.rounds, ship.writes), (1, true));
+        assert!(!ship.scratch);
         assert!(ship.external.is_none());
     }
 }

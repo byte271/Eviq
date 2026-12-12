@@ -1140,6 +1140,7 @@ async fn run(cli: Cli) -> Result<()> {
         ecosystem: cli.ecosystem,
         system,
         max_tokens: cfg.max_tokens.unwrap_or(runtime.max_tokens).min(capability.as_ref().and_then(|c| c.max_output).unwrap_or(u32::MAX)),
+        max_output: capability.as_ref().and_then(|c| c.max_output),
         thinking: cfg.thinking.filter(|&t| t > 0),
         temperature: cfg.temperature.or(runtime.temperature),
         context: cfg.context.unwrap_or(runtime.context).min(capability.as_ref().and_then(|c| c.context).unwrap_or(usize::MAX)),

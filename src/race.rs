@@ -369,9 +369,7 @@ fn brief(k: usize, n: usize, prompt: &str) -> String {
         "The other attempts take the most direct approach, so where a genuinely different sound approach exists, take it."
     };
     format!(
-        "[Eviq Max: attempt {k} of {n}, running in parallel in a private copy of the workspace. Token cost is no object; \
-         quality is. Start `explore` subagents in parallel for independent questions, make the change, verify it, then \
-         have the `review` role check it and keep fixing until it approves. {angle}]\n\n{prompt}"
+        "[Eviq Max: attempt {k} of {n}, running in parallel in a private copy of the workspace. Quality matters more than cost, but spend effort where it changes the outcome. Reproduce the problem first, make the change, and verify it with the project's tests. Use subagents only for genuinely independent parts or long investigations; for a small or single-file fix, work directly. An independent review runs automatically after you finish; do not start your own. {angle}]\n\n{prompt}"
     )
 }
 
@@ -413,11 +411,15 @@ async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot
             "Review this Eviq Max change before it can win a race. The request was:\n{request}\n\n\
              The implementer's latest report was:\n{report}\n\n{evidence}\n\
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
-             Read the surrounding code to verify each finding."
+             Read the surrounding code to verify each finding. Run the project's tests or check with `shell` before your verdict \
+             and quote its summary line. An approval without a run is invalid unless nothing in the project can be run; then say so."
         );
         let snap = |a: &Agent| a.store.as_ref().map(|s| s.snapshot()).transpose();
         let before_review = snap(agent)?;
-        let review = agent.review("max-review", review_prompt).await;
+        let mut review = agent.review("max-review", review_prompt.clone()).await;
+        if review.error {
+            review = agent.review("max-review", review_prompt).await;
+        }
         let after_review = snap(agent)?;
         let changed_during_review = before_review.as_ref().map(|(d, _)| d) != after_review.as_ref().map(|(d, _)| d);
         if review.error {
@@ -515,7 +517,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     // intercepted before that queue and writes proof in this private attempt copy.
     agent.ctx.project = Some(dir.path().join("project"));
     agent.tools = main.tools.for_worker(true);
-    agent.roles = main.roles.clone();
+    agent.roles = attempt_roles(&main.roles, max);
     let mine = agent.arm();
     let (parent, child) = (cancel.clone(), mine.clone());
     let relay = tokio::spawn(async move {
@@ -571,6 +573,10 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         }
     }
     Ok(a)
+}
+
+fn attempt_roles(roles: &[crate::role::Role], max: bool) -> Vec<crate::role::Role> {
+    roles.iter().filter(|role| !max || role.name != "review").cloned().collect()
 }
 
 /// Copies files selected by the same ignore-aware walker as the file index: build artifacts,
@@ -733,6 +739,7 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::Block;
 
     fn synthetic_attempt(n: usize) -> Attempt {
         let copy = tempfile::tempdir().unwrap();
@@ -758,6 +765,46 @@ mod tests {
             _artifact_lock: None,
             _dir: WorkspaceCopy::Temporary(copy),
         }
+    }
+
+    #[test]
+    fn max_attempts_hide_the_review_role_and_discourage_over_delegation() {
+        let roles = crate::role::builtin();
+        let max_roles = attempt_roles(&roles, true);
+        assert!(!max_roles.iter().any(|role| role.name == "review"));
+        assert!(max_roles.iter().any(|role| role.name == "explore"));
+        assert!(attempt_roles(&roles, false).iter().any(|role| role.name == "review"));
+        let prompt = brief(1, 2, "fix the issue");
+        assert!(prompt.contains(
+            "Use subagents only for genuinely independent parts or long investigations; for a small or single-file fix, work directly."
+        ));
+        assert!(prompt.contains("An independent review runs automatically after you finish; do not start your own."));
+        assert!(!prompt.contains("Start `explore`"));
+    }
+
+    #[tokio::test]
+    async fn max_review_retries_once_after_reviewer_infrastructure_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "!error reviewer transport failed".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        let store = agent.store.as_ref().unwrap();
+        let (start, _) = store.snapshot().unwrap();
+        fs::write(agent.root().join("a.txt"), "changed\n").unwrap();
+        agent.roles = attempt_roles(&agent.roles, true);
+        assert!(!agent.roles.iter().any(|role| role.name == "review"));
+        assert!(review_max_work(&mut agent, "change a.txt", start).await.unwrap().is_some());
+        let seen = crate::agent::tests::script(&agent).seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the second reviewer must be a fresh attempt after the infrastructure error");
+        assert!(seen[0].messages.iter().any(|message| {
+            message.text().contains(
+                "Run the project's tests or check with `shell` before your verdict and quote its summary line. An approval without a run is invalid unless nothing in the project can be run; then say so."
+            )
+        }));
     }
 
     #[test]
@@ -1183,7 +1230,7 @@ VERDICT: approve",
     }
 
     #[tokio::test]
-    async fn max_review_rereviews_hook_edits_before_approving() {
+    async fn max_review_discards_hook_edits_from_scratch_copy() {
         let dir = tempfile::tempdir().unwrap();
         let text = |s: &str| vec![crate::message::Block::Text { text: s.into() }];
         let check = "python3 -c 'assert True'";
@@ -1203,12 +1250,6 @@ VERDICT: approve",
                     "Looks correct.
 VERDICT: approve",
                 ),
-                vec![crate::agent::tests::tool("rv", "shell", serde_json::json!({"command": check}))],
-                text("verified the hook result"),
-                text(
-                    "Looks correct.
-VERDICT: approve",
-                ),
             ],
         );
         main.settings.check = Some(check.into());
@@ -1219,15 +1260,11 @@ VERDICT: approve",
         }];
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
         assert!(got[0].error.is_none(), "{:?}", got[0].error);
-        assert_eq!(
-            got[0].versions("hook-ran").unwrap().1,
-            b"hook
-"
-        );
+        assert!(got[0].versions("hook-ran").unwrap().1.is_empty());
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
-        assert_eq!(seen.len(), 8, "implementation, verification, report, first review, repair verification, second review");
-        let second_review = seen[7].messages[0].text();
-        assert!(second_review.contains("hook-ran"), "{second_review}");
+        assert_eq!(seen.len(), 5, "implementation, verification, report, and one scratch review");
+        let review = seen[3].messages[0].text();
+        assert!(review.contains("Run the project's tests or check with `shell` before your verdict and quote its summary line."));
     }
 
     #[tokio::test]

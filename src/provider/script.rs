@@ -12,16 +12,34 @@ use crate::cancel::Cancel;
 use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage};
 
 pub struct Script {
-    turns: Mutex<VecDeque<Vec<Block>>>,
+    turns: Mutex<VecDeque<ScriptTurn>>,
     /// Source file when this script came from the CLI, so durable worker processes can replay it too.
     pub(crate) path: Option<std::path::PathBuf>,
     /// Every request received, so tests can inspect what the model would have seen.
     pub seen: Mutex<Vec<Request>>,
 }
 
+struct ScriptTurn {
+    blocks: Vec<Block>,
+    stop: Option<Stop>,
+}
+
 impl Script {
     pub fn new(turns: Vec<Vec<Block>>) -> Self {
-        Self { turns: Mutex::new(turns.into()), path: None, seen: Mutex::default() }
+        Self {
+            turns: Mutex::new(turns.into_iter().map(|blocks| ScriptTurn { blocks, stop: None }).collect()),
+            path: None,
+            seen: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stops(turns: Vec<(Vec<Block>, Stop)>) -> Self {
+        Self {
+            turns: Mutex::new(turns.into_iter().map(|(blocks, stop)| ScriptTurn { blocks, stop: Some(stop) }).collect()),
+            path: None,
+            seen: Mutex::default(),
+        }
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
@@ -34,7 +52,13 @@ impl Script {
 
     pub(super) async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
         self.seen.lock().unwrap().push(req.clone());
-        let blocks = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| vec![Block::Text { text: "(script finished)".into() }]);
+        let turn = self
+            .turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| ScriptTurn { blocks: vec![Block::Text { text: "(script finished)".into() }], stop: None });
+        let blocks = turn.blocks;
         if let [Block::Text { text }] = blocks.as_slice()
             && let Some(error) = text.strip_prefix("!error ")
         {
@@ -62,7 +86,9 @@ impl Script {
                 _ => {}
             }
         }
-        let stop = if blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) { Stop::ToolUse } else { Stop::EndTurn };
+        let stop = turn
+            .stop
+            .unwrap_or_else(|| if blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) { Stop::ToolUse } else { Stop::EndTurn });
         Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage: Usage::default() })
     }
 }
