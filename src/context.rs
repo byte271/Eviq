@@ -57,6 +57,7 @@ fn message_tokens(m: &Message) -> usize {
                     Block::Text { text } => text_tokens(text),
                     Block::Thinking { text, .. } => text_tokens(text),
                     Block::Reasoning { summary, .. } => summary.iter().map(|s| text_tokens(s)).sum(),
+                    Block::OpenAiReasoningDetails { details } => text_tokens(&Value::Array(details.clone()).to_string()),
                     Block::ToolUse { input, name, .. } => text_tokens(name) + text_tokens(&input.to_string()),
                     Block::ToolResult { content, .. } => text_tokens(content),
                     Block::Image { .. } => 1_500,
@@ -96,7 +97,7 @@ fn project_messages(s: &Session, compact: bool) -> Vec<Message> {
     for (i, m) in msgs.iter().enumerate().skip(drop) {
         let mut m = if i < s.fold { fold(m, s, deep_fold) } else { m.clone() };
         if i < strip_before && Some(i) != last_assistant {
-            m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. }));
+            m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. } | Block::OpenAiReasoningDetails { .. }));
         }
         out.push(m);
     }
@@ -267,7 +268,7 @@ fn fold(m: &Message, s: &Session, deep: bool) -> Message {
         .blocks
         .iter()
         .filter_map(|b| match b {
-            Block::Thinking { .. } | Block::Reasoning { .. } => None,
+            Block::Thinking { .. } | Block::Reasoning { .. } | Block::OpenAiReasoningDetails { .. } => None,
             Block::Image { media_type, .. } => Some(Block::Text { text: format!("[folded {media_type} image]") }),
             Block::Text { text } if m.role == Role::Assistant => Some(Block::Text { text: truncate(text, FOLDED_TEXT) }),
             Block::Text { text } if text.starts_with("<eviq-") => Some(Block::Text { text: superseded(text) }),
@@ -714,6 +715,7 @@ mod tests {
                 Block::Text { text } => text.len(),
                 Block::Thinking { text, .. } => text.len(),
                 Block::Reasoning { summary, .. } => summary.iter().map(|s| s.len()).sum(),
+                Block::OpenAiReasoningDetails { details } => Value::Array(details.clone()).to_string().len(),
                 Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
                 Block::ToolResult { content, .. } => content.len(),
                 Block::Image { data, .. } => data.len(),
@@ -789,6 +791,25 @@ mod tests {
         let after = project(&s);
         assert!(after[..before.len()] == before[..], "prefix changed between epochs");
     }
+
+    #[test]
+    fn older_openai_reasoning_details_are_stripped_but_latest_are_preserved() {
+        let details =
+            Block::OpenAiReasoningDetails { details: vec![serde_json::json!({"type": "reasoning.encrypted", "data": "x", "index": 0})] };
+        let mut s = Session::ephemeral();
+        s.messages = vec![
+            Message::user_text("first"),
+            Message { role: Role::Assistant, blocks: vec![details.clone()] },
+            Message::user_text("second"),
+            Message { role: Role::Assistant, blocks: vec![details.clone()] },
+        ];
+
+        let projected = project(&s);
+        let assistants = projected.iter().filter(|message| message.role == Role::Assistant).collect::<Vec<_>>();
+        assert_eq!(assistants.len(), 1, "the earlier metadata-only assistant message is omitted after stripping");
+        assert!(assistants[0].blocks.iter().any(|b| matches!(b, Block::OpenAiReasoningDetails { .. })));
+    }
+
     #[test]
     fn token_estimate_is_content_aware() {
         assert!(text_tokens("你好世界") >= 4);

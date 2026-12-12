@@ -558,6 +558,7 @@ pub fn latest_closed(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[cfg(unix)]
     #[test]
@@ -588,6 +589,24 @@ mod tests {
         assert_eq!(r.fold, 1);
         assert_eq!(r.checkpoints[0].n, 1);
         assert_eq!(r.title(), "hello");
+    }
+
+    #[test]
+    fn reasoning_details_round_trip_and_legacy_messages_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("/w")).unwrap();
+        let details = Block::OpenAiReasoningDetails { details: vec![json!({"type": "reasoning.encrypted", "data": "cipher", "index": 0})] };
+        session.record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![details.clone()] } }).unwrap();
+        let path = session.path().unwrap();
+        drop(session);
+
+        let legacy = json!({"t": "msg", "m": {"role": "assistant", "blocks": [{"type": "text", "text": "legacy"}]}});
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(format!("{legacy}\n").as_bytes()).unwrap();
+
+        let replayed = Session::open(&path).unwrap();
+        assert_eq!(replayed.messages[0].blocks[0], details);
+        assert_eq!(replayed.messages[1].text(), "legacy");
     }
 
     #[test]

@@ -405,6 +405,8 @@ impl RuntimeProfile {
             fp.max_output.unwrap_or(provider_default_max_tokens).min(headroom)
         } else if compact {
             512
+        } else if fp.reasoning {
+            fp.max_output.unwrap_or(32_768).min(65_536)
         } else if interface == Interface::NativeCompact {
             provider_default_max_tokens.min(8_192)
         } else {
@@ -421,7 +423,7 @@ impl RuntimeProfile {
         Self {
             interface,
             small_model: compact,
-            max_tokens: if fp.reasoning && !compact && !fp.local { max_tokens + 2_048 } else { max_tokens },
+            max_tokens,
             temperature: compact.then_some(if fp.coder { 0.1 } else { 0.2 }),
             context,
             max_steps,
@@ -586,6 +588,27 @@ mod tests {
         assert!(fp.coder);
         assert_eq!(runtime.interface, Interface::NativeFull);
         assert_eq!(runtime.context, 768_000);
+        assert_eq!(runtime.max_tokens, 32_768);
+    }
+
+    #[test]
+    fn hosted_reasoning_output_budget_uses_known_limit_or_bounded_default() {
+        let provider = openai("muse-ember-1.1", "https://api.meta.ai/v1");
+        let facts = crate::provider::Capability { max_output: Some(24_576), ..Default::default() };
+        let fp = Fingerprint::detect(&provider, Some(&facts));
+        assert_eq!(RuntimeProfile::build(&fp, 4_096, None).max_tokens, 24_576);
+
+        let facts = crate::provider::Capability { max_output: Some(80_000), ..Default::default() };
+        let fp = Fingerprint::detect(&provider, Some(&facts));
+        assert_eq!(RuntimeProfile::build(&fp, 4_096, None).max_tokens, 65_536);
+    }
+
+    #[test]
+    fn hosted_nonreasoning_output_budget_keeps_provider_default() {
+        let provider = openai("ordinary-coder", "https://api.example.com/v1");
+        let fp = Fingerprint::detect(&provider, None);
+        assert!(!fp.reasoning);
+        assert_eq!(RuntimeProfile::build(&fp, 12_000, None).max_tokens, 12_000);
     }
 
     #[test]

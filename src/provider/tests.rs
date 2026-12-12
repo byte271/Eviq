@@ -333,6 +333,57 @@ async fn kimi_reasoning_is_kept_and_replayed() {
 }
 
 #[tokio::test]
+async fn openai_reasoning_details_merge_by_index_and_replay_unchanged() {
+    let stream = sse(&[
+        json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"reasoning.encrypted","data":"a","id":"","format":"","index":0},
+            {"type":"reasoning.encrypted","data":"x","id":"r1","format":"enc","index":1}
+        ]}}]}),
+        json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"replacement","data":"b","id":"r0","format":"enc","index":0},
+            {"type":"replacement","data":"y","id":"","format":"","index":1}
+        ]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+    ]);
+    let (base, server) = serve(vec![(200, stream)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "reasoning-details-test".into(), effort: None });
+    let (done, _) = run(p).await;
+    server.await.unwrap();
+    let details = done.message.blocks.iter().find_map(|b| match b {
+        Block::OpenAiReasoningDetails { details } => Some(details),
+        _ => None,
+    });
+    let expected = json!([
+        {"type":"reasoning.encrypted","data":"ab","id":"r0","format":"enc","index":0},
+        {"type":"reasoning.encrypted","data":"xy","id":"r1","format":"enc","index":1}
+    ]);
+    assert_eq!(serde_json::to_value(details.unwrap()).unwrap(), expected);
+
+    let mut replay = request();
+    replay.messages.push(done.message);
+    let body = super::openai::body("reasoning-details-test", &replay, None, false, false);
+    assert_eq!(body["messages"][2]["reasoning_details"], expected);
+}
+
+#[test]
+fn reasoning_details_are_not_synthesized_or_sent_to_other_interfaces() {
+    let mut req = request();
+    req.messages.push(Message { role: Role::Assistant, blocks: vec![Block::Text { text: "answer".into() }] });
+    let body = super::openai::body("ordinary-model", &req, None, false, false);
+    assert!(body["messages"][2].get("reasoning_details").is_none());
+
+    req.messages[1] = Message {
+        role: Role::Assistant,
+        blocks: vec![Block::OpenAiReasoningDetails { details: vec![json!({"type": "reasoning.encrypted", "data": "secret", "index": 0})] }],
+    };
+    let anthropic = super::anthropic::body("claude-3-7-sonnet", &req, None, false);
+    assert!(!anthropic.to_string().contains("reasoning_details"));
+    let responses = super::responses::body("gpt-5", &req, None, false);
+    assert_eq!(responses["input"].as_array().unwrap().len(), 1);
+    assert!(!responses["input"].to_string().contains("secret"));
+}
+
+#[tokio::test]
 async fn deepseek_flash_requests_default_to_low_effort() {
     let chunks = [
         json!({"choices": [{"index": 0, "delta": {"content": "ok"}}]}),
@@ -651,6 +702,38 @@ async fn openai_fence_contract_ends_stream_without_waiting_for_trailing_text() {
     assert_eq!(done.stop, Stop::EndTurn);
     assert_eq!(done.message.text(), "```python\ndef value():\n    return 1\n```\n");
     assert!(!done.message.text().contains("EXTRA"));
+}
+
+#[tokio::test]
+async fn openai_retries_rejected_output_limit_and_remembers_working_limit() {
+    let complete = sse(&[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
+    let (base, server) =
+        serve(vec![(400, r#"{"error":{"message":"max_tokens must be <= 8192"}}"#.into()), (200, complete.clone()), (200, complete)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "limit-test".into(), effort: None });
+    let mut req = request();
+    req.max_tokens = 16_384;
+    p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+    p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[0]["max_tokens"], 16_384);
+    assert_eq!(bodies[1]["max_tokens"], 8_192);
+    assert_eq!(bodies[2]["max_tokens"], 8_192);
+}
+
+#[tokio::test]
+async fn openai_uses_half_budget_when_rejection_has_no_numeric_limit() {
+    let complete = sse(&[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
+    let (base, server) =
+        serve(vec![(400, r#"{"error":{"message":"MAX_COMPLETION_TOKENS is not supported at this size"}}"#.into()), (200, complete)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "fallback-limit-test".into(), effort: None });
+    let mut req = request();
+    req.max_tokens = 16_000;
+    p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[0]["max_tokens"], 16_000);
+    assert_eq!(bodies[1]["max_tokens"], 8_000);
 }
 
 #[test]
