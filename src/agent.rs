@@ -203,6 +203,7 @@ pub struct Agent {
     pub(crate) scale: f64,
     /// What the task brief restates: checks, declined calls, views already shown.
     pub(crate) brief: Mutex<crate::brief::Brief>,
+    pub(crate) pending_delegated: Mutex<Vec<crate::message::Usage>>,
     /// Type-checker feedback after edits when no check is configured.
     pub(crate) typecheck: TypeCheck,
     /// A fast, cheap model for simple questions and habit suggestions (see `scout.rs`).
@@ -324,6 +325,7 @@ impl Agent {
             undone: Vec::new(),
             scale: 1.0,
             brief: Mutex::default(),
+            pending_delegated: Mutex::default(),
             typecheck: TypeCheck::default(),
             scout: None,
             route: false,
@@ -356,6 +358,27 @@ impl Agent {
 
     fn clear_small_rewrite_protection(&mut self) {
         self.small_unverified_paths.clear();
+    }
+
+    pub(crate) fn queue_delegated_usage(&self, usage: crate::message::Usage) {
+        self.pending_delegated.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(usage);
+    }
+
+    pub(crate) fn record_pending_delegated(&mut self) -> Result<()> {
+        let pending = {
+            let mut queue = self.pending_delegated.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        for (index, usage) in pending.iter().copied().enumerate() {
+            if let Err(error) = self.session.record(Record::Delegated { u: usage }) {
+                self.pending_delegated
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&pending[index..]);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn specs(&self) -> Vec<ToolSpec> {
@@ -1554,7 +1577,7 @@ impl Agent {
                         bail!("Incomplete: independent review found problems that were not fixed.");
                     }
                     if review_snapshot != accepted_review_snapshot {
-                        match self.self_review(host, evidence).await {
+                        match self.self_review(host, evidence).await? {
                             CompletionReview::NotNeeded | CompletionReview::Approved => accepted_review_snapshot = review_snapshot,
                             CompletionReview::Changes(note) => {
                                 review_rounds += 1;
@@ -2096,6 +2119,7 @@ impl Agent {
                         (started.elapsed(), outcome)
                     }))
                     .await;
+                    self.record_pending_delegated()?;
                     let mut any_success = false;
                     for ((id, name, input), (duration, outcome)) in batch.iter().zip(outs) {
                         any_success |= !outcome.error;
@@ -2211,6 +2235,7 @@ impl Agent {
                     (started.elapsed(), outcome)
                 }))
                 .await;
+                self.record_pending_delegated()?;
                 let mut informed = false;
                 for ((id, name, input), (duration, outcome)) in batch.iter().zip(outs) {
                     informed |= !outcome.error && !matches!(name.as_str(), "task" | "ask" | "remember");
@@ -2287,7 +2312,7 @@ impl Agent {
                 {
                     host.confirm_shell_risk(input, risk).map_err(|why| {
                         self.brief.lock().unwrap().record_decline(&title, &why);
-                        Outcome::fail(format!("{why} It was not run; do not retry it."))
+                        Outcome::fail(format!("{why} Reason: {risk} It was not run; do not retry it."))
                     })
                 }
                 Verdict::Ask => match host.approve_with_effect(name, &approval_title, &approval_input, effect) {
@@ -2357,6 +2382,7 @@ impl Agent {
                 }
                 Err(o) => o,
             };
+            self.record_pending_delegated()?;
             host.event(Event::Result { id: id.clone(), title: title.clone(), outcome: outcome.clone() });
             self.finish_tool_action(host, name, input, started.elapsed(), &outcome)?;
             results.push((id.clone(), title, outcome));
@@ -2974,7 +3000,7 @@ impl Agent {
     /// At the deepest thinking levels, a fresh read-only reviewer checks substantial workspace
     /// states before the task is reported done. Small models get the same independent check whenever they
     /// are about to complete unverified workspace changes: their own claim is not evidence.
-    async fn self_review(&mut self, host: &mut dyn Host, evidence: Evidence) -> CompletionReview {
+    async fn self_review(&mut self, host: &mut dyn Host, evidence: Evidence) -> Result<CompletionReview> {
         let deep = matches!(self.provider.effort_level(), Some(crate::provider::Effort::Xhigh | crate::provider::Effort::Max))
             && !self.settings.small_model;
         // A successful write-ish shell command is not verification merely because it exited zero.
@@ -2982,14 +3008,14 @@ impl Agent {
         let verified_small = evidence == Evidence::Clear && self.settings.check.is_some();
         let unverified_small = self.settings.small_model && !verified_small;
         if (!deep && !unverified_small) || !self.roles.iter().any(|r| r.name == "review") {
-            return CompletionReview::NotNeeded;
+            return Ok(CompletionReview::NotNeeded);
         }
         let Some((diff, files, lines)) = self.task_diff(24_000) else {
-            return CompletionReview::NotNeeded;
+            return Ok(CompletionReview::NotNeeded);
         };
         let diff = crate::redact::redact(&diff);
         if deep && files < 3 && lines < 40 {
-            return CompletionReview::NotNeeded;
+            return Ok(CompletionReview::NotNeeded);
         }
         let prompt_start = self.session.checkpoints.iter().rev().find(|c| c.prompt).map_or(0, |c| c.at_msg);
         let live_prefix = "[Eviq] The user added while you worked: ";
@@ -3026,13 +3052,15 @@ impl Agent {
              Read the surrounding code to verify each finding.{unverified}"
         );
         let out = self.review("self-review", prompt.clone()).await;
+        self.record_pending_delegated()?;
         let out = if out.error {
             let retry = self.review("self-review", prompt).await;
+            self.record_pending_delegated()?;
             if retry.error {
                 host.event(Event::Notice {
                     text: format!("Review could not run: {}; finishing without an independent review.", retry.content),
                 });
-                return CompletionReview::NotNeeded;
+                return Ok(CompletionReview::NotNeeded);
             }
             retry
         } else {
@@ -3041,14 +3069,14 @@ impl Agent {
         let verdict = out.content.trim().lines().next_back().map(str::trim);
         if verdict == Some("VERDICT: approve") {
             host.event(Event::Notice { text: "Review: approved.".into() });
-            return CompletionReview::Approved;
+            return Ok(CompletionReview::Approved);
         }
         host.event(Event::Notice { text: "Review found problems; the model is addressing them.".into() });
-        CompletionReview::Changes(format!(
+        Ok(CompletionReview::Changes(format!(
             "[Eviq] A fresh reviewer checked your change before you finish and found problems. Fix each real one and \
              verify again; if one is not a problem, say why in your summary.\n\n{}",
             out.content
-        ))
+        )))
     }
 
     /// Asks the scout a simple question. Its answer streams to the screen and joins the conversation
@@ -6545,6 +6573,21 @@ pub(crate) mod tests {
         a
     }
 
+    pub(crate) fn agent_with_usage(dir: &std::path::Path, turns: Vec<(Vec<Block>, crate::message::Usage)>) -> Agent {
+        let mut a = agent(dir, Vec::new());
+        a.provider = Arc::new(Provider::Script(Script::with_usage(turns)));
+        a
+    }
+
+    pub(crate) fn agent_with_usage_and_stops(
+        dir: &std::path::Path,
+        turns: Vec<(Vec<Block>, crate::message::Stop, crate::message::Usage)>,
+    ) -> Agent {
+        let mut a = agent(dir, Vec::new());
+        a.provider = Arc::new(Provider::Script(Script::with_usage_and_stops(turns)));
+        a
+    }
+
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
@@ -6558,6 +6601,33 @@ pub(crate) mod tests {
         let names = a.tools.specs().into_iter().map(|tool| tool.name).collect::<Vec<_>>().join(", ");
         let outcome = a.call("shell", json!({"command": "true"})).await;
         assert_eq!(outcome.content, format!("Unknown tool `shell`. Your tools: {names}."));
+    }
+
+    #[tokio::test]
+    async fn denied_risky_shell_outcome_includes_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = json!({"command": "git status"});
+        let risk = crate::policy::shell_risk(&input).unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("risk", "shell", input)],
+                vec![Block::Text { text: "I will stop here.".into() }],
+            ],
+        );
+        a.prompt("check git status", &mut Recorder::default()).await.unwrap();
+        let outcome = a
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .find_map(|block| match block {
+                Block::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("the denied shell call has a tool result");
+        assert!(outcome.contains("Reason: "), "{outcome}");
+        assert!(outcome.contains(risk), "{outcome}");
     }
 
     #[tokio::test]
@@ -6859,7 +6929,7 @@ pub(crate) mod tests {
         std::fs::write(a.root().join("a.txt"), "changed\n").unwrap();
         let mut host = Recorder::default();
 
-        let result = a.self_review(&mut host, Evidence::NeedsCheck).await;
+        let result = a.self_review(&mut host, Evidence::NeedsCheck).await.unwrap();
         assert!(matches!(result, CompletionReview::NotNeeded));
         assert!(host.events.iter().any(|event| {
             matches!(event, Event::Notice { text }

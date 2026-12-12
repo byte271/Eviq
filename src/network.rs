@@ -695,11 +695,11 @@ pub(crate) fn loopback_up() -> std::io::Result<()> {
         let mut ifr: libc::ifreq = std::mem::zeroed();
         ifr.ifr_name[0] = b'l' as libc::c_char;
         ifr.ifr_name[1] = b'o' as libc::c_char;
-        if libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS, &mut ifr) == -1 {
+        if libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut ifr) == -1 {
             return Err(std::io::Error::last_os_error());
         }
         ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-        if libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS, &mut ifr) == -1 {
+        if libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS as _, &mut ifr) == -1 {
             return Err(std::io::Error::last_os_error());
         }
     }

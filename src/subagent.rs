@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{Agent, Approval, Event, Host, Settings};
 use crate::cancel::Cancel;
-use crate::message::{Message, ToolSpec};
+use crate::message::{Message, ToolSpec, Usage};
 use crate::policy::{Mode, Policy};
 use crate::role::Role as AgentRole;
 use crate::session::{Record, Session};
@@ -19,6 +19,17 @@ use crate::snapshot::Store;
 use crate::tools::{Ctx, Outcome, clip, spec};
 
 pub(crate) const TASK_LIMIT: usize = 24_000;
+
+struct MemberOutput {
+    result: Result<String>,
+    usage: Option<Usage>,
+}
+
+impl MemberOutput {
+    fn failed(error: anyhow::Error) -> Self {
+        Self { result: Err(error), usage: None }
+    }
+}
 
 /// A per-worker artifact directory. Each writing subagent can run against a different private
 /// workspace copy, so sibling workers must not recall one another's copy-local evidence.
@@ -116,7 +127,11 @@ impl Agent {
         let Some(role) = crate::role::builtin().into_iter().find(|role| role.name == "review") else {
             return Outcome::fail("The built-in review role is unavailable.");
         };
-        match Box::pin(self.member(&role, self.root(), None, None, prompt)).await {
+        let output = Box::pin(self.member(&role, self.root(), None, None, prompt)).await;
+        if let Some(usage) = output.usage {
+            self.queue_delegated_usage(usage);
+        }
+        match output.result {
             Ok(report) => {
                 let first = report.lines().find(|line| !line.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
                 Outcome::ok(clip(&report, TASK_LIMIT), format!("{description}: {first}"))
@@ -179,7 +194,11 @@ impl Agent {
                 .await
                 .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
         }
-        match self.member(role, self.root(), None, None, prompt).await {
+        let output = self.member(role, self.root(), None, None, prompt).await;
+        if let Some(usage) = output.usage {
+            self.queue_delegated_usage(usage);
+        }
+        match output.result {
             Ok(report) => {
                 let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(120).collect::<String>();
                 Outcome::ok(clip(&report, TASK_LIMIT), format!("{what}: {first}"))
@@ -190,18 +209,26 @@ impl Agent {
 
     /// Runs one subagent in `root` and returns how it ended and its final message. `data` is the
     /// snapshot store for roles that write; read-only roles get none.
-    async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, home: Option<&Path>, brief: String) -> Result<String> {
+    async fn member(&self, role: &AgentRole, root: &Path, data: Option<&Path>, home: Option<&Path>, brief: String) -> MemberOutput {
         if role.scratch {
-            let copy = crate::race::WorkspaceCopy::create(self.session.dir.as_deref(), "scratch", "eviq-scratch-")?;
+            let copy = match crate::race::WorkspaceCopy::create(self.session.dir.as_deref(), "scratch", "eviq-scratch-") {
+                Ok(copy) => copy,
+                Err(error) => return MemberOutput::failed(error),
+            };
             let (scratch, scratch_home) = (copy.path().join("ws"), copy.path().join("home"));
-            std::fs::create_dir(&scratch)?;
-            std::fs::create_dir(&scratch_home)?;
-            crate::race::copy_tree(root, &scratch).await?;
-            let result = self.member_in_workspace(role, &scratch, None, Some(&scratch_home), brief, true).await;
+            let result = async {
+                std::fs::create_dir(&scratch)?;
+                std::fs::create_dir(&scratch_home)?;
+                crate::race::copy_tree(root, &scratch).await?;
+                self.member_in_workspace(role, &scratch, None, Some(&scratch_home), brief, true).await
+            }
+            .await;
             drop(copy);
-            return result;
+            return result.unwrap_or_else(MemberOutput::failed);
         }
-        self.member_in_workspace(role, root, data, home, brief, false).await
+        self.member_in_workspace(role, root, data, home, brief, false)
+            .await
+            .unwrap_or_else(MemberOutput::failed)
     }
 
     async fn member_in_workspace(
@@ -212,7 +239,7 @@ impl Agent {
         home: Option<&Path>,
         brief: String,
         scratch: bool,
-    ) -> Result<String> {
+    ) -> Result<MemberOutput> {
         if let Some(external) = &role.external {
             let id = MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             activity(id, &role.name, "working", "");
@@ -228,7 +255,7 @@ impl Agent {
             }
             said(id, "report", &report, Value::Null);
             activity(id, &role.name, "done", &crate::redact::redact(&report));
-            return Ok(report);
+            return Ok(MemberOutput { result: Ok(report), usage: None });
         }
         let mut system = subagent_system(&self.settings.system, role);
         if root != self.root() {
@@ -278,6 +305,7 @@ impl Agent {
             undone: Vec::new(),
             scale: self.scale,
             brief: Default::default(),
+            pending_delegated: Default::default(),
             typecheck: Default::default(),
             scout: None,
             route: false,
@@ -310,36 +338,40 @@ impl Agent {
         if let Err(why) = &result {
             activity(id, &role.name, "failed", &format!("{why:#}"));
         }
-        result?;
-        let mut report = sub.session.messages.last().map(Message::text).unwrap_or_default();
-        let step_limit_reported = sub.session.messages.len() >= 2
-            && sub.session.messages[sub.session.messages.len() - 2].text() == crate::agent::STEP_LIMIT_FINAL_NOTE;
-        if step_limit_reported && !report.starts_with("Incomplete (step limit reached).") {
-            report = format!("Incomplete (step limit reached). {}", report.trim_start());
-        }
-        let verdict_missing =
-            !matches!(report.trim().lines().next_back().map(str::trim), Some("VERDICT: approve" | "VERDICT: changes needed"));
-        if role.name == "review" && verdict_missing {
-            sub.session.record(Record::Msg {
-                m: Message::user_text(
-                    "[Eviq] Your review ended without the required verdict. Reply with exactly one line: `VERDICT: approve` or `VERDICT: changes needed`. Use changes needed only for a concrete verified problem.",
-                ),
-            })?;
-            sub.run(&mut Silent, None, false, None).await?;
-            let verdict_report = sub.session.messages.last().map(Message::text).unwrap_or_default();
-            if verdict_report.trim().lines().count() == 1 && verdict_report.trim().starts_with("VERDICT:") && !report.trim().is_empty() {
-                report = format!("{}\n{}", report.trim(), verdict_report.trim());
-            } else {
-                report = verdict_report;
+        let report = async {
+            result?;
+            let mut report = sub.session.messages.last().map(Message::text).unwrap_or_default();
+            let step_limit_reported = sub.session.messages.len() >= 2
+                && sub.session.messages[sub.session.messages.len() - 2].text() == crate::agent::STEP_LIMIT_FINAL_NOTE;
+            if step_limit_reported && !report.starts_with("Incomplete (step limit reached).") {
+                report = format!("Incomplete (step limit reached). {}", report.trim_start());
             }
+            let verdict_missing =
+                !matches!(report.trim().lines().next_back().map(str::trim), Some("VERDICT: approve" | "VERDICT: changes needed"));
+            if role.name == "review" && verdict_missing {
+                sub.session.record(Record::Msg {
+                    m: Message::user_text(
+                        "[Eviq] Your review ended without the required verdict. Reply with exactly one line: `VERDICT: approve` or `VERDICT: changes needed`. Use changes needed only for a concrete verified problem.",
+                    ),
+                })?;
+                sub.run(&mut Silent, None, false, None).await?;
+                let verdict_report = sub.session.messages.last().map(Message::text).unwrap_or_default();
+                if verdict_report.trim().lines().count() == 1 && verdict_report.trim().starts_with("VERDICT:") && !report.trim().is_empty() {
+                    report = format!("{}\n{}", report.trim(), verdict_report.trim());
+                } else {
+                    report = verdict_report;
+                }
+            }
+            if report.trim().is_empty() {
+                activity(id, &role.name, "failed", "finished without a report");
+                bail!("{} finished without a report", role.name);
+            }
+            said(id, "report", &report, Value::Null);
+            activity(id, &role.name, "done", &crate::redact::redact(&report));
+            Ok(report)
         }
-        if report.trim().is_empty() {
-            activity(id, &role.name, "failed", "finished without a report");
-            bail!("{} finished without a report", role.name);
-        }
-        said(id, "report", &report, Value::Null);
-        activity(id, &role.name, "done", &crate::redact::redact(&report));
-        Ok(report)
+        .await;
+        Ok(MemberOutput { result: report, usage: Some(sub.session.total_usage()) })
     }
 
     /// Runs `steps` in order in one private copy of the workspace, then merges the changed files
@@ -378,7 +410,11 @@ impl Agent {
                     );
                 }
                 let before_review = if role.name == "review" { source.snapshot().map(|(d, _)| d).ok() } else { None };
-                last = self.member(role, &ws, role.writes.then_some(data.as_path()), Some(&home), brief).await?;
+                let member = self.member(role, &ws, role.writes.then_some(data.as_path()), Some(&home), brief).await;
+                if let Some(usage) = member.usage {
+                    self.queue_delegated_usage(usage);
+                }
+                last = member.result?;
                 if before_review.is_some() {
                     let (after_digest, after) = source.snapshot()?;
                     review_changed = before_review != Some(after_digest);
@@ -573,19 +609,28 @@ impl Host for Confined {
         }
         Approval::Once
     }
+
+    fn confirm_shell_risk(&mut self, _: &Value, _: &str) -> std::result::Result<(), String> {
+        if crate::policy::unattended_full() {
+            Ok(())
+        } else {
+            Err("This command needs explicit interactive approval.".into())
+        }
+    }
 }
 
 /// The permission mode of a subagent or race attempt. Read-only roles keep the parent's mode, so
-/// they never gain a permission the parent lacks. Writing roles work in a private copy: there they
-/// run without asking, but only while the OS sandbox confines their commands; without it they
-/// fall back to `guarded`, where every command that is not read-only is refused. A `go` parent
-/// stays `go`: `auto` would allow deletes and publishes that `go` still asks about.
+/// they never gain a permission the parent lacks. Writing roles work in a private copy and inherit
+/// `full` for disposable, unattended runs; otherwise they run without asking only while the OS
+/// sandbox confines their commands. Without the sandbox, other modes fall back to `guarded`. A
+/// `go` parent stays `go`: `auto` would allow deletes and publishes that `go` still asks about.
 pub(crate) fn worker_mode(parent: Mode, writes: bool) -> Mode {
     worker_mode_in(parent, writes, crate::sandbox::active())
 }
 
 pub(crate) fn worker_mode_in(parent: Mode, writes: bool, sandbox: bool) -> Mode {
     match (writes, sandbox) {
+        (true, _) if parent == Mode::Full => Mode::Full,
         (false, _) => parent,
         (true, false) => Mode::Guarded,
         (true, true) if parent == Mode::Go => Mode::Go,
@@ -610,8 +655,8 @@ fn review_input(description: &str, prompt: String) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::{Recorder, agent, script, tool};
-    use crate::message::Block;
+    use crate::agent::tests::{Recorder, agent, agent_with_usage, agent_with_usage_and_stops, script, tool};
+    use crate::message::{Block, Stop, Usage};
 
     struct ScratchShell;
 
@@ -646,7 +691,30 @@ mod tests {
         assert_eq!(worker_mode_in(Mode::Guarded, true, true), Mode::Auto);
         assert_eq!(worker_mode_in(Mode::Go, true, false), Mode::Guarded);
         assert_eq!(worker_mode_in(Mode::Go, false, true), Mode::Go);
+        assert_eq!(worker_mode_in(Mode::Full, true, false), Mode::Full);
+        assert_eq!(worker_mode_in(Mode::Full, true, true), Mode::Full);
+        assert_eq!(worker_mode_in(Mode::Full, false, false), Mode::Full);
         assert!(matches!(Confined.approve("shell", "", &json!({"command": "git commit -m x"})), Approval::Deny(_)));
+    }
+
+    #[test]
+    fn confined_shell_risk_confirmation_requires_unattended_full() {
+        let _lock = crate::policy::UNATTENDED_FULL_TEST_LOCK.lock().unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::policy::set_unattended_full(false);
+            }
+        }
+        let _reset = Reset;
+        let mut host = Confined;
+        crate::policy::set_unattended_full(false);
+        assert_eq!(
+            host.confirm_shell_risk(&json!({"command": "git status"}), "git operation").unwrap_err(),
+            "This command needs explicit interactive approval."
+        );
+        crate::policy::set_unattended_full(true);
+        assert_eq!(host.confirm_shell_risk(&json!({"command": "git status"}), "git operation"), Ok(()));
     }
 
     #[test]
@@ -673,7 +741,7 @@ mod tests {
             rounds: 0,
         };
 
-        a.member(&role, a.root(), None, None, "inspect a.txt".into()).await.unwrap();
+        a.member(&role, a.root(), None, None, "inspect a.txt".into()).await.result.unwrap();
         let seen = script(&a).seen.lock().unwrap();
         let system = &seen[0].system;
         assert!(system.contains(SUBAGENT_BASE));
@@ -689,6 +757,49 @@ mod tests {
         let tools = system.find("Your tools: read.").unwrap();
         let final_message = system.find("Your final message is all the caller will see.").unwrap();
         assert!(base < environment && environment < subagent && subagent < tools && tools < final_message);
+    }
+
+    #[tokio::test]
+    async fn depth_zero_subagent_usage_rolls_up_to_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_first = Usage { input: 10, output: 2, ..Usage::default() };
+        let child = Usage { input: 30, output: 7, cache_read: 5, cache_write: 1, reasoning: 3 };
+        let parent_last = Usage { input: 4, output: 6, ..Usage::default() };
+        let mut a = agent_with_usage(
+            dir.path(),
+            vec![
+                (vec![tool("task", "task", json!({"description": "inspect", "prompt": "inspect a.txt"}))], parent_first),
+                (vec![Block::Text { text: "a.txt contains one line.".into() }], child),
+                (vec![Block::Text { text: "Finished.".into() }], parent_last),
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("investigate", &mut host).await.unwrap();
+        let mut parent_usage = parent_first;
+        parent_usage.add(parent_last);
+        assert_eq!(a.session.usage, parent_usage);
+        assert_eq!(a.session.delegated, child);
+    }
+
+    #[tokio::test]
+    async fn parent_records_subagent_usage_when_the_subagent_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = Usage { input: 24, output: 5, ..Usage::default() };
+        let mut a = agent_with_usage_and_stops(
+            dir.path(),
+            vec![
+                (
+                    vec![tool("task", "task", json!({"description": "inspect", "prompt": "inspect a.txt"}))],
+                    Stop::ToolUse,
+                    Usage { input: 10, output: 2, ..Usage::default() },
+                ),
+                (vec![Block::Text { text: "Partial report.".into() }], Stop::Other, child),
+                (vec![Block::Text { text: "Finished.".into() }], Stop::EndTurn, Usage::default()),
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("investigate", &mut host).await.unwrap();
+        assert_eq!(a.session.delegated, child);
     }
 
     #[test]
@@ -759,7 +870,7 @@ mod tests {
         a.settings.max_steps = 1;
         let role = crate::role::builtin().into_iter().find(|role| role.name == "explore").unwrap();
 
-        let report = a.member(&role, a.root(), None, None, "inspect a.txt".into()).await.unwrap();
+        let report = a.member(&role, a.root(), None, None, "inspect a.txt".into()).await.result.unwrap();
         assert_eq!(report, "Incomplete (step limit reached). The worker report.");
         let seen = script(&a).seen.lock().unwrap();
         assert_eq!(seen.len(), 2);

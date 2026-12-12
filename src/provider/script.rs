@@ -48,12 +48,13 @@ impl Drop for ConcurrentRequest {
 struct ScriptTurn {
     blocks: Vec<Block>,
     stop: Option<Stop>,
+    usage: Usage,
 }
 
 impl Script {
     pub fn new(turns: Vec<Vec<Block>>) -> Self {
         Self {
-            turns: Mutex::new(turns.into_iter().map(|blocks| ScriptTurn { blocks, stop: None }).collect()),
+            turns: Mutex::new(turns.into_iter().map(|blocks| ScriptTurn { blocks, stop: None, usage: Usage::default() }).collect()),
             path: None,
             effort_override: None,
             #[cfg(test)]
@@ -65,7 +66,33 @@ impl Script {
     #[cfg(test)]
     pub(crate) fn with_stops(turns: Vec<(Vec<Block>, Stop)>) -> Self {
         Self {
-            turns: Mutex::new(turns.into_iter().map(|(blocks, stop)| ScriptTurn { blocks, stop: Some(stop) }).collect()),
+            turns: Mutex::new(turns.into_iter().map(|(blocks, stop)| ScriptTurn { blocks, stop: Some(stop), usage: Usage::default() }).collect()),
+            path: None,
+            effort_override: None,
+            #[cfg(test)]
+            concurrency: None,
+            seen: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_usage(turns: Vec<(Vec<Block>, Usage)>) -> Self {
+        Self {
+            turns: Mutex::new(turns.into_iter().map(|(blocks, usage)| ScriptTurn { blocks, stop: None, usage }).collect()),
+            path: None,
+            effort_override: None,
+            #[cfg(test)]
+            concurrency: None,
+            seen: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_usage_and_stops(turns: Vec<(Vec<Block>, Stop, Usage)>) -> Self {
+        Self {
+            turns: Mutex::new(
+                turns.into_iter().map(|(blocks, stop, usage)| ScriptTurn { blocks, stop: Some(stop), usage }).collect(),
+            ),
             path: None,
             effort_override: None,
             #[cfg(test)]
@@ -99,8 +126,8 @@ impl Script {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| ScriptTurn { blocks: vec![Block::Text { text: "(script finished)".into() }], stop: None });
-        let blocks = turn.blocks;
+            .unwrap_or_else(|| ScriptTurn { blocks: vec![Block::Text { text: "(script finished)".into() }], stop: None, usage: Usage::default() });
+        let ScriptTurn { blocks, stop, usage } = turn;
         if let [Block::Text { text }] = blocks.as_slice()
             && let Some(error) = text.strip_prefix("!error ")
         {
@@ -128,9 +155,7 @@ impl Script {
                 _ => {}
             }
         }
-        let stop = turn
-            .stop
-            .unwrap_or_else(|| if blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) { Stop::ToolUse } else { Stop::EndTurn });
-        Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage: Usage::default() })
+        let stop = stop.unwrap_or_else(|| if blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) { Stop::ToolUse } else { Stop::EndTurn });
+        Ok(Completion { message: Message { role: Role::Assistant, blocks }, stop, usage })
     }
 }

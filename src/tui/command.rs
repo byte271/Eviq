@@ -841,29 +841,47 @@ async fn race(agent: &mut Agent, rest: &str, max: bool, io: &mut Io) -> Result<(
             return Ok(());
         }
     };
-    let mut options = Vec::new();
-    for (i, a) in attempts.iter().enumerate() {
-        let mut files = Vec::new();
-        for c in &a.changes {
-            let (old, new) = a.versions(&c.path)?;
-            if is_binary(&old) || is_binary(&new) {
-                continue;
+    if let Err(error) = crate::race::record_attempt_usage(agent, &attempts) {
+        crate::race::preserve_nonadopted_artifacts(&attempts, None, &agent.session, &mut io.ui);
+        io.ui.send(ToUi::Ended { error: Some(format!("{error:#}")), interrupted: false });
+        return Ok(());
+    }
+    let result: Result<Option<usize>> = async {
+        let mut options = Vec::new();
+        for (i, a) in attempts.iter().enumerate() {
+            let mut files = Vec::new();
+            for c in &a.changes {
+                let (old, new) = a.versions(&c.path)?;
+                if is_binary(&old) || is_binary(&new) {
+                    continue;
+                }
+                files.push((c.path.clone(), String::from_utf8_lossy(&old).into_owned(), String::from_utf8_lossy(&new).into_owned()));
             }
-            files.push((c.path.clone(), String::from_utf8_lossy(&old).into_owned(), String::from_utf8_lossy(&new).into_owned()));
+            io.ui.send(ToUi::Diffs { title: format!("Attempt {} · {}", i + 1, outcome(a)), files, open: false });
+            let first = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            options.push(format!("{} · {}", outcome(a), crate::tools::clip(first, 80)));
         }
-        io.ui.send(ToUi::Diffs { title: format!("Attempt {} · {}", i + 1, outcome(a)), files, open: false });
-        let first = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        options.push(format!("{} · {}", outcome(a), crate::tools::clip(first, 80)));
-    }
-    let picked = io.ui.pick("Adopt which attempt? Open the attempts above to see their diffs.", options);
-    match picked.and_then(|i| attempts.get(i)) {
-        Some(a) => {
-            agent.adopt(prompt, a, &mut io.ui)?;
-            io.ui.note(Tone::Good, format!("Adopted attempt {} ({} files). /undo reverts it.", a.n, a.changes.len()));
+        let picked = io.ui.pick("Adopt which attempt? Open the attempts above to see their diffs.", options);
+        match picked.and_then(|i| attempts.get(i)) {
+            Some(a) => {
+                let adopted = a.n;
+                agent.adopt(prompt, a, &mut io.ui)?;
+                io.ui.note(Tone::Good, format!("Adopted attempt {} ({} files). /undo reverts it.", a.n, a.changes.len()));
+                Ok(Some(adopted))
+            }
+            None => {
+                io.ui.note(Tone::Info, "Discarded all attempts; the workspace is unchanged.");
+                Ok(None)
+            }
         }
-        None => io.ui.note(Tone::Info, "Discarded all attempts; the workspace is unchanged."),
     }
-    io.ui.send(ToUi::Ended { error: None, interrupted: false });
+    .await;
+    let adopted = result.as_ref().ok().copied().flatten();
+    crate::race::preserve_nonadopted_artifacts(&attempts, adopted, &agent.session, &mut io.ui);
+    match result {
+        Ok(_) => io.ui.send(ToUi::Ended { error: None, interrupted: false }),
+        Err(error) => io.ui.send(ToUi::Ended { error: (!cancel.is_fired()).then(|| format!("{error:#}")), interrupted: cancel.is_fired() }),
+    }
     Ok(())
 }
 
@@ -1223,7 +1241,7 @@ async fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
             agent.switch_session(crate::session::Session::open(&path)?);
             ui.send(ToUi::Replay(super::replay(agent)));
         }
-        "usage" => ui.note(Tone::Info, crate::ui::usage_line(&agent.session.usage)),
+        "usage" => ui.note(Tone::Info, crate::ui::session_usage_line(&agent.session)),
         "computer" => {
             let on = match args.first().copied() {
                 None => agent.tools.get("computer").is_none(),

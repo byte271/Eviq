@@ -102,6 +102,9 @@ pub enum Record {
     Usage {
         u: Usage,
     },
+    Delegated {
+        u: Usage,
+    },
     /// A name the user gave the session, shown in listings and accepted by `--resume`.
     Name {
         name: String,
@@ -151,6 +154,7 @@ pub struct Session {
     /// to a history that has since changed.
     pub epoch: usize,
     pub usage: Usage,
+    pub delegated: Usage,
     pub actions: Vec<Action>,
     /// Directory of the log, for starting sibling sessions.
     pub dir: Option<PathBuf>,
@@ -389,6 +393,12 @@ impl Session {
         Ok(())
     }
 
+    pub fn total_usage(&self) -> Usage {
+        let mut usage = self.usage;
+        usage.add(self.delegated);
+        usage
+    }
+
     /// Where the log is, for a persisted session.
     pub fn path(&self) -> Option<PathBuf> {
         Some(self.dir.as_ref()?.join(format!("{}.jsonl", self.id)))
@@ -438,6 +448,7 @@ impl Session {
                 self.epoch = self.epoch.min(len);
             }
             Record::Usage { u } => self.usage.add(u),
+            Record::Delegated { u } => self.delegated.add(u),
             Record::Action { action } => self.actions.push(action),
             Record::Name { name } => self.name = Some(name),
             Record::Parent { id } => self.parent = Some(id),
@@ -607,6 +618,35 @@ mod tests {
         let replayed = Session::open(&path).unwrap();
         assert_eq!(replayed.messages[0].blocks[0], details);
         assert_eq!(replayed.messages[1].text(), "legacy");
+    }
+
+    #[test]
+    fn delegated_usage_replays_separately_and_total_usage_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("/w")).unwrap();
+        let own = Usage { input: 10, output: 3, cache_read: 2, cache_write: 1, reasoning: 1 };
+        let delegated = Usage { input: 20, output: 6, cache_read: 4, cache_write: 2, reasoning: 2 };
+        session.record(Record::Usage { u: own }).unwrap();
+        session.record(Record::Delegated { u: delegated }).unwrap();
+        let replayed = Session::open(&session.path().unwrap()).unwrap();
+        assert_eq!(replayed.usage, own);
+        assert_eq!(replayed.delegated, delegated);
+        let mut total = own;
+        total.add(delegated);
+        assert_eq!(replayed.total_usage(), total);
+    }
+
+    #[test]
+    fn old_session_without_delegated_usage_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("/w")).unwrap();
+        let own = Usage { input: 7, output: 2, ..Usage::default() };
+        session.record(Record::Usage { u: own }).unwrap();
+        let path = session.path().unwrap();
+        drop(session);
+        let replayed = Session::open(&path).unwrap();
+        assert_eq!(replayed.usage, own);
+        assert_eq!(replayed.delegated, Usage::default());
     }
 
     #[test]

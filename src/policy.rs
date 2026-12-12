@@ -1,11 +1,25 @@
 //! Effects-based permission policy.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tools::{Effect, command_segments, host, is_read_only};
+
+static UNATTENDED_FULL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_unattended_full(on: bool) {
+    UNATTENDED_FULL.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn unattended_full() -> bool {
+    UNATTENDED_FULL.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) static UNATTENDED_FULL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]

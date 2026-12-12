@@ -378,7 +378,7 @@ fn run_command(agent: &mut crate::agent::Agent, text: &str) -> Result<bool> {
             notice(format!("Renamed this session to `{name}`."));
         }
         "roles" => emit(&json!({ "type": "roles", "items": roles(agent) })),
-        "usage" => notice(crate::ui::usage_line(&agent.session.usage)),
+        "usage" => notice(crate::ui::session_usage_line(&agent.session)),
         "export" if args.is_empty() => {
             let path = agent.root().join(format!("eviq-{}.md", agent.session.id));
             std::fs::write(&path, agent.transcript())?;

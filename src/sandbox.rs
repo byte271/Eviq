@@ -357,6 +357,7 @@ fn make_read_only_in(paths: &[PathBuf], isolate_network: bool, join: Option<&str
         if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
             return Err(err());
         }
+        const ST_RELATIME: libc::c_ulong = 0x1000;
         let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
         for (st_flag, ms_flag) in [
             (libc::ST_NOSUID, libc::MS_NOSUID),
@@ -364,7 +365,7 @@ fn make_read_only_in(paths: &[PathBuf], isolate_network: bool, join: Option<&str
             (libc::ST_NOEXEC, libc::MS_NOEXEC),
             (libc::ST_NOATIME, libc::MS_NOATIME),
             (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-            (libc::ST_RELATIME, libc::MS_RELATIME),
+            (ST_RELATIME, libc::MS_RELATIME),
         ] {
             if st.f_flag & st_flag != 0 {
                 flags |= ms_flag;
