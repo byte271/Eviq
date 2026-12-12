@@ -776,6 +776,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absolute_alias_root_targets_read_and_write_the_private_copy() {
+        let alias = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        stdfs::write(alias.path().join("f.txt"), "original\n").unwrap();
+        let mut cx = test_ctx(copy.path());
+        cx.alias_root = Some(alias.path().to_path_buf());
+        assert_eq!(cx.path(alias.path().to_str().unwrap()), copy.path().to_path_buf());
+        let path = alias.path().join("f.txt").to_string_lossy().into_owned();
+
+        let write = run(&Write, &cx, json!({"path": path, "content": "copy\n"})).await;
+        assert!(!write.error, "{}", write.content);
+        assert_eq!(stdfs::read_to_string(copy.path().join("f.txt")).unwrap(), "copy\n");
+        assert_eq!(stdfs::read_to_string(alias.path().join("f.txt")).unwrap(), "original\n");
+
+        let read = run(&Read, &cx, json!({"path": alias.path().join("f.txt").to_string_lossy()})).await;
+        assert!(!read.error && read.content.contains("copy"), "{}", read.content);
+    }
+
+    #[tokio::test]
     async fn small_write_returns_fresh_anchors_that_edit_accepts() {
         let dir = tempfile::tempdir().unwrap();
         let cx = test_ctx(dir.path());

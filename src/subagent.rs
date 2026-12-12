@@ -259,7 +259,7 @@ impl Agent {
         }
         let mut system = subagent_system(&self.settings.system, role);
         if root != self.root() {
-            system = system.replace(&self.root().display().to_string(), &root.display().to_string());
+            system = crate::race::rebase_paths(&system, self.root(), root);
         }
         let mut tools = if scratch { self.tools.for_scratch() } else { self.tools.for_worker(role.writes) };
         if let Some(names) = &role.tools {
@@ -293,6 +293,7 @@ impl Agent {
             memory: None,
             ctx: Ctx {
                 root: root.to_path_buf(),
+                alias_root: self.ctx.alias_root.clone(),
                 session_id: self.ctx.session_id.clone(),
                 state: Arc::default(),
                 cancel: Cancel::default(),

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agent::{Agent, Event, Host};
 use crate::cancel::Cancel;
@@ -228,7 +228,15 @@ impl Attempt {
         // in the winning attempt must remain in the destination workspace instead of disappearing
         // merely because the attempt's post-change snapshot no longer tracks it.
         let after = crate::snapshot::manifest_preserving_untouched_ignored(self.source.root(), &self.before, &self.after)?;
-        dest.merge(&self.source, &self.before, &after)?;
+        if let Err(error) = dest.merge(&self.source, &self.before, &after) {
+            if format!("{error:#}").contains("changed in the workspace") {
+                return Err(anyhow!(
+                    "The original workspace at {} was modified while race attempts ran: {error:#}",
+                    dest.root().display()
+                ));
+            }
+            return Err(error);
+        }
         // A nested Eviq Max attempt inside a parallel persistent worker writes completion proof
         // in its own private copy. Snapshot manifests deliberately hide that reserved file, so
         // adoption propagates the exact proof explicitly; without it the outer worker would look
@@ -271,6 +279,12 @@ pub(crate) fn record_attempt_usage(parent: &mut Agent, attempts: &[Attempt]) -> 
         parent.session.record(Record::Delegated { u: attempt.usage })?;
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Started(usize),
+    Finished { n: usize, summary: String },
 }
 
 pub(crate) fn preserve_nonadopted_artifacts(
@@ -495,19 +509,75 @@ pub async fn run(
     cancel: &Cancel,
     done: &(dyn Fn(&Attempt) + Sync),
 ) -> Result<Vec<Attempt>> {
+    let no_progress = |_| {};
+    run_with_progress(main, n, prompt, max, cancel, done, &no_progress).await
+}
+
+pub(crate) async fn run_with_progress(
+    main: &Agent,
+    n: usize,
+    prompt: &str,
+    max: bool,
+    cancel: &Cancel,
+    done: &(dyn Fn(&Attempt) + Sync),
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<Vec<Attempt>> {
     if main.policy.mode == Mode::Plan {
         bail!("Race attempts cannot run in read-only plan mode.");
     }
-    let attempts = (1..=n).map(|k| async move {
-        let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
-        let a = attempt(main, k, &task, max, cancel, prompt).await;
-        if let Ok(a) = &a {
-            done(a);
+    let attempts = (1..=n).map(|k| {
+        async move {
+            progress(Progress::Started(k));
+            let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
+            let a = attempt(main, k, &task, max, cancel, prompt).await;
+            match &a {
+                Ok(a) => {
+                    done(a);
+                    let summary = if let Some(error) = &a.error {
+                        format!("failed: {}", crate::redact::redact(error))
+                    } else {
+                        let check = if a.checked { "check passed" } else { "not verified" };
+                        format!("{check}; {} files +{} -{}", a.changes.len(), a.added, a.removed)
+                    };
+                    progress(Progress::Finished { n: k, summary });
+                }
+                Err(error) => {
+                    progress(Progress::Finished { n: k, summary: format!("failed: {}", crate::redact::redact(&format!("{error:#}"))) });
+                }
+            }
+            (k, a)
         }
-        (k, a)
     });
     let out = collect_attempts(futures_util::future::join_all(attempts).await)?;
     Ok(out)
+}
+
+pub(crate) fn rebase_paths(text: &str, from: &Path, to: &Path) -> String {
+    let from = from.display().to_string();
+    if from.is_empty() {
+        return text.to_string();
+    }
+    let to = to.display().to_string();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(&from) {
+        let end = start + from.len();
+        let boundary = match rest[end..].chars().next() {
+            None => true,
+            Some(c) => {
+                c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | ';' | ':' | ')' | ']' | '}' | '>')
+            }
+        };
+        if boundary {
+            out.push_str(&rest[..start]);
+            out.push_str(&to);
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn collect_attempts(results: Vec<(usize, Result<Attempt>)>) -> Result<Vec<Attempt>> {
@@ -552,7 +622,16 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         settings.ask_subagents = false;
         settings.max_steps = settings.max_steps.saturating_mul(2);
     }
-    settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
+    settings.system = rebase_paths(&settings.system, main.root(), &ws);
+    settings.system.push_str(&format!(
+        "\n\nYou are working in a private copy of the project at {}. Paths under {} refer to this copy; use {} in shell commands and never write to {} directly.",
+        ws.display(),
+        main.root().display(),
+        ws.display(),
+        main.root().display()
+    ));
+    let task = rebase_paths(task, main.root(), &ws);
+    let request = rebase_paths(request, main.root(), &ws);
     static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -574,6 +653,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     let session = Session::create(&session_dir, &ws)?;
     let mut agent =
         Agent::new(main.provider.clone(), store, session, Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []), settings);
+    agent.ctx.alias_root = Some(main.root().to_path_buf());
     agent.completion_proof = false;
     agent.artifact_base = artifact_base;
     // Speculative attempts must not mutate the user's central task queue. Give the task tool an
@@ -588,9 +668,9 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         parent.fired().await;
         child.fire();
     });
-    let first = agent.prompt(task, &mut Confined).await;
+    let first = agent.prompt(&task, &mut Confined).await;
     let result = match first {
-        Ok(()) if max => review_max_work(&mut agent, request, start).await,
+        Ok(()) if max => review_max_work(&mut agent, &request, start).await,
         Ok(()) => Ok(None),
         Err(e) => Err(e),
     };
@@ -1206,7 +1286,8 @@ mod tests {
         );
         main.tools.add(crate::tools::computer::Computer::new());
         main.settings.check = Some("echo checked >> check.log".into());
-        let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
+        let request = format!("fix the bug in {}", main.root().join("request.txt").display());
+        let got = run(&main, 1, &request, true, &Cancel::default(), &|_| {}).await.unwrap();
         let mut nested_usage = attempt_usage;
         nested_usage.add(review_usage);
         assert_eq!(got[0].usage, nested_usage);
@@ -1218,13 +1299,16 @@ mod tests {
         assert_eq!(got[0].versions("check.log").unwrap().1, b"checked\n");
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
         let first = seen[0].messages[0].text();
-        assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.contains("\n\nfix the bug"), "{first}");
+        assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.contains(&got[0].root.join("request.txt").display().to_string()), "{first}");
+        assert!(!first.contains(&main.root().display().to_string()), "{first}");
         assert!(seen[0].tools.iter().any(|t| t.name == "task"));
         assert!(seen[0].tools.iter().any(|t| t.name == "recall"));
         assert!(!seen[0].tools.iter().any(|t| matches!(t.name.as_str(), "computer" | "fetch")));
         assert_eq!(seen.len(), 2, "implementation, then its independent review");
         let review = seen[1].messages[0].text();
         assert!(review.contains("Review this Eviq Max change") && review.contains("```diff"), "{review}");
+        assert!(review.contains(&got[0].root.join("request.txt").display().to_string()), "{review}");
+        assert!(!review.contains(&main.root().display().to_string()), "{review}");
         assert!(review.contains("The diff above is the complete change, so you do not need git to see it."), "{review}");
         assert!(!review.contains("[Eviq Max: attempt"), "the reviewer sees the user request, not the worker brief: {review}");
         let staged = got[0].staging.as_ref().expect("max review artifacts are staged");
@@ -1242,6 +1326,89 @@ mod tests {
                 .is_file()
         );
         assert!(!brief(2, 3, "x").contains("most direct sound approach."));
+    }
+
+    #[test]
+    fn rebase_paths_only_replaces_exact_path_boundaries() {
+        let from = Path::new("/app");
+        let to = Path::new("/tmp/ws");
+        assert_eq!(rebase_paths("/app", from, to), "/tmp/ws");
+        assert_eq!(rebase_paths("/app/x", from, to), "/tmp/ws/x");
+        assert_eq!(rebase_paths("\"/app\"", from, to), "\"/tmp/ws\"");
+        assert_eq!(rebase_paths("/apple", from, to), "/apple");
+        assert_eq!(rebase_paths("/app.", from, to), "/app.");
+    }
+
+    #[tokio::test]
+    async fn absolute_original_root_write_is_adopted_only_from_the_attempt_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ws/harmony.mxl").to_string_lossy().into_owned();
+        let prompt = format!("Write the solution as {path}");
+        let main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool(
+                    "write",
+                    "write",
+                    serde_json::json!({"path": path, "content": "adopted\n"}),
+                )],
+                vec![Block::Text { text: "Wrote the solution.".into() }],
+            ],
+        );
+        let attempts = run(&main, 1, &prompt, false, &Cancel::default(), &|_| {}).await.unwrap();
+        let attempt = &attempts[0];
+        assert!(attempt.error.is_none(), "{:?}", attempt.error);
+        assert_eq!(fs::read_to_string(attempt.root.join("harmony.mxl")).unwrap(), "adopted\n");
+        assert!(!main.root().join("harmony.mxl").exists(), "the original workspace stays unchanged before adoption");
+
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        let task = seen[0].messages[0].text();
+        assert!(task.contains(&attempt.root.display().to_string()), "{task}");
+        assert!(!task.contains(&main.root().display().to_string()), "{task}");
+        drop(seen);
+
+        attempt.apply(main.store.as_ref().unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(main.root().join("harmony.mxl")).unwrap(), "adopted\n");
+    }
+
+    #[tokio::test]
+    async fn adoption_conflict_names_the_original_workspace_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ws/harmony.mxl").to_string_lossy().into_owned();
+        let main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool(
+                    "write",
+                    "write",
+                    serde_json::json!({"path": path, "content": "attempt\n"}),
+                )],
+                vec![Block::Text { text: "Wrote the solution.".into() }],
+            ],
+        );
+        let attempts = run(&main, 1, "write the file", false, &Cancel::default(), &|_| {}).await.unwrap();
+        fs::write(main.root().join("harmony.mxl"), "concurrent edit\n").unwrap();
+        let error = attempts[0].apply(main.store.as_ref().unwrap()).unwrap_err().to_string();
+        assert!(error.contains("original workspace") && error.contains("modified while race attempts ran"), "{error}");
+        assert!(error.contains(&main.root().display().to_string()) && error.contains("harmony.mxl"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn run_reports_attempt_start_and_finish_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = crate::agent::tests::agent(dir.path(), vec![vec![Block::Text { text: "finished".into() }]]);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&events);
+        let progress = move |event| captured.lock().unwrap().push(event);
+        let done = |_: &Attempt| {};
+        run_with_progress(&main, 1, "do task", false, &Cancel::default(), &done, &progress).await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Progress::Started(1),
+                Progress::Finished { n: 1, summary: "not verified; 0 files +0 -0".into() }
+            ]
+        );
     }
 
     #[tokio::test]

@@ -303,6 +303,7 @@ impl Agent {
         let state = State { plan: session.plan.clone(), focus: session.focus.clone(), notes: session.notes.clone(), ..State::default() };
         let ctx = Ctx {
             root: store.root().to_path_buf(),
+            alias_root: None,
             session_id: session.id.clone(),
             state: Arc::new(Mutex::new(state)),
             cancel: Cancel::default(),
@@ -4509,6 +4510,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
         }
         let ctx = Ctx {
             root: ws,
+            alias_root: None,
             session_id: self.ctx.session_id.clone(),
             state: Default::default(),
             cancel: self.ctx.cancel.clone(),

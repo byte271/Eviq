@@ -1329,6 +1329,14 @@ fn unattended_full_for(print: bool, desktop_json: bool, mode: Mode) -> bool {
     print && !desktop_json && mode == Mode::Full
 }
 
+fn emit_race_progress(host: &mut dyn agent::Host, progress: race::Progress) {
+    let text = match progress {
+        race::Progress::Started(n) => format!("attempt {n} started: running in a private copy"),
+        race::Progress::Finished { n, summary } => format!("attempt {n} finished: {summary}"),
+    };
+    agent::Host::event(host, agent::Event::Notice { text });
+}
+
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).
 async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &cancel::Cancel, host: &mut ui::Headless) -> Result<()> {
     let show = |a: &race::Attempt| {
@@ -1342,7 +1350,25 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &can
             a.error.as_deref().map(|e| format!(", {e}")).unwrap_or_default()
         );
     };
-    let attempts = race::run(agent, n, prompt, max, cancel, &show).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<race::Progress>();
+    let progress = move |event| {
+        let _ = tx.send(event);
+    };
+    let attempts = {
+        let run = race::run_with_progress(agent, n, prompt, max, cancel, &show, &progress);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result = &mut run => {
+                    while let Ok(progress) = rx.try_recv() {
+                        emit_race_progress(host, progress);
+                    }
+                    break result?;
+                }
+                Some(progress) = rx.recv() => emit_race_progress(host, progress),
+            }
+        }
+    };
     if let Err(error) = race::record_attempt_usage(agent, &attempts) {
         race::preserve_nonadopted_artifacts(&attempts, None, &agent.session, host);
         return Err(error);
@@ -1412,5 +1438,24 @@ mod unattended_full_tests {
         assert!(unattended_full_for(true, false, Mode::Full));
         assert!(!unattended_full_for(true, true, Mode::Full));
         assert!(!unattended_full_for(true, false, Mode::Auto));
+    }
+}
+
+#[cfg(test)]
+mod race_progress_tests {
+    use super::*;
+
+    #[test]
+    fn headless_race_progress_is_emitted_as_notice_events() {
+        let mut host = crate::agent::tests::Recorder::default();
+        emit_race_progress(&mut host, race::Progress::Started(2));
+        emit_race_progress(&mut host, race::Progress::Finished { n: 2, summary: "check passed".into() });
+        assert!(matches!(
+            host.events.as_slice(),
+            [
+                agent::Event::Notice { text: started },
+                agent::Event::Notice { text: finished }
+            ] if started == "attempt 2 started: running in a private copy" && finished == "attempt 2 finished: check passed"
+        ));
     }
 }

@@ -432,8 +432,7 @@ impl Tool for Shell {
             } else {
                 vec![a.command.filter(|command| !command.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("missing command"))?]
             };
-            let root = cx.root.clone();
-            let commands = commands.into_iter().map(|command| scrub_git_commit_in(&command, &root)).collect::<Result<Vec<_>>>()?;
+            let commands = commands.into_iter().map(|command| scrub_git_commit_in_ctx(&command, cx)).collect::<Result<Vec<_>>>()?;
             let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
@@ -530,7 +529,16 @@ fn scrub_git_commit(cmd: &str) -> Result<String> {
 /// Rewrites `git commit -m` so the message that reaches git has no secrets, session ids,
 /// machine paths, or language-policy notes. A commit with no message fails immediately instead
 /// of opening an editor. `-F` and `--file` are read from `root` and passed as `-m`.
+#[cfg(test)]
 pub(crate) fn scrub_git_commit_in(cmd: &str, root: &std::path::Path) -> Result<String> {
+    scrub_git_commit_with(cmd, |path| read_commit_file(root, path))
+}
+
+fn scrub_git_commit_in_ctx(cmd: &str, cx: &crate::tools::Ctx) -> Result<String> {
+    scrub_git_commit_with(cmd, |path| read_commit_file_path(&cx.path(path)))
+}
+
+fn scrub_git_commit_with(cmd: &str, mut read_file: impl FnMut(&str) -> Result<String>) -> Result<String> {
     let Some(tokens) = tokenize(cmd) else {
         anyhow::bail!("could not parse the command quoting");
     };
@@ -606,7 +614,7 @@ pub(crate) fn scrub_git_commit_in(cmd: &str, root: &std::path::Path) -> Result<S
         edits.push((*start, *end, cleaned));
     }
     for (start, end, path) in files {
-        edits.push((start, end, format!("-m {}", shell_quote(&cleaned_message(&read_commit_file(root, &path)?)?))));
+        edits.push((start, end, format!("-m {}", shell_quote(&cleaned_message(&read_file(&path)?)?))));
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut rewritten = cmd.to_string();
@@ -627,10 +635,15 @@ fn cleaned_message(text: &str) -> Result<String> {
     Ok(cleaned)
 }
 
+#[cfg(test)]
 fn read_commit_file(root: &std::path::Path, path: &str) -> Result<String> {
     let file = std::path::Path::new(path);
     let file = if file.is_absolute() { file.to_path_buf() } else { root.join(file) };
-    std::fs::read_to_string(&file).map_err(|_| anyhow::anyhow!("git commit message file {} could not be read; pass -m", file.display()))
+    read_commit_file_path(&file)
+}
+
+fn read_commit_file_path(file: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(file).map_err(|_| anyhow::anyhow!("git commit message file {} could not be read; pass -m", file.display()))
 }
 
 fn shell_quote(text: &str) -> String {
@@ -1120,5 +1133,20 @@ mod tests {
         assert!(scrub_git_commit("git commit -F -").unwrap_err().to_string().contains("needs -m"));
         assert!(writes_git("git commit -m x") && writes_git("git status && git add src"));
         assert!(!writes_git("git status") && !writes_git("git -C sub log --oneline") && !writes_git("echo git commit"));
+    }
+
+    #[test]
+    fn git_commit_message_files_follow_absolute_alias_paths() {
+        let alias = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        std::fs::write(alias.path().join("msg"), "original message\n").unwrap();
+        std::fs::write(copy.path().join("msg"), "copy message\n").unwrap();
+        let mut cx = crate::tools::test_ctx(copy.path());
+        cx.alias_root = Some(alias.path().to_path_buf());
+
+        let command = format!("git commit -F {}", alias.path().join("msg").display());
+        let rewritten = scrub_git_commit_in_ctx(&command, &cx).unwrap();
+        assert!(rewritten.contains("copy message"), "{rewritten}");
+        assert!(!rewritten.contains("original message"), "{rewritten}");
     }
 }

@@ -109,6 +109,7 @@ pub struct State {
 
 pub struct Ctx {
     pub root: PathBuf,
+    pub alias_root: Option<PathBuf>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub session_id: String,
     pub state: Arc<Mutex<State>>,
@@ -126,7 +127,12 @@ impl Ctx {
     /// Resolves a model-supplied path lexically (no symlink resolution).
     pub fn path(&self, p: &str) -> PathBuf {
         let p = p.trim();
-        let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { self.root.join(p) };
+        let path = Path::new(p);
+        let joined = if path.is_absolute() {
+            self.alias_path(path).unwrap_or_else(|| path.to_path_buf())
+        } else {
+            self.root.join(path)
+        };
         let mut out = PathBuf::new();
         for c in joined.components() {
             match c {
@@ -138,6 +144,20 @@ impl Ctx {
             }
         }
         out
+    }
+
+    fn alias_path(&self, path: &Path) -> Option<PathBuf> {
+        let suffix = path.strip_prefix(self.alias_root.as_deref()?).ok()?;
+        let mut relative = PathBuf::new();
+        for component in suffix.components() {
+            match component {
+                Component::ParentDir if !relative.pop() => return None,
+                Component::ParentDir | Component::CurDir => {}
+                Component::Normal(_) => relative.push(component),
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        Some(self.root.join(relative))
     }
 
     pub fn readable(&self, p: &str) -> Result<PathBuf> {
@@ -495,6 +515,7 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 pub(crate) fn test_ctx(root: &Path) -> Ctx {
     Ctx {
         root: root.to_path_buf(),
+        alias_root: None,
         session_id: String::new(),
         state: Arc::default(),
         cancel: Cancel::default(),
