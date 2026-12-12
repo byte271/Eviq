@@ -18,6 +18,8 @@ use crate::sandbox::Grant;
 
 const OUTPUT_CHARS: usize = 30_000;
 const WATCH_KEEP: usize = 1 << 20;
+const FAILURE_QUIET: Duration = Duration::from_secs(20);
+const FAILURE_STOP_MESSAGE: &str = "[Eviq stopped this command: its output already reports failure and it printed nothing for 20s. Re-run with a longer quiet period only if more output was expected.]";
 pub(crate) const STREAM_CONTEXT_LEN: usize = 4;
 
 /// Bounded rolling output used only for early-stop matching. The final tool result remains capped
@@ -209,6 +211,11 @@ struct ShellArgs {
     stop_on: Option<String>,
 }
 
+struct RunLimits {
+    output_chars: usize,
+    failure_quiet: Duration,
+}
+
 async fn wait_for_batch_stop(stopped: Option<Arc<AtomicBool>>) {
     let Some(stopped) = stopped else { return std::future::pending::<()>().await };
     while !stopped.load(Ordering::SeqCst) {
@@ -223,7 +230,7 @@ async fn run_one(
     limit: Duration,
     stop: Option<(Regex, String)>,
     batch_stopped: Option<Arc<AtomicBool>>,
-    output_chars: usize,
+    limits: RunLimits,
 ) -> Result<Outcome> {
     let started = Instant::now();
     let mut child = crate::reaper::spawn_async(&mut command(cx, cmd, grant)?)?;
@@ -231,14 +238,16 @@ async fn run_one(
     let pgid = child.id().map(|p| p as i32);
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
+    let failure_watch = Arc::new(Mutex::new(FailureWatch::default()));
+    let last_output = Arc::new(Mutex::new(Instant::now()));
     let stopped = Arc::new(AtomicBool::new(false));
     let stop_pattern = stop.as_ref().map(|(_, pattern)| pattern.clone());
     let stop_rule = stop.clone();
     let monitor =
         stop.map(|rule| spawn_buffer_watch(watch.clone().expect("stop watcher"), pgid, rule, stopped.clone(), batch_stopped.clone()));
     let readers = [
-        tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone())),
-        tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone())),
+        tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone(), failure_watch.clone(), last_output.clone())),
+        tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone(), failure_watch.clone(), last_output.clone())),
     ];
 
     let status = tokio::select! {
@@ -246,6 +255,7 @@ async fn run_one(
         _ = tokio::time::sleep(limit) => Err(format!("timed out after {}s", limit.as_secs())),
         _ = cx.cancel.fired() => Err("cancelled".to_string()),
         _ = wait_for_batch_stop(batch_stopped.clone()) => Err("stopped early: parallel output matched stop_on".to_string()),
+        _ = wait_for_failure_quiet(failure_watch, last_output, limits.failure_quiet) => Err(FAILURE_STOP_MESSAGE.to_string()),
     };
     if let Some(pgid) = pgid {
         // Reap the whole group: background children would otherwise outlive the call.
@@ -275,7 +285,7 @@ async fn run_one(
         status
     };
     let raw = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
-    let text = clip(&clean(&raw), output_chars);
+    let text = clip(&clean(&raw), limits.output_chars);
     let secs = started.elapsed().as_secs_f64();
     let lines = text.lines().count();
     let short = short(cmd);
@@ -292,15 +302,61 @@ async fn run_one(
                 pictures: Vec::new(),
             }
         }
-        Err(why) => Outcome {
-            content: format!("{text}\n[{why}; the process group was killed]"),
-            summary: format!("$ {short} → {why}"),
-            error: true,
-            diff: None,
-            image: None,
-            pictures: Vec::new(),
-        },
+        Err(why) => {
+            let content = if why == FAILURE_STOP_MESSAGE {
+                format!("{text}\n{why}")
+            } else {
+                format!("{text}\n[{why}; the process group was killed]")
+            };
+            Outcome { content, summary: format!("$ {short} → {why}"), error: true, diff: None, image: None, pictures: Vec::new() }
+        }
     })
+}
+
+#[derive(Default)]
+struct FailureWatch {
+    line: Vec<u8>,
+    scanned: usize,
+    failed: bool,
+}
+
+impl FailureWatch {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.failed {
+            return;
+        }
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            self.line.extend_from_slice(part);
+            let complete = part.ends_with(b"\n");
+            let candidate = String::from_utf8_lossy(&self.line[self.scanned.saturating_sub(8)..]).to_ascii_lowercase();
+            let has_failure_marker = ["fail", "exit", "tests:"].iter().any(|marker| candidate.contains(marker));
+            if self.scanned == 0 || self.line.len() <= 4_096 || complete || has_failure_marker {
+                let line = String::from_utf8_lossy(&self.line);
+                if crate::brief::output_shows_failure(&line) {
+                    self.failed = true;
+                    return;
+                }
+            }
+            self.scanned = self.line.len();
+            if complete {
+                self.line.clear();
+                self.scanned = 0;
+            } else if self.line.len() > WATCH_KEEP {
+                let drain = self.line.len() - WATCH_KEEP;
+                self.line.drain(..drain);
+                self.scanned = self.scanned.saturating_sub(drain);
+            }
+        }
+    }
+}
+
+async fn wait_for_failure_quiet(failure: Arc<Mutex<FailureWatch>>, last_output: Arc<Mutex<Instant>>, quiet: Duration) {
+    loop {
+        if failure.lock().unwrap().failed && last_output.lock().unwrap().elapsed() >= quiet {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 impl Tool for Shell {
@@ -406,13 +462,32 @@ impl Tool for Shell {
             let _write_lock =
                 if commands.iter().all(|command| super::is_read_only(command)) { None } else { cx.lock_live_workspace_write()? };
             if commands.len() == 1 {
-                return run_one(cx, &commands[0], grant, limit, stop, None, OUTPUT_CHARS).await;
+                return run_one(
+                    cx,
+                    &commands[0],
+                    grant,
+                    limit,
+                    stop,
+                    None,
+                    RunLimits { output_chars: OUTPUT_CHARS, failure_quiet: FAILURE_QUIET },
+                )
+                .await;
             }
 
             let batch_stopped = Arc::new(AtomicBool::new(false));
             let running = commands
                 .iter()
-                .map(|command| run_one(cx, command, grant, limit, stop.clone(), Some(batch_stopped.clone()), 8_000))
+                .map(|command| {
+                    run_one(
+                        cx,
+                        command,
+                        grant,
+                        limit,
+                        stop.clone(),
+                        Some(batch_stopped.clone()),
+                        RunLimits { output_chars: 8_000, failure_quiet: FAILURE_QUIET },
+                    )
+                })
                 .collect::<Vec<_>>();
             let results = join_all(running).await;
             let mut content = String::new();
@@ -746,12 +821,20 @@ fn short(cmd: &str) -> String {
     cmd.lines().next().unwrap_or("").chars().take(80).collect()
 }
 
-async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>, watch: Option<Arc<Mutex<StreamWatch>>>) {
+async fn pump(
+    mut r: impl AsyncRead + Unpin,
+    buf: Arc<Mutex<Vec<u8>>>,
+    watch: Option<Arc<Mutex<StreamWatch>>>,
+    failure_watch: Arc<Mutex<FailureWatch>>,
+    last_output: Arc<Mutex<Instant>>,
+) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = r.read(&mut chunk).await {
         if n == 0 {
             break;
         }
+        *last_output.lock().unwrap() = Instant::now();
+        failure_watch.lock().unwrap().push(&chunk[..n]);
         if let Some(watch) = &watch {
             watch.lock().unwrap().push(&chunk[..n]);
         }
@@ -774,6 +857,21 @@ pub(crate) fn clean(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
+
+    async fn run_with_failure_quiet(root: &std::path::Path, command: &str, quiet: Duration) -> Outcome {
+        let cx = test_ctx(root);
+        run_one(
+            &cx,
+            command,
+            Grant::default(),
+            Duration::from_secs(10),
+            None,
+            None,
+            RunLimits { output_chars: OUTPUT_CHARS, failure_quiet: quiet },
+        )
+        .await
+        .unwrap()
+    }
 
     #[test]
     fn cleans_escapes_and_progress() {
@@ -882,6 +980,40 @@ mod tests {
         assert!(o.error, "{}", o.content);
         assert!(o.content.contains("stopped early"), "{}", o.content);
         assert!(started.elapsed() < Duration::from_secs(3), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn visible_failure_followed_by_quiet_stops_a_foreground_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let outcome = run_with_failure_quiet(dir.path(), "printf 'test result: FAILED\\n'; sleep 60", Duration::from_millis(150)).await;
+        assert!(outcome.error, "{}", outcome.content);
+        assert!(outcome.content.ends_with(FAILURE_STOP_MESSAGE), "{}", outcome.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{} took {:?}", outcome.content, started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn continued_output_resets_the_visible_failure_quiet_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_with_failure_quiet(
+            dir.path(),
+            "printf 'test result: FAILED\\n'; sleep 0.15; echo more; exit 1",
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(outcome.error, "{}", outcome.content);
+        assert!(outcome.content.contains("more"), "{}", outcome.content);
+        assert!(!outcome.content.ends_with(FAILURE_STOP_MESSAGE), "{}", outcome.content);
+    }
+
+    #[tokio::test]
+    async fn slow_passing_command_is_not_stopped_without_failure_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let outcome = run_with_failure_quiet(dir.path(), "sleep 0.3; echo passed", Duration::from_millis(80)).await;
+        assert!(!outcome.error, "{}", outcome.content);
+        assert!(outcome.content.contains("passed"), "{}", outcome.content);
+        assert!(started.elapsed() >= Duration::from_millis(250));
     }
 
     #[tokio::test]

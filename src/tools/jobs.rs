@@ -428,13 +428,19 @@ impl Jobs {
         if kill {
             job.kill();
         }
-        let (text, lost) = job.out.lock().unwrap().since(job.read);
-        job.read = job.out.lock().unwrap().end();
+        let (text, lost, end, all_output) = {
+            let output = job.out.lock().unwrap();
+            let (text, lost) = output.since(job.read);
+            (text, lost, output.end(), output.since(0).0)
+        };
+        job.read = end;
         let mut text = clip(&clean(&text), READ_CHARS);
         if lost {
             text.insert_str(0, "[older output discarded]\n");
         }
-        Ok((text, job.state()))
+        let state = job.state();
+        let state = if crate::brief::output_shows_failure(&all_output) { format!("{state} [output reports failure]") } else { state };
+        Ok((text, state))
     }
 
     pub fn summary(&self) -> String {
@@ -635,6 +641,20 @@ mod tests {
         assert!(!cx.jobs.any_running());
         let o = JobsTool.run(json!({}), &cx).await.unwrap();
         assert!(o.content.contains("killed"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn reading_a_job_marks_failure_summaries_in_its_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let id = cx.jobs.start(&cx, "printf 'test result: FAILED\\n'; sleep 30", Default::default(), None).unwrap();
+        let pattern = Regex::new("test result: FAILED").unwrap();
+        cx.jobs.wait_for(id, Duration::from_secs(2), &cx, Some((&pattern, "test result: FAILED"))).await;
+        let (text, state) = cx.jobs.read(id, false).unwrap();
+        assert!(text.contains("test result: FAILED"), "{text}");
+        assert!(state.contains("[output reports failure]"), "{state}");
+        cx.jobs.read(id, true).unwrap();
+        cx.jobs.wait(id, Duration::from_secs(2), &cx).await;
     }
 
     #[tokio::test]
