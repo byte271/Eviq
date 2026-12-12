@@ -530,7 +530,7 @@ mod tests {
     fn live_workspace_lock_only_applies_to_the_keyed_root() {
         let root = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let key = blake3::hash(root.path().as_os_str().as_encoded_bytes()).to_hex().to_string();
+        let key = blake3::hash(crate::snapshot::canonical_root(root.path()).as_os_str().as_encoded_bytes()).to_hex().to_string();
         let project = data.path().join(&key[..16]);
         std::fs::create_dir_all(&project).unwrap();
         let mut cx = test_ctx(root.path());

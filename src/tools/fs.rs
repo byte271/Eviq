@@ -782,7 +782,7 @@ mod tests {
         stdfs::write(alias.path().join("f.txt"), "original\n").unwrap();
         let mut cx = test_ctx(copy.path());
         cx.alias_root = Some(alias.path().to_path_buf());
-        assert_eq!(cx.path(alias.path().to_str().unwrap()), copy.path().to_path_buf());
+        assert_eq!(cx.path(alias.path().to_str().unwrap()), crate::snapshot::canonical_root(copy.path()));
         let path = alias.path().join("f.txt").to_string_lossy().into_owned();
 
         let write = run(&Write, &cx, json!({"path": path, "content": "copy\n"})).await;
