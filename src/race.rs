@@ -601,6 +601,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     let ws = dir.path().join("ws");
     fs::create_dir(&ws)?;
     copy_tree(main.root(), &ws).await?;
+    let ws = crate::snapshot::canonical_root(&ws);
     let store = Store::open(&ws, &dir.path().join("data"))?;
     let (start, before) = store.snapshot()?;
     let mut settings = main.settings.clone();

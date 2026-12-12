@@ -661,6 +661,7 @@ fn start_parallel(root: &Path, data: &Path, worker: &Worker, work: Claim) -> Res
     fs::create_dir(&copy)?;
     let confined = !worker.no_sandbox && worker.sandbox && worker.mode != Some(Mode::Full);
     crate::race::copy_tree_blocking_for_worker(root, &copy, confined)?;
+    let copy = crate::snapshot::canonical_root(&copy);
     let marker = copy.join(crate::snapshot::COMPLETION_MARKER);
     if marker.exists() {
         fs::remove_file(&marker)?;

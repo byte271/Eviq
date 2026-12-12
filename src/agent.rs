@@ -4512,7 +4512,7 @@ Keep OLD as small as possible, preserve exact indentation, then output `EVIQ_DON
             return None;
         }
         let ctx = Ctx {
-            root: ws,
+            root: crate::snapshot::canonical_root(&ws),
             alias_root: None,
             session_id: self.ctx.session_id.clone(),
             state: Default::default(),

@@ -217,6 +217,7 @@ impl Agent {
                 std::fs::create_dir(&scratch)?;
                 std::fs::create_dir(&scratch_home)?;
                 crate::race::copy_tree(root, &scratch).await?;
+                let scratch = crate::snapshot::canonical_root(&scratch);
                 self.member_in_workspace(role, &scratch, None, Some(&scratch_home), brief, true).await
             }
             .await;
@@ -381,6 +382,7 @@ impl Agent {
         std::fs::create_dir(&ws)?;
         std::fs::create_dir(&home)?;
         crate::race::copy_tree(self.root(), &ws).await?;
+        let ws = crate::snapshot::canonical_root(&ws);
         let source = Store::open(&ws, &data)?;
         let (start, before) = source.snapshot()?;
         let rework = steps.iter().position(|r| r.writes).unwrap_or(0);

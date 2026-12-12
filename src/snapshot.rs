@@ -142,13 +142,18 @@ fn index_path(data_dir: &Path, root: &Path) -> PathBuf {
     data_dir.join(format!("index-{key}.json"))
 }
 
+pub(crate) fn canonical_root(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
 impl Store {
     /// Opens the store for `root`, kept under `data_dir` so the workspace itself is never touched.
     pub fn open(root: &Path, data_dir: &Path) -> Result<Self> {
+        let root = canonical_root(root);
         let dir = data_dir.join("objects");
-        let index_path = index_path(data_dir, root);
+        let index_path = index_path(data_dir, &root);
         let index = fs::read(&index_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Ok(Self { root: root.to_path_buf(), dir, index_path, index: Mutex::new(index) })
+        Ok(Self { root, dir, index_path, index: Mutex::new(index) })
     }
 
     pub fn root(&self) -> &Path {
@@ -162,10 +167,11 @@ impl Store {
 
     /// The same object store, applied to another directory (a private copy of the workspace).
     pub fn fork(&self, root: &Path) -> Self {
+        let root = canonical_root(root);
         let data = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
-        let index_path = index_path(&data, root);
+        let index_path = index_path(&data, &root);
         let index = fs::read(&index_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { root: root.to_path_buf(), dir: self.dir.clone(), index_path, index: Mutex::new(index) }
+        Self { root, dir: self.dir.clone(), index_path, index: Mutex::new(index) }
     }
 
     /// Captures the current workspace. Returns the manifest's own digest and the manifest.
@@ -727,6 +733,20 @@ mod tests {
         assert!(!objects.exists());
         store.snapshot().unwrap();
         assert!(objects.is_dir());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn store_roots_are_canonicalized() {
+        let real = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let link_parent = tempfile::tempdir().unwrap();
+        let link = link_parent.path().join("workspace-link");
+        symlink(real.path(), &link).unwrap();
+
+        let store = Store::open(&link, data.path()).unwrap();
+        assert_eq!(store.root(), real.path().canonicalize().unwrap());
+        assert_eq!(store.fork(&link).root(), real.path().canonicalize().unwrap());
     }
 
     #[test]

@@ -254,9 +254,10 @@ Raw output:
         }
         let dir = crate::race::WorkspaceCopy::create(self.session.dir.as_deref(), "proof", "eviq-proof-")?;
         crate::race::copy_tree(self.root(), dir.path()).await?;
-        let copy = store.fork(dir.path());
+        let root = crate::snapshot::canonical_root(dir.path());
+        let copy = store.fork(&root);
         let ctx = Ctx {
-            root: dir.path().to_path_buf(),
+            root,
             alias_root: None,
             session_id: self.ctx.session_id.clone(),
             state: Default::default(),
