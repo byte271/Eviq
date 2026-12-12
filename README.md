@@ -1,164 +1,122 @@
 <div align="center">
 
+<img src="desktop/src-tauri/icons/icon.png" alt="Eviq icon" width="96">
+
 # Eviq
 
-A local-first coding agent for the terminal and desktop.
+**A private coding agent that works where your code lives.**
 
-[![Latest release](https://img.shields.io/github/v/release/byte271/Eviq)](https://github.com/byte271/Eviq/releases/latest)
+Eviq pairs frontier and local models with a durable record of your workspace, so every edit, command, decision and checkpoint stays visible and reversible.
+
+[![Download](https://img.shields.io/badge/download-v0.1.1-7c3aed)](https://github.com/byte271/Eviq/releases/latest)
 [![License](https://img.shields.io/github/license/byte271/Eviq)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/byte271/Eviq/ci.yml?label=CI)](https://github.com/byte271/Eviq/actions/workflows/ci.yml)
 
-[Install](#install) · [Quick start](#quick-start) · [Docs](#docs) · [Tutorial](docs/TUTORIAL.md) · [Changelog](CHANGELOG.md)
+[**Download**](#download) · [**Quick start**](#quick-start) · [**Tutorial**](docs/TUTORIAL.md) · [**Desktop guide**](desktop/README.md) · [**Releases**](https://github.com/byte271/Eviq/releases)
+
+<img src="docs/images/welcome.png" alt="Eviq welcome screen" width="880">
 
 </div>
 
-<img src="docs/images/welcome.png" alt="Eviq waiting for a task: the name, the prompt, and the current mode" width="880">
+## Download
 
-Eviq pairs a language model with a durable local record of the workspace, task and observed work. The CLI is a single executable, and the desktop app starts the same local core.
+Download the latest command-line application from [GitHub Releases](https://github.com/byte271/Eviq/releases/latest), or use a direct package link:
 
-There is no Eviq account or telemetry; model requests go only to the provider you choose. `v0.1.1` is the first stable release. Review actions and use version control: snapshots are not a backup.
-
-## Why Eviq
-
-- The workspace and observed tool results are the source of truth; the model does not have to remember them.
-- The transcript is append-only. Older turns fold into excerpts, while recall can search the original text.
-- Completion claims are checked against evidence Eviq observed, such as a passing check or an existing file.
-- Snapshots before prompts and after changed steps let `/undo` restore workspace and conversation state.
-- The sandbox confines commands on supported Linux and macOS systems. Windows has no filesystem sandbox yet.
-- Provider and model capabilities determine the request protocol and supported reasoning options.
-
-## Install
-
-| Platform | Command |
+| Platform | Package |
 |---|---|
-| Linux and macOS CLI | `curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh \| sh -s -- --version v0.1.1` |
-| Windows CLI | No prebuilt CLI archive is published; install from source below. Windows has no filesystem sandbox. |
-| Desktop app | [GitHub Releases](https://github.com/byte271/Eviq/releases) publishes CLI archives, not desktop packages. See the [desktop guide](desktop/README.md) for Linux build instructions. |
-| From source | `cargo install --git https://github.com/byte271/Eviq --tag v0.1.1 --locked` |
+| macOS Apple silicon | [eviq-macos-arm64.tar.gz](https://github.com/byte271/Eviq/releases/latest/download/eviq-macos-arm64.tar.gz) |
+| macOS Intel | [eviq-macos-x86_64.tar.gz](https://github.com/byte271/Eviq/releases/latest/download/eviq-macos-x86_64.tar.gz) |
+| Linux x86_64 | [eviq-linux-x86_64.tar.gz](https://github.com/byte271/Eviq/releases/latest/download/eviq-linux-x86_64.tar.gz) |
+| Linux ARM64 | [eviq-linux-aarch64.tar.gz](https://github.com/byte271/Eviq/releases/latest/download/eviq-linux-aarch64.tar.gz) |
 
-The release workflow publishes CLI archives for Linux x86_64 and aarch64, and macOS Intel and Apple silicon. The desktop CI builds a macOS app, but it does not attach desktop packages to GitHub Releases.
+Each package has a matching `.sha256` file in the release. On Linux and macOS, the installer downloads, verifies and smoke-tests the right package:
 
-The installer downloads over HTTPS, checks SHA-256, runs the binary before replacing an existing install, and leaves the existing install untouched if a step fails. It installs under `~/.local/bin` by default, accepts `--prefix DIR`, and supports `--from-source` when a prebuilt archive is unavailable.
+```sh
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.1.1
+```
+
+Windows and desktop-installer packages are not attached to GitHub Releases yet. The desktop app can be built from source with the [desktop guide](desktop/README.md); Windows currently has no filesystem sandbox.
 
 ## Quick start
 
-1. Configure a provider with `eviq login`, or set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. `eviq login chatgpt` starts the official ChatGPT sign-in.
-2. Open a project: `cd your-project && eviq`.
-3. Type a task, review any approval cards, and inspect the resulting diff.
+```sh
+# 1. Configure a provider
+eviq login
 
-For a one-shot answer on stdout, run `eviq -p "explain src/lib.rs"`.
+# 2. Open a project
+cd your-project
 
-## A session
+# 3. Start working
+eviq
+```
 
-<img src="docs/images/session.png" alt="Eviq reading a file, showing the edit in red and green, and recording a checkpoint" width="880">
+Or ask once from the command line:
 
-Eviq streams work as steps: reads and searches collapse, edits show their diff, and commands show their exit status. A message entered while it works is queued for the end of the task.
+```sh
+eviq -p "explain src/lib.rs"
+```
 
-| Key | Does |
+Eviq supports Anthropic, OpenAI, OpenRouter, Gemini, DeepSeek, Groq, Mistral, Qwen, Hugging Face, Ollama and custom OpenAI-compatible endpoints.
+
+## Why Eviq
+
+|  |  |
+|---|---|
+| **Private by default**<br>No Eviq account. No telemetry. Model requests go only to the provider you choose. | **Evidence before completion**<br>Completion claims are checked against observed evidence such as passing checks and changed files. |
+| **Rewind real work**<br>Snapshots before prompts and after changed steps power undo, redo, rewind and diff inspection. | **Visible execution**<br>Reads collapse, edits show diffs, commands show output, approvals stay in the transcript. |
+| **Teams and Max mode**<br>Delegate independent parts, run isolated attempts in parallel, review every transcript and adopt the best result. | **A sandboxed workspace**<br>Linux uses Landlock and macOS uses Seatbelt; permission modes decide what can write, install or use the network. |
+
+## Watch every step
+
+<img src="docs/images/session.png" alt="Eviq editing code with a visible diff and checkpoint" width="880">
+
+Eviq streams work as inspectable steps instead of hiding execution behind a final answer. A message entered while it works is queued for the end of the task.
+
+| Key or command | Does |
 |---|---|
 | `Enter` | Queue a message for after the task |
 | `Ctrl+s` | Send a message after the current step |
-| `Ctrl+o` | Open or close a collapsed tool call, thought or diff |
+| `Ctrl+o` | Open or close a tool call, thought or diff |
 | `Esc` | Stop the current step |
-| `/undo` | Restore the workspace and conversation to before the last prompt |
+| `/undo` `/redo` `/rewind` | Move through workspace and conversation checkpoints |
+| `/review` | Ask a fresh reviewer to inspect changes |
+| `/race N TASK` | Run independent attempts in private copies |
+| `/usage` | Show token use, including delegated work |
 
-## Features
-
-### Desktop app
-
-- Settings manages providers, custom OpenAI-compatible endpoints, models, permission mode, reasoning effort, appearance and tools. A model switch requires a connection test.
-- Six themes each have light and dark schemes. Zoom is available in Settings and with `Ctrl +`, `Ctrl −` and `Ctrl 0`.
-- Approval and question cards keep decisions in the conversation. Team-member conversations are read-only, and finished work expands from its “Worked for …” line.
-- The Remote settings page pairs an iPhone with the open project using a short-lived QR code and confirmation digits; an optional Tailscale route supports reconnecting away from the local network.
-- Saved provider keys use the operating system keychain, not a desktop plaintext file; a session-only option is available. The app offers to move a CLI key only with your consent; the CLI does not read the desktop keychain. See the [desktop guide](desktop/README.md).
+## Terminal and desktop
 
 ### Terminal
 
-- The terminal UI shows a live task list, diffs, approvals, checks and session history.
-- `EVIQ.md` takes priority over `AGENTS.md` and `CLAUDE.md`. In trusted workspaces, `--ecosystem` can load `claude-code`, `codex`, `cursor`, `open-code` or `gemini-cli` instructions and command aliases. Desktop uses the profile selected during setup; untrusted workspaces do not load profile files.
-- Visible failure output can stop a foreground command after a quiet period. The shell also supports background jobs and parallel read-only command waves.
-- `/watch` can apply or explain saved editor comments ending in `eviq!` or `eviq?`.
+The terminal UI is a single executable with durable sessions, task recovery, exact recall, background jobs, shell approvals, project instructions and editor-watch comments. `EVIQ.md` takes priority over `AGENTS.md` and `CLAUDE.md`.
 
-### Agents, teams and Max
+### Desktop
 
-- Writing subagents use role-specific prompts and separate private copies. A worker at its step limit gets a final turn to report what it completed and what remains. Nested delegation is not enabled.
-- `/race` and Eviq Max run attempts in isolated copies. Max can delegate independent parts to a writing team; small tasks can stay with the lead. Each attempt receives an independent review, and one failed attempt does not discard other results.
-- Transcripts for all attempts are retained, including attempts that were not adopted.
+Eviq Desktop starts the same local core for each project. It includes provider and model settings, custom endpoints, themes, window-wide zoom, approval and question cards, read-only team conversations and expandable “Worked for …” transcripts. The Remote page pairs an iPhone with the open project through a short-lived QR code, with an optional Tailscale route for reconnecting away from the local network.
 
-### Models and providers
+Provider keys can use the operating-system keychain. The desktop app does not install an autostart entry or tray service.
 
-- `eviq setup` chooses an endpoint; `eviq doctor` checks configuration, connectivity, sandbox and workspace. Choose a preset, a local Ollama endpoint, or a custom OpenAI-compatible endpoint. Claude subscription plans cannot be used by third-party tools.
-- Seventeen built-in provider presets include OpenRouter, Gemini, DeepSeek, Groq, Mistral, Qwen and Hugging Face. For Ollama, set `EVIQ_PROVIDER=openai`, `EVIQ_BASE_URL=http://localhost:11434/v1` and `EVIQ_MODEL=qwen3-coder`.
-- Reasoning effort and wire protocol adapt to provider support.
-- `/usage` includes token use from subagents and Max attempts.
+## Choose how much control Eviq has
 
-### Web search
-
-- `web_search` uses configured search providers first and keyless TinyFish by default. Using search sends the query to that service.
-- Pages are returned as Markdown. Chrome handles sites that need JavaScript or a sign-in; saved logins are filled only after approval, and Eviq does not see the password.
-
-## Permission modes
-
-| Mode | Edits | Commands | Shell network and installs | Sandbox |
-|---|---|---|---|---|
-| `plan` | Refused | Read-only commands only | Shell writes, network commands and installs are refused; read-only fetch tools may run | On where supported |
-| `ask` | Ask before every write | Ask before every non-read-only command | Ask | On where supported |
-| `guarded` | Rewindable workspace edits run | Read-only commands run; other commands ask | Ask | On where supported |
-| `auto` | Run | Ordinary commands run; recognized high-risk commands ask | Ask unless separately approved | On where supported |
-| `go` | Run | Ordinary commands run; destructive and push commands ask | Ask | On where supported |
-| `full` | Run | Run; high-risk shell commands ask in interactive sessions | Run | Off |
-
-The sandbox is unavailable on Windows. `eviq -p --mode full "..."` is unattended and automatically allows recognized high-risk shell commands. Use it only in a disposable environment. The desktop bridge never enables unattended full mode.
-
-## Commands you will use
-
-| Command | Does |
+| Mode | Behavior |
 |---|---|
-| `eviq -c` / `eviq --resume ID` | Continue the last session or resume one by ID or name |
-| `/init` | Write `EVIQ.md` from the repository |
-| `/check COMMAND` | Set the command that must pass after a change |
-| `/undo`, `/redo`, `/rewind`, `/diff` | Restore a step, redo it, choose a checkpoint, or inspect changes |
-| `/mode`, `/model`, `/think` | Choose permission mode, provider/model, or reasoning effort |
-| `/usage` | Show session tokens, including delegated work |
-| `/review` | Ask a fresh reviewer to inspect changes |
-| `/race N TASK` | Run independent attempts in private copies |
-| `eviq -p --max TASK` | Run Eviq Max in print mode; default is four attempts |
+| `plan` | No edits; read-only commands only |
+| `ask` | Ask before writes and non-read-only commands |
+| `guarded` | Rewindable edits run; risky commands ask |
+| `auto` | Ordinary work runs; recognized high-risk commands ask |
+| `go` | Sandboxed execution; destructive and push commands ask |
+| `full` | Unrestricted mode for disposable environments only |
 
-`/help` lists commands; `/help COMMAND` explains one.
+The sandbox is unavailable on Windows. Browser and desktop control operate outside the filesystem sandbox and need careful approval. Snapshots skip `.git`, ignored files and files over 16 MiB; snapshots are not a backup.
 
-## Privacy: what leaves the machine
+## Privacy
 
-Model requests go to the endpoint you selected. Search queries go to a configured service or, by default, keyless TinyFish. MCP servers, web fetches and approved tool calls can also access external services. There is no telemetry or Eviq account. On Linux, sessions and snapshots are stored under `~/.local/share/eviq` by default; see [local data retention](SECURITY.md#local-data-retention).
+There is no telemetry and no hosted Eviq service. Model requests go to the endpoint you selected. Search queries go to your configured search service or, by default, keyless TinyFish. MCP servers, web fetches and approved tool calls can also access external services.
 
-`eviq api serve` exposes a loopback-only API broker for credentials you explicitly stored through `eviq login` or `eviq setup`.
+`eviq api serve` exposes a loopback-only API broker for credentials you explicitly stored through `eviq login` or `eviq setup`. On Linux, sessions and snapshots are stored under `~/.local/share/eviq` by default; see [local data retention](SECURITY.md#local-data-retention).
 
-## MCP
+## Documentation
 
-MCP supports stdio and managed Streamable HTTP. For example:
-
-```toml
-[mcp.example]
-url = "https://example.com/mcp"
-disabled_tools = ["write_record"]
-```
-
-Streamable HTTP accepts JSON and SSE responses; legacy HTTP+SSE can use `transport = "sse"` when the server advertises a same-origin POST endpoint. On Linux, OAuth authorization is explicit with `eviq mcp authorize NAME` and PKCE; tokens are stored locally with owner-only permissions. Automatic discovery, registration and token refresh are not supported.
-
-`eviq mcp import SOURCE FILE` previews an explicit config file; `SOURCE` is `claude-code`, `cursor`, `codex` or `open-code`. Review it and rerun with `--apply` to add servers. It does not start servers, overwrite names, or copy environment variables, headers, OAuth settings, trust or credentials; review arguments and URLs for embedded secrets. OAuth discovery, registration and token refresh are not automatic.
-
-## Move a session
-
-`eviq export handoff.eviq` exports the latest closed session without workspace files. Use `--code diff` for changes since the last task started or `--code full` for workspace and checkpoint history. `--redact` masks common personal identifiers and refuses code that would need the same treatment; review the file before sharing.
-
-Export prints a SHA-256 digest and a separate key. Share the key privately and verify the digest with the sender. In the destination workspace, run `eviq import handoff.eviq --sha256 DIGEST --scan-only`, review the report, then repeat with `--yes` to restore. Full imports need an empty workspace; diff imports need files matching the recorded base. Imported workspaces do not load project instructions until explicitly trusted.
-
-## Docs
-
-[Tutorial](docs/TUTORIAL.md) · [GitHub Releases](https://github.com/byte271/Eviq/releases) · [Design](DESIGN.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Desktop guide](desktop/README.md)
-
-## Contributing
-
-[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+[Tutorial](docs/TUTORIAL.md) · [Design](DESIGN.md) · [Desktop guide](desktop/README.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
 
