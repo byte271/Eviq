@@ -15,8 +15,8 @@ mod context;
 mod desktop;
 mod diff;
 mod doctor;
-mod ensemble;
 mod ecosystem;
+mod ensemble;
 mod hook;
 mod html;
 mod import;
@@ -1174,7 +1174,8 @@ async fn run(cli: Cli) -> Result<()> {
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
     agent.roles = role::available(&root, config::config_dir().as_deref(), trusted);
     if let Some(spec) = std::env::var("EVIQ_ENSEMBLE").ok().filter(|spec| !spec.is_empty()) {
-        let external: Vec<_> = ensemble::roles(&spec).into_iter().filter(|role| !agent.roles.iter().any(|known| known.name == role.name)).collect();
+        let external: Vec<_> =
+            ensemble::roles(&spec).into_iter().filter(|role| !agent.roles.iter().any(|known| known.name == role.name)).collect();
         if !external.is_empty() {
             agent.roles.extend(external);
             agent.settings.system.push_str("\n\n");

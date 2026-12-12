@@ -128,11 +128,7 @@ impl Ctx {
     pub fn path(&self, p: &str) -> PathBuf {
         let p = p.trim();
         let path = Path::new(p);
-        let joined = if path.is_absolute() {
-            self.alias_path(path).unwrap_or_else(|| path.to_path_buf())
-        } else {
-            self.root.join(path)
-        };
+        let joined = if path.is_absolute() { self.alias_path(path).unwrap_or_else(|| path.to_path_buf()) } else { self.root.join(path) };
         let mut out = PathBuf::new();
         for c in joined.components() {
             match c {

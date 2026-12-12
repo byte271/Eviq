@@ -375,10 +375,7 @@ impl Agent {
         };
         for (index, usage) in pending.iter().copied().enumerate() {
             if let Err(error) = self.session.record(Record::Delegated { u: usage }) {
-                self.pending_delegated
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .extend_from_slice(&pending[index..]);
+                self.pending_delegated.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend_from_slice(&pending[index..]);
                 return Err(error);
             }
         }
@@ -2116,7 +2113,9 @@ impl Agent {
                                 Approval::Deny(why) => {
                                     self.brief.lock().unwrap().record_decline(&title, &why);
                                     if why.trim().is_empty() {
-                                        Err(Outcome::fail("The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach."))
+                                        Err(Outcome::fail(
+                                            "The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach.",
+                                        ))
                                     } else {
                                         Err(Outcome::fail(format!("The user declined this call: {why}")))
                                     }
@@ -2177,7 +2176,9 @@ impl Agent {
                                 Approval::Deny(why) => {
                                     self.brief.lock().unwrap().record_decline(&title, &why);
                                     if why.trim().is_empty() {
-                                        Err(Outcome::fail("The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach."))
+                                        Err(Outcome::fail(
+                                            "The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach.",
+                                        ))
                                     } else {
                                         Err(Outcome::fail(format!("The user declined this call: {why}")))
                                     }
@@ -2344,7 +2345,9 @@ impl Agent {
                     Approval::Deny(why) => {
                         self.brief.lock().unwrap().record_decline(&title, &why);
                         if why.trim().is_empty() {
-                            Err(Outcome::fail("The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach."))
+                            Err(Outcome::fail(
+                                "The user declined this call, so it did not run. Do not retry it or report its result; ask or choose another approach.",
+                            ))
                         } else {
                             Err(Outcome::fail(format!("The user declined this call: {why}")))
                         }
@@ -6332,8 +6335,26 @@ fn repair_intent_prompt(text: &str, evidence: Evidence) -> bool {
     evidence == Evidence::CheckFailed
         || (!informational_prompt(&lower)
             && [
-                "fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify", "修复", "修", "实现", "改", "修改",
-                "更新", "添加", "新增", "创建", "重构", "删除",
+                "fix",
+                "repair",
+                "implement",
+                "update",
+                "change",
+                "edit",
+                "add",
+                "create",
+                "modify",
+                "修复",
+                "修",
+                "实现",
+                "改",
+                "修改",
+                "更新",
+                "添加",
+                "新增",
+                "创建",
+                "重构",
+                "删除",
             ]
             .iter()
             .any(|word| lower.contains(word)))
@@ -6668,13 +6689,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = json!({"command": "git status"});
         let risk = crate::policy::shell_risk(&input).unwrap();
-        let mut a = agent(
-            dir.path(),
-            vec![
-                vec![tool("risk", "shell", input)],
-                vec![Block::Text { text: "I will stop here.".into() }],
-            ],
-        );
+        let mut a = agent(dir.path(), vec![vec![tool("risk", "shell", input)], vec![Block::Text { text: "I will stop here.".into() }]]);
         a.prompt("check git status", &mut Recorder::default()).await.unwrap();
         let outcome = a
             .session
@@ -6843,10 +6858,8 @@ pub(crate) mod tests {
     async fn hosted_max_effort_does_not_interrupt_long_thinking() {
         let dir = tempfile::tempdir().unwrap();
         let long = "reason ".repeat(3_000);
-        let mut scripted = Script::new(vec![vec![
-            Block::Thinking { text: long, signature: String::new() },
-            Block::Text { text: "Done.".into() },
-        ]]);
+        let mut scripted =
+            Script::new(vec![vec![Block::Thinking { text: long, signature: String::new() }, Block::Text { text: "Done.".into() }]]);
         scripted.effort_override = Some(crate::provider::Effort::Max);
         let mut a = agent(dir.path(), Vec::new());
         a.provider = Arc::new(Provider::Script(scripted));
@@ -6886,10 +6899,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut a = agent(
             dir.path(),
-            vec![
-                vec![tool("read-1", "read", json!({"path": "a.txt"}))],
-                vec![Block::Text { text: "The change is complete.".into() }],
-            ],
+            vec![vec![tool("read-1", "read", json!({"path": "a.txt"}))], vec![Block::Text { text: "The change is complete.".into() }]],
         );
         a.settings.max_steps = 1;
 
@@ -6905,9 +6915,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn three_step_warning_is_added_at_the_configured_boundary() {
         let dir = tempfile::tempdir().unwrap();
-        let mut turns = (0..7)
-            .map(|n| vec![tool(&format!("read-{n}"), "read", json!({"path": "a.txt"}))])
-            .collect::<Vec<_>>();
+        let mut turns = (0..7).map(|n| vec![tool(&format!("read-{n}"), "read", json!({"path": "a.txt"}))]).collect::<Vec<_>>();
         turns.push(vec![Block::Text { text: "Finished.".into() }]);
         let mut a = agent(dir.path(), turns);
         a.settings.max_steps = 10;
@@ -6951,14 +6959,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn hosted_provider_retries_empty_replies_and_only_nudges_on_the_second_retry() {
         let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(
-            dir.path(),
-            vec![
-                Vec::new(),
-                Vec::new(),
-                vec![Block::Text { text: "Done.".into() }],
-            ],
-        );
+        let mut a = agent(dir.path(), vec![Vec::new(), Vec::new(), vec![Block::Text { text: "Done.".into() }]]);
         assert!(!a.settings.small_model);
         assert!(!a.provider.is_local());
         let mut host = Recorder::default();
@@ -6967,9 +6968,11 @@ pub(crate) mod tests {
         let seen = script(&a).seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert!(!seen[1].messages.iter().any(|message| message.text().contains("Your last reply was empty")));
-        assert!(seen[2].messages.iter().any(|message| {
-            message.text().contains("[Eviq] Your last reply was empty. Give the next tool call or your final answer.")
-        }));
+        assert!(
+            seen[2].messages.iter().any(|message| {
+                message.text().contains("[Eviq] Your last reply was empty. Give the next tool call or your final answer.")
+            })
+        );
         assert!(!host.events.iter().any(|event| matches!(event, Event::Notice { text } if text.contains("empty reply"))));
     }
 
@@ -7829,7 +7832,8 @@ pub(crate) mod tests {
 
     #[test]
     fn chinese_question_prompts_are_informational() {
-        for prompt in ["为什么失败", "怎么使用", "是什么", "什么是验证", "解释一下", "能修复吗", "还有问题？", "还有问题?"] {
+        for prompt in ["为什么失败", "怎么使用", "是什么", "什么是验证", "解释一下", "能修复吗", "还有问题？", "还有问题?"]
+        {
             assert!(informational_prompt(prompt), "{prompt}");
         }
     }
@@ -7843,12 +7847,10 @@ pub(crate) mod tests {
 
     #[test]
     fn chinese_missing_verification_requires_an_admission_and_reason() {
-        for admission in ["未验证", "没有验证", "没验证", "无法运行", "不能运行", "没法运行", "没有运行", "未运行"] {
+        for admission in ["未验证", "没有验证", "没验证", "无法运行", "不能运行", "没法运行", "没有运行", "未运行"]
+        {
             for reason in ["因为", "由于", "没有测试", "未安装", "没有安装", "不可用", "缺少"] {
-                assert!(
-                    explains_missing_verification(&format!("{admission}，{reason}必要依赖。")),
-                    "{admission} / {reason}"
-                );
+                assert!(explains_missing_verification(&format!("{admission}，{reason}必要依赖。")), "{admission} / {reason}");
             }
             assert!(!explains_missing_verification(admission), "{admission}");
         }

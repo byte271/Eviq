@@ -503,9 +503,7 @@ impl Host for DesktopHost {
         if response["skip"] == true {
             return Some(Vec::new());
         }
-        response["answers"].as_array().map(|answers| {
-            answers.iter().map(|answer| answer.as_str().unwrap_or("").to_owned()).collect()
-        })
+        response["answers"].as_array().map(|answers| answers.iter().map(|answer| answer.as_str().unwrap_or("").to_owned()).collect())
     }
 
     fn steer(&mut self) -> Vec<String> {
@@ -545,9 +543,13 @@ fn chat_history(messages: &[Message]) -> Vec<Value> {
                 .next()
                 .map_or("", |text| {
                     let text = text.strip_prefix("[Eviq] The user added while you worked: ").unwrap_or(text);
-                    text.split("
+                    text.split(
+                        "
 
-[Eviq] ").next().unwrap_or(text)
+[Eviq] ",
+                    )
+                    .next()
+                    .unwrap_or(text)
                 });
             if !text.trim().is_empty() {
                 history.push(json!({ "role": Role::User, "text": text }));

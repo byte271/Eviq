@@ -163,8 +163,7 @@ fn desktop_ask_answers_the_model_question() {
     let events = ask_frame(serde_json::json!({"id": 1, "answers": ["yes"]}));
     assert!(
         events.iter().any(|event| {
-            event["type"] == "result"
-                && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("Q: Which option?\nA: yes"))
+            event["type"] == "result" && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("Q: Which option?\nA: yes"))
         }),
         "{events:#?}"
     );

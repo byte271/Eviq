@@ -175,10 +175,7 @@ impl Agent {
         };
         if role.external.is_some() && !role.scratch {
             let (steps, rounds) = external_team_steps(&self.roles, role);
-            return self
-                .team(&steps, rounds, prompt, &what)
-                .await
-                .unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
+            return self.team(&steps, rounds, prompt, &what).await.unwrap_or_else(|e| Outcome::fail(format!("The subagent failed: {e:#}")));
         }
         if role.writes && !role.scratch {
             let steps: Option<Vec<&AgentRole>> = if role.steps.is_empty() {
@@ -226,9 +223,7 @@ impl Agent {
             drop(copy);
             return result.unwrap_or_else(MemberOutput::failed);
         }
-        self.member_in_workspace(role, root, data, home, brief, false)
-            .await
-            .unwrap_or_else(MemberOutput::failed)
+        self.member_in_workspace(role, root, data, home, brief, false).await.unwrap_or_else(MemberOutput::failed)
     }
 
     async fn member_in_workspace(
@@ -612,11 +607,7 @@ impl Host for Confined {
     }
 
     fn confirm_shell_risk(&mut self, _: &Value, _: &str) -> std::result::Result<(), String> {
-        if crate::policy::unattended_full() {
-            Ok(())
-        } else {
-            Err("This command needs explicit interactive approval.".into())
-        }
+        if crate::policy::unattended_full() { Ok(()) } else { Err("This command needs explicit interactive approval.".into()) }
     }
 }
 

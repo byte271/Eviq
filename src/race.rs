@@ -9,8 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agent::{Agent, Event, Host};
 use crate::cancel::Cancel;
-use crate::policy::{Mode, Policy};
 use crate::message::Usage;
+use crate::policy::{Mode, Policy};
 use crate::session::{Record, Session};
 use crate::snapshot::{self, Change, Manifest, Store};
 use crate::subagent::Confined;
@@ -230,10 +230,7 @@ impl Attempt {
         let after = crate::snapshot::manifest_preserving_untouched_ignored(self.source.root(), &self.before, &self.after)?;
         if let Err(error) = dest.merge(&self.source, &self.before, &after) {
             if format!("{error:#}").contains("changed in the workspace") {
-                return Err(anyhow!(
-                    "The original workspace at {} was modified while race attempts ran: {error:#}",
-                    dest.root().display()
-                ));
+                return Err(anyhow!("The original workspace at {} was modified while race attempts ran: {error:#}", dest.root().display()));
             }
             return Err(error);
         }
@@ -287,17 +284,10 @@ pub(crate) enum Progress {
     Finished { n: usize, summary: String },
 }
 
-pub(crate) fn preserve_nonadopted_artifacts(
-    attempts: &[Attempt],
-    adopted: Option<usize>,
-    parent: &Session,
-    host: &mut dyn Host,
-) {
+pub(crate) fn preserve_nonadopted_artifacts(attempts: &[Attempt], adopted: Option<usize>, parent: &Session, host: &mut dyn Host) {
     for attempt in attempts.iter().filter(|attempt| Some(attempt.n) != adopted) {
         if let Err(error) = attempt.preserve_artifacts(parent) {
-            host.event(Event::Notice {
-                text: format!("Could not preserve artifacts for race attempt {}: {error:#}", attempt.n),
-            });
+            host.event(Event::Notice { text: format!("Could not preserve artifacts for race attempt {}: {error:#}", attempt.n) });
         }
     }
 }
@@ -525,28 +515,26 @@ pub(crate) async fn run_with_progress(
     if main.policy.mode == Mode::Plan {
         bail!("Race attempts cannot run in read-only plan mode.");
     }
-    let attempts = (1..=n).map(|k| {
-        async move {
-            progress(Progress::Started(k));
-            let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
-            let a = attempt(main, k, &task, max, cancel, prompt).await;
-            match &a {
-                Ok(a) => {
-                    done(a);
-                    let summary = if let Some(error) = &a.error {
-                        format!("failed: {}", crate::redact::redact(error))
-                    } else {
-                        let check = if a.checked { "check passed" } else { "not verified" };
-                        format!("{check}; {} files +{} -{}", a.changes.len(), a.added, a.removed)
-                    };
-                    progress(Progress::Finished { n: k, summary });
-                }
-                Err(error) => {
-                    progress(Progress::Finished { n: k, summary: format!("failed: {}", crate::redact::redact(&format!("{error:#}"))) });
-                }
+    let attempts = (1..=n).map(|k| async move {
+        progress(Progress::Started(k));
+        let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
+        let a = attempt(main, k, &task, max, cancel, prompt).await;
+        match &a {
+            Ok(a) => {
+                done(a);
+                let summary = if let Some(error) = &a.error {
+                    format!("failed: {}", crate::redact::redact(error))
+                } else {
+                    let check = if a.checked { "check passed" } else { "not verified" };
+                    format!("{check}; {} files +{} -{}", a.changes.len(), a.added, a.removed)
+                };
+                progress(Progress::Finished { n: k, summary });
             }
-            (k, a)
+            Err(error) => {
+                progress(Progress::Finished { n: k, summary: format!("failed: {}", crate::redact::redact(&format!("{error:#}"))) });
+            }
         }
+        (k, a)
     });
     let out = collect_attempts(futures_util::future::join_all(attempts).await)?;
     Ok(out)
@@ -564,9 +552,7 @@ pub(crate) fn rebase_paths(text: &str, from: &Path, to: &Path) -> String {
         let end = start + from.len();
         let boundary = match rest[end..].chars().next() {
             None => true,
-            Some(c) => {
-                c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | ';' | ':' | ')' | ']' | '}' | '>')
-            }
+            Some(c) => c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | ';' | ':' | ')' | ']' | '}' | '>'),
         };
         if boundary {
             out.push_str(&rest[..start]);
@@ -1299,7 +1285,10 @@ mod tests {
         assert_eq!(got[0].versions("check.log").unwrap().1, b"checked\n");
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
         let first = seen[0].messages[0].text();
-        assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.contains(&got[0].root.join("request.txt").display().to_string()), "{first}");
+        assert!(
+            first.starts_with("[Eviq Max: attempt 1 of 1") && first.contains(&got[0].root.join("request.txt").display().to_string()),
+            "{first}"
+        );
         assert!(!first.contains(&main.root().display().to_string()), "{first}");
         assert!(seen[0].tools.iter().any(|t| t.name == "task"));
         assert!(seen[0].tools.iter().any(|t| t.name == "recall"));
@@ -1347,11 +1336,7 @@ mod tests {
         let main = crate::agent::tests::agent(
             dir.path(),
             vec![
-                vec![crate::agent::tests::tool(
-                    "write",
-                    "write",
-                    serde_json::json!({"path": path, "content": "adopted\n"}),
-                )],
+                vec![crate::agent::tests::tool("write", "write", serde_json::json!({"path": path, "content": "adopted\n"}))],
                 vec![Block::Text { text: "Wrote the solution.".into() }],
             ],
         );
@@ -1378,11 +1363,7 @@ mod tests {
         let main = crate::agent::tests::agent(
             dir.path(),
             vec![
-                vec![crate::agent::tests::tool(
-                    "write",
-                    "write",
-                    serde_json::json!({"path": path, "content": "attempt\n"}),
-                )],
+                vec![crate::agent::tests::tool("write", "write", serde_json::json!({"path": path, "content": "attempt\n"}))],
                 vec![Block::Text { text: "Wrote the solution.".into() }],
             ],
         );
@@ -1404,10 +1385,7 @@ mod tests {
         run_with_progress(&main, 1, "do task", false, &Cancel::default(), &done, &progress).await.unwrap();
         assert_eq!(
             *events.lock().unwrap(),
-            [
-                Progress::Started(1),
-                Progress::Finished { n: 1, summary: "not verified; 0 files +0 -0".into() }
-            ]
+            [Progress::Started(1), Progress::Finished { n: 1, summary: "not verified; 0 files +0 -0".into() }]
         );
     }
 
@@ -1490,11 +1468,7 @@ VERDICT: approve",
         );
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
         assert_eq!(seen.len(), 6, "implementation edit, verification, implementation report, review, repair, second review");
-        assert!(
-            seen[3].messages[0]
-                .text()
-                .contains("The diff above is the complete change, so you do not need git to see it.")
-        );
+        assert!(seen[3].messages[0].text().contains("The diff above is the complete change, so you do not need git to see it."));
         let second_review = seen[5].messages[0].text();
         assert!(second_review.contains("b.txt") && second_review.contains("two"), "{second_review}");
     }
@@ -1502,10 +1476,8 @@ VERDICT: approve",
     #[tokio::test]
     async fn max_review_summary_evidence_does_not_claim_a_diff_is_attached() {
         let dir = tempfile::tempdir().unwrap();
-        let mut main = crate::agent::tests::agent(
-            dir.path(),
-            vec![vec![Block::Text { text: "Already complete.\nVERDICT: approve".into() }]],
-        );
+        let mut main =
+            crate::agent::tests::agent(dir.path(), vec![vec![Block::Text { text: "Already complete.\nVERDICT: approve".into() }]]);
         fs::write(main.root().join(crate::snapshot::COMPLETION_MARKER), "done\n").unwrap();
         let start = main.store.as_ref().unwrap().snapshot().unwrap().0;
         review_max_work(&mut main, "the existing task is complete", start).await.unwrap();

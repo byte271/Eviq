@@ -70,8 +70,12 @@ const WRAPPER: &str = "You are working for Eviq, a coding agent that delegated t
 
 fn description(id: &str) -> Option<&'static str> {
     Some(match id {
-        "claude-code" => "External agent: Claude Code (Anthropic). Typically strongest at multi-file features, refactors that span a codebase, and careful reasoning about unfamiliar code.",
-        "codex" => "External agent: Codex CLI (OpenAI). Typically strongest at precise bug fixes, test-driven changes and terminal-heavy work; its commands run in its own workspace sandbox.",
+        "claude-code" => {
+            "External agent: Claude Code (Anthropic). Typically strongest at multi-file features, refactors that span a codebase, and careful reasoning about unfamiliar code."
+        }
+        "codex" => {
+            "External agent: Codex CLI (OpenAI). Typically strongest at precise bug fixes, test-driven changes and terminal-heavy work; its commands run in its own workspace sandbox."
+        }
         "grok-build" => "External agent: Grok Build (xAI). Fast; suited to well-scoped implementation and quick prototypes.",
         "pi" => "External agent: Pi. A minimal agent; suited to small, well-specified edits.",
         "opencode" => "External agent: OpenCode. Uses the providers configured in OpenCode; suited to general implementation.",
@@ -133,7 +137,15 @@ pub fn command_for(id: &str, model: Option<&str>, brief: &str, full: bool, out_f
             stdin = Some(brief.into());
         }
         "grok-build" => {
-            args.extend(["--no-auto-update".into(), "-p".into(), argv_brief(brief), "--output-format".into(), "plain".into(), "--cwd".into(), "<root>".into()]);
+            args.extend([
+                "--no-auto-update".into(),
+                "-p".into(),
+                argv_brief(brief),
+                "--output-format".into(),
+                "plain".into(),
+                "--cwd".into(),
+                "<root>".into(),
+            ]);
             if let Some(model) = model.filter(|model| !model.is_empty()) {
                 args.extend(["-m".into(), model.into()]);
             }
@@ -163,7 +175,11 @@ pub fn command_for(id: &str, model: Option<&str>, brief: &str, full: bool, out_f
         }
         _ => stdin = Some(brief.into()),
     }
-    Plan { program: ADAPTERS.iter().find(|adapter| adapter.id == id).map_or_else(|| id.to_string(), |adapter| adapter.program.into()), args, stdin }
+    Plan {
+        program: ADAPTERS.iter().find(|adapter| adapter.id == id).map_or_else(|| id.to_string(), |adapter| adapter.program.into()),
+        args,
+        stdin,
+    }
 }
 
 fn argv_brief(brief: &str) -> String {
@@ -187,8 +203,10 @@ fn model_lines(text: &str) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .filter(|line| {
             let lower = line.trim_end_matches(':').to_ascii_lowercase();
-            !matches!(lower.as_str(), "model" | "models" | "available models" | "available model ids" | "no models available" | "no models found")
-                && !(lower.starts_with("provider ") && lower.contains("model"))
+            !matches!(
+                lower.as_str(),
+                "model" | "models" | "available models" | "available model ids" | "no models available" | "no models found"
+            ) && !(lower.starts_with("provider ") && lower.contains("model"))
                 && !line.chars().all(|ch| matches!(ch, '-' | '=' | '_' | ' '))
         })
         .map(|line| line.trim_start_matches(['-', '*']).trim().to_owned())
@@ -294,14 +312,7 @@ async fn scan_one(adapter: Adapter) -> Found {
                 let detail = stderr_detail(&output, "Sign in to use this agent.");
                 found(adapter, path, version, Status::SignedOut, Vec::new(), detail)
             }
-            Err(error) => found(
-                adapter,
-                path,
-                version,
-                Status::Error,
-                Vec::new(),
-                crate::redact::redact(&error.to_string()),
-            ),
+            Err(error) => found(adapter, path, version, Status::Error, Vec::new(), crate::redact::redact(&error.to_string())),
         };
     }
 
@@ -322,25 +333,13 @@ async fn scan_one(adapter: Adapter) -> Found {
             let detail = stderr_detail(&output, "Could not list models; check the agent's sign-in.");
             found(adapter, path, version, Status::SignedOut, Vec::new(), detail)
         }
-        Err(error) => found(
-            adapter,
-            path,
-            version,
-            Status::Error,
-            Vec::new(),
-            crate::redact::redact(&error.to_string()),
-        ),
+        Err(error) => found(adapter, path, version, Status::Error, Vec::new(), crate::redact::redact(&error.to_string())),
     }
 }
 
 pub async fn scan() -> Vec<Found> {
-    let (claude, codex, grok, pi, opencode) = tokio::join!(
-        scan_one(ADAPTERS[0]),
-        scan_one(ADAPTERS[1]),
-        scan_one(ADAPTERS[2]),
-        scan_one(ADAPTERS[3]),
-        scan_one(ADAPTERS[4]),
-    );
+    let (claude, codex, grok, pi, opencode) =
+        tokio::join!(scan_one(ADAPTERS[0]), scan_one(ADAPTERS[1]), scan_one(ADAPTERS[2]), scan_one(ADAPTERS[3]), scan_one(ADAPTERS[4]),);
     vec![claude, codex, grok, pi, opencode]
 }
 
@@ -406,17 +405,16 @@ pub async fn run(ext: &External, root: &Path, brief: &str, full: bool, cancel: C
             }
             response["result"].as_str().context("Claude Code response has no result field")?.to_owned()
         }
-        "codex" => std::fs::read_to_string(codex_out.as_ref().expect("Codex output path"))
-            .context("Codex did not write its final message")?,
+        "codex" => {
+            std::fs::read_to_string(codex_out.as_ref().expect("Codex output path")).context("Codex did not write its final message")?
+        }
         _ => stdout,
     };
     Ok(crate::tools::clip(&crate::redact::redact(&report), crate::subagent::TASK_LIMIT))
 }
 
 fn is_batch_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "cmd" | "bat"))
+    path.extension().and_then(OsStr::to_str).is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "cmd" | "bat"))
 }
 
 #[cfg(test)]
@@ -425,9 +423,7 @@ mod tests {
 
     #[test]
     fn roles_parse_known_agents_and_ignore_unknown_or_invalid_input() {
-        let parsed = roles(
-            r#"[{"id":"codex","model":null},{"id":"pi","model":"  vendor/model  "},{"id":"other","model":null}]"#,
-        );
+        let parsed = roles(r#"[{"id":"codex","model":null},{"id":"pi","model":"  vendor/model  "},{"id":"other","model":null}]"#);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].name, "codex");
         assert!(parsed[0].writes);
@@ -450,10 +446,7 @@ mod tests {
         assert!(claude_full.args.contains(&"bypassPermissions".into()));
 
         let codex = command_for("codex", None, "brief", false, Path::new("out.md"));
-        assert_eq!(
-            codex.args,
-            ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--output-last-message", "out.md", "-"]
-        );
+        assert_eq!(codex.args, ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--output-last-message", "out.md", "-"]);
         assert_eq!(codex.stdin.as_deref(), Some("brief"));
         let codex_model = command_for("codex", Some("o4"), "brief", true, Path::new("out.md"));
         assert!(codex_model.args.contains(&"o4".into()));
@@ -463,10 +456,7 @@ mod tests {
     #[test]
     fn grok_and_pi_plans_cover_model_approval_tools_and_stdin() {
         let grok = command_for("grok-build", None, "brief", false, Path::new("unused"));
-        assert_eq!(
-            grok.args,
-            ["--no-auto-update", "-p", "brief", "--output-format", "plain", "--cwd", "<root>"]
-        );
+        assert_eq!(grok.args, ["--no-auto-update", "-p", "brief", "--output-format", "plain", "--cwd", "<root>"]);
         assert!(grok.stdin.is_none());
         let grok_full = command_for("grok-build", Some("grok-3"), "brief", true, Path::new("unused"));
         assert!(grok_full.args.ends_with(&["-m".into(), "grok-3".into(), "--always-approve".into()]));

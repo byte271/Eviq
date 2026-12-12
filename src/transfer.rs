@@ -236,10 +236,7 @@ fn portable_records(s: Session, scrub: &Scrub, code: Code) -> Vec<Record> {
                 scrub.json(input);
                 true
             }
-            Block::Thinking { .. }
-            | Block::Reasoning { .. }
-            | Block::OpenAiReasoningDetails { .. }
-            | Block::Image { .. } => false,
+            Block::Thinking { .. } | Block::Reasoning { .. } | Block::OpenAiReasoningDetails { .. } | Block::Image { .. } => false,
         });
         if m.blocks.is_empty() {
             m.blocks.push(Block::Text { text: "[Omitted private or opaque content]".into() });
