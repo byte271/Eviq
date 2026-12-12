@@ -1032,7 +1032,7 @@ async fn run(cli: Cli) -> Result<()> {
     // The desktop app never inherits a mode from config: it asks unless the user picked one there.
     let mode = if cli.desktop_json { cli.mode.unwrap_or(Mode::Ask) } else { cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded) };
     sandbox::full_access(mode == Mode::Full);
-    crate::policy::set_unattended_full(cli.print && mode == Mode::Full);
+    crate::policy::set_unattended_full(unattended_full_for(cli.print, cli.desktop_json, mode));
     let enabled = cli.desktop_json || (!cli.no_sandbox && cfg.sandbox.unwrap_or(true));
     let protect = enabled && sandbox::can_protect();
     if enabled && !protect {
@@ -1325,6 +1325,10 @@ async fn run(cli: Cli) -> Result<()> {
     tui::run(agent, cli.prompt, keys, recover, templates, cfg.watch.unwrap_or(true)).await
 }
 
+fn unattended_full_for(print: bool, desktop_json: bool, mode: Mode) -> bool {
+    print && !desktop_json && mode == Mode::Full
+}
+
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).
 async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &cancel::Cancel, host: &mut ui::Headless) -> Result<()> {
     let show = |a: &race::Attempt| {
@@ -1396,4 +1400,17 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &can
     .await;
     race::preserve_nonadopted_artifacts(&attempts, result.as_ref().ok().copied(), &agent.session, host);
     result.map(|_| ())
+}
+
+#[cfg(test)]
+mod unattended_full_tests {
+    use super::unattended_full_for;
+    use crate::policy::Mode;
+
+    #[test]
+    fn unattended_full_excludes_desktop_bridge_and_non_full_modes() {
+        assert!(unattended_full_for(true, false, Mode::Full));
+        assert!(!unattended_full_for(true, true, Mode::Full));
+        assert!(!unattended_full_for(true, false, Mode::Auto));
+    }
 }
