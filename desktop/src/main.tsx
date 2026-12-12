@@ -6,6 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ErrorBoundary, For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { Portal, render } from "solid-js/web";
 import { ApprovalCard, type Approval, type ApprovalDecision } from "./approval";
+import { QuestionCard, type Ask } from "./question";
 import { Logo } from "./brand";
 import { Mascot, kitchenState } from "./cooking";
 import { Elapsed, Peek, TaskList, readPlan, type Task } from "./glance";
@@ -118,6 +119,7 @@ type AgentEvent =
   | { type: "captcha_frame"; png: string }
   | { type: "captcha_end" }
   | ({ type: "approval" } & Approval)
+  | ({ type: "ask" } & Ask)
   | { type: "done" | "error" | "cancelled" };
 
 type Checkpoint = { n: number; label: string; prompt: boolean; time: number };
@@ -246,6 +248,7 @@ function App() {
   const [diffs, setDiffs] = createSignal<Diff[]>([]);
   const [selectedDiff, setSelectedDiff] = createSignal(0);
   const [approval, setApproval] = createSignal<Approval>();
+  const [question, setQuestion] = createSignal<Ask>();
   const [captcha, setCaptcha] = createSignal<import("./captcha").Captcha>();
   const [context, setContext] = createSignal(0);
   const [contextLimit, setContextLimit] = createSignal(0);
@@ -313,7 +316,7 @@ function App() {
   const [folded, setFolded] = createSignal(readPreference("eviq.sidebar.folded", false));
   const fold = () => { setFolded(value => !value); savePreference("eviq.sidebar.folded", folded()); };
   const kitchen = () => !busy() && !done() ? undefined : kitchenState({
-    approval: !!approval(), done: done() && !busy(), failed: !busy() && !!issue(), streaming: !!reply(),
+    approval: !!approval() || !!question(), done: done() && !busy(), failed: !busy() && !!issue(), streaming: !!reply(),
     running: steps().filter(step => step.content === undefined).at(-1)?.tool, started: steps().length > 0,
   });
 
@@ -420,7 +423,7 @@ function App() {
     setCheckpoints(undefined);
     glide(() => {
       setSession(undefined); setOpenTurns(new Set<number>()); setMessages([]); setReply(""); setAside(undefined); setSteps([]); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
-      setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
+      setApproval(undefined); setQuestion(undefined); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
       setNotice("");
     });
   }
@@ -605,6 +608,11 @@ function App() {
         nudge("approval");
         follow(true);
         break;
+      case "ask":
+        setQuestion({ id: event.id, questions: event.questions.map(q => ({ question: q.question, options: q.options ?? [], multiple: !!q.multiple })) });
+        nudge("approval");
+        follow(true);
+        break;
       case "error":
       case "done":
       case "cancelled":
@@ -613,7 +621,7 @@ function App() {
         if (event.type !== "cancelled" && !quiet) nudge(event.type === "done" ? "done" : "error");
         setTeamLog(old => old.map(item => item.pending ? { ...item, pending: false, lost: true } : item));
         setPlanned(event.type === "done" && !quiet && mode() === "plan");
-        setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setCaptcha(undefined); void listSessions(project());
+        setDone(event.type === "done" && !quiet); quiet = false; setBusy(false); setReply(""); setApproval(undefined); setQuestion(undefined); setCaptcha(undefined); void listSessions(project());
         if (reload) { void refresh(reload.prompt); reload = undefined; }
         else if (event.type === "done" && queue().length > 0) { const next = queue()[0]; setQueue(old => old.slice(1)); queueMicrotask(() => void send(next)); }
         break;
@@ -905,6 +913,15 @@ function App() {
     try {
       await invoke("respond", { decision: { id, decision } });
       if (approval()?.id === id) setApproval(undefined);
+    } catch (err) { setIssue(String(err)); }
+  }
+
+  async function answer(answers: string[] | null) {
+    const id = question()?.id;
+    if (id === undefined) return;
+    try {
+      await invoke("respond", { decision: answers ? { id, answers } : { id, skip: true } });
+      if (question()?.id === id) setQuestion(undefined);
     } catch (err) { setIssue(String(err)); }
   }
 
@@ -1391,6 +1408,7 @@ function App() {
                 <div class="plan-ready"><span>This is a plan. Nothing has been changed.</span><button type="button" class="quiet" onClick={() => { setPlanned(false); composer?.focus(); }}>Revise</button><button type="button" class="primary" onClick={runPlan}>Run this plan</button></div>
               </Show>
               <Show when={approval()}>{card => <div class="reveal"><div><ApprovalCard card={card()} decide={decision => void decide(decision)} /></div></div>}</Show>
+              <Show when={question()} keyed>{card => <div class="reveal"><div><QuestionCard card={card} answer={answers => void answer(answers)} /></div></div>}</Show>
             </div>
           </div>
           <div class="dock" ref={dock}>
