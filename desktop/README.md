@@ -1,9 +1,17 @@
 # Eviq Desktop
 
-The Linux desktop pairs a Tauri 2 window with the Eviq core. It does not install an
-autostart entry or a tray service. Hosted API keys can be kept for the current
-session or stored in the OS keychain. The local option connects to Ollama on
-`127.0.0.1:11434`; start Ollama and install the model before connecting.
+Eviq Desktop is a Tauri 2 app for macOS, Windows and Linux. It starts the local Eviq core for each
+project; it does not install an autostart entry or tray service. The Settings page connects hosted
+providers and custom OpenAI-compatible endpoints, selects models and permission modes, and manages
+appearance and tools. Provider keys can be stored in the operating system keychain or used for the
+current session only. The local option connects to Ollama on `127.0.0.1:11434`; start Ollama and
+install the model before connecting.
+
+The app has six themes with light and dark schemes, window-wide zoom, approval and question cards,
+and read-only views of team-member conversations. Work for a turn is grouped under an expandable
+“Worked for …” line. The Remote settings page pairs an iPhone with the open project using a short-
+lived QR code and confirmation digits. The pairing is local-network based; an optional Tailscale
+address can be used to reconnect away from that network.
 
 ## Build the Linux package
 

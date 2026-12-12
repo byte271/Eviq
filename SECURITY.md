@@ -3,9 +3,8 @@
 Eviq runs a language model's tool calls on your machine. This file says what Eviq defends against,
 how it does so, and where each defense stops. If a claim here is wrong, that is a security bug.
 
-`v0.1.0` is an alpha release: the threat model and defenses are documented and tested, but
-they have not yet had the independent review expected for a stable release. Treat the limits below as
-part of the security model, not as fine print.
+The threat model and defenses are documented and tested, but have not had an independent security
+review. Treat the limits below as part of the security model, not as fine print.
 
 ## Reporting
 
@@ -66,7 +65,11 @@ These are trusted: you, your user account, your config directory and the model e
 - The proxy reads `network/rules.json` from the Eviq data directory. The owner-only file can set `"offline": true` to deny new proxy connections, `"domains": {"example.com": "deny", "*.example.net": "allow"}` for exact and subdomain rules, and `"upstream": {"kind": "http", "address": "127.0.0.1:8080"}` (also supports `socks5` without authentication). Offline and deny rules apply before destination lookup. Private destinations require explicit allow; unavailable upstreams never trigger a direct connection. Rules apply to the requested destination, not the contents of encrypted tunnels. Existing tunnels may finish when a rule changes.
 - Proxy attempts with a parsed destination are recorded in owner-only `network/connections.jsonl`. Records include connection metadata and, when available, a final verdict and byte totals. Abrupt termination can leave an attempt pending. Logs are local and retained until deleted; redaction is best effort, so avoid passing secrets in command lines.
 - An application-wide offline guarantee is not available on Windows or macOS. On macOS, Seatbelt's Shell restrictions do not cover separate tool processes such as MCP servers.
-- Windows has no sandbox yet. `full` mode turns off the sandbox and skips ordinary approvals. Recognized high-risk shell commands still require one-time interactive confirmation in every mode that can run them. This command classification is not a sandbox.
+- Windows has no filesystem sandbox yet. `full` mode turns off the sandbox and skips ordinary
+  approvals. In interactive terminal and desktop sessions, recognized high-risk shell commands
+  still require one-time confirmation. `eviq -p --mode full` runs unattended and automatically
+  allows those commands; use it only in a disposable environment. The desktop bridge never enables
+  unattended full mode. Command classification is not a sandbox.
 - Shells, checkers, hooks, MCP servers and desktop/browser tools inherit only selected runtime and toolchain variables by default. Use `tool_env_allow = ["VARIABLE_NAME"]` in your user config to pass additional names; configured provider keys and recognized credentials remain blocked. MCP configuration can explicitly pass variables to its server. This is not isolation from credentials stored in files.
 - Hooks and some built-in tools run as you, outside the sandbox. On non-Linux platforms, MCP servers
   also run outside the managed sandbox. Only configure hooks and MCP servers you trust.

@@ -18,6 +18,22 @@
 - **Terminal.** The tab title is the short session id plus the current request, or the session
   name or first prompt before that. The idle welcome screen stays still. The footer always shows
   context use. Pasted rich text becomes plain text.
+- **Desktop app.** Settings manages providers and custom endpoints, themes, appearance, and tools.
+  Question and approval cards keep decisions in the conversation; team-member conversations are
+  read-only, and completed work is grouped under an expandable “Worked for …” line. The app can
+  pair an iPhone to a project over a local network, with an optional Tailscale route.
+- **Eviq Max and subagents.** Each Max attempt runs in a private copy and can delegate independent
+  parts to a writing team; small tasks can stay with the lead. An independent review follows each
+  attempt. A failed attempt does not discard another attempt's result, and all attempt transcripts
+  are retained. Role prompts guide subagents; a worker at its step limit is asked for a final report.
+- **Usage and model requests.** `/usage` includes subagent and Max-member totals. Concurrent
+  model requests are limited to 64 per process. Stream keep-alive bytes can continue for up to
+  15 minutes without a model event; a stream with no bytes is still treated as stalled.
+- **Shell and web.** Visible failure output can stop a long-running foreground command after a
+  quiet period. `web_search` uses configured services first and keyless TinyFish by default.
+- **Configuration.** User config supports extended tool environment allow-lists, desktop browser
+  verification timeouts, isolated-computer screenshot and application settings, and provider
+  effort levels such as `effort = "high"`.
 
 ## 0.1.0 - 2026-12-10
 

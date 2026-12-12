@@ -18,8 +18,9 @@ This file lists the rules the code is held to and why each one exists.
 2. The conversation is append-only. Nothing already sent is rewritten, except at a fold epoch.
 3. Every workspace state is recoverable, whatever changed it.
 4. A claim needs evidence that Eviq saw itself.
-5. Nothing leaves the machine except model requests and calls the user approves.
-6. Eviq is one static binary with no daemon.
+5. Model requests, web searches, MCP servers and approved tool calls are the only intended routes
+   for information to leave the machine.
+6. The CLI and desktop core run locally; neither depends on an Eviq-hosted service.
 
 ## How
 
@@ -161,21 +162,24 @@ transcripts no longer vanish with the temporary worker. They are stored as bound
 attached to the parent session, not as resumable top-level sessions, because writing roles run in
 protected central workspace copies when the filesystem can represent them exactly. Ordinary sessions keep
 their existing recall budget and artifacts get a separate equal budget, so a busy team cannot push user
-conversations out of exact recall. Race and
-Max workers stage transcripts in protected central storage outside the searchable tree; only an
-adopted attempt moves them beside its parent, while rejected or interrupted attempts discard them.
+conversations out of exact recall. Race and Max workers stage transcripts in protected central
+storage outside the searchable tree; every attempt's artifacts move beside its parent when the race
+ends, including attempts that are not adopted.
 Removing the parent session removes its artifacts. Independent writing subagents requested in one model
 response run concurrently in separate private copies. Their exact disjoint deltas are merged serially;
 overlapping or externally changed files fail conservatively instead of being force-merged.
 
 **Fast shell execution** (`tools/shell.rs`, `agent.rs`). Foreground output streams while a process
-runs, precise `stop_on` evidence kills the whole process group early, and background jobs can wait
-for readiness or failure patterns. Up to 8 independent commands in one shell call run concurrently.
+runs, precise `stop_on` evidence kills the whole process group early, and visible failure output can
+stop a foreground command after a quiet period. Background jobs can wait for readiness or failure
+patterns. Up to 8 independent commands in one shell call run concurrently.
 Consecutive provably read-only shell calls in one model response also run as parallel waves without
 requiring the model to know the batching schema; write-capable commands stay serialized under the
 workspace write lock.
 
-**Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. Eviq speaks the Anthropic
+**Providers** (`provider/`). Raw HTTPS and SSE, with no vendor SDKs. At most 64 model requests can
+run concurrently in one process. Keep-alive bytes allow a stream to wait up to 15 minutes for its
+next model event; a stream with no arriving bytes is still treated as stalled. Eviq speaks the Anthropic
 Messages API (adaptive thinking, effort, refusal fallbacks), the OpenAI Responses API (encrypted
 reasoning items carried across turns) and Chat Completions for everything else.
 
@@ -188,11 +192,16 @@ stay byte-exact for gateways whose model ids contain slashes. The first implemen
 native OpenAI Chat Completions, OpenAI Responses and Anthropic Messages streams rather than
 rewriting their semantics.
 
+**Desktop app.** The Tauri app starts the local core and exposes provider/model settings, custom
+OpenAI-compatible endpoints, appearance, approvals, questions, team conversations and an iPhone
+remote connection. The phone bridge pairs to one project over the local network.
+
 ## Prior work
 
 Anchored edits follow the hashline idea from oh-my-pi. Restating the plan near the end of the context
 follows Manus's "recitation".
 
-## Non-goals before 1.0
+## Current boundaries
 
-Eviq has no desktop, IDE, web or mobile app, no account, no telemetry and no hosted service.
+Eviq has no hosted service or account. The Windows filesystem sandbox, nested subagent delegation
+and team voting remain open work; see the [roadmap](ROADMAP.md).
