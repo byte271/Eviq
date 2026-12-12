@@ -385,6 +385,10 @@ fn desktop_kept_server_is_reported_held_after_the_turn_and_stopped_on_request() 
 #[test]
 fn desktop_sandboxed_server_is_passed_through_to_this_machine() {
     use std::io::{BufRead, BufReader, Read};
+    let protect = Command::new(env!("CARGO_BIN_EXE_eviq")).args(["__sandbox", "--probe"]).status().unwrap().success();
+    if !protect {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
