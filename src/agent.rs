@@ -34,6 +34,9 @@ use action::{control_line, displayed_plain_action, displayed_shell_command, disp
 const ACTION_THINKING_CHARS: usize = 6_144;
 const ACTION_INTERRUPTED_OUTPUT_CAP: u32 = 8_192;
 const ACTION_THINKING_CHECKPOINT_BYTES: usize = 1_600;
+const THREE_STEPS_LEFT_NOTE: &str =
+    "[Eviq] 3 steps left in this run: finish or stop the current change, verify it if you can, then give your final report.";
+pub(crate) const STEP_LIMIT_FINAL_NOTE: &str = "[Eviq] Step limit reached. No more tool calls. Write your final report now: what you changed, what is verified (with the command and result), and what remains.";
 
 fn byte_tail(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -549,11 +552,7 @@ impl Agent {
         // Dependency evidence is exact context quoted from earlier workers, not a new user
         // direction. It must not bootstrap checks or make verification required for this task.
         let directives = text.split(crate::tasks::DEPENDENCY_EVIDENCE_OPEN).next().unwrap_or(text);
-        let lower_prompt = directives.to_ascii_lowercase();
-        static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass|pytest|unittest|typecheck|lint)\b").unwrap()
-        });
-        let verification_required = self.settings.check.is_some() || VERIFY_WORDS.is_match(&lower_prompt);
+        let verification_required = self.settings.check.is_some() || verification_prompt(directives);
         let check_hint = requested_check(directives);
         let added = if self.depth == 0 { self.prompt_hooks(text, host).await? } else { String::new() };
         self.undone.clear();
@@ -866,7 +865,14 @@ impl Agent {
                 }
             }
         };
-        for step in 0..self.settings.max_steps {
+        for step in 0..=self.settings.max_steps {
+            if self.settings.max_steps >= 10 && step == self.settings.max_steps - 3 {
+                self.session.record(Record::Msg { m: Message::user_text(THREE_STEPS_LEFT_NOTE) })?;
+            }
+            let step_limit_report = step == self.settings.max_steps;
+            if step_limit_report {
+                self.session.record(Record::Msg { m: Message::user_text(STEP_LIMIT_FINAL_NOTE) })?;
+            }
             self.wait_for_pressure(&cancel, host).await?;
             if self.settings.small_model && evidence == Evidence::CheckFailed && !fast_oracle_checked {
                 fast_oracle_checked = true;
@@ -926,7 +932,9 @@ impl Agent {
                 self.session.record(Record::Msg { m: Message::user_text(reset) })?;
                 continue;
             }
-            let req_system = if completion_only {
+            let req_system = if step_limit_report {
+                self.settings.system.clone()
+            } else if completion_only {
                 "You are Eviq. The repair is already installed and verified; answer in one concise completion sentence.".into()
             } else if self.settings.interface == crate::adaptive::Interface::PlainAction && self.tools.get("web_search").is_some() {
                 format!(
@@ -936,7 +944,7 @@ impl Agent {
             } else {
                 self.settings.system.clone()
             };
-            let req_tools = if completion_only || self.settings.interface == crate::adaptive::Interface::PlainAction {
+            let req_tools = if step_limit_report || completion_only || self.settings.interface == crate::adaptive::Interface::PlainAction {
                 Vec::new()
             } else {
                 self.specs()
@@ -990,7 +998,8 @@ impl Agent {
                 })
                 && (self.policy.check("write", Effect::Write, &json!({"path": ".eviq-oracle-probe", "content": ""})) == Verdict::Allow
                     || self.policy.check("edit", Effect::Write, &json!({"path": ".eviq-oracle-probe", "edits": []})) == Verdict::Allow);
-            let oracle_repair = self.settings.small_model
+            let oracle_repair = !step_limit_report
+                && self.settings.small_model
                 && self.depth == 0
                 && evidence == Evidence::CheckFailed
                 && oracle_allowed
@@ -1001,12 +1010,12 @@ impl Agent {
             let mut oracle_samples = 1;
             let model_started = std::time::Instant::now();
             host.begin_response();
-            if completion_only && self.settings.small_model {
+            if completion_only && self.settings.small_model && !step_limit_report {
                 host.event(Event::Text { text: "Fixed the implementation; the project check passes.".into() });
             }
             let mut thinking_interrupted = false;
             let mut thinking_checkpoint = String::new();
-            let done = if completion_only && self.settings.small_model {
+            let done = if completion_only && self.settings.small_model && !step_limit_report {
                 // A verified deterministic repair does not need another sampled inference merely
                 // to phrase its receipt. Keeping completion synthetic avoids loading the local
                 // model at all when mutation search has already proved the fix.
@@ -1090,6 +1099,9 @@ impl Agent {
                 }));
                 let mut thinking_chars = 0usize;
                 let mut action_started = false;
+                let thinking_interrupt_allowed = !step_limit_report
+                    && (self.settings.small_model || self.provider.is_local())
+                    && !matches!(self.provider.effort_level(), Some(crate::provider::Effort::Xhigh | crate::provider::Effort::Max));
                 let mut on = |d: Delta| match d {
                     Delta::Text(text) => {
                         action_started |= !text.trim().is_empty();
@@ -1101,7 +1113,11 @@ impl Agent {
                         if thinking_checkpoint.len() > ACTION_THINKING_CHECKPOINT_BYTES * 2 {
                             thinking_checkpoint = byte_tail(&thinking_checkpoint, ACTION_THINKING_CHECKPOINT_BYTES).to_string();
                         }
-                        if thinking_chars > ACTION_THINKING_CHARS && thinking_interruptions < 2 && !action_started {
+                        if thinking_interrupt_allowed
+                            && thinking_chars > ACTION_THINKING_CHARS
+                            && thinking_interruptions < 2
+                            && !action_started
+                        {
                             thinking_interrupted = true;
                             request_cancel.fire();
                         }
@@ -1122,6 +1138,9 @@ impl Agent {
             self.record_action(host, ActionKind::Model, "Model response", model_started.elapsed(), model_result, Vec::new())?;
             let done = match done {
                 Ok(done) => done,
+                Err(_) if step_limit_report => {
+                    bail!("Incomplete after {} steps; send a message to continue.", self.settings.max_steps);
+                }
                 Err(_) if thinking_interrupted && !cancel.is_fired() => {
                     thinking_interruptions += 1;
                     if self.settings.configured_max_tokens.is_none() {
@@ -1162,6 +1181,13 @@ impl Agent {
             };
             self.session.record(Record::Usage { u: done.usage })?;
             host.event(Event::Usage { usage: done.usage });
+            if step_limit_report {
+                self.session.record(Record::Msg { m: done.message })?;
+                if self.depth > 0 {
+                    return Ok(());
+                }
+                bail!("Incomplete after {} steps; send a message to continue.", self.settings.max_steps);
+            }
             let hit_limit = done.stop == Stop::MaxTokens;
             if done.stop == Stop::Other {
                 bail!("Incomplete: the provider did not signal a completed response.");
@@ -1256,6 +1282,9 @@ impl Agent {
                 output_limit_retries = 0;
                 output_retry_budget = None;
             }
+            if !calls.is_empty() {
+                repair_output_budget = None;
+            }
             if hit_limit && calls.is_empty() {
                 if output_limit_retries >= 2 {
                     bail!("Incomplete: the response hit the output token limit.");
@@ -1275,16 +1304,18 @@ impl Agent {
                 continue;
             }
             if calls.is_empty() && text.trim().is_empty() {
-                if self.settings.small_model && empty_replies < 2 {
+                if !cancel.is_fired() && empty_replies < 2 {
                     empty_replies += 1;
-                    host.event(Event::Notice { text: "The provider returned an empty reply; asking for one concrete tool call.".into() });
-                    self.session.record(Record::Msg {
-                        m: Message::user_text("[Eviq] Empty reply. Call `read`, `edit` or `shell` now; no prose."),
-                    })?;
+                    if empty_replies == 2 {
+                        self.session.record(Record::Msg {
+                            m: Message::user_text("[Eviq] Your last reply was empty. Give the next tool call or your final answer."),
+                        })?;
+                    }
                     continue;
                 }
                 bail!("Incomplete: the provider returned no answer or tool call.");
             }
+            empty_replies = 0;
             let mut actuated_ids = std::collections::HashSet::new();
             if let Some(id) = &oracle_call {
                 actuated_ids.insert(id.clone());
@@ -1327,16 +1358,7 @@ impl Agent {
                 calls.push((id, "shell".into(), input));
             }
             let malformed_action = self.settings.small_model && calls.is_empty() && pasted.is_none() && has_plain_action_marker(&text);
-            let task_text = task_text.to_ascii_lowercase();
-            let informational = task_text.starts_with("how ")
-                || task_text.starts_with("what ")
-                || task_text.starts_with("why ")
-                || task_text.trim_end().ends_with('?');
-            let repair_intent = evidence == Evidence::CheckFailed
-                || (!informational
-                    && ["fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify"]
-                        .iter()
-                        .any(|w| task_text.contains(w)));
+            let repair_intent = repair_intent_prompt(&task_text, evidence);
             let unmatched_fence = self.settings.small_model && repair_intent && crate::message::closed_fence_end(&text).is_some();
             let stalled = calls.is_empty() && !answer_only && (pasted.is_some() || unmatched_fence || announces_action(&text));
             self.session.record(Record::Msg { m: message })?;
@@ -1898,7 +1920,7 @@ impl Agent {
         }
         if let Some(check) = self.settings.check.as_deref().or(check_hint) {
             if foreground && shell_commands.contains(&check) {
-                *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
+                *evidence = if o.error || crate::brief::output_shows_failure(&o.content) { Evidence::CheckFailed } else { Evidence::Clear };
             }
         } else if !o.error {
             if effect == Effect::Write && !matches!(name, "task" | "tasks") {
@@ -3003,12 +3025,22 @@ impl Agent {
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
              Read the surrounding code to verify each finding.{unverified}"
         );
-        let out = self.review("self-review", prompt).await;
-        let verdict = out.content.trim().lines().next_back().map(str::trim);
-        if out.error || verdict == Some("VERDICT: approve") {
-            if !out.error {
-                host.event(Event::Notice { text: "Review: approved.".into() });
+        let out = self.review("self-review", prompt.clone()).await;
+        let out = if out.error {
+            let retry = self.review("self-review", prompt).await;
+            if retry.error {
+                host.event(Event::Notice {
+                    text: format!("Review could not run: {}; finishing without an independent review.", retry.content),
+                });
+                return CompletionReview::NotNeeded;
             }
+            retry
+        } else {
+            out
+        };
+        let verdict = out.content.trim().lines().next_back().map(str::trim);
+        if verdict == Some("VERDICT: approve") {
+            host.event(Event::Notice { text: "Review: approved.".into() });
             return CompletionReview::Approved;
         }
         host.event(Event::Notice { text: "Review found problems; the model is addressing them.".into() });
@@ -6231,6 +6263,38 @@ fn claims_task_completion(text: &str) -> bool {
     positive.iter().any(|p| lower.contains(p)) && !negative.iter().any(|n| lower.contains(n))
 }
 
+fn verification_prompt(text: &str) -> bool {
+    static VERIFY_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(tests?|checks?|builds?|passes?|passing|pass|pytest|unittest|typecheck|lint)\b|测试|单测|检查|构建|编译|验证|跑通|通过",
+        )
+        .unwrap()
+    });
+    VERIFY_WORDS.is_match(text)
+}
+
+fn informational_prompt(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.starts_with("how ")
+        || lower.starts_with("what ")
+        || lower.starts_with("why ")
+        || lower.trim_end().ends_with('?')
+        || lower.trim_end().ends_with('？')
+        || ["为什么", "怎么", "是什么", "什么是", "解释", "吗"].iter().any(|word| lower.contains(word))
+}
+
+fn repair_intent_prompt(text: &str, evidence: Evidence) -> bool {
+    let lower = text.to_ascii_lowercase();
+    evidence == Evidence::CheckFailed
+        || (!informational_prompt(&lower)
+            && [
+                "fix", "repair", "implement", "update", "change", "edit", "add", "create", "modify", "修复", "修", "实现", "改", "修改",
+                "更新", "添加", "新增", "创建", "重构", "删除",
+            ]
+            .iter()
+            .any(|word| lower.contains(word)))
+}
+
 fn explains_missing_verification(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let admits_missing = lower.contains("unverified")
@@ -6238,12 +6302,16 @@ fn explains_missing_verification(text: &str) -> bool {
         || lower.contains("not run")
         || lower.contains("could not run")
         || lower.contains("cannot run")
-        || lower.contains("unable to run");
+        || lower.contains("unable to run")
+        || ["未验证", "没有验证", "没验证", "无法运行", "不能运行", "没法运行", "没有运行", "未运行"]
+            .iter()
+            .any(|phrase| lower.contains(phrase));
     let gives_reason = lower.contains("because")
         || lower.contains("no test")
         || lower.contains("no build")
         || lower.contains("not available")
         || lower.contains("not installed")
+        || ["因为", "由于", "没有测试", "未安装", "没有安装", "不可用", "缺少"].iter().any(|phrase| lower.contains(phrase))
         || regex::Regex::new(r"missing required (environment|env|variable|dependency|tool|file|command|credentials?)")
             .unwrap()
             .is_match(&lower);
@@ -6622,13 +6690,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn overlong_thinking_is_interrupted_into_action() {
+    async fn small_model_overlong_thinking_is_interrupted_into_action() {
         let dir = tempfile::tempdir().unwrap();
         let long = (0..1_000).map(|n| format!("step{n} ")).collect::<String>();
         let mut a = agent(
             dir.path(),
             vec![vec![Block::Thinking { text: long, signature: String::new() }], vec![Block::Text { text: "Done.".into() }]],
         );
+        a.settings.small_model = true;
         let mut host = Recorder::default();
         a.prompt("do it", &mut host).await.unwrap();
 
@@ -6638,6 +6707,167 @@ pub(crate) mod tests {
         assert!(seen[1].messages.iter().any(|m| m.text().contains("Exact tail checkpoint") && m.text().contains("step780")));
         drop(seen);
         assert!(host.events.iter().any(|e| matches!(e, Event::Notice { text } if text.contains("too long reasoning"))));
+    }
+
+    #[tokio::test]
+    async fn hosted_max_effort_does_not_interrupt_long_thinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "reason ".repeat(3_000);
+        let mut scripted = Script::new(vec![vec![
+            Block::Thinking { text: long, signature: String::new() },
+            Block::Text { text: "Done.".into() },
+        ]]);
+        scripted.effort_override = Some(crate::provider::Effort::Max);
+        let mut a = agent(dir.path(), Vec::new());
+        a.provider = Arc::new(Provider::Script(scripted));
+        let mut host = Recorder::default();
+        a.prompt("do it", &mut host).await.unwrap();
+
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].messages.iter().any(|message| message.text().contains("hidden reasoning pass was stopped")));
+        assert!(!host.events.iter().any(|event| matches!(event, Event::Notice { text } if text.contains("too long reasoning"))));
+    }
+
+    #[tokio::test]
+    async fn thinking_interrupt_budget_resets_after_a_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = (0..1_000).map(|n| format!("step{n} ")).collect::<String>();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Thinking { text: long, signature: String::new() }],
+                vec![tool("read-1", "read", json!({"path": "a.txt"}))],
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        a.settings.max_tokens = 12_000;
+        a.prompt("do it", &mut Recorder::default()).await.unwrap();
+
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].max_tokens, ACTION_INTERRUPTED_OUTPUT_CAP);
+        assert_eq!(seen[2].max_tokens, 12_000);
+    }
+
+    #[tokio::test]
+    async fn top_level_step_limit_records_a_tool_free_final_report_then_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![tool("read-1", "read", json!({"path": "a.txt"}))],
+                vec![Block::Text { text: "The change is complete.".into() }],
+            ],
+        );
+        a.settings.max_steps = 1;
+
+        let err = a.prompt("inspect the file", &mut Recorder::default()).await.unwrap_err();
+        assert_eq!(err.to_string(), "Incomplete after 1 steps; send a message to continue.");
+        assert_eq!(a.session.messages.last().unwrap().text(), "The change is complete.");
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].tools.is_empty());
+        assert!(seen[1].messages.iter().any(|message| message.text() == STEP_LIMIT_FINAL_NOTE));
+    }
+
+    #[tokio::test]
+    async fn three_step_warning_is_added_at_the_configured_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut turns = (0..7)
+            .map(|n| vec![tool(&format!("read-{n}"), "read", json!({"path": "a.txt"}))])
+            .collect::<Vec<_>>();
+        turns.push(vec![Block::Text { text: "Finished.".into() }]);
+        let mut a = agent(dir.path(), turns);
+        a.settings.max_steps = 10;
+        a.prompt("inspect the file", &mut Recorder::default()).await.unwrap();
+
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 8);
+        assert!(seen[7].messages.iter().any(|message| message.text().contains(THREE_STEPS_LEFT_NOTE)));
+    }
+
+    #[tokio::test]
+    async fn configured_check_summary_failure_is_not_clear_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), Vec::new());
+        let command = "printf 'test result: FAILED\\n'";
+        a.settings.check = Some(command.into());
+        let input = json!({"command": command});
+        let output = a.call("shell", input.clone()).await;
+        assert!(!output.error, "the command should exit successfully: {}", output.content);
+        assert!(output.content.contains("test result: FAILED"), "{}", output.content);
+
+        let mut evidence = Evidence::NeedsCheck;
+        let mut mutated_before_check = false;
+        let mut changed = false;
+        a.record_tool_outcome(
+            "shell",
+            &input,
+            Effect::Exec,
+            output,
+            &mut evidence,
+            false,
+            None,
+            None,
+            &mut mutated_before_check,
+            &mut changed,
+            &mut Recorder::default(),
+        );
+        assert!(matches!(evidence, Evidence::CheckFailed));
+    }
+
+    #[tokio::test]
+    async fn hosted_provider_retries_empty_replies_and_only_nudges_on_the_second_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                Vec::new(),
+                Vec::new(),
+                vec![Block::Text { text: "Done.".into() }],
+            ],
+        );
+        assert!(!a.settings.small_model);
+        assert!(!a.provider.is_local());
+        let mut host = Recorder::default();
+        a.prompt("inspect the file", &mut host).await.unwrap();
+
+        let seen = script(&a).seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(!seen[1].messages.iter().any(|message| message.text().contains("Your last reply was empty")));
+        assert!(seen[2].messages.iter().any(|message| {
+            message.text().contains("[Eviq] Your last reply was empty. Give the next tool call or your final answer.")
+        }));
+        assert!(!host.events.iter().any(|event| matches!(event, Event::Notice { text } if text.contains("empty reply"))));
+    }
+
+    #[tokio::test]
+    async fn repeated_self_review_errors_are_not_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "!error reviewer transport failed".into() }],
+                vec![Block::Text { text: "!error reviewer transport failed again".into() }],
+            ],
+        );
+        a.settings.small_model = true;
+        let start = a.store.as_ref().unwrap().snapshot().unwrap().0;
+        a.session.checkpoint(start, "review test".into(), true).unwrap();
+        std::fs::write(a.root().join("a.txt"), "changed\n").unwrap();
+        let mut host = Recorder::default();
+
+        let result = a.self_review(&mut host, Evidence::NeedsCheck).await;
+        assert!(matches!(result, CompletionReview::NotNeeded));
+        assert!(host.events.iter().any(|event| {
+            matches!(event, Event::Notice { text }
+                if text.starts_with("Review could not run: ")
+                    && text.contains("reviewer transport failed again")
+                    && text.ends_with("finishing without an independent review."))
+        }));
+        assert_eq!(script(&a).seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -7426,6 +7656,41 @@ pub(crate) mod tests {
         assert!(explains_missing_verification("Tests were not run: pytest is not installed."));
         assert!(!explains_missing_verification("If you run this command, you can see whether it passes."));
         assert!(!explains_missing_verification("Done."));
+    }
+
+    #[test]
+    fn chinese_verification_words_require_verification() {
+        for word in ["测试", "单测", "检查", "构建", "编译", "验证", "跑通", "通过"] {
+            assert!(verification_prompt(&format!("请{word}这个改动")), "{word}");
+        }
+        assert!(verification_prompt("Run the tests."));
+    }
+
+    #[test]
+    fn chinese_question_prompts_are_informational() {
+        for prompt in ["为什么失败", "怎么使用", "是什么", "什么是验证", "解释一下", "能修复吗", "还有问题？", "还有问题?"] {
+            assert!(informational_prompt(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn chinese_change_prompts_are_repair_intent() {
+        for word in ["修复", "修", "实现", "改", "修改", "更新", "添加", "新增", "创建", "重构", "删除"] {
+            assert!(repair_intent_prompt(&format!("请{word}这个问题"), Evidence::NeedsCheck), "{word}");
+        }
+    }
+
+    #[test]
+    fn chinese_missing_verification_requires_an_admission_and_reason() {
+        for admission in ["未验证", "没有验证", "没验证", "无法运行", "不能运行", "没法运行", "没有运行", "未运行"] {
+            for reason in ["因为", "由于", "没有测试", "未安装", "没有安装", "不可用", "缺少"] {
+                assert!(
+                    explains_missing_verification(&format!("{admission}，{reason}必要依赖。")),
+                    "{admission} / {reason}"
+                );
+            }
+            assert!(!explains_missing_verification(admission), "{admission}");
+        }
     }
 
     #[test]
