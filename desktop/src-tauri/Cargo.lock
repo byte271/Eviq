@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "eviq-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "astro-dnssd",
  "base64 0.22.1",

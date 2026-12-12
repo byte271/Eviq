@@ -3,7 +3,7 @@
 ## 1. Start
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.1.1
 export ANTHROPIC_API_KEY=sk-...     # or OPENAI_API_KEY; without one, Eviq walks you through setup
 cd your-project
 eviq

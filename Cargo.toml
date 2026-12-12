@@ -1,6 +1,6 @@
 [package]
 name = "eviq"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["byte271"]
 description = "A command-line coding agent that keeps the state so the model can reason."

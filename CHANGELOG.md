@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.1.1 - 2026-12-12
+
+First stable release.
+
 - **`go` mode.** Ordinary commands and workspace edits run inside the sandbox. Deletes, pushes,
   installs, and network still ask. `full` remains the mode that turns the sandbox off. A `go`
   parent does not hand its writing subagents a looser mode, and those subagents still cannot
@@ -26,14 +32,17 @@
   parts to a writing team; small tasks can stay with the lead. An independent review follows each
   attempt. A failed attempt does not discard another attempt's result, and all attempt transcripts
   are retained. Role prompts guide subagents; a worker at its step limit is asked for a final report.
+- **Max path isolation.** Absolute paths naming the original workspace are redirected into each
+  private attempt copy, so only adopted changes reach the original.
 - **Usage and model requests.** `/usage` includes subagent and Max-member totals. Concurrent
   model requests are limited to 64 per process. Stream keep-alive bytes can continue for up to
   15 minutes without a model event; a stream with no bytes is still treated as stalled.
 - **Shell and web.** Visible failure output can stop a long-running foreground command after a
   quiet period. `web_search` uses configured services first and keyless TinyFish by default.
 - **Configuration.** User config supports extended tool environment allow-lists, desktop browser
-  verification timeouts, isolated-computer screenshot and application settings, and provider
-  effort levels such as `effort = "high"`.
+  verification timeouts, isolated-computer screenshot and application settings, provider effort
+  levels such as `effort = "high"`, and a `working_context` cap for history folding. Hosted
+  providers default to 160,000 tokens; set it to `0` for no cap.
 
 ## 0.1.0 - 2026-12-10
 
