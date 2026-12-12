@@ -98,6 +98,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "astro-dnssd"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad3a25ac53658e7cf59e772da92754796d54a99ec0ab760db3e8ecf1e48ae690"
+dependencies = [
+ "libc",
+ "log",
+ "pkg-config",
+ "thiserror 2.0.21",
+ "widestring",
+ "winapi",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1142,6 +1156,7 @@ dependencies = [
 name = "eviq-desktop"
 version = "0.1.0"
 dependencies = [
+ "astro-dnssd",
  "base64 0.22.1",
  "if-addrs 0.13.4",
  "keyring",
@@ -5251,6 +5266,12 @@ dependencies = [
  "windows",
  "windows-core",
 ]
+
+[[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"

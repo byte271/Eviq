@@ -1,5 +1,6 @@
 //! One project, one phone. Each start creates a fresh identity and revokes the old link.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+#[cfg(not(target_os = "macos"))]
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use ring::{
     digest,
@@ -23,11 +24,39 @@ const PORT: u16 = 48129;
 const LIFETIME: Duration = Duration::from_secs(180);
 const MAX_FRAME: usize = 2_000_000;
 
+// Use the system Bonjour responder on macOS so Network.framework also sees local registrations.
+#[cfg(target_os = "macos")]
+struct Advertisement {
+    _service: astro_dnssd::RegisteredDnsService,
+}
+
+#[cfg(target_os = "macos")]
+impl Advertisement {
+    fn start(host: Ipv4Addr, name: &str, pin: &str) -> io::Result<Self> {
+        let index = if_addrs::get_if_addrs()?
+            .into_iter()
+            .find(|iface| iface.ip() == host)
+            .and_then(|iface| iface.index)
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let service = astro_dnssd::DNSServiceBuilder::new("_eviq._tcp", PORT)
+            .with_interface_index(index)
+            .with_domain("local.")
+            .with_name(name)
+            .with_key_value("ip".into(), host.to_string())
+            .with_key_value("pin".into(), pin.into())
+            .register()
+            .map_err(io::Error::other)?;
+        Ok(Self { _service: service })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 struct Advertisement {
     daemon: ServiceDaemon,
     fullname: String,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Advertisement {
     fn start(host: Ipv4Addr, name: &str, pin: &str) -> mdns_sd::Result<Self> {
         let address = host.to_string();
@@ -41,6 +70,7 @@ impl Advertisement {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for Advertisement {
     fn drop(&mut self) {
         let _ = self.daemon.unregister(&self.fullname);
@@ -166,10 +196,10 @@ pub async fn pair(remote: State<'_, Remote>, app: AppHandle, host: Ipv4Addr, tai
             _ => None,
         })
         .ok_or("Connect to a local network to pair.")?;
-    if let Some(ip) = tailscale {
-        if !shared_address(ip) || !addresses()?.contains(&ip) {
-            return Err("Check your Tailscale connection.".into());
-        }
+    if let Some(ip) = tailscale
+        && (!shared_address(ip) || !addresses()?.contains(&ip))
+    {
+        return Err("Check your Tailscale connection.".into());
     }
     let mut guard = remote.0.lock().await;
     *guard = None;
