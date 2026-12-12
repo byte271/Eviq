@@ -389,6 +389,20 @@ fn desktop_sandboxed_server_is_passed_through_to_this_machine() {
     let workspace = dir.path().join("workspace");
     fs::create_dir_all(&workspace).unwrap();
     fs::write(workspace.join("index.html"), "hello from the sandbox").unwrap();
+    fs::write(
+        workspace.join("wait_page.py"),
+        r#"import sys, time, urllib.request
+for _ in range(40):
+    try:
+        print(urllib.request.urlopen(sys.argv[1], timeout=1).read().decode())
+        break
+    except Exception:
+        time.sleep(0.25)
+else:
+    raise SystemExit(1)
+"#,
+    )
+    .unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     // Something of the user's on this machine's loopback. The sandbox must not reach it.
     let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -397,7 +411,7 @@ fn desktop_sandboxed_server_is_passed_through_to_this_machine() {
         [{"type":"tool_use","id":"1","name":"shell","input":{
             "command": format!("exec python3 -m http.server {port} --bind 127.0.0.1"), "background": true, "timeout": 2}}],
         [{"type":"tool_use","id":"2","name":"shell","input":{
-            "command": format!("python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{port}/index.html').read().decode())\"")}}],
+            "command": format!("python3 wait_page.py http://127.0.0.1:{port}/index.html")}}],
         [{"type":"tool_use","id":"3","name":"shell","input":{
             "command": format!("python3 -c \"import socket; socket.create_connection(('127.0.0.1', {private}), 2); print('reached the host')\"; python3 -c \"import socket; socket.create_connection(('1.1.1.1', 443), 2); print('reached the internet')\"; true")}}],
         [{"type":"text","text":"The preview is up."}]
