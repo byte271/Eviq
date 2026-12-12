@@ -107,8 +107,79 @@ fn frame_with_notes(
     String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
 }
 
+fn ask_frame(response: serde_json::Value) -> Vec<serde_json::Value> {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let script = dir.path().join("script.json");
+    fs::write(
+        &script,
+        serde_json::to_vec(&serde_json::json!([
+            [{"type":"tool_use","id":"1","name":"ask","input":{"questions":[{"question":"Which option?","options":["yes","no"]}]}}],
+            [{"type":"text","text":"Done."}]
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eviq"))
+        .args(["--print", "--desktop-json", "--mode", "ask", "--dir"])
+        .arg(&workspace)
+        .arg("--script")
+        .arg(script)
+        .env("EVIQ_CONFIG_DIR", dir.path().join("config"))
+        .env("EVIQ_DATA_DIR", dir.path().join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"prompt\":\"Choose a value.\"}\n").unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut events = Vec::new();
+    for line in lines {
+        let event: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if event["type"] == "ask" {
+            assert_eq!(event["id"], 1);
+            assert_eq!(event["questions"][0]["question"], "Which option?");
+            let mut frame = serde_json::to_vec(&response).unwrap();
+            frame.push(b'\n');
+            stdin.write_all(&frame).unwrap();
+        }
+        events.push(event);
+    }
+    assert!(child.wait().unwrap().success(), "{events:#?}");
+    events
+}
+
 fn session_id(events: &[serde_json::Value]) -> String {
     events.iter().rev().find(|event| event["type"] == "session").unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn desktop_ask_answers_the_model_question() {
+    let events = ask_frame(serde_json::json!({"id": 1, "answers": ["yes"]}));
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "result"
+                && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("Q: Which option?\nA: yes"))
+        }),
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn desktop_ask_skip_records_no_answer() {
+    let events = ask_frame(serde_json::json!({"id": 1, "skip": true}));
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "result"
+                && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("Q: Which option?\nA: (no answer)"))
+        }),
+        "{events:#?}"
+    );
 }
 
 #[test]

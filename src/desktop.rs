@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Approval, Event, Host};
+use crate::agent::{Approval, Event, Host, Question};
 use crate::message::{Block, Message, Role};
 use crate::policy::{Mode, Policy};
 use crate::provider::{Anthropic, Auth, OpenAi, Provider, Responses};
@@ -491,6 +491,21 @@ impl Host for DesktopHost {
             Approval::Once => Ok(()),
             _ => Err("The desktop user did not approve this high-risk command.".into()),
         }
+    }
+
+    fn ask(&mut self, questions: &[Question]) -> Option<Vec<String>> {
+        self.next_id += 1;
+        emit(&json!({ "type": "ask", "id": self.next_id, "questions": questions }));
+        let response = read_frame(65_536).ok()?;
+        if response["id"] != self.next_id {
+            return None;
+        }
+        if response["skip"] == true {
+            return Some(Vec::new());
+        }
+        response["answers"].as_array().map(|answers| {
+            answers.iter().map(|answer| answer.as_str().unwrap_or("").to_owned()).collect()
+        })
     }
 
     fn steer(&mut self) -> Vec<String> {
