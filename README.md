@@ -14,7 +14,7 @@ Eviq pairs frontier and local models with a durable record of your workspace, so
 
 [**Download**](#download) · [**Quick start**](#quick-start) · [**Tutorial**](docs/TUTORIAL.md) · [**Desktop guide**](desktop/README.md) · [**Releases**](https://github.com/byte271/Eviq/releases)
 
-<img src="docs/images/welcome.png" alt="Eviq welcome screen" width="880">
+<img src="docs/images/desktop-main.png" alt="Eviq Desktop main conversation with delegated review" width="880">
 
 </div>
 
@@ -68,7 +68,7 @@ Eviq supports Anthropic, OpenAI, OpenRouter, Gemini, DeepSeek, Groq, Mistral, Qw
 
 ## Watch every step
 
-<img src="docs/images/session.png" alt="Eviq editing code with a visible diff and checkpoint" width="880">
+<img src="docs/images/desktop-workflow.png" alt="Eviq Desktop showing expandable work steps, web sources and the changes panel" width="880">
 
 Eviq streams work as inspectable steps instead of hiding execution behind a final answer. A message entered while it works is queued for the end of the task.
 
