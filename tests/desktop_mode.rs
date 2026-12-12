@@ -435,10 +435,15 @@ else:
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut next = || serde_json::from_str::<serde_json::Value>(&lines.next()?.ok()?).ok();
     let (mut inside, mut ended, mut job, mut escaped) = (false, false, None, false);
+    let mut outputs = Vec::new();
     while let Some(event) = next() {
-        inside |=
-            event["type"] == "result" && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("hello from the sandbox"));
-        escaped |= event["type"] == "result" && event["outcome"]["content"].as_str().is_some_and(|text| text.contains("reached the"));
+        if event["type"] == "result"
+            && let Some(text) = event["outcome"]["content"].as_str()
+        {
+            outputs.push(text.to_string());
+            inside |= text.contains("hello from the sandbox");
+            escaped |= text.contains("reached the");
+        }
         ended |= event["type"] == "turn_end";
         if ended && event["type"] == "services" {
             let item = &event["items"][0];
@@ -448,7 +453,7 @@ else:
             }
         }
     }
-    assert!(inside, "a sandboxed command reaches the sandboxed server on loopback");
+    assert!(inside, "a sandboxed command reaches the sandboxed server on loopback; outputs: {}", outputs.join("\n---\n"));
     assert!(!escaped, "the sandbox reaches neither this machine's loopback nor the internet");
     let job = job.expect("the server left listening is kept and reachable");
     let mut page = String::new();
