@@ -1,4 +1,6 @@
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
+import { WorkGroup, type Work } from "./work";
+import type { Step } from "./step";
 import { Icon } from "./icons";
 import { menuAt } from "./context";
 import Page from "./page";
@@ -127,65 +129,92 @@ function useMember(member: () => Member, log: () => Entry[]) {
   const live = () => member().state === "working";
   const now = clock(live);
   const mine = () => log().filter(item => item.id === member().id);
-  const steps = () => mine().filter(item => item.kind === "call").length;
   const report = () => mine().find(item => item.kind === "report")?.text;
   const time = () => { const at = member().started; return at ? span((member().ended ?? now()) - at) : ""; };
-  const status = () => {
-    if (live()) return member().detail || "Starting…";
-    if (member().state === "failed") return `Failed: ${member().detail || "no report"}`;
+  /** How the outcome reads in a sentence that starts with the member's name. */
+  const outcome = () => {
+    if (live()) return "is working";
+    if (member().state === "failed") return "stopped";
     const said = verdict(report());
-    return said === "approve" ? "Approved the change" : said === "changes" ? "Asked for changes" : "Reported back";
+    return said === "approve" ? "approved the change" : said === "changes" ? "asked for changes" : "reported back";
   };
-  const meta = () => [steps() && `${steps()} ${steps() === 1 ? "step" : "steps"}`, time()].filter(Boolean).join(" · ");
-  return { live, mine, report, status, meta, verdict: () => verdict(report()) };
+  return { live, mine, report, time, outcome, verdict: () => verdict(report()) };
 }
 
-/** The row in the main conversation for one conversation between Eviq and a member. Opening it shows that conversation, read-only. */
+/** The line in the main conversation for one conversation between Eviq and a member. Opening it shows that conversation, read-only. */
 export function Conversation(props: { member: Member; log: Entry[]; open: () => void }) {
   const one = useMember(() => props.member, () => props.log);
   const name = () => person(props.member.member);
-  return <button type="button" class="conversation" data-state={props.member.state} data-verdict={one.verdict()} onClick={props.open}
-    title={`Open Eviq's conversation with ${name()}. You can read it, not write in it.`}
-    onContextMenu={e => menuAt(e, [
-      { label: `Open conversation with ${name()}`, icon: "chevron", run: props.open },
-      { label: "Copy report", icon: "copy", disabled: !one.report(), run: () => void navigator.clipboard?.writeText(one.report() ?? "") },
-    ])}>
-    <Face role={props.member.member} />
-    <span class="conversation-title">Conversation with <b>{name()}</b> <small>{title(props.member.member)}</small><Show when={topic(props.log, props.member.id)}>{text => <q>{text()}</q>}</Show></span>
-    <span class="conversation-time">{one.meta()}</span>
-    <span class="conversation-now"><span class="team-dot" aria-hidden="true" /><span>{one.status()}</span></span>
-    <Icon name="chevron" />
-  </button>;
+  const said = () => one.live() ? `Working with ${name()}` : `${name()} ${one.outcome()}`;
+  return <div class="handoff">
+    <button type="button" class="handoff-line" data-state={props.member.state} data-verdict={one.verdict()} onClick={props.open}
+      title={[topic(props.log, props.member.id), `Open Eviq's conversation with ${name()} (${title(props.member.member)}). You can read it, not write in it.`].filter(Boolean).join("\n")}
+      onContextMenu={e => menuAt(e, [
+        { label: `Open conversation with ${name()}`, icon: "chevron", run: props.open },
+        { label: "Copy report", icon: "copy", disabled: !one.report(), run: () => void navigator.clipboard?.writeText(one.report() ?? "") },
+      ])}>
+      <Face role={props.member.member} />
+      <span class="handoff-said" classList={{ shimmer: one.live() }}>{said()}</span>
+      <Show when={one.live() && props.member.detail}><span class="handoff-now">{props.member.detail}</span></Show>
+      <span class="handoff-time">{one.time()}</span>
+      <Icon name="chevron" />
+    </button>
+  </div>;
 }
+
+type Row = { kind: "from"; lead: boolean } | { kind: "entry"; entry: Entry } | { kind: "work"; items: Work[] } | { kind: "verdict"; said: "approve" | "changes" };
 
 /** One conversation between Eviq, as lead, and a member: the task it gave, everything the member said and did, and its report. */
 export function MemberSession(props: { member: Member; log: Entry[]; back: () => void }) {
   const one = useMember(() => props.member, () => props.log);
   const name = () => person(props.member.member);
-  const result = (call?: string) => one.mine().find(item => item.kind === "result" && item.call === call);
-  const label = (text: string) => verdict(text) === "approve" ? "Report · approved" : verdict(text) === "changes" ? "Report · changes needed" : "Report";
+  /** Who speaks is marked once each time it changes; the member's tool calls fold into one row per stretch, as in the main conversation. */
+  const rows = createMemo(() => {
+    const mine = one.mine(), results = new Map(mine.flatMap(item => item.kind === "result" && item.call ? [[item.call, item] as const] : []));
+    const out: Row[] = [];
+    let lead: boolean | undefined;
+    for (const entry of mine) {
+      if (entry.kind === "result") continue;
+      const from = entry.kind === "brief" ? true : entry.kind === "notice" || entry.kind === "user" ? undefined : false;
+      if (from !== undefined && from !== lead) { out.push({ kind: "from", lead: from }); lead = from; }
+      if (entry.kind === "call") {
+        const result = entry.call ? results.get(entry.call) : undefined;
+        const step: Step = { id: entry.call ?? "", tool: entry.tool ?? entry.text.split(" ")[0], title: entry.text, content: result?.text ?? (one.live() ? undefined : ""), error: result?.ok === false };
+        const last = out.at(-1);
+        if (last?.kind === "work") last.items.push({ kind: "step", step }); else out.push({ kind: "work", items: [{ kind: "step", step }] });
+        continue;
+      }
+      out.push({ kind: "entry", entry });
+      const said = entry.kind === "report" ? verdict(entry.text) : undefined;
+      if (said) out.push({ kind: "verdict", said });
+    }
+    return out;
+  });
+  const state = () => one.live() ? `working for ${one.time()}` : props.member.state === "done" ? `finished in ${one.time()}` : `stopped after ${one.time()}`;
   return <section class="member-session" aria-label={`Eviq's conversation with ${fullName(props.member.member)}, read-only`}>
     <header>
       <button type="button" class="quiet" onClick={props.back} title="Back to the main conversation (Esc)"><Icon name="chevron" />Main session</button>
       <Face role={props.member.member} />
-      <div><b>Eviq and {name()}</b><span class="dim" data-state={props.member.state}><span class="team-dot" aria-hidden="true" />{title(props.member.member)} · {one.live() ? "working" : props.member.state === "done" ? "finished" : "failed"}</span></div>
-      <span class="member-meta">{one.meta()}<span class="read-chip">Read-only</span></span>
+      <div><b>Eviq and {name()}</b><span class="dim">{title(props.member.member)}<span class="member-state" data-state={props.member.state}>{state()}</span></span></div>
     </header>
-    <Show when={one.mine().length} fallback={<p class="dim">{name()} has not started yet.</p>}>
-      <For each={one.mine()}>{entry => {
-        switch (entry.kind) {
-          case "brief": return <article class="message user lead"><span class="member-from">Eviq</span><Markdown text={entry.text} /></article>;
-          case "call": return <details class="member-step" data-ok={result(entry.call)?.ok ?? "running"}>
-            <summary><span class="team-dot" aria-hidden="true" /><code>{entry.text}</code></summary>
-            <pre>{result(entry.call)?.text || "Still running…"}</pre>
-          </details>;
-          case "result": return null;
-          case "user": return <p class="member-notice dim">Note from you: {entry.text}</p>;
-          case "notice": return <p class="member-notice dim">{entry.text}</p>;
-          case "report": return <article class="message assistant member-report" data-verdict={verdict(entry.text)}><span class="member-label">{label(entry.text)}</span><Markdown text={entry.text.replace(/\n?VERDICT: (approve|changes needed)\s*$/, "")} /></article>;
-          default: return <article class="message assistant"><span class="member-from">{name()}</span><Markdown text={entry.text} /></article>;
-        }
-      }}</For>
+    <Show when={rows().length} fallback={<p class="member-notice dim">{name()} has not started yet.</p>}>
+      <Index each={rows()}>{(row, index) => {
+        const kind = createMemo(() => row().kind);
+        const get = <K extends Row["kind"]>(k: K) => { const now = row(); return (now.kind === k ? now : undefined) as Extract<Row, { kind: K }> | undefined; };
+        return <Show when={kind()} keyed>{k => {
+          if (k === "from") return <p class="member-from">{get("from")?.lead ? <>Message from Eviq</> : <><Face role={props.member.member} />Message from {name()}</>}</p>;
+          if (k === "work") return <WorkGroup items={get("work")?.items ?? []} live={one.live() && index === rows().length - 1} />;
+          if (k === "verdict") return <p class="member-verdict" data-verdict={get("verdict")?.said}>{name()} {get("verdict")?.said === "approve" ? "approved the change" : "asked for changes"}</p>;
+          const entry = () => get("entry")?.entry;
+          return <Show when={entry()}>{now => {
+            const it = now();
+            if (it.kind === "brief") return <article class="message user lead"><Markdown text={it.text} /></article>;
+            if (it.kind === "user") return <p class="member-notice dim">Note from you: {it.text}</p>;
+            if (it.kind === "notice") return <p class="member-notice dim">{it.text}</p>;
+            return <article class="message assistant"><Markdown text={it.kind === "report" ? it.text.replace(/\n?VERDICT: (approve|changes needed)\s*$/, "") : it.text} /></article>;
+          }}</Show>;
+        }}</Show>;
+      }}</Index>
     </Show>
   </section>;
 }
@@ -194,7 +223,7 @@ export function MemberSession(props: { member: Member; log: Entry[]; back: () =>
 export function ReadOnlyBar(props: { member: Member; back: () => void }) {
   return <div class="read-only-bar" role="note">
     <Icon name="lock" />
-    <span><b>Read-only.</b> Only Eviq talks to {person(props.member.member)}. To change direction, tell Eviq in the main session.</span>
+    <span>Only Eviq can message {person(props.member.member)}. To change direction, tell Eviq.</span>
     <button type="button" class="quiet" onClick={props.back}>Back to main session</button>
   </div>;
 }

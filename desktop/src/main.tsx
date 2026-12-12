@@ -17,7 +17,7 @@ import Settings, { Group, Keys, Setting, Toggle } from "./settings";
 import { attention, chime, type Moment } from "./notify";
 import { Icon, type IconName } from "./icons";
 import type { Step } from "./step";
-import { WorkGroup, type Work } from "./work";
+import { WorkGroup, span, type Work } from "./work";
 import { Select } from "./select";
 import { approvalLabel, composerKey, ecosystemFor, workflowCommand } from "./workflow";
 import type { Action } from "./timeline";
@@ -290,6 +290,8 @@ function App() {
   const [teamMembers, setTeamMembers] = createSignal<Member[]>([]);
   const [teamLog, setTeamLog] = createSignal<Entry[]>([]);
   const [openMember, setOpenMember] = createSignal<number>();
+  /** Finished turns whose work you unfolded, by the index of their first block. */
+  const [openTurns, setOpenTurns] = createSignal<ReadonlySet<number>>(new Set<number>());
   const member = () => teamMembers().find(item => item.id === openMember());
   let reload: { prompt: string | null } | undefined;
   let quiet = false;
@@ -417,7 +419,7 @@ function App() {
   function clearTurn() {
     setCheckpoints(undefined);
     glide(() => {
-      setSession(undefined); setMessages([]); setReply(""); setAside(undefined); setSteps([]); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
+      setSession(undefined); setOpenTurns(new Set<number>()); setMessages([]); setReply(""); setAside(undefined); setSteps([]); setTasks([]); setQueue([]); setDiffs([]); setSelectedDiff(0); setActivity([]);
       setApproval(undefined); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); setContext(0); setContextLimit(0); setIssue(""); setDone(false);
       setNotice("");
     });
@@ -479,7 +481,8 @@ function App() {
   });
   /** The conversation as shown: what Eviq did between two replies is one folded group, not a row per step. */
   const blocks = createMemo(() => {
-    const out: ({ role: "user" | "assistant"; text: string } | { role: "work"; items: Work[] } | { role: "member"; id: number })[] = [];
+    type Block = ({ role: "user" | "assistant"; text: string } | { role: "work"; items: Work[] } | { role: "member"; id: number }) & { fold?: number };
+    const out: Block[] = [];
     for (const message of messages()) {
       if (message.role === "user" || message.role === "assistant") { out.push({ role: message.role, text: message.text }); continue; }
       if (message.role === "member") { out.push({ role: "member", id: Number(message.text) }); continue; }
@@ -489,7 +492,26 @@ function App() {
       const last = out.at(-1);
       if (last?.role === "work") last.items.push(item); else out.push({ role: "work", items: [item] });
     }
-    return out;
+    // A finished turn shows its reply; everything before the reply folds under one "Worked for …" line. Team conversations stay in view.
+    const shown: (Block | { role: "turn"; key: number; ms?: number; fold?: undefined })[] = [];
+    for (let i = 0; i < out.length;) {
+      if (out[i].role !== "user") { shown.push(out[i++]); continue; }
+      shown.push(out[i++]);
+      let end = i;
+      while (end < out.length && out[end].role !== "user") end++;
+      const reply = out.slice(i, end).map(block => block.role).lastIndexOf("assistant");
+      const inner = reply < 0 ? [] : out.slice(i, i + reply);
+      const work = inner.flatMap(block => block.role === "work" ? [block] : []);
+      if ((end < out.length || !busy()) && work.length && (work.length > 1 || inner.some(block => block.role === "assistant"))) {
+        const first = work[0].items[0], last = work.at(-1)!.items.at(-1)!;
+        const from = first.kind === "thought" ? first.at : first.step.at, to = last.kind === "thought" ? last.end : last.step.end;
+        shown.push({ role: "turn", key: i, ms: from && to ? to - from : undefined });
+        for (const block of inner) shown.push(block.role === "member" ? block : { ...block, fold: i });
+        i += inner.length;
+      }
+      while (i < end) shown.push(out[i++]);
+    }
+    return shown;
   });
 
   /** Whether the block at `index` is the reply that ends a finished turn: only that one carries the copy control. */
@@ -1350,13 +1372,18 @@ function App() {
                 const text = () => { const now = block(); return "text" in now ? now.text : ""; };
                 const items = () => { const now = block(); return "items" in now ? now.items : []; };
                 const talk = () => { const now = block(); return "id" in now ? teamMembers().find(item => item.id === now.id) : undefined; };
-                return <Show when={role()} keyed>{now => now === "work"
+                const hidden = () => { const now = block(); return now.fold !== undefined && !openTurns().has(now.fold); };
+                const turn = () => { const now = block(); return now.role === "turn" ? now : undefined; };
+                const flip = (key: number) => setOpenTurns(old => { const next = new Set(old); if (!next.delete(key)) next.add(key); return next; });
+                return <Show when={!hidden()}><Show when={role()} keyed>{now => now === "turn"
+                  ? <Show when={turn()}>{t => <button type="button" class="turn-head" aria-expanded={openTurns().has(t().key)} onClick={() => flip(t().key)}>{t().ms ? `Worked for ${span(t().ms!)}` : "Show work"}<Icon name="chevron" /></button>}</Show>
+                  : now === "work"
                   ? <WorkGroup items={items()} live={busy() && !reply() && index === blocks().length - 1} />
                   : now === "member" ? <Show when={talk()}>{one => <Conversation member={one()} log={teamLog()} open={() => { mainScroll = timeline?.scrollTop ?? 0; setOpenMember(one().id); pinned = true; follow(); }} />}</Show>
                   : <article class={`message ${now}`} onContextMenu={e => { if (!window.getSelection()?.toString().trim() && !(e.target as HTMLElement).closest("pre")) menuAt(e, [
                       { label: now === "user" ? "Copy message" : "Copy reply", icon: "copy", run: () => void navigator.clipboard?.writeText(text()) },
                       ...(now === "user" ? [{ label: "Edit and resend", icon: "pencil" as const, disabled: busy(), run: () => { setDraft(text()); fit(); composer?.focus(); } }] : []),
-                    ]); }}><span class="sr-only">{now === "user" ? "You" : "Eviq"}</span><Markdown text={text()} /><Show when={now === "assistant" && closes(index)}><Copy text={text} /></Show></article>}</Show>;
+                    ]); }}><span class="sr-only">{now === "user" ? "You" : "Eviq"}</span><Markdown text={text()} /><Show when={now === "assistant" && closes(index)}><Copy text={text} /></Show></article>}</Show></Show>;
               }}</Index>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
               </Show>
