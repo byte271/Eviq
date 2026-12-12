@@ -37,12 +37,12 @@ struct EviqApp: App {
                 switch remote.screen {
                 case .intro:
                     Intro(open: $expanded) {
-                        withAnimation(.settle) { remote.screen = .pair }
+                        withAnimation(reduce ? .easeOut(duration: 0.16) : .smooth(duration: 0.48)) { remote.screen = .pair }
                     }
-                    .transition(.blurReplace)
+                    .transition(reduce ? .opacity : .scale(scale: 1.1).combined(with: .opacity))
                 case .pair:
                     PairPage(remote: remote)
-                        .transition(reduce ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                        .transition(reduce ? .opacity : .scale(scale: 0.93).combined(with: .opacity))
                 case .verifying, .success:
                     LinkConfirmation(remote: remote).transition(.opacity)
                 case .chat:

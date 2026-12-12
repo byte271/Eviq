@@ -2,6 +2,21 @@ import XCTest
 @testable import Eviq
 
 final class RemoteTests: XCTestCase {
+    func testOrbPullRequiresIntentionalVerticalTravel() {
+        func target(_ y: CGFloat, projected: CGFloat, x: CGFloat = 0) -> Bool? {
+            Intro.pullTarget(translation: CGSize(width: x, height: y), projectedY: projected, travel: 400)
+        }
+
+        XCTAssertNil(target(-100, projected: -900))
+        XCTAssertNil(target(100, projected: 900))
+        XCTAssertNil(target(-140, projected: 300))
+        XCTAssertNil(target(-200, projected: -300, x: 260))
+        XCTAssertNil(target(-140, projected: -145))
+        XCTAssertEqual(target(-140, projected: -260), true)
+        XCTAssertEqual(target(-220, projected: -220), true)
+        XCTAssertEqual(target(220, projected: 220), false)
+    }
+
     func testVoiceSnapshotsReadEachSentenceOnce() {
         var transcript = VoiceTranscript()
         XCTAssertEqual(transcript.update("It costs 3.", final: false), "")
@@ -52,6 +67,27 @@ final class RemoteTests: XCTestCase {
         for address in ["127.0.0.1", "100.63.0.1", "100.128.0.1", "172.32.0.1", "example.com", "10.0.0.1:80", "169.254.1.1"] {
             XCTAssertFalse(Pairing.privateHost(address))
         }
+    }
+
+    func testPairingStaysLocalUntilAuthenticated() throws {
+        XCTAssertFalse(Pairing.isLocal("100.77.55.2"))
+        XCTAssertFalse(Pairing.isLocal("8.8.8.8"))
+        let fresh = Pairing(host: "192.168.2.12", pin: "test", token: "", tailscale: "100.77.55.2")
+        XCTAssertEqual(fresh.destination(retry: 1), fresh.host)
+        let saved = Pairing(host: fresh.host, pin: fresh.pin, token: "saved", tailscale: fresh.tailscale)
+        XCTAssertEqual(saved.destination(retry: 1), saved.tailscale)
+        let previous = Data(#"{"host":"192.168.1.8","pin":"p","token":"saved","code":"","invite":""}"#.utf8)
+        let original = try JSONDecoder().decode(Pairing.self, from: previous)
+        XCTAssertEqual(original.destination(retry: 1), original.host)
+    }
+
+    @MainActor func testRemoteRejectsOffNetworkPairing() {
+        let remote = Remote()
+        remote.screen = .pair
+        remote.connect(Pairing(host: "100.77.55.2", pin: "test", token: "", invite: "invite"))
+        XCTAssertFalse(remote.waiting)
+        XCTAssertEqual(remote.invalidCodes, 0)
+        XCTAssertTrue(remote.problem.contains("local network"))
     }
 
     func testPairingCodeBindsHostAndCertificate() {

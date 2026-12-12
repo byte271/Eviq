@@ -64,6 +64,32 @@ struct Pairing: Codable, Equatable {
     let token: String
     var invite = ""
     var code = ""
+    var tailscale: String?
+
+    static func isLocal(_ host: String) -> Bool {
+        guard privateHost(host), !host.hasPrefix("100."), let target = IPv4Address(host) else { return false }
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, let first else { return false }
+        defer { freeifaddrs(first) }
+        var current: UnsafeMutablePointer<ifaddrs>? = first
+        let address = target.rawValue.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        while let entry = current?.pointee {
+            current = entry.ifa_next
+            guard String(cString: entry.ifa_name).hasPrefix("en"),
+                  entry.ifa_flags & UInt32(IFF_UP) != 0,
+                  let ip = entry.ifa_addr, ip.pointee.sa_family == AF_INET,
+                  let mask = entry.ifa_netmask else { continue }
+            let local = ip.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let bits = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            if bits != 0 && address & bits == local & bits { return true }
+        }
+        return false
+    }
+
+    func destination(retry: Int) -> String {
+        guard !token.isEmpty, let tailscale, tailscale.hasPrefix("100."), Self.privateHost(tailscale) else { return host }
+        return Self.isLocal(host) && retry.isMultiple(of: 2) ? host : tailscale
+    }
 
     static func privateHost(_ value: String) -> Bool {
         guard let ip = IPv4Address(value) else { return false }
@@ -137,9 +163,9 @@ struct Frames {
 
 final class Channel {
     enum Event {
-        case compare(String), paired(Pairing), state(Workspace), closed(String)
+        case invalidCode, compare(String), paired(Pairing), state(Workspace), closed(String)
     }
-    private struct Envelope: Decodable { let type: String; let token: String? }
+    private struct Envelope: Decodable { let type: String; let token, tailscale: String? }
     private let credentials: Pairing
     private let report: (Event) -> Void
     private let queue = DispatchQueue(label: "com.eviq.secure-link", qos: .userInitiated)
@@ -150,7 +176,7 @@ final class Channel {
     private var lastRead = Date()
     private var heartbeat: DispatchSourceTimer?
 
-    init(_ credentials: Pairing, report: @escaping (Event) -> Void) {
+    init(_ credentials: Pairing, retry: Int, report: @escaping (Event) -> Void) {
         self.credentials = credentials
         self.report = report
         let tls = NWProtocolTLS.Options()
@@ -162,12 +188,15 @@ final class Channel {
             let digest = SHA256.hash(data: SecCertificateCopyData(leaf) as Data)
             peer = Data(digest).base64EncodedString().replacingOccurrences(of: "+", with: "-")
                 .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-            // First manual link also requires a matching TLS exporter code on the computer.
-            done(credentials.pin == peer || (!credentials.code.isEmpty && credentials.token.isEmpty))
+            done(credentials.pin == peer)
         }, queue)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        socket = NWConnection(host: .init(credentials.host), port: 48129, using: NWParameters(tls: tls, tcp: tcp))
+        let parameters = NWParameters(tls: tls, tcp: tcp)
+        if credentials.token.isEmpty {
+            parameters.prohibitedInterfaceTypes = [.cellular, .other]
+        }
+        socket = NWConnection(host: .init(credentials.destination(retry: retry)), port: 48129, using: parameters)
         socket.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready: self?.begin()
@@ -189,22 +218,23 @@ final class Channel {
         queue.async { [weak self] in self?.heartbeat?.cancel() }
     }
 
-    private func fail(_ message: String = "Check the address, pairing code and network.") {
+    private func fail(_ message: String = "Check your local network and open Pair on your computer.") {
         guard socket.state != .cancelled else { return }
         cancel()
         report(.closed(message))
     }
 
+    private func compare() {
+        guard let metadata = socket.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
+              let result = sec_protocol_metadata_create_secret(metadata.securityProtocolMetadata, 13, "EXPORTER-Eviq", 4)
+        else { fail("Use the QR code to pair securely."); return }
+        let bytes = result as DispatchData
+        let number = bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        report(.compare(String(format: "%06u", number % 1_000_000)))
+    }
+
     private func begin() {
-        if !credentials.code.isEmpty {
-            guard let metadata = socket.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
-                  let result = sec_protocol_metadata_create_secret(metadata.securityProtocolMetadata, 13, "EXPORTER-Eviq", 4)
-            else { fail("Use the QR code to pair securely."); return }
-            let bytes = result as DispatchData
-            let number = bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-            report(.compare(String(format: "%06u", number % 1_000_000)))
-        }
-        send(["token": credentials.token, "invite": credentials.invite, "code": credentials.code])
+        send(["token": credentials.token, "invite": credentials.invite, "code": credentials.code, "feedback": "1"])
         let timer = DispatchSource.makeTimerSource(queue: queue)
         heartbeat = timer
         timer.schedule(deadline: .now() + 8, repeating: 8)
@@ -233,10 +263,16 @@ final class Channel {
                         let envelope = try JSONDecoder().decode(Envelope.self, from: line)
                         lastRead = Date()
                         switch envelope.type {
+                        case "invalid_code" where !authenticated && !credentials.code.isEmpty:
+                            cancel()
+                            report(.invalidCode)
+                            return
+                        case "verify" where !authenticated && !credentials.code.isEmpty:
+                            compare()
                         case "paired":
                             guard let token = envelope.token, token.utf8.count == 43, !peer.isEmpty else { fail(); return }
                             authenticated = true
-                            report(.paired(Pairing(host: credentials.host, pin: peer, token: token)))
+                            report(.paired(Pairing(host: credentials.host, pin: peer, token: token, tailscale: envelope.tailscale)))
                         case "state" where authenticated:
                             report(.state(try JSONDecoder().decode(Workspace.self, from: line)))
                         case "ping": break

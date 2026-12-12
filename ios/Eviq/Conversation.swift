@@ -146,7 +146,8 @@ struct Conversation: View {
         if state.chat.isEmpty && state.reply.isEmpty && remote.outgoing.isEmpty && !state.busy && state.approval == nil {
             VStack(spacing: 20) {
                 Spacer()
-                Chrome().frame(width: 86)
+                EviqMark().frame(width: 86).background(Color(red: 0.106, green: 0.098, blue: 0.09),
+                                                      in: RoundedRectangle(cornerRadius: 20))
                 Text("What’s next?").font(.system(size: 32, weight: .medium)).tracking(-1.2)
                 Spacer()
             }.frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)

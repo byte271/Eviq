@@ -7,6 +7,7 @@ final class Remote {
     var workspace: Workspace?
     var pair: Pairing?
     var verification = ""
+    private(set) var invalidCodes = 0
     var problem = ""
     var draft = ""
     var waiting = false
@@ -80,11 +81,15 @@ final class Remote {
 
     func connect(_ credentials: Pairing) {
         disconnect()
+        guard !credentials.token.isEmpty || Pairing.isLocal(credentials.host) else {
+            problem = "Join the same local network as your computer to pair."
+            return
+        }
         let id = generation
         problem = ""
         verification = ""
         waiting = true
-        let client = Channel(credentials) { [weak self] event in
+        let client = Channel(credentials, retry: retry) { [weak self] event in
             DispatchQueue.main.async {
                 guard let self, self.generation == id else { return }
                 self.handle(event, id: id)
@@ -101,6 +106,9 @@ final class Remote {
 
     private func handle(_ event: Channel.Event, id: UUID) {
         switch event {
+        case .invalidCode:
+            disconnect()
+            invalidCodes += 1
         case .compare(let digits):
             verification = digits
             withAnimation(.settle) { screen = .verifying }
