@@ -5,6 +5,7 @@ mod openai;
 mod responses;
 mod script;
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -13,6 +14,8 @@ use futures_util::StreamExt;
 use crate::cancel::Cancel;
 use crate::message::{Completion, Delta, Request};
 use crate::sse;
+
+static MODEL_REQUESTS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(64));
 
 pub use anthropic::Anthropic;
 pub use openai::OpenAi;
@@ -408,6 +411,9 @@ impl Provider {
 
     /// The thinking level requests use now: the one chosen in this process, else the configured one.
     pub fn effort_level(&self) -> Option<Effort> {
+        if let Provider::Script(script) = self {
+            return script.effort_override.or_else(effort);
+        }
         effort().or_else(|| {
             let configured = match self {
                 Provider::Anthropic(p) => p.effort.as_deref(),
@@ -538,6 +544,7 @@ impl Provider {
     /// Streams one completion. If the endpoint rejects this protocol's route before anything was
     /// streamed, the other protocol is tried once and kept for the rest of the process.
     pub async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        let _permit = MODEL_REQUESTS.acquire().await.expect("model request semaphore is never closed");
         if let Some(o) = self.flipped() {
             return o.complete_here(req, on, cancel).await;
         }

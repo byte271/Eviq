@@ -82,6 +82,39 @@ async fn run(p: Provider) -> (Completion, String) {
     (done, text)
 }
 
+#[tokio::test]
+async fn concurrent_model_requests_are_limited_to_64_and_all_finish() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let mut script = Script::new((0..70).map(|_| vec![Block::Text { text: "ok".into() }]).collect());
+    script.concurrency = Some(Arc::new(super::script::ScriptConcurrency {
+        in_flight: AtomicUsize::new(0),
+        maximum: AtomicUsize::new(0),
+        delay: Duration::from_millis(40),
+    }));
+    let provider = Arc::new(Provider::Script(script));
+    let req = request();
+    let requests = (0..70).map(|_| {
+        let provider = Arc::clone(&provider);
+        let req = req.clone();
+        tokio::spawn(async move {
+            let mut on = |_| {};
+            provider.complete(&req, &mut on, &Cancel::default()).await.unwrap();
+        })
+    });
+    for request in requests {
+        request.await.unwrap();
+    }
+    let Provider::Script(script) = provider.as_ref() else { unreachable!() };
+    let maximum = script.concurrency.as_ref().unwrap().maximum.load(Ordering::SeqCst);
+    assert!(maximum <= 64, "observed {maximum} concurrent requests");
+    assert_eq!(script.seen.lock().unwrap().len(), 70);
+}
+
 #[test]
 fn transient_retry_backoff_is_capped_but_persistent() {
     assert_eq!(retry_wait(1), std::time::Duration::from_secs(1));
