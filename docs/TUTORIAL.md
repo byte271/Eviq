@@ -152,6 +152,7 @@ The top-level config keys are:
 | `mode`, `allow`, `sandbox`, `network` | Set permission mode, command prefixes that never ask, sandbox use, and network access for sandboxed commands. |
 | `system_prompt`, `system_prompt_replace`, `personality` | Add or replace system instructions; choose `warm` or `plain` tone. |
 | `thinking`, `effort`, `temperature`, `max_tokens`, `context`, `max_steps`, `small_model` | Set reasoning, sampling, output and history budgets, step limit, and compact local-model protocol. `effort` accepts `low`, `medium`, `high`, `xhigh`, or `max`; `reasoning_effort` is an alias. |
+| `working_context` | Cap the history-folding window; hosted providers default to 160,000 tokens, `0` disables the cap, and a nonzero value also caps local providers. |
 | `check` | Run this command after file changes and send failures back to the model. |
 | `tool_env_allow` | Allow additional parent environment-variable names into tools; configured credentials remain blocked. |
 | `subagents` | Use `ask` (default) or `auto` for starting writing subagents. |

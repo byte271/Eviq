@@ -1145,6 +1145,7 @@ async fn run(cli: Cli) -> Result<()> {
         thinking: cfg.thinking.filter(|&t| t > 0),
         temperature: cfg.temperature.or(runtime.temperature),
         context: cfg.context.unwrap_or(runtime.context).min(capability.as_ref().and_then(|c| c.context).unwrap_or(usize::MAX)),
+        working_context: cfg.working_context,
         max_steps: cfg.max_steps.unwrap_or(runtime.max_steps),
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),

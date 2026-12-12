@@ -47,6 +47,8 @@ pub struct Config {
     pub max_tokens: Option<u32>,
     /// Token budget for conversation history before folding starts.
     pub context: Option<usize>,
+    /// Cap the history-folding window; unset defaults to 160,000 for hosted providers, and 0 disables the cap.
+    pub working_context: Option<usize>,
     pub max_steps: Option<usize>,
     /// Command run after every step that changes files; failures are fed back to the model.
     pub check: Option<String>,
@@ -265,5 +267,17 @@ impl Config {
                 "no model provider configured.\n  Run `eviq setup`, or set ANTHROPIC_API_KEY or OPENAI_API_KEY, or for a local model:\n    EVIQ_PROVIDER=openai EVIQ_BASE_URL=http://localhost:11434/v1 EVIQ_MODEL=qwen3-coder eviq"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn working_context_config_accepts_zero_nonzero_and_absent() {
+        assert_eq!(toml::from_str::<Config>("working_context = 0").unwrap().working_context, Some(0));
+        assert_eq!(toml::from_str::<Config>("working_context = 100000").unwrap().working_context, Some(100_000));
+        assert_eq!(toml::from_str::<Config>("").unwrap().working_context, None);
     }
 }
