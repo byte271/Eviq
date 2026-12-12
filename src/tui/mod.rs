@@ -83,6 +83,8 @@ pub enum FromUi {
 pub struct Status {
     pub model: String,
     pub mode: String,
+    pub mode_label: Option<&'static str>,
+    pub ecosystem: crate::ecosystem::Ecosystem,
     pub name: Option<String>,
     /// Session id, so a terminal tab can be told apart from another Eviq.
     pub id: String,
@@ -137,6 +139,19 @@ impl Host for Bridge {
         self.send(ToUi::Event(e));
     }
 
+    fn confirm_shell_risk(&mut self, input: &Value, risk: &str) -> std::result::Result<(), String> {
+        let commands = crate::policy::shell_commands(input).join("\n");
+        let network = if input["network"] == true { "requested; destinations not verified" } else { "no new network grant requested" };
+        let body = format!(
+            "Command:\n{commands}\n\nRisk: High\nWhy approval is needed: {risk}\nNetwork: {network}\nAffected files and services depend on the command and environment.\nThis approval applies only to this run."
+        );
+        if self.confirm("Approve high-risk shell command?", &body) {
+            Ok(())
+        } else {
+            Err("The user did not approve the high-risk command.".into())
+        }
+    }
+
     fn approve(&mut self, tool: &str, title: &str, input: &Value) -> Approval {
         let commands = crate::policy::shell_commands(input);
         let cmd = commands.first().copied();
@@ -145,14 +160,14 @@ impl Host for Bridge {
         } else {
             cmd.map_or_else(|| preview(tool, input).unwrap_or_default(), str::to_string)
         };
-        let hint = if tool == "shell" && commands.len() > 1 {
-            "always these shell rules".into()
-        } else {
-            match crate::policy::prefix(cmd.unwrap_or("")) {
-                Some(p) if tool == "shell" => format!("always `{p}`"),
-                _ if tool == "shell" => "always this exact command".into(),
-                _ => format!("always {}", crate::policy::rule(tool, input)),
+        let hint = if tool == "shell" {
+            match crate::policy::shell_rules(input) {
+                Some(rules) if rules.len() == 1 => format!("always `{}`", rules[0]),
+                Some(_) => "always these shell rules".into(),
+                None => "approval applies only to this run".into(),
             }
+        } else {
+            format!("always {}", crate::policy::rule(tool, input))
         };
         self.wait(|reply| Ask::Approve { tool: tool.into(), title: title.into(), detail, hint, reply })
             .unwrap_or_else(|| Approval::Deny("the interface closed".into()))
@@ -215,6 +230,8 @@ pub fn status(agent: &Agent) -> Status {
     Status {
         model: agent.provider.label(),
         mode: command::mode_name(agent.policy.mode).into(),
+        mode_label: agent.settings.ecosystem.approval_label(agent.policy.mode),
+        ecosystem: agent.settings.ecosystem,
         name: s.name.clone(),
         id: s.id.clone(),
         topic: s.title().lines().next().unwrap_or("").trim().to_string(),
@@ -277,11 +294,24 @@ pub(crate) fn turn(c: Option<Cancel>) {
 /// tasks the session is closed as on a normal exit. This does not wait for the screen thread,
 /// which a vanished terminal can leave stuck.
 async fn on_stop() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else { return };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = hup.recv() => {}
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else { return };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (Ok(mut close), Ok(mut shutdown)) = (tokio::signal::windows::ctrl_close(), tokio::signal::windows::ctrl_shutdown()) else {
+            return;
+        };
+        tokio::select! {
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
     }
     SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     let busy = TURN.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -420,6 +450,15 @@ pub async fn run(
                 io.ui.send(ToUi::Status(status(&agent)));
             }
             Next::Due => {
+                if let Err(why) = crate::watch::require_trust(agent.root()) {
+                    found.clear();
+                    context.clear();
+                    WATCHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    io.ui.note(Tone::Warn, format!("Stopped watching for eviq comments: {why}"));
+                    io.watch = Err(why);
+                    io.ui.send(ToUi::Status(status(&agent)));
+                    continue;
+                }
                 let (asks, notes): (Vec<_>, Vec<_>) = found.drain(..).partition(|m| m.kind != crate::watch::Kind::Note);
                 context.extend(notes);
                 if asks.is_empty() {

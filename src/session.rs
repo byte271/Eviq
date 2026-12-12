@@ -4,6 +4,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +38,30 @@ impl Checkpoint {
     pub fn time_ns(&self) -> u64 {
         if self.time_ns == 0 { self.time.saturating_mul(1_000_000_000) } else { self.time_ns }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    Wait,
+    Run,
+    View,
+    Search,
+    Install,
+    Tool,
+    Model,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Action {
+    pub kind: ActionKind,
+    pub name: String,
+    pub time_ms: u64,
+    pub duration_ms: u64,
+    pub result: String,
+    pub at_msg: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,9 +102,16 @@ pub enum Record {
     Usage {
         u: Usage,
     },
+    Delegated {
+        u: Usage,
+    },
     /// A name the user gave the session, shown in listings and accepted by `--resume`.
     Name {
         name: String,
+    },
+    /// The session this one was opened under as a sub-session.
+    Parent {
+        id: String,
     },
     /// Conversation brought in from another app; `hash` is the BLAKE3 of the source log.
     Import {
@@ -92,6 +125,9 @@ pub enum Record {
     },
     Notes {
         notes: Vec<Note>,
+    },
+    Action {
+        action: Action,
     },
 }
 
@@ -110,12 +146,16 @@ pub struct Session {
     pub notes: Vec<Note>,
     pub imported: Option<String>,
     pub name: Option<String>,
+    /// The session this one was opened under, when it is a sub-session.
+    pub parent: Option<String>,
     pub fold: usize,
     pub drop: usize,
     /// Conversation length at the last fold or drop. Reasoning blocks produced before it belong
     /// to a history that has since changed.
     pub epoch: usize,
     pub usage: Usage,
+    pub delegated: Usage,
+    pub actions: Vec<Action>,
     /// Directory of the log, for starting sibling sessions.
     pub dir: Option<PathBuf>,
     file: Option<File>,
@@ -149,7 +189,7 @@ fn boot_id() -> String {
     {
         fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         std::process::Command::new("sysctl")
             .args(["-n", "kern.boottime"])
@@ -157,9 +197,12 @@ fn boot_id() -> String {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default()
     }
+    #[cfg(windows)]
+    String::new()
 }
 
 /// Fields of `/proc/PID/stat` after the parenthesized command name, which may contain spaces.
+#[cfg(unix)]
 fn proc_stat(pid: u32) -> Option<Vec<String>> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     Some(stat.rsplit_once(')')?.1.split_whitespace().map(str::to_string).collect())
@@ -167,9 +210,17 @@ fn proc_stat(pid: u32) -> Option<Vec<String>> {
 
 /// Start time of a process in clock ticks since boot (Linux), or 0 where unknown.
 fn process_start(pid: u32) -> u64 {
-    proc_stat(pid).and_then(|f| f.get(19)?.parse().ok()).unwrap_or(0)
+    #[cfg(unix)]
+    {
+        proc_stat(pid).and_then(|f| f.get(19)?.parse().ok()).unwrap_or(0)
+    }
+    #[cfg(windows)]
+    {
+        crate::windows_process::live_process_start(pid).unwrap_or(0)
+    }
 }
 
+#[cfg(unix)]
 fn alive(m: &Marker) -> bool {
     if m.boot != boot_id() {
         return false;
@@ -181,6 +232,11 @@ fn alive(m: &Marker) -> bool {
     // SAFETY: signal 0 delivers nothing; it only asks whether the process exists.
     let exists = unsafe { libc::kill(m.pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     exists && (m.since == 0 || process_start(m.pid) == m.since)
+}
+
+#[cfg(windows)]
+fn alive(m: &Marker) -> bool {
+    crate::windows_process::live_process_start(m.pid).is_some_and(|start| start == m.since)
 }
 
 /// Logs in `dir` whose process stopped without closing them, newest first.
@@ -267,12 +323,16 @@ impl Session {
     }
 
     pub fn create(dir: &Path, root: &Path) -> Result<Self> {
-        fs::create_dir_all(dir)?;
+        crate::snapshot::create_private_dir(dir)?;
         let created = now();
         let base = format!("{}-{:04x}", timestamp(created).replace(['-', ':'], "").replace(' ', "-"), std::process::id() & 0xffff);
+        let mut options = OpenOptions::new();
+        options.create_new(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
         let (id, file) = (1..)
             .map(|k| if k == 1 { base.clone() } else { format!("{base}-{k}") })
-            .find_map(|id| match OpenOptions::new().create_new(true).append(true).open(dir.join(format!("{id}.jsonl"))) {
+            .find_map(|id| match options.open(dir.join(format!("{id}.jsonl"))) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
                 r => Some(r.map(|f| (id, f))),
             })
@@ -284,7 +344,25 @@ impl Session {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        let mut s = Self::read(path)?;
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        // After a torn final line, start the next record on a line of its own.
+        if fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+            file.write_all(b"\n")?;
+        }
+        s.file = Some(file);
+        Ok(s)
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let reader = BufReader::new(File::open(path).with_context(|| format!("opening {}", path.display()))?);
+        let mut s = Self::read_records(reader, |i, e| eprintln!("eviq: skipping unreadable session line {}: {e}", i + 1))?;
+        s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        s.dir = path.parent().map(Path::to_path_buf);
+        Ok(s)
+    }
+
+    pub(crate) fn read_records(reader: impl BufRead, mut unreadable: impl FnMut(usize, serde_json::Error)) -> Result<Self> {
         let mut s = Self::default();
         for (i, line) in reader.lines().enumerate() {
             let line = line?;
@@ -294,17 +372,9 @@ impl Session {
             match serde_json::from_str::<Record>(&line) {
                 Ok(r) => s.apply(r),
                 // A crash can leave a torn final line; everything before it is intact.
-                Err(e) => eprintln!("eviq: skipping unreadable session line {}: {e}", i + 1),
+                Err(e) => unreadable(i, e),
             }
         }
-        s.id = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        s.dir = path.parent().map(Path::to_path_buf);
-        let mut file = OpenOptions::new().append(true).open(path)?;
-        // After a torn final line, start the next record on a line of its own.
-        if fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
-            file.write_all(b"\n")?;
-        }
-        s.file = Some(file);
         Ok(s)
     }
 
@@ -321,6 +391,12 @@ impl Session {
         }
         self.apply(r);
         Ok(())
+    }
+
+    pub fn total_usage(&self) -> Usage {
+        let mut usage = self.usage;
+        usage.add(self.delegated);
+        usage
     }
 
     /// Where the log is, for a persisted session.
@@ -372,7 +448,10 @@ impl Session {
                 self.epoch = self.epoch.min(len);
             }
             Record::Usage { u } => self.usage.add(u),
+            Record::Delegated { u } => self.delegated.add(u),
+            Record::Action { action } => self.actions.push(action),
             Record::Name { name } => self.name = Some(name),
+            Record::Parent { id } => self.parent = Some(id),
             Record::Import { hash, .. } => self.imported = Some(hash),
         }
     }
@@ -430,6 +509,14 @@ impl Session {
         format!("first: {first}\n  last: {last}\n  {} messages", self.messages.len())
     }
 
+    /// A sub-session: a copy of this conversation that is listed under it. Work there never
+    /// reaches this session's record.
+    pub fn branch(&self, root: &Path) -> Result<Self> {
+        let mut s = self.fork(root, self.messages.len())?;
+        s.record(Record::Parent { id: self.id.clone() })?;
+        Ok(s)
+    }
+
     /// A new session beside this one holding its first `upto` messages and the state that goes
     /// with them. This session is left as it is, so both branches can be resumed.
     pub fn fork(&self, root: &Path, upto: usize) -> Result<Self> {
@@ -443,6 +530,9 @@ impl Session {
         }
         for c in self.checkpoints.iter().filter(|c| c.at_msg <= upto) {
             s.record(Record::Checkpoint { c: c.clone() })?;
+        }
+        for action in self.actions.iter().filter(|action| action.at_msg <= upto) {
+            s.record(Record::Action { action: action.clone() })?;
         }
         if let Some(snap) = self.baseline {
             s.record(Record::Baseline { snap })?;
@@ -479,6 +569,21 @@ pub fn latest_closed(dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn new_session_logs_have_no_group_or_other_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let session = Session::create(&sessions, dir.path()).unwrap();
+        let path = session.path().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&sessions).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(Session::open(&path).unwrap().id, session.id);
+    }
 
     #[test]
     fn replay_reproduces_state() {
@@ -498,6 +603,53 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_details_round_trip_and_legacy_messages_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("/w")).unwrap();
+        let details = Block::OpenAiReasoningDetails { details: vec![json!({"type": "reasoning.encrypted", "data": "cipher", "index": 0})] };
+        session.record(Record::Msg { m: Message { role: Role::Assistant, blocks: vec![details.clone()] } }).unwrap();
+        let path = session.path().unwrap();
+        drop(session);
+
+        let legacy = json!({"t": "msg", "m": {"role": "assistant", "blocks": [{"type": "text", "text": "legacy"}]}});
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(format!("{legacy}\n").as_bytes()).unwrap();
+
+        let replayed = Session::open(&path).unwrap();
+        assert_eq!(replayed.messages[0].blocks[0], details);
+        assert_eq!(replayed.messages[1].text(), "legacy");
+    }
+
+    #[test]
+    fn delegated_usage_replays_separately_and_total_usage_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("/w")).unwrap();
+        let own = Usage { input: 10, output: 3, cache_read: 2, cache_write: 1, reasoning: 1 };
+        let delegated = Usage { input: 20, output: 6, cache_read: 4, cache_write: 2, reasoning: 2 };
+        session.record(Record::Usage { u: own }).unwrap();
+        session.record(Record::Delegated { u: delegated }).unwrap();
+        let replayed = Session::open(&session.path().unwrap()).unwrap();
+        assert_eq!(replayed.usage, own);
+        assert_eq!(replayed.delegated, delegated);
+        let mut total = own;
+        total.add(delegated);
+        assert_eq!(replayed.total_usage(), total);
+    }
+
+    #[test]
+    fn old_session_without_delegated_usage_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("/w")).unwrap();
+        let own = Usage { input: 7, output: 2, ..Usage::default() };
+        session.record(Record::Usage { u: own }).unwrap();
+        let path = session.path().unwrap();
+        drop(session);
+        let replayed = Session::open(&path).unwrap();
+        assert_eq!(replayed.usage, own);
+        assert_eq!(replayed.delegated, Usage::default());
+    }
+
+    #[test]
     fn forks_keep_both_branches() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Session::create(dir.path(), Path::new("/w")).unwrap();
@@ -507,10 +659,44 @@ mod tests {
         let mut f = s.fork(Path::new("/w"), 1).unwrap();
         f.record(Record::Name { name: "retry".into() }).unwrap();
         assert_ne!(f.id, s.id, "a fork in the same second still gets its own log");
+        let sub = s.branch(dir.path()).unwrap();
+        assert_eq!(Session::open(&dir.path().join(format!("{}.jsonl", sub.id))).unwrap().parent.as_deref(), Some(s.id.as_str()));
+        assert_eq!(s.parent, None);
+        std::fs::remove_file(dir.path().join(format!("{}.jsonl", sub.id))).unwrap();
         assert_eq!(list(dir.path()).len(), 2);
         let f = Session::open(&dir.path().join(format!("{}.jsonl", f.id))).unwrap();
         assert_eq!((f.messages.len(), f.checkpoints.len(), f.title().as_str()), (1, 1, "retry"));
         assert_eq!(Session::open(&dir.path().join(format!("{}.jsonl", s.id))).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn action_timeline_replays_and_forks_without_future_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), dir.path()).unwrap();
+        for (at_msg, kind) in [(1, ActionKind::View), (2, ActionKind::Run)] {
+            session.record(Record::Msg { m: Message::user_text("fixture") }).unwrap();
+            session
+                .record(Record::Action {
+                    action: Action {
+                        kind,
+                        at_msg,
+                        name: "fixture".into(),
+                        time_ms: 100,
+                        duration_ms: 25,
+                        result: "Succeeded".into(),
+                        pictures: if at_msg == 1 { vec!["iVBORw0KGgo=".into()] } else { vec![] },
+                    },
+                })
+                .unwrap();
+        }
+        let replay = Session::read(&session.path().unwrap()).unwrap();
+        assert_eq!(replay.actions[0].duration_ms, 25);
+        assert_eq!(replay.actions[0].result, "Succeeded");
+        assert_eq!(replay.actions[0].pictures, ["iVBORw0KGgo="]);
+        assert_eq!(replay.actions[1].kind, ActionKind::Run);
+        let fork = replay.fork(dir.path(), 1).unwrap();
+        assert_eq!(fork.actions.len(), 1);
+        assert_eq!(fork.actions[0].kind, ActionKind::View);
     }
 
     #[test]

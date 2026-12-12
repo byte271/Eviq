@@ -161,9 +161,11 @@ pub(crate) fn since_manifests(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    #[cfg(unix)]
     fn metadata_changes_are_visible() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -183,6 +185,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlink_retargets_and_type_replacements_are_visible() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -202,6 +205,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn symlink_targets_cannot_break_out_of_the_diff() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
@@ -214,6 +218,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn escaped_symlink_metadata_still_redacts_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();

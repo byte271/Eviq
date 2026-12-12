@@ -159,6 +159,39 @@ pub(crate) fn verifies(cmd: &str) -> bool {
         .any(|w| WORDS.contains(&w))
 }
 
+pub(crate) fn output_shows_failure(text: &str) -> bool {
+    use std::sync::LazyLock;
+
+    static EXIT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)^(?:exit:\s*|exit code\s+|exit status\s+)(\d+)\b").unwrap());
+    static UNITTEST: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)^failed \((?:failures|errors)=\s*[1-9]\d*\b").unwrap());
+    static PYTEST: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^=+ .*\b[1-9]\d*\s+failed\b").unwrap());
+    static PYTEST_DETAIL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)^.*===.*\b[1-9]\d*\s+failed\b.*(?:\bpassed\b|\berror\b)").unwrap());
+    static CARGO: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^test result:\s*failed\b").unwrap());
+    static JEST: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^tests:.*\b[1-9]\d*\s+failed\b").unwrap());
+    static NODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^# fail\s+([1-9]\d*)$").unwrap());
+    static MOCHA: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^[1-9]\d*\s+failing\b").unwrap());
+
+    text.lines().any(|line| {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        EXIT.captures(line).and_then(|c| c.get(1)).and_then(|n| n.as_str().parse::<u64>().ok()).is_some_and(|n| n > 0)
+            || UNITTEST.is_match(&lower)
+            || PYTEST.is_match(line)
+            || PYTEST_DETAIL.is_match(line)
+            || lower.starts_with("test result: failed")
+            || CARGO.is_match(line)
+            || JEST.is_match(line)
+            || line == "FAIL"
+            || line.starts_with("FAIL\t")
+            || line.starts_with("--- FAIL:")
+            || NODE.is_match(line)
+            || MOCHA.is_match(line)
+    })
+}
+
 impl Agent {
     pub(crate) fn invalidate_file_views(&self) {
         let mut state = self.ctx.state.lock().unwrap();
@@ -327,11 +360,11 @@ impl Agent {
                 let _ = writeln!(s, "Added while you worked: {}", added.join(" / "));
             }
         }
-        if msgs.len() > PIN_TASK_AFTER
-            && let Some((name, text)) = crate::prompt::project_instruction(self.root())
-        {
-            let body = crate::tools::clip(text.trim(), 1_600);
-            let _ = writeln!(s, "Project rules (exact text from {name}; not a summary):\n{body}");
+        if msgs.len() > PIN_TASK_AFTER {
+            for (name, text) in self.settings.ecosystem.instructions(self.root()) {
+                let body = crate::tools::clip(text.trim(), 1_600);
+                let _ = writeln!(s, "Project rules (exact text from {name}; not a summary):\n{body}");
+            }
         }
         let st = self.ctx.state.lock().unwrap();
         if !st.plan.is_empty() {
@@ -424,6 +457,41 @@ mod tests {
         }
         for c in ["ls -la", "git status", "echo testing", "mkdir build-out"] {
             assert!(!verifies(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn output_failure_detection_uses_only_nonzero_summary_lines() {
+        for output in [
+            "EXIT:1",
+            "exit code 2",
+            "exit status 3",
+            "FAILED (failures=2)",
+            "FAILED (errors=1)",
+            "=================== 2 failed, 4 passed in 0.10s ===================",
+            "=================== 1 failed ===================",
+            "test result: FAILED. 4 passed; 1 failed",
+            "Tests: 1 failed, 2 total",
+            "--- FAIL: TestThing (0.00s)",
+            "FAIL\tpackage/example",
+            "FAIL",
+            "# fail 1",
+            "2 failing",
+        ] {
+            assert!(output_shows_failure(output), "{output}");
+        }
+
+        for output in [
+            "Ran 4 tests\nOK",
+            "EXIT:0\nexit code 0\nexit status 0",
+            "test result: ok. 4 passed; 0 failed",
+            "=================== 0 failed, 4 passed in 0.10s ===================",
+            "Tests: 0 failed, 2 total",
+            "# fail 0",
+            "def test_fail_on_error():",
+            "text says 2 tests failed but is not a summary",
+        ] {
+            assert!(!output_shows_failure(output), "{output}");
         }
     }
 }

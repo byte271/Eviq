@@ -29,7 +29,7 @@ impl Tool for RecallTool {
     }
 
     fn title(&self, input: &Value) -> String {
-        format!("recall {}", input.get("query").and_then(Value::as_str).unwrap_or(""))
+        format!("recall {}", input.get("tool_id").or_else(|| input.get("query")).and_then(Value::as_str).unwrap_or(""))
     }
 
     fn run<'a>(&'a self, _: Value, _: &'a Ctx) -> BoxFuture<'a, anyhow::Result<Outcome>> {
@@ -47,14 +47,17 @@ pub(crate) fn spec_for() -> ToolSpec {
         "Search exact session records in this workspace (including compressed-out parts of the current session, \
          earlier sessions, the user's prompts, replies, exact tool inputs and results, action summaries and notes) for words, best matches first. \
          Use it when compressed history references details you need exactly, when the user refers to earlier work, \
-         or before redoing an investigation that may already have been done.",
+         or before redoing an investigation that may already have been done. Use tool_id instead of query to page through \
+         one saved result from this session; offset is the zero-based character offset.",
         json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Words to look for; every word counts"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "tool_id": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0}
             },
-            "required": ["query"]
+            "anyOf": [{"required": ["query"]}, {"required": ["tool_id"]}]
         }),
     )
 }
@@ -283,6 +286,26 @@ impl Agent {
         let Some(dir) = &self.session.dir else {
             return Outcome::fail("this session is not saved, so there are no session logs to search");
         };
+        if let Some(id) = input["tool_id"].as_str() {
+            let offset = input["offset"].as_u64().unwrap_or(0);
+            let found = self.session.messages.iter().rev().flat_map(|m| m.blocks.iter().rev()).find_map(|block| match block {
+                crate::message::Block::ToolResult { id: found, content, .. } if found == id => Some(content),
+                _ => None,
+            });
+            let Some(content) = found else { return Outcome::fail("No saved result in this session has that tool_id.") };
+            let Ok(offset) = usize::try_from(offset) else { return Outcome::fail("Offset is past the saved result.") };
+            let mut rest = content.chars();
+            if offset > 0 && rest.nth(offset - 1).is_none() {
+                return Outcome::fail("Offset is past the saved result.");
+            }
+            let page: String = rest.by_ref().take(LINE_CHARS * 3).collect();
+            let tail = if rest.next().is_some() {
+                format!("\n[Continue recall with tool_id={id}, offset={}.]", offset + LINE_CHARS * 3)
+            } else {
+                String::new()
+            };
+            return Outcome::ok(format!("{page}{tail}"), format!("recall result {id}"));
+        }
         let query = input.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
         let terms: Vec<&str> = query.split_whitespace().filter(|t| t.chars().count() >= 2).collect();
         if terms.is_empty() {
@@ -339,6 +362,28 @@ mod tests {
     use super::*;
     use crate::message::Message;
     use crate::session::Record;
+
+    #[test]
+    fn saved_tool_results_are_paged_at_character_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = crate::agent::tests::agent(dir.path(), vec![]);
+        let original = format!("{}tail", "é".repeat(3_000));
+        a.session
+            .record(Record::Msg {
+                m: Message {
+                    role: Role::User,
+                    blocks: vec![crate::message::Block::ToolResult { id: "saved".into(), content: original.clone(), is_error: true }],
+                },
+            })
+            .unwrap();
+        let first = a.recall_tool(&json!({"tool_id":"saved"}));
+        let second = a.recall_tool(&json!({"tool_id":"saved", "offset":3_000}));
+        assert!(!first.error && !second.error);
+        let (body, marker) = first.content.rsplit_once('\n').unwrap();
+        assert!(marker.contains("offset=3000"));
+        assert_eq!(format!("{body}{}", second.content), original);
+        assert!(a.recall_tool(&json!({"tool_id":"missing"})).error);
+    }
 
     #[test]
     fn excerpts_center_on_the_best_term_cluster() {
@@ -494,7 +539,8 @@ mod tests {
         let mut a = crate::agent::tests::agent(dir.path(), vec![]);
         let sessions = a.session.dir.clone().unwrap();
         let mut old = Session::create(&sessions, a.root()).unwrap();
-        old.record(Record::Msg { m: Message::user_text("alpha appears here without beta") }).unwrap();
+        old.record(Record::Meta { root: a.root().to_path_buf(), created: a.session.created + 1 }).unwrap();
+        old.record(Record::Msg { m: Message::user_text("alpha appears here alone") }).unwrap();
         a.session
             .record(Record::Msg {
                 m: Message {

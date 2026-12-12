@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Eviq",
+  "version": "0.1.1",
+  "identifier": "com.eviq.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      { "label": "main", "title": "Eviq", "width": 1240, "height": 800, "minWidth": 820, "minHeight": 600, "backgroundColor": "#101010" }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'sha256-VX6uZKzb9o+1B0y9aBAKarhzAUEU80Er3rg/VUEF3Jo='; object-src 'none'; frame-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "externalBin": ["binaries/eviq-core"],
+    "icon": ["icons/icon.png"],
+    "category": "DeveloperTool",
+    "shortDescription": "A privacy-first coding agent"
+  }
+}

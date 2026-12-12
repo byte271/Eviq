@@ -90,7 +90,7 @@ pub async fn run(root: &Path, data: &Path) -> Result<()> {
     }
     match crate::tools::WebSearch::from_env() {
         Some(s) => good("search", &format!("web_search uses {}", s.service())),
-        None => warn("search", "no web_search; set BRAVE_API_KEY, TAVILY_API_KEY or SEARXNG_URL to enable it"),
+        None => warn("search", "web_search is disabled by EVIQ_WEB_SEARCH=off"),
     }
     match crate::browser::find() {
         Some(p) => good("browser", &format!("Chrome at {}; /chrome manages saved logins and site data", p.display())),
@@ -111,27 +111,18 @@ pub async fn run(root: &Path, data: &Path) -> Result<()> {
 fn sandbox(_: &Path) {
     let Ok(exe) = std::env::current_exe() else { return bad("sandbox", "cannot find the eviq binary") };
     let Ok(root) = tempfile::tempdir() else { return bad("sandbox", "no temp directory") };
-    // The sandbox says so on stderr when the kernel does not enforce Landlock.
-    let out = std::process::Command::new(exe).arg("__sandbox").arg(root.path()).args(["0", "none", "", "true"]).output();
+    if let Err(e) = std::fs::create_dir(root.path().join(".git")) {
+        return bad("sandbox", &format!("could not prepare the sandbox probe: {e}"));
+    }
+    let out = std::process::Command::new(exe).arg("__sandbox").arg(root.path()).args(["0", "all", "", "true"]).output();
     match out {
-        Ok(o) if String::from_utf8_lossy(&o.stderr).contains("Landlock is unavailable") => {
-            bad("sandbox", "Landlock is not enforced on this kernel; commands can write anywhere (needs Linux 5.13+)")
+        Ok(o) if o.status.success() => {
+            good("sandbox", "commands can write only the workspace, temp dirs and package caches");
+            good("network", "TCP is blocked unless granted");
+            good("git", ".git and agent configuration are read-only unless explicitly granted");
         }
-        Ok(o) if o.status.success() => good("sandbox", "commands can write only the workspace, temp dirs and package caches"),
         Ok(o) => bad("sandbox", &format!("the sandbox failed to start: {}", String::from_utf8_lossy(&o.stderr).trim())),
         Err(e) => bad("sandbox", &format!("the sandbox failed to start: {e}")),
-    }
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let version: Vec<u32> = release.split(['.', '-']).take(2).filter_map(|p| p.trim().parse().ok()).collect();
-    if version.len() == 2 && (version[0], version[1]) >= (6, 7) {
-        good("network", "commands get no TCP network unless a call asks for it");
-    } else {
-        warn("network", &format!("kernel {} cannot block TCP for commands (needs 6.7+)", release.trim()));
-    }
-    if crate::sandbox::can_protect() {
-        good("git", ".git and agent configuration are read-only for commands");
-    } else {
-        warn("git", "no mount namespaces here, so commands can write .git (hooks run outside the sandbox)");
     }
 }
 
@@ -146,13 +137,18 @@ fn sandbox(_: &Path) {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn sandbox(_: &Path) {
-    warn("sandbox", "no OS sandbox on this platform yet; commands run unconfined");
+    warn("sandbox", "no OS sandbox on this platform; sandboxed commands are refused");
 }
 
 /// Whether `program` is an executable on PATH.
 pub fn on_path(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path)
-        .any(|d| std::fs::metadata(d.join(program)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    #[cfg(unix)]
+    {
+        std::env::split_paths(&path).any(|d| {
+            std::fs::metadata(d.join(program)).is_ok_and(|m| m.is_file() && crate::snapshot::portable_mode(&m.permissions()) & 0o111 != 0)
+        })
+    }
+    #[cfg(windows)]
+    std::env::split_paths(&path).any(|d| [d.join(program), d.join(format!("{program}.exe"))].iter().any(|p| p.is_file()))
 }

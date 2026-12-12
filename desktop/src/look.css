@@ -1,0 +1,41 @@
+/* The layer Eviq changes when the user asks it to restyle itself. Each rule is one fixed option; nothing here is written at run time. */
+:root[data-accent] { --accent: var(--accent-custom); --accent-hover: color-mix(in srgb, var(--accent-custom) 86%, var(--ink)); --accent-quiet: color-mix(in srgb, var(--accent-custom) 16%, var(--bg)); --on-accent: #fff; }
+
+:root[data-composer="pill"] .composer { border-radius: 999px; padding-inline: 10px; }
+:root[data-composer="pill"] .composer textarea { border-radius: 999px; }
+:root[data-composer="boxed"] .composer { border-radius: 8px; background: var(--bg); box-shadow: 0 0 0 1px var(--border); }
+:root[data-composer="boxed"] .composer:focus-within { box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 55%, var(--bg)); }
+:root[data-composer="boxed"] .composer textarea { border-radius: 8px 8px 0 0; }
+:root[data-composer="line"] .composer { border-radius: 0; background: none; box-shadow: 0 1px 0 var(--border); }
+:root[data-composer="line"] .composer:focus-within { box-shadow: 0 2px 0 var(--ink); }
+:root[data-composer="line"] .composer textarea { border-radius: 0; padding-inline: 4px; }
+:root[data-composer="glass"] .composer { background: color-mix(in srgb, var(--ink) 7%, transparent); backdrop-filter: blur(22px) saturate(1.5); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--ink) 9%, transparent), 0 18px 48px #0006; }
+@media (prefers-reduced-transparency: reduce) { :root[data-composer="glass"] .composer { background: var(--raised); backdrop-filter: none; } }
+
+:root[data-corners="sharp"] { --radius: 3px; --r-xs: 2px; --r-sm: 3px; --r-md: 4px; --r-lg: 5px; --r-xl: 6px; --r-2xl: 8px; }
+:root[data-corners="sharp"] :is(.composer, .message.user, .panel, .side-panel, .menu-pop, .card, .service, .bubble, button, input, select, textarea) { border-radius: 4px; }
+:root[data-corners="round"] { --radius: 16px; --r-xs: 12px; --r-sm: 16px; --r-md: 20px; --r-lg: 26px; --r-xl: 30px; --r-2xl: 38px; }
+
+:root[data-density="compact"] .thread { gap: 8px; }
+:root[data-density="compact"] :is(.session-row, .nav-row, .row) { padding-block: 3px; }
+:root[data-density="compact"] .message { line-height: 1.42; }
+:root[data-density="roomy"] .thread { gap: 24px; }
+:root[data-density="roomy"] :is(.session-row, .nav-row, .row) { padding-block: 9px; }
+:root[data-density="roomy"] .message { line-height: 1.7; }
+
+:root[data-width="narrow"] .workspace { --col: clamp(620px, 42vw, 820px); }
+:root[data-width="wide"] .workspace { --col: clamp(980px, 68vw, 1400px); }
+
+:root[data-bubbles="square"] .message.user { border-radius: 6px; }
+:root[data-bubbles="plain"] .message.user { background: none; padding-inline: 0; box-shadow: inset -2px 0 0 var(--border); padding-right: 12px; border-radius: 0; }
+
+:root[data-mascot="off"] .mascot-track { display: none; }
+:root[data-motion="calm"] { --fast: 80ms; --normal: 140ms; --slow: 260ms; }
+:root[data-motion="calm"] .mascot * { animation-play-state: paused !important; }
+:root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+
+.look-card { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; padding: 7px 8px 7px 14px; border-radius: 999px; background: var(--raised); color: var(--muted); font-size: .8rem; animation: rise-in 240ms var(--ease) both; }
+.look-card span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.look-card b { color: var(--ink); font-weight: 560; }
+.look-card .quiet { margin: 0; padding: 4px 10px; font-size: .78rem; }
+.look-note { color: var(--muted); font-size: .84rem; max-width: 56ch; }

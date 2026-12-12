@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.1.1 - 2026-12-12
+
+First stable release.
+
 - **`go` mode.** Ordinary commands and workspace edits run inside the sandbox. Deletes, pushes,
   installs, and network still ask. `full` remains the mode that turns the sandbox off. A `go`
   parent does not hand its writing subagents a looser mode, and those subagents still cannot
@@ -9,8 +15,8 @@
 - **Git writes.** A command that changes git history is treated as `git_write` even when the
   model omits the flag, so the sandbox can record the commit and every mode except `go` and
   `full` still asks.
-- **Commit messages.** `git commit` requires `-m`. API keys are masked, and lines that are a
-  session id, a machine path, or a note that the project is English-only are removed. A `-F` file
+- **Commit messages.** `git commit` requires `-m`. API keys are masked, and private machine
+  and session details are removed. A `-F` file
   is read, scrubbed, and passed as `-m`.
 - **Long sessions.** The brief restates the exact project instruction file. Dropped history keeps
   the first and last user messages. `eviq session` and the interrupted-session prompt show a resume
@@ -18,6 +24,24 @@
 - **Terminal.** The tab title is the short session id plus the current request, or the session
   name or first prompt before that. The idle welcome screen stays still. The footer always shows
   context use. Pasted rich text becomes plain text.
+- **Desktop app.** Settings manages providers and custom endpoints, themes, appearance, and tools.
+  Question and approval cards keep decisions in the conversation; team-member conversations are
+  read-only, and completed work is grouped under an expandable “Worked for …” line. The app can
+  pair an iPhone to a project over a local network, with an optional Tailscale route.
+- **Eviq Max and subagents.** Each Max attempt runs in a private copy and can delegate independent
+  parts to a writing team; small tasks can stay with the lead. An independent review follows each
+  attempt. A failed attempt does not discard another attempt's result, and all attempt transcripts
+  are retained. Role prompts guide subagents; a worker at its step limit is asked for a final report.
+- **Max path isolation.** Absolute paths naming the original workspace are redirected into each
+  private attempt copy, so only adopted changes reach the original.
+- **Usage and model requests.** `/usage` includes subagent and Max-member totals. Concurrent
+  model requests are limited to 64 per process. Stream keep-alive bytes can continue for up to
+  15 minutes without a model event; a stream with no bytes is still treated as stalled.
+- **Shell and web.** Visible failure output can stop a long-running foreground command after a
+  quiet period. `web_search` uses configured services first and keyless TinyFish by default.
+- **Configuration.** User config supports extended tool environment allow-lists, desktop browser
+  verification timeouts, isolated-computer screenshot and application settings, provider effort
+  levels such as `effort = "high"`.
 
 ## 0.1.0 - 2026-12-10
 

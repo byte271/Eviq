@@ -81,7 +81,7 @@ static MACHINE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A commit message with secrets masked and with notes that do not belong in history removed:
-/// session ids, machine paths, and remarks that the project is English-only.
+/// private session and machine details, plus unrelated policy notes.
 pub fn commit_message(text: &str) -> String {
     let text = redact(text);
     let mut kept = Vec::new();

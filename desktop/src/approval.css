@@ -1,0 +1,16 @@
+.approval-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.risk { padding: 2px 8px; border: 1px solid currentColor; border-radius: 999px; font: 650 .7rem/1.5 var(--mono); white-space: nowrap; }
+.risk-low { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, var(--bg)); }
+.risk-medium { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, var(--bg)); }
+.risk-high { color: var(--remove); background: color-mix(in srgb, var(--warn) 16%, var(--bg)); }
+.risk-critical { color: var(--remove); background: color-mix(in srgb, var(--remove) 16%, var(--bg)); }
+.approval-path { display: inline-block; margin: 0 8px 2px 0; font-family: var(--mono); }
+.approval .approval-diff { max-height: 10rem; overflow: auto; }
+.question-item { margin-top: 12px; }
+.question-item h3 { margin: 0 0 8px; font-size: .95rem; font-weight: 560; }
+.question .question-options { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.question .question-options button { padding: 5px 11px; box-shadow: none; font-size: .86rem; }
+.question .question-options button.chosen, .question .question-options button.chosen:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-quiet, color-mix(in srgb, var(--accent) 16%, var(--bg))); color: var(--ink); }
+.question .question-text { display: block; width: 100%; box-sizing: border-box; padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--r-xs, 6px); background: var(--bg); color: var(--ink); font-size: .86rem; }
+.question .question-text:focus { border-color: color-mix(in srgb, var(--ink) 40%, var(--bg)); outline: none; }
+.question .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

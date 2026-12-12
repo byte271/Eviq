@@ -3,7 +3,7 @@
 //! `chatgpt.json` in the config directory (owner-only) and go only to auth.openai.com and the
 //! Responses API.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -17,6 +17,8 @@ const ISSUER: &str = "https://auth.openai.com";
 const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
 pub const API: &str = "https://api.openai.com/v1";
 const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const CALLBACK_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Serialize, Deserialize)]
 struct Creds {
@@ -59,11 +61,8 @@ pub async fn login(http: &reqwest::Client) -> Result<String> {
     }
     println!("Continue with ChatGPT in your browser. If it does not open, visit:\n\n  {url}\n");
     open_browser(url.as_str());
-    let back = callback(&listener).await?;
+    let back = callback(&listener, &state, LOGIN_TIMEOUT).await?;
     let param = |k: &str| back.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
-    if param("state").as_deref() != Some(&state) {
-        bail!("sign-in answered a different request; try again");
-    }
     if let Some(e) = param("error") {
         bail!("sign-in was not completed: {e}");
     }
@@ -176,7 +175,7 @@ async fn token(http: &reqwest::Client, fields: &[(&str, &str)]) -> Result<Value>
     Ok(v)
 }
 
-fn form(fields: &[(&str, &str)]) -> String {
+pub(crate) fn form(fields: &[(&str, &str)]) -> String {
     let mut u = Url::parse("x:").unwrap();
     u.query_pairs_mut().extend_pairs(fields);
     u.query().unwrap_or_default().to_string()
@@ -208,27 +207,58 @@ async fn verify_id_token(http: &reqwest::Client, jwt: &str, client_id: &str, non
 }
 
 /// Waits for the browser's redirect to the loopback listener and answers it.
-async fn callback(listener: &tokio::net::TcpListener) -> Result<Url> {
-    loop {
-        let (mut sock, _) = listener.accept().await?;
-        let mut buf = vec![0; 8192];
-        let n = sock.read(&mut buf).await?;
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let Some(target) = req.strip_prefix("GET ").and_then(|r| r.split(' ').next()) else { continue };
-        let url = Url::parse(&format!("http://127.0.0.1{target}"))?;
-        if url.path() != "/auth/callback" {
-            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
-            continue;
+pub(crate) async fn callback(listener: &tokio::net::TcpListener, state: &str, limit: Duration) -> Result<Url> {
+    tokio::time::timeout(limit, async {
+        loop {
+            let (mut sock, _) = listener.accept().await?;
+            if let Ok(Ok(Some(url))) = tokio::time::timeout(CALLBACK_IO_TIMEOUT, receive_callback(&mut sock, state)).await {
+                return Ok(url);
+            }
         }
-        let page = "Eviq received the sign-in response. Return to your terminal.";
-        let _ = sock
-            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{page}", page.len()).as_bytes())
-            .await;
-        return Ok(url);
-    }
+    })
+    .await
+    .context("Timed out waiting for ChatGPT sign-in; run `eviq login` to try again")?
 }
 
-fn open_browser(url: &str) {
+async fn receive_callback(sock: &mut tokio::net::TcpStream, state: &str) -> std::io::Result<Option<Url>> {
+    let mut buf = [0; 8192];
+    let mut len = 0;
+    let url = loop {
+        let n = sock.read(&mut buf[len..]).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        len += n;
+        if let Some(end) = buf[..len].iter().position(|b| *b == b'\n') {
+            let url = std::str::from_utf8(&buf[..end])
+                .ok()
+                .and_then(|line| line.strip_prefix("GET "))
+                .and_then(|line| line.split_once(' '))
+                .filter(|(target, _)| target.starts_with("/auth/callback?"))
+                .and_then(|(target, _)| Url::parse(&format!("http://127.0.0.1{target}")).ok())
+                .filter(|url| url.path() == "/auth/callback")
+                .filter(|url| {
+                    let mut states = url.query_pairs().filter(|(name, _)| name == "state");
+                    states.next().is_some_and(|(_, value)| value == state) && states.next().is_none()
+                });
+            break url;
+        }
+    };
+    if url.is_some() {
+        let page = "Eviq received the sign-in response. Return to your terminal.";
+        let _ = sock
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len())
+                    .as_bytes(),
+            )
+            .await;
+    } else {
+        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+    }
+    Ok(url)
+}
+
+pub(crate) fn open_browser(url: &str) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener).arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
@@ -282,4 +312,37 @@ fn save(creds: &Creds) -> Result<()> {
     crate::setup::write_private(&tmp, &serde_json::to_string_pretty(creds)?)?;
     std::fs::rename(tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn callback_times_out_with_a_stalled_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _idle = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let err = callback(&listener, "fixture", Duration::from_millis(25)).await.unwrap_err();
+        assert!(err.to_string().contains("Timed out waiting for ChatGPT sign-in"));
+    }
+
+    #[tokio::test]
+    async fn callback_ignores_wrong_state_and_reads_split_request_lines() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let clients = async {
+            let mut wrong = tokio::net::TcpStream::connect(addr).await.unwrap();
+            wrong.write_all(b"GET /auth/callback?state=wrong HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut response = String::new();
+            wrong.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 404"));
+
+            let mut right = tokio::net::TcpStream::connect(addr).await.unwrap();
+            right.write_all(b"GET /auth/callback?sta").await.unwrap();
+            tokio::task::yield_now().await;
+            right.write_all(b"te=fixture&code=example HTTP/1.1\r\n\r\n").await.unwrap();
+        };
+        let (back, ()) = tokio::join!(callback(&listener, "fixture", Duration::from_secs(5)), clients);
+        assert!(back.unwrap().query_pairs().any(|(name, value)| name == "code" && value == "example"));
+    }
 }

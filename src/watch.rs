@@ -85,11 +85,20 @@ fn markers(path: &str, text: &str) -> Vec<Marker> {
 }
 
 fn read(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    let file = crate::tools::open_read_path(path).ok()?;
+    let bytes = crate::tools::read_open_file(&file, MAX_FILE).ok()?;
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return None;
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn require_trust(root: &Path) -> Result<(), String> {
+    if crate::trust::is_trusted(root) {
+        Ok(())
+    } else {
+        Err("watch mode requires a trusted workspace; run `eviq trust add` in this workspace first".into())
+    }
 }
 
 /// What the scans know: each file's size and time, and the marker lines in it.
@@ -123,7 +132,7 @@ impl Watcher {
         let mut changed = 0;
         let mut fresh = Vec::new();
         for p in &paths {
-            let Ok(meta) = std::fs::metadata(self.root.join(p)) else { continue };
+            let Ok(meta) = std::fs::symlink_metadata(self.root.join(p)) else { continue };
             let stat = (meta.len(), meta.modified().ok());
             if !meta.is_file() || self.stats.get(p) == Some(&stat) {
                 continue;
@@ -176,9 +185,8 @@ impl Watch {
         }
         let lock = match locks {
             Some(dir) => {
-                use std::os::unix::ffi::OsStrExt;
                 let _ = std::fs::create_dir_all(dir);
-                let name = format!("{}.lock", &blake3::hash(root.as_os_str().as_bytes()).to_hex()[..16]);
+                let name = format!("{}.lock", &blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex()[..16]);
                 let file = std::fs::File::create(dir.join(name)).map_err(|e| format!("cannot take the watch lock: {e}"))?;
                 if file.try_lock().is_err() {
                     return Err("another Eviq already watches this folder".into());
@@ -364,6 +372,19 @@ pub fn prompt(root: &Path, markers: &[Marker]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn watch_does_not_read_markers_through_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let source = root.join("fixture.rs");
+        let alias = root.join("alias.rs");
+        std::fs::write(&source, "// explain this eviq?\n").unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        assert!(read(&source).is_some());
+        assert!(read(&alias).is_none());
+    }
 
     #[test]
     fn markers_are_comments_that_end_or_start_with_eviq() {

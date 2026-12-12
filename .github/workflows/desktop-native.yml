@@ -1,0 +1,46 @@
+name: Desktop native
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: cargo test --locked
+      - name: Prepare native sidecar
+        run: |
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          cargo build --locked --release --target "$target"
+          mkdir -p desktop/src-tauri/binaries
+          cp "target/$target/release/eviq$suffix" "desktop/src-tauri/binaries/eviq-core-$target$suffix"
+      - run: npm ci
+        working-directory: desktop
+      - run: npm test
+        working-directory: desktop
+      - run: npm run build
+        working-directory: desktop
+      - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Build macOS application
+        if: runner.os == 'macOS'
+        run: npm run tauri -- build --bundles app -- --locked
+        working-directory: desktop

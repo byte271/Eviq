@@ -248,6 +248,38 @@ pub(crate) struct FileLock {
     _file: std::fs::File,
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn windows_lock_excludes_a_second_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("write.lock");
+    let first = FileLock::try_acquire(&path, "testing a Windows lock").unwrap();
+    assert!(FileLock::try_acquire(&path, "testing a Windows lock").is_err());
+    drop(first);
+    assert!(FileLock::try_acquire(&path, "testing a Windows lock").is_ok());
+}
+
+#[cfg(windows)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        let mut offset = windows_sys::Win32::System::IO::OVERLAPPED::default();
+        unsafe { UnlockFileEx(self._file.as_raw_handle(), 0, 1, 0, &mut offset) };
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A concurrent fork can still hold this open file description until exec.
+        // SAFETY: the guard owns a valid descriptor and unlocking does not close it.
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl FileLock {
     pub(crate) fn acquire(path: &Path, activity: &str) -> Result<Self> {
         Self::acquire_with_timeout(path, activity, std::time::Duration::from_secs(5))
@@ -273,12 +305,34 @@ impl FileLock {
             use std::os::unix::io::AsRawFd;
             let start = std::time::Instant::now();
             loop {
-                // SAFETY: flock only synchronizes this open file description; the kernel releases
-                // it if a process crashes, so there is no stale-file cleanup race.
+                // SAFETY: file owns a valid descriptor throughout acquisition.
                 if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                     break;
                 }
                 if start.elapsed() > timeout {
+                    bail!("another Eviq process is {activity}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+            use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+            let start = std::time::Instant::now();
+            loop {
+                let mut offset = windows_sys::Win32::System::IO::OVERLAPPED::default();
+                let locked =
+                    unsafe { LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut offset) };
+                if locked != 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                    return Err(err.into());
+                }
+                if start.elapsed() >= timeout {
                     bail!("another Eviq process is {activity}");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -798,6 +852,23 @@ impl crate::tools::Tool for TaskTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_lock_releases_while_open_file_description_is_still_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let guard = FileLock::try_acquire(&path, "test").unwrap();
+        let inherited = guard._file.try_clone().unwrap();
+        assert!(FileLock::try_acquire(&path, "test").is_err());
+
+        drop(guard);
+
+        let next = FileLock::try_acquire(&path, "test").unwrap();
+        drop(inherited);
+        assert!(FileLock::try_acquire(&path, "test").is_err());
+        drop(next);
+    }
 
     #[test]
     fn nested_parallel_roots_do_not_share_the_outer_queue() {

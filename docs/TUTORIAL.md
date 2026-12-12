@@ -3,13 +3,13 @@
 ## 1. Start
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/byte271/Eviq/main/install.sh | sh -s -- --version v0.1.1
 export ANTHROPIC_API_KEY=sk-...     # or OPENAI_API_KEY; without one, Eviq walks you through setup
 cd your-project
 eviq
 ```
 
-This tutorial matches the first public alpha, `v0.1.0`; details may change before stable.
+This tutorial covers the current stable release.
 
 The welcome screen says Eviq. Type what you want and press **Enter**. Run `eviq doctor` any time to see
 what works on your machine and what to fix. In a new project, `/init` writes `EVIQ.md`: how to build
@@ -61,12 +61,18 @@ and tells you which step was interrupted. A message you were still typing comes 
   reports them done.
 - **shift+tab** (or `/mode`) cycles plan (read-only) → ask → guarded → go → auto. `go` keeps the
   sandbox, runs ordinary commands, and still asks before a delete, a push, an install, or the
-  network. `/mode full` turns off approvals and the sandbox; every change is still rewindable.
+  network. `/mode full` disables the sandbox and skips ordinary prompts. In the interactive
+  terminal and desktop, recognized high-risk shell commands still ask for confirmation.
+
+  `eviq -p --mode full "..."` is unattended and automatically allows recognized high-risk shell
+  commands. Use it only in a disposable environment. The desktop bridge never enables unattended
+  full mode. Changes outside the workspace may not be rewindable.
 
 ## 6. It checks its own work
 
-Eviq parses every file it edits and, unless you set your own check, runs your project's type checker
-after each change, telling the model only about errors it introduced. To make a command the bar
+Eviq parses every file it edits. In a workspace you explicitly trust with `eviq trust add`,
+it can also run the project's type checker inside the sandbox and tell the model only about new
+errors. Automatic type checking is skipped when the sandbox is off or unavailable. To make a command the bar
 every change must pass:
 
 ```
@@ -76,6 +82,12 @@ every change must pass:
 For big tasks Eviq keeps a live checklist (**ctrl+b** shows the task panel). To try several
 approaches at once and keep the best: `/race 3 make the parser faster`. Before you commit,
 `/review` has a fresh reviewer read your changes and report real problems.
+
+Eviq Max runs several attempts in private copies, each with a subagent team and an independent
+review before adoption. One failed attempt does not cancel the others; transcripts for all attempts
+are kept with the session. Max uses substantially more model tokens than one prompt. Writing
+subagents receive role-specific instructions; if one reaches its step limit, it gets a final turn
+to report what it completed and what remains.
 
 ## 7. Your editor, files, commands and the web
 
@@ -91,13 +103,14 @@ approaches at once and keep the best: `/race 3 make the parser faster`. Before y
 - `@src/main.rs` mentions a file (Tab completes names).
 - `!git status` runs a command; its output goes to Eviq with your next message. `!!` keeps it private.
 - Eviq reads web pages as clean Markdown and has its own Chrome for sites that need JavaScript or a
-  sign-in. Save a login with `/chrome` → *Add a saved login*: Eviq fills it in when you approve and
-  never sees the password.
+  sign-in. `web_search` uses configured services first and keyless TinyFish by default; using it
+  sends the query to that search service. Save a login with `/chrome` → *Add a saved login*: Eviq
+  fills it in when you approve and never sees the password.
 - `/computer on` lets Eviq see and use your desktop, asking before every action.
 
 ## 8. Skills, memory and habits
 
-Eviq ships thirteen skills. `toolkit` covers documents, spreadsheets, data, media, scraping, scripts,
+Eviq includes built-in skills. `toolkit` covers documents, spreadsheets, data, media, scraping, scripts,
 servers and databases, so "turn this PDF into a spreadsheet" just works. Say "from now on, use pnpm"
 and Eviq remembers it (`/memory` to see or forget). With a `scout` model set, Eviq answers simple
 questions quickly and suggests habits it noticed. Nothing is saved until you press **y**.
@@ -109,6 +122,7 @@ letting a model reinterpret them.
 
 ## 9. Sessions
 
+`/usage` shows token use for the session, including subagent and Max-member totals.
 `eviq -c` continues the last session, `/name payments-fix` names this one, and
 `eviq --resume payments-fix` picks it up later. `/fork` branches the conversation, `/export` writes
 it as Markdown, `/new` starts fresh. `eviq import latest` brings the newest Claude Code or Codex
@@ -130,6 +144,29 @@ send_now = "ctrl+s"
 newline = ["shift+enter", "alt+enter"]
 ```
 
+The top-level config keys are:
+
+| Key | Purpose |
+|---|---|
+| `provider`, `model`, `base_url`, `api_key_env`, `api` | Choose a provider, model, endpoint, key-variable name, and OpenAI wire protocol (`responses` or `chat`). |
+| `mode`, `allow`, `sandbox`, `network` | Set permission mode, command prefixes that never ask, sandbox use, and network access for sandboxed commands. |
+| `system_prompt`, `system_prompt_replace`, `personality` | Add or replace system instructions; choose `warm` or `plain` tone. |
+| `thinking`, `effort`, `temperature`, `max_tokens`, `context`, `max_steps`, `small_model` | Set reasoning, sampling, output and history budgets, step limit, and compact local-model protocol. `effort` accepts `low`, `medium`, `high`, `xhigh`, or `max`; `reasoning_effort` is an alias. |
+| `check` | Run this command after file changes and send failures back to the model. |
+| `tool_env_allow` | Allow additional parent environment-variable names into tools; configured credentials remain blocked. |
+| `subagents` | Use `ask` (default) or `auto` for starting writing subagents. |
+| `captcha_timeout_secs` | Set the desktop Live-view browser verification timeout (1–900 seconds). |
+| `computer`, `computer_picture`, `computer_apps` | Enable isolated Linux computer use, save its screenshots, and allow named applications. |
+| `mcp` | Configure named MCP servers, including stdio and managed HTTP transports. |
+| `scout`, `route` | Choose a fast helper model and whether to route simple questions to it. |
+| `keys` | Bind actions to one or more key sequences. |
+| `hooks` | Run user commands at configured task events with `[[hooks]]`. |
+| `watch` | Enable or disable watching trusted workspace comments for `eviq!` and `eviq?`. |
+
+`computer_apps` is a table of application names to absolute executable paths. `mcp` is a table of
+servers; `keys` maps actions to one or more key sequences. See the config examples in this guide
+for `[keys]`, `[mcp.SERVER]`, and `[[hooks]]`.
+
 `/keys` lists every key. `/help` is a short command map, `/help COMMAND` explains one feature,
 and `/help all` lists every command. If your machine runs short of memory while Eviq works, it
 offers to pause (**ctrl+r** resumes).
@@ -143,3 +180,12 @@ example a formatter after every edit:
 on = "after_edit"
 run = "cargo fmt"
 ```
+
+## Desktop
+
+The desktop app has a searchable Settings page for providers, custom OpenAI-compatible endpoints,
+models, permission mode, thinking effort, and appearance. Choose among six themes, each with light
+and dark schemes. Approval and question cards keep decisions in the chat; team-member conversations
+are read-only, and the work for a turn can be expanded from its “Worked for …” line. The Remote
+settings page pairs an iPhone to the open project over the local network and can use a Tailscale
+address for reconnecting elsewhere. See the [desktop guide](../desktop/README.md) for setup.

@@ -446,7 +446,9 @@ fn prompt(
 /// never repaired into semantics Eviq cannot verify.
 pub(crate) async fn propose(agent: &mut Agent, objective: &str, existing: &[crate::tasks::Task]) -> Result<Vec<PlannedTask>> {
     let files = workspace_inventory(agent.root());
-    let project = crate::prompt::project_instruction(agent.root()).map(|(_, text)| crate::tools::clip(&text, 4_000));
+    let instructions = agent.settings.ecosystem.instructions(agent.root());
+    let project = (!instructions.is_empty())
+        .then(|| crate::tools::clip(&instructions.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n"), 4_000));
     let project = project.as_deref();
     let configured =
         agent.settings.system_custom.as_deref().filter(|text| !text.trim().is_empty()).map(|text| crate::tools::clip(text, 4_000));

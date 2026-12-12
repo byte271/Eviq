@@ -115,9 +115,8 @@ pub(crate) fn new_errors(before: &[(String, String)], now: &[(String, String)]) 
 /// cannot run here; `Some(Err(()))` when it took too long.
 pub(crate) async fn type_errors(root: &std::path::Path, limit: std::time::Duration) -> Option<Result<Vec<(String, String)>, ()>> {
     let cmd = checker_at(root)?;
-    let run = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
+    let run = crate::sandbox::confined_command(root, cmd)
+        .ok()?
         .current_dir(root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -164,7 +163,7 @@ impl Tool for Diagnostics {
     fn run<'a>(&'a self, _: Value, cx: &'a Ctx) -> BoxFuture<'a, Result<Outcome>> {
         Box::pin(async move {
             let Some(cmd) = checker(cx) else { bail!("no Cargo.toml, tsconfig.json, go.mod or Python project at the workspace root") };
-            let run = super::shell::command(cx, cmd, Default::default()).output();
+            let run = super::shell::command(cx, cmd, Default::default())?.output();
             let out = match tokio::time::timeout(std::time::Duration::from_secs(600), run).await {
                 Ok(r) => r?,
                 Err(_) => bail!("`{cmd}` timed out after 600s"),
@@ -190,6 +189,17 @@ impl Tool for Diagnostics {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn automatic_typecheck_skips_without_a_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+        assert!(super::checker_at(root.path()).is_some());
+        assert!(super::type_errors(root.path(), std::time::Duration::from_secs(10)).await.is_none());
+        assert!(!root.path().join("target").exists());
+    }
+
     #[test]
     fn only_new_errors_count() {
         let before = super::errors("src/a.rs:3:5: error[E0425]: cannot find value `x`\nsrc/a.rs:9:1: warning: unused\n");

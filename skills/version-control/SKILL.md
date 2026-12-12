@@ -36,5 +36,5 @@ that says why.
 
 Pass the message with `-m`. Eviq does not open an editor. A `-F` file is read, scrubbed, and
 passed as `-m`. Before git runs, Eviq masks API keys and drops lines that are a session id, a
-machine path, or a note that the project is English-only. Do not write those. Relative paths such
+machine path. Do not write those. Relative paths such
 as `src/main.rs` stay.

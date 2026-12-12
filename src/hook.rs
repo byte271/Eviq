@@ -62,7 +62,12 @@ impl Hook {
     /// Runs the hook in `root` with `input` on stdin, for at most a minute.
     pub async fn run(&self, root: &Path, input: &str, env: &[(&str, &str)], cancel: &Cancel) -> Ran {
         use tokio::io::AsyncWriteExt;
-        let spawned = tokio::process::Command::new("sh")
+        #[cfg(windows)]
+        if crate::sandbox::get().enabled {
+            return Ran { code: -1, out: String::new(), err: "no Windows sandbox backend; hook refused".into() };
+        }
+        let mut command = crate::child_env::async_command("sh");
+        command
             .arg("-c")
             .arg(&self.run)
             .current_dir(root)
@@ -71,9 +76,8 @@ impl Hook {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn();
+            .kill_on_drop(true);
+        let spawned = crate::reaper::spawn_async(&mut command);
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => return Ran { code: -1, out: String::new(), err: format!("could not start: {e}") },
@@ -93,7 +97,7 @@ impl Hook {
         let stop = |child: &tokio::process::Child| {
             if let Some(id) = child.id() {
                 // SAFETY: signals the process group this hook was started in.
-                unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                crate::reaper::kill(id as i32);
             }
         };
         let text = |b: &[u8]| crate::tools::clip(String::from_utf8_lossy(b).trim(), 8_000);

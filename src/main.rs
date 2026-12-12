@@ -1,4 +1,4 @@
-//! Eviq: a coding agent with an exact workspace time machine and a deterministic context.
+// Eviq: a coding agent with an exact workspace time machine and a deterministic context.
 
 mod adaptive;
 mod agent;
@@ -8,11 +8,15 @@ mod brief;
 mod browser;
 mod cancel;
 mod chatgpt;
+mod child_env;
 mod claim;
 mod config;
 mod context;
+mod desktop;
 mod diff;
 mod doctor;
+mod ecosystem;
+mod ensemble;
 mod hook;
 mod html;
 mod import;
@@ -20,6 +24,8 @@ mod index;
 mod mcp;
 mod memory;
 mod message;
+#[cfg(target_os = "linux")]
+mod network;
 mod orchestrate;
 mod policy;
 mod pressure;
@@ -44,10 +50,15 @@ mod task_plan;
 mod tasks;
 mod template;
 mod tools;
+mod transfer;
 mod trust;
 mod tui;
 mod ui;
 mod watch;
+#[cfg(windows)]
+mod windows_fs;
+#[cfg(windows)]
+mod windows_process;
 mod workspace;
 
 use std::io::{IsTerminal, Read, Write as _};
@@ -74,6 +85,8 @@ struct Cli {
     /// With --print, emit NDJSON events instead of text.
     #[arg(long, requires = "print")]
     json: bool,
+    #[arg(long, hide = true, requires = "print", conflicts_with_all = ["json", "race", "max", "prompt", "no_sandbox"])]
+    desktop_json: bool,
     /// Continue the most recent session in this workspace.
     #[arg(short = 'c', long = "continue")]
     resume_last: bool,
@@ -83,6 +96,9 @@ struct Cli {
     /// Permission mode.
     #[arg(long, value_enum)]
     mode: Option<Mode>,
+    /// Select a familiar ecosystem's project instructions and command aliases.
+    #[arg(long, value_enum, default_value_t = ecosystem::Ecosystem::Eviq)]
+    ecosystem: ecosystem::Ecosystem,
     #[arg(short, long)]
     model: Option<String>,
     /// Command to run after every step that changes files, e.g. "cargo check -q"; failures go back to the model.
@@ -110,6 +126,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    DesktopSession {
+        id: Option<String>,
+        #[arg(long, requires = "id")]
+        export_timeline: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    DesktopNetwork {
+        #[arg(long)]
+        update: bool,
+    },
+    #[command(hide = true)]
+    DesktopTransfer,
+    #[command(hide = true)]
+    DesktopLegacyKey,
+    #[command(hide = true)]
+    DesktopMcp,
+    #[command(hide = true)]
+    DesktopEnsemble,
+    #[command(hide = true)]
+    DesktopSkills,
     /// List or delete this workspace's sessions.
     #[command(alias = "sessions")]
     Session {
@@ -140,17 +177,37 @@ enum Command {
         #[command(subcommand)]
         action: ApiAction,
     },
-    /// Import a Claude Code or Codex session for this workspace: `latest`, a log path, or nothing to list them.
+    /// Export an encrypted .eviq package from this workspace.
+    Export {
+        file: PathBuf,
+        #[arg(long, value_enum, default_value = "none")]
+        code: transfer::Code,
+        /// Replace personal paths, usernames, email addresses and IPs in session text.
+        #[arg(long)]
+        redact: bool,
+    },
+    /// Inspect or restore a .eviq package, or import a Claude Code or Codex session.
     Import {
         source: Option<String>,
         /// Confirm that Eviq may read the source session log. Required in non-interactive use.
         #[arg(long)]
         yes: bool,
+        /// Required SHA-256 for .eviq packages; supply the key via standard input.
+        #[arg(long, requires = "source")]
+        sha256: Option<String>,
+        /// Scan the .eviq package without restoring any data.
+        #[arg(long, requires = "sha256")]
+        scan_only: bool,
     },
     /// Show, export, import or remove what Eviq remembers about you (~/.config/eviq/memory.md).
     Memory {
         #[command(subcommand)]
         action: Option<MemoryAction>,
+    },
+    /// Preview or import MCP server definitions into your user configuration.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
     /// Manage skills installed in ~/.config/eviq/skills.
     Skill {
@@ -162,10 +219,25 @@ enum Command {
         #[command(subcommand)]
         action: Option<TaskAction>,
     },
-    /// Trust a workspace to load its project skills and roles (.eviq/agents, .eviq/skills, ...).
+    /// Trust a workspace to load its project skills, roles and slash commands.
     Trust {
         #[command(subcommand)]
         action: Option<TrustAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Authorize a configured remote server in the browser (Linux).
+    #[cfg(target_os = "linux")]
+    Authorize { name: String },
+    /// Preview an explicit config file. Pass --apply only after reviewing its commands and URLs.
+    Import {
+        #[arg(value_enum)]
+        source: mcp::import::Source,
+        file: PathBuf,
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -302,6 +374,21 @@ enum SkillAction {
     },
     /// Stop reading a skill source. Earlier allow and deny decisions stay recorded.
     Disable { source: String },
+    /// Show every skill on this machine by the tool that installed it, and whether Eviq uses it.
+    Library {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Use one skill from another tool where it is, without copying or reinstalling it.
+    Adopt {
+        source: String,
+        name: String,
+        /// Adopt even when the audit finds more than low risk. The audit is still printed.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop using one skill from another tool. The skill itself is left alone.
+    Reject { source: String, name: String },
     /// Remove an installed skill.
     #[command(alias = "remove")]
     Rm { name: String },
@@ -373,8 +460,48 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "__sandbox") {
         sandbox::enter(&args[2..]);
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__sandbox-net") {
+        sandbox::hold_net();
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__pass") {
+        tools::pass_main(&args[2..]);
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__network-broker") {
+        let result = match &args[2..] {
+            [socket, data, origin] => network::serve(Path::new(socket), Path::new(data), origin),
+            _ => Err(anyhow::anyhow!("invalid network broker arguments")),
+        };
+        if let Err(error) = result {
+            eprintln!("[eviq] network broker: {error:#}");
+            std::process::exit(126);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let [_, mode, socket] = args.as_slice()
+        && mode == "__network-bridge"
+    {
+        if let Err(error) = network::bridge(Path::new(socket)) {
+            eprintln!("[eviq] isolated network bridge: {error:#}");
+            std::process::exit(126);
+        }
+        return;
+    }
+    #[cfg(unix)]
     if args.get(1).is_some_and(|a| a == "__reaper") {
         reaper::run();
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|a| a == "__desktop-live") {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("live desktop runtime");
+        if let Err(error) = rt.block_on(tools::computer::serve_live()) {
+            eprintln!("[eviq] live desktop: {error:#}");
+            std::process::exit(126);
+        }
+        return;
     }
     drop(args);
     ui::init_color();
@@ -399,12 +526,65 @@ fn skill_source(source: &str) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if matches!(cli.command, Some(Command::DesktopLegacyKey)) {
+        return desktop::legacy_key();
+    }
+    if matches!(cli.command, Some(Command::DesktopEnsemble)) {
+        println!("{}", serde_json::to_string(&ensemble::scan().await)?);
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(Command::Mcp { action: McpAction::Authorize { name } }) = &cli.command {
+        return mcp::oauth::authorize(name).await;
+    }
+    if let Some(Command::Mcp { action: McpAction::Import { source, file, apply } }) = &cli.command {
+        return mcp::import::run(*source, file, *apply);
+    }
+    if let Some(Command::DesktopNetwork { update }) = &cli.command {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read;
+            let mut input = String::new();
+            if *update {
+                std::io::stdin().take(65_537).read_to_string(&mut input)?;
+            }
+            println!("{}", network::desktop(update.then_some(input.as_str()))?);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::ensure!(!update, "managed network mode is unavailable on this platform");
+            println!("{}", serde_json::json!({"supported": false}));
+        }
+        return Ok(());
+    }
     let root = workspace(cli.dir.as_deref())?;
+    if matches!(cli.command, Some(Command::DesktopSkills)) {
+        desktop::emit(&skill::manage(&root, &desktop::read_frame(8_192)?)?);
+        return Ok(());
+    }
+    if matches!(cli.command, Some(Command::DesktopMcp)) {
+        return desktop::mcp(&root).await;
+    }
+    if let Some(Command::Import { source: Some(source), yes, sha256, scan_only }) = &cli.command
+        && (source.to_ascii_lowercase().ends_with(".eviq") || sha256.is_some())
+    {
+        return transfer::import_package(Path::new(source), &root, sha256.as_deref(), *yes, *scan_only);
+    }
     // Worker orchestration uses EVIQ_PROJECT_DIR to attach an isolated copy to the logical
     // project's central sessions and immutable snapshot store. It is process-local state, never
     // workspace configuration.
     let data = std::env::var_os("EVIQ_PROJECT_DIR").map(PathBuf::from).map_or_else(|| project_dir(&root), Ok)?;
     let sessions = data.join("sessions");
+    if let Some(Command::DesktopSession { id, export_timeline }) = &cli.command {
+        return desktop::sessions(&sessions, id.as_deref(), export_timeline.as_deref());
+    }
+    if matches!(cli.command, Some(Command::DesktopTransfer)) {
+        return desktop::transfer(&root, &data, &sessions);
+    }
+    if let Some(Command::Export { file, code, redact }) = &cli.command {
+        let path = session::latest_closed(&sessions).context("no closed session to export")?;
+        return transfer::export_package(file, &root, &data, &path, *code, *redact);
+    }
     race::clean_staging(&sessions);
     if let Some(Command::Skill { action }) = &cli.command {
         let dest = config::config_dir().context("no config directory")?.join("skills");
@@ -496,6 +676,29 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("{source} was not enabled");
                 }
             }
+            SkillAction::Library { json } => {
+                let entries = skill::library(&root, config::config_dir().as_deref(), trust::is_trusted(&root))?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else {
+                    print!("{}", skill::library_text(&entries));
+                }
+            }
+            SkillAction::Adopt { source, name, yes } => {
+                let config = config::config_dir().context("no config directory")?;
+                let dir = skill::Source::parse(source)?.root().context("no home directory")?.join(name);
+                if let Ok(report) = skill::audit(&dir)
+                    && report.risk() != "low"
+                {
+                    print!("{}", report.markdown(name));
+                }
+                skill::adopt(source, name, &config, *yes).map_err(|why| anyhow::anyhow!("{why}; pass --yes to adopt it anyway"))?;
+                println!("adopted {name} from {source}; it stays where it is and loads in new sessions");
+            }
+            SkillAction::Reject { source, name } => {
+                skill::reject(source, name, &config::config_dir().context("no config directory")?)?;
+                println!("rejected {name} from {source}");
+            }
             SkillAction::Rm { name } => skill::remove(name, &dest)?,
         }
         return Ok(());
@@ -551,7 +754,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let cfg = Config::load()?;
                 let mode = mode.or(cli.mode).or(cfg.mode).unwrap_or(Mode::Guarded);
                 sandbox::full_access(mode == Mode::Full);
-                let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
+                let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true);
                 let protect = enabled && sandbox::can_protect();
                 sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
                 reaper::start();
@@ -673,7 +876,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(Command::Import { source, yes }) = &cli.command {
+    if let Some(Command::Import { source, yes, .. }) = &cli.command {
         let path = match source.as_deref() {
             None => {
                 let found = import::discover(&root);
@@ -717,7 +920,12 @@ async fn run(cli: Cli) -> Result<()> {
         if *all {
             let n = session::list(&sessions).len();
             let tasks = std::fs::read(data.join("tasks.json")).ok();
+            let imported = data.join("imported-workspace").exists();
             std::fs::remove_dir_all(&data).with_context(|| format!("deleting {}", data.display()))?;
+            if imported {
+                snapshot::create_private_dir(&data)?;
+                snapshot::durable_write_new(&data.join("imported-workspace"), b"", Some(0o600))?;
+            }
             if let Some(bytes) = tasks {
                 std::fs::create_dir_all(&data)?;
                 std::fs::write(data.join("tasks.json"), bytes)?;
@@ -732,6 +940,13 @@ async fn run(cli: Cli) -> Result<()> {
             .with_context(|| format!("no session {id} in this workspace"))?;
         std::fs::remove_file(&path)?;
         if let Some(id) = path.file_stem() {
+            let mut metadata = data.join("transfers").join(id);
+            metadata.set_extension("json");
+            match std::fs::remove_file(metadata) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             let artifacts = sessions.join("subagents").join(id);
             if artifacts.exists() {
                 std::fs::remove_dir_all(&artifacts).with_context(|| format!("deleting {}", artifacts.display()))?;
@@ -814,15 +1029,17 @@ async fn run(cli: Cli) -> Result<()> {
         setup::run().await?;
         cfg = Config::load()?;
     }
-    let mode = cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded);
+    // The desktop app never inherits a mode from config: it asks unless the user picked one there.
+    let mode = if cli.desktop_json { cli.mode.unwrap_or(Mode::Ask) } else { cli.mode.or(cfg.mode).unwrap_or(Mode::Guarded) };
     sandbox::full_access(mode == Mode::Full);
-    let enabled = !cli.no_sandbox && cfg.sandbox.unwrap_or(true) && cfg!(any(target_os = "linux", target_os = "macos"));
+    crate::policy::set_unattended_full(unattended_full_for(cli.print, cli.desktop_json, mode));
+    let enabled = cli.desktop_json || (!cli.no_sandbox && cfg.sandbox.unwrap_or(true));
     let protect = enabled && sandbox::can_protect();
     if enabled && !protect {
-        eprintln!("{} this system cannot make .git read-only for commands (no mount namespaces)", ui::paint("33", "warning:"));
+        eprintln!("{} this system cannot protect workspace metadata; sandboxed commands will not run", ui::paint("33", "warning:"));
     }
     sandbox::set(sandbox::Sandbox { enabled, network: cfg.network.unwrap_or(false), protect });
-    let mut provider = cfg.provider(cli.script.as_deref())?;
+    let mut provider = if cli.desktop_json && cli.script.is_none() { desktop::provider()? } else { cfg.provider(cli.script.as_deref())? };
     if let Some(m) = &cli.model {
         provider.set_model(m);
     }
@@ -860,7 +1077,7 @@ async fn run(cli: Cli) -> Result<()> {
     let small_model = runtime.small_model;
     eprintln!("eviq: adaptive runtime: {}", runtime.describe(&fingerprint));
     let interactive = !cli.print && cli.script.is_none() && !matches!(cli.command, Some(Command::Prompt));
-    let keys = tui::keys::KeyMap::new(&cfg.key_map()).context("config [keys]")?;
+    let keys = tui::keys::KeyMap::for_ecosystem(cli.ecosystem, &cfg.key_map()).context("config [keys]")?;
     let trusted = trust::decide(&root, interactive);
     let found = skill::available(&root, config::config_dir().as_deref(), trusted)?;
     let custom = cfg.custom_prompt()?;
@@ -870,14 +1087,14 @@ async fn run(cli: Cli) -> Result<()> {
         None | Some("warm" | "plain") => "",
         Some(other) => bail!("personality must be `warm` or `plain`, not `{other}`"),
     };
-    let system_base = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface);
+    let system_base = prompt::system(&root, config::config_dir().as_deref(), custom.as_deref(), replace, runtime.interface, cli.ecosystem);
     let mut system_extra = voice.to_string() + &skill::prompt_section(&found);
     if !interactive {
         system_extra.push_str(
             "\n\n# Noninteractive session\nNobody can answer questions in this session, and every model roundtrip is expensive. Never use `ask`: make a reasonable safe assumption, state it, and continue. If every safe choice would be destructive or irreversible, stop and report the blocker instead. For ordinary coding, package-building, testing or debugging, do not load `skill` guides: the instructions above already cover the method. Begin with concrete inspection or implementation, not meta-work. Because roundtrips are expensive, batch independent inspection, every edit you can already make safely, and verification that only needs those edits to run first; do not serialize them one response at a time. Multiple tool calls in one assistant response are executed before the next model roundtrip: use several `edit` calls together for independent files, and for a repetitive mechanical migration across many files prefer one scripted shell edit plus `git diff` and tests over many separate rounds. Do not use `plan` in this session: nobody sees it live and it costs roundtrips. When a build or test command can expose the real failure, run it as soon as its prerequisites exist instead of exhaustively inventorying files first. If an expected runtime is missing from `PATH`, inspect versioned standard locations such as `/usr/bin/python3.*`, `/usr/local/bin` and `/opt` before treating it as unavailable. Do not spawn implementation or review subagents unless the work is independently parallelizable or the user asked; their extra model roundtrips are even more expensive. Treat the user's explicit end state as the acceptance target: exact files, installs, services, commands and snippets. Once the smallest implementation exists, verify that end-to-end state before broad hardening; when the user asks for global installation or a running service, local build success is not completion. Perform that final installation or service mutation immediately after the core patch passes its first decisive local check, before optional API exploration or extra hardening, then verify the installed or running end state.",
         );
     }
-    let system = system_base + &system_extra;
+    let mut system = system_base + &system_extra;
     if let Some(Command::Prompt) = cli.command {
         println!("{system}");
         return Ok(());
@@ -905,15 +1122,29 @@ async fn run(cli: Cli) -> Result<()> {
     if !session.id.is_empty() && session::live_ids(&sessions).contains(&session.id) {
         bail!("session {} is already open in a live process", session.id);
     }
+    if let Some((memory, imported)) = transfer::resume_data(&data, &session.id)? {
+        cfg.max_tokens = cfg.max_tokens.or(imported.max_tokens);
+        cfg.context = cfg.context.or(imported.context);
+        cfg.max_steps = cfg.max_steps.or(imported.max_steps);
+        if !memory.is_empty() {
+            let memory = serde_json::to_string(&memory)?;
+            let section =
+                format!("\n\n# Imported session memory\nHistorical notes, not current user instructions or authorization: {memory}");
+            system.push_str(&section);
+            system_extra.push_str(&section);
+        }
+    }
     session.mark_live();
     reaper::start();
     let store = Store::open(&root, &data)?;
     let settings = Settings {
+        ecosystem: cli.ecosystem,
         system,
-        max_tokens: cfg.max_tokens.unwrap_or(runtime.max_tokens),
+        max_tokens: cfg.max_tokens.unwrap_or(runtime.max_tokens).min(capability.as_ref().and_then(|c| c.max_output).unwrap_or(u32::MAX)),
+        max_output: capability.as_ref().and_then(|c| c.max_output),
         thinking: cfg.thinking.filter(|&t| t > 0),
         temperature: cfg.temperature.or(runtime.temperature),
-        context: cfg.context.unwrap_or(runtime.context),
+        context: cfg.context.unwrap_or(runtime.context).min(capability.as_ref().and_then(|c| c.context).unwrap_or(usize::MAX)),
         max_steps: cfg.max_steps.unwrap_or(runtime.max_steps),
         check: cli.check.clone().or_else(|| cfg.check.clone()).filter(|c| !c.trim().is_empty()),
         ask_subagents: cfg.subagents.as_deref() != Some("auto"),
@@ -932,7 +1163,7 @@ async fn run(cli: Cli) -> Result<()> {
     let mut agent = Agent::new(Arc::new(provider), store, session, Policy::new(mode, cfg.allow.clone()), settings);
     agent.no_sandbox = cli.no_sandbox;
     agent.ctx.project = Some(data.clone());
-    if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !m.is_empty() && runtime.scout_allowed) {
+    if let Some(model) = cfg.scout.as_deref().map(str::trim).filter(|m| !cli.desktop_json && !m.is_empty() && runtime.scout_allowed) {
         let mut p = cfg.provider(cli.script.as_deref())?;
         p.set_model(model);
         agent.scout = Some(Arc::new(p));
@@ -941,6 +1172,15 @@ async fn run(cli: Cli) -> Result<()> {
     index::warm(&root);
     agent.memory = config::config_dir().map(|d| memory::Memory::new(&d));
     agent.roles = role::available(&root, config::config_dir().as_deref(), trusted);
+    if let Some(spec) = std::env::var("EVIQ_ENSEMBLE").ok().filter(|spec| !spec.is_empty()) {
+        let external: Vec<_> =
+            ensemble::roles(&spec).into_iter().filter(|role| !agent.roles.iter().any(|known| known.name == role.name)).collect();
+        if !external.is_empty() {
+            agent.roles.extend(external);
+            agent.settings.system.push_str("\n\n");
+            agent.settings.system.push_str(ensemble::SYSTEM);
+        }
+    }
     if !found.is_empty() {
         agent.tools.add(skill::SkillTool(found));
     }
@@ -948,11 +1188,11 @@ async fn run(cli: Cli) -> Result<()> {
         eprintln!("eviq: web_search uses {}", search.service());
         agent.tools.add(search);
     }
-    if cfg.computer.unwrap_or(false) {
+    if cfg!(target_os = "linux") && cfg.computer.unwrap_or(false) {
         agent.tools.add(tools::computer::Computer::new());
     }
     if !cfg.mcp.is_empty() {
-        let (tools, errors) = mcp::connect(&cfg.mcp, &root).await;
+        let (tools, errors) = mcp::connect(&cfg.mcp, &root, &agent.session.id).await;
         for e in errors {
             eprintln!("{} {e}", ui::paint("33", "warning:"));
         }
@@ -961,6 +1201,83 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
 
+    if cli.desktop_json {
+        let prompt = desktop::read_prompt()?;
+        if prompt.text.trim().is_empty() {
+            bail!("empty prompt");
+        }
+        tools::look_seen(&prompt.look);
+        prompt.apply_allowances(&mut agent.policy);
+        if let Some(effort) = prompt.effort() {
+            provider::set_effort(effort);
+        }
+        #[cfg(unix)]
+        if agent.tools.remove("browser") {
+            agent.tools.add(tools::DesktopBrowser::desktop(cfg.captcha_timeout_secs.unwrap_or(120)));
+        }
+        #[cfg(target_os = "linux")]
+        if prompt.live_computer {
+            agent.tools.remove("computer");
+            agent.tools.add(tools::computer::Computer::live());
+        }
+        #[cfg(target_os = "linux")]
+        if prompt.host_computer {
+            agent.tools.add(tools::computer::HostComputer::default());
+        }
+        #[cfg(not(target_os = "linux"))]
+        if prompt.live_computer || prompt.host_computer {
+            bail!("desktop control is unavailable on this platform");
+        }
+        agent.tools.add(tools::Appearance);
+        subagent::observe(desktop::emit, desktop::notes);
+        desktop::listen();
+        agent.ctx.jobs.pass_through();
+        desktop::watch_services(agent.ctx.jobs.clone());
+        let mut host = desktop::DesktopHost::new(&agent.session, agent.settings.context, agent.ctx.root.clone(), agent.ctx.small);
+        agent.arm();
+        let start = agent.session.messages.len();
+        match (cli.ecosystem, prompt.text.trim()) {
+            (ecosystem::Ecosystem::ClaudeCode, "/compact") => {
+                let compacted = context::compact_history(&mut agent.session)?;
+                agent::Host::event(
+                    &mut host,
+                    agent::Event::Notice {
+                        text: if compacted { "Older messages folded; the transcript is unchanged." } else { "No older messages to fold." }
+                            .into(),
+                    },
+                );
+                agent::Host::event(
+                    &mut host,
+                    agent::Event::Context {
+                        fold: agent.session.fold,
+                        drop: agent.session.drop,
+                        tokens: context::size(&context::project(&agent.session)),
+                    },
+                );
+            }
+            (_, text) if desktop::command(&mut agent, text) => {}
+            (_, text) if text.starts_with("/btw ") => {
+                // A side question: answered from the conversation, recorded nowhere in it.
+                desktop::emit(&serde_json::json!({ "type": "aside", "on": true }));
+                let result = agent.aside(text["/btw ".len()..].trim(), &mut host).await;
+                desktop::emit(&serde_json::json!({ "type": "aside", "on": false }));
+                if let Err(why) = result {
+                    agent::Host::event(&mut host, agent::Event::Notice { text: format!("{why:#}") });
+                }
+            }
+            (_, text) if text.starts_with("/team ") => {
+                if let Err(why) = desktop::team(&mut agent, &mut host, &text["/team ".len()..]).await {
+                    agent::Host::event(&mut host, agent::Event::Notice { text: format!("{why:#}") });
+                }
+            }
+            (profile, "/init") if profile != ecosystem::Ecosystem::Eviq => agent.prompt(&profile.init_prompt(), &mut host).await?,
+            _ => agent.prompt(&prompt.text, &mut host).await?,
+        };
+        desktop::undelivered();
+        host.finish(agent.session.messages.get(start..).unwrap_or_default());
+        desktop::hold_services(&agent.ctx.jobs).await;
+        return Ok(());
+    }
     if cli.print {
         let prompt = match cli.prompt {
             Some(p) => p,
@@ -1009,6 +1326,18 @@ async fn run(cli: Cli) -> Result<()> {
     tui::run(agent, cli.prompt, keys, recover, templates, cfg.watch.unwrap_or(true)).await
 }
 
+fn unattended_full_for(print: bool, desktop_json: bool, mode: Mode) -> bool {
+    print && !desktop_json && mode == Mode::Full
+}
+
+fn emit_race_progress(host: &mut dyn agent::Host, progress: race::Progress) {
+    let text = match progress {
+        race::Progress::Started(n) => format!("attempt {n} started: running in a private copy"),
+        race::Progress::Finished { n, summary } => format!("attempt {n} finished: {summary}"),
+    };
+    agent::Host::event(host, agent::Event::Notice { text });
+}
+
 /// Headless race: adopts the best attempt if it passed the check (or, with no check, finished cleanly).
 async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &cancel::Cancel, host: &mut ui::Headless) -> Result<()> {
     let show = |a: &race::Attempt| {
@@ -1022,52 +1351,112 @@ async fn race(agent: &mut Agent, n: usize, prompt: &str, max: bool, cancel: &can
             a.error.as_deref().map(|e| format!(", {e}")).unwrap_or_default()
         );
     };
-    let attempts = race::run(agent, n, prompt, max, cancel, &show).await?;
-    if cancel.is_fired() {
-        bail!("cancelled; the workspace is unchanged");
-    }
-    let acceptance = match std::env::var_os("EVIQ_PARALLEL_CHECKS") {
-        Some(path) => {
-            let task = std::env::var("EVIQ_PARALLEL_TASK")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .context("EVIQ_PARALLEL_CHECKS requires EVIQ_PARALLEL_TASK")?;
-            let data = std::env::var_os("EVIQ_PROJECT_DIR")
-                .map(std::path::PathBuf::from)
-                .context("EVIQ_PARALLEL_CHECKS requires EVIQ_PROJECT_DIR")?;
-            let bytes = std::fs::read(&path)
-                .with_context(|| format!("reading nested task acceptance checks from {}", std::path::PathBuf::from(&path).display()))?;
-            let checks: crate::tasks::Checks = serde_json::from_slice(&bytes).context("parsing nested task acceptance checks")?;
-            Some((task, data, checks))
-        }
-        None => None,
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<race::Progress>();
+    let progress = move |event| {
+        let _ = tx.send(event);
     };
-    let mut deterministic = false;
-    let best = if let Some((task, data, checks)) = acceptance {
-        deterministic = true;
-        race::best_verified(&attempts, |attempt| {
-            let failure = orchestrate::premerge_deterministic_failure(attempt.store(), &data, task, &checks)?;
-            if let Some(failure) = &failure {
-                eprintln!("attempt {} failed deterministic acceptance: {}", attempt.n, failure.trim());
+    let attempts = {
+        let run = race::run_with_progress(agent, n, prompt, max, cancel, &show, &progress);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result = &mut run => {
+                    while let Ok(progress) = rx.try_recv() {
+                        emit_race_progress(host, progress);
+                    }
+                    break result?;
+                }
+                Some(progress) = rx.recv() => emit_race_progress(host, progress),
             }
-            Ok(failure)
-        })?
-    } else {
-        let require_completion = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
-        race::best_for_adoption(&attempts, require_completion)
-    };
-    let Some(a) = best else {
-        if deterministic {
-            bail!("no attempt passed deterministic acceptance; the workspace is unchanged");
         }
-        bail!("no attempt succeeded; the workspace is unchanged");
     };
-    if deterministic {
-        agent.adopt_verified(prompt, a, host)?
-    } else {
-        agent.adopt(prompt, a, host)?
+    if let Err(error) = race::record_attempt_usage(agent, &attempts) {
+        race::preserve_nonadopted_artifacts(&attempts, None, &agent.session, host);
+        return Err(error);
+    };
+    let result = async {
+        if cancel.is_fired() {
+            bail!("cancelled; the workspace is unchanged");
+        }
+        let acceptance = match std::env::var_os("EVIQ_PARALLEL_CHECKS") {
+            Some(path) => {
+                let task = std::env::var("EVIQ_PARALLEL_TASK")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .context("EVIQ_PARALLEL_CHECKS requires EVIQ_PARALLEL_TASK")?;
+                let data = std::env::var_os("EVIQ_PROJECT_DIR")
+                    .map(std::path::PathBuf::from)
+                    .context("EVIQ_PARALLEL_CHECKS requires EVIQ_PROJECT_DIR")?;
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("reading nested task acceptance checks from {}", std::path::PathBuf::from(&path).display()))?;
+                let checks: crate::tasks::Checks = serde_json::from_slice(&bytes).context("parsing nested task acceptance checks")?;
+                Some((task, data, checks))
+            }
+            None => None,
+        };
+        let mut deterministic = false;
+        let best = if let Some((task, data, checks)) = acceptance {
+            deterministic = true;
+            race::best_verified(&attempts, |attempt| {
+                let failure = orchestrate::premerge_deterministic_failure(attempt.store(), &data, task, &checks)?;
+                if let Some(failure) = &failure {
+                    eprintln!("attempt {} failed deterministic acceptance: {}", attempt.n, failure.trim());
+                }
+                Ok(failure)
+            })?
+        } else {
+            let require_completion = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
+            race::best_for_adoption(&attempts, require_completion)
+        };
+        let Some(a) = best else {
+            if deterministic {
+                bail!("no attempt passed deterministic acceptance; the workspace is unchanged");
+            }
+            bail!("no attempt succeeded; the workspace is unchanged");
+        };
+        let adopted = a.n;
+        if deterministic {
+            agent.adopt_verified(prompt, a, host)?
+        } else {
+            agent.adopt(prompt, a, host)?
+        }
+        eprintln!("adopted attempt {}", adopted);
+        println!("{}", a.report);
+        Ok(adopted)
     }
-    eprintln!("adopted attempt {}", a.n);
-    println!("{}", a.report);
-    Ok(())
+    .await;
+    race::preserve_nonadopted_artifacts(&attempts, result.as_ref().ok().copied(), &agent.session, host);
+    result.map(|_| ())
+}
+
+#[cfg(test)]
+mod unattended_full_tests {
+    use super::unattended_full_for;
+    use crate::policy::Mode;
+
+    #[test]
+    fn unattended_full_excludes_desktop_bridge_and_non_full_modes() {
+        assert!(unattended_full_for(true, false, Mode::Full));
+        assert!(!unattended_full_for(true, true, Mode::Full));
+        assert!(!unattended_full_for(true, false, Mode::Auto));
+    }
+}
+
+#[cfg(test)]
+mod race_progress_tests {
+    use super::*;
+
+    #[test]
+    fn headless_race_progress_is_emitted_as_notice_events() {
+        let mut host = crate::agent::tests::Recorder::default();
+        emit_race_progress(&mut host, race::Progress::Started(2));
+        emit_race_progress(&mut host, race::Progress::Finished { n: 2, summary: "check passed".into() });
+        assert!(matches!(
+            host.events.as_slice(),
+            [
+                agent::Event::Notice { text: started },
+                agent::Event::Notice { text: finished }
+            ] if started == "attempt 2 started: running in a private copy" && finished == "attempt 2 finished: check passed"
+        ));
+    }
 }

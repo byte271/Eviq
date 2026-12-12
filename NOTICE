@@ -2,3 +2,7 @@ Eviq
 Copyright 2026 byte271
 
 This product is licensed under the Apache License, Version 2.0.
+
+This product includes a provider and model catalogue (desktop/src/catalogue.json)
+derived from models.dev (https://models.dev), Copyright (c) 2025 models.dev,
+licensed under the MIT License.

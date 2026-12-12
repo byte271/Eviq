@@ -445,6 +445,9 @@ fn command_detail(topic: &str) -> Option<&'static str> {
         "fork" => Some(
             "Usage: /fork [N]\n\nContinues the conversation in a new session branched at checkpoint N, or at the current state when N is omitted. Use it to explore an alternative without losing this session.",
         ),
+        "skills" => Some(
+            "Usage: /skills, /skills adopt SOURCE NAME, or /skills reject SOURCE NAME\n\nThe skill library lists every skill on this machine by the tool that installed it: Eviq, Claude Code, Codex, Cursor, OpenCode, Gemini CLI and ~/.agents. Adopting a skill uses it where it is, with no copy or reinstall, after a static audit. If the skill changes later, it stops loading until you adopt it again.",
+        ),
         "memory" => Some(
             "Usage: /memory, or /memory rm N\n\nShows durable memories Eviq keeps about you and removes one by number. Memories are user-visible and editable; importing data from another agent must be an explicit user-approved action.",
         ),
@@ -458,7 +461,7 @@ fn command_detail(topic: &str) -> Option<&'static str> {
             "Usage: /watch on|off\n\nWhen enabled, saving a new comment ending in eviq! asks Eviq to make the change, and eviq? asks a question. Only newly written comments count.",
         ),
         "computer" => Some(
-            "Usage: /computer on|off\n\nLets Eviq see and control the desktop when you enable it. Keep it off when the task only needs project files and shell commands.",
+            "Usage: /computer on|off\n\nEnables an isolated Linux desktop. Configure allowed apps in [computer_apps]. The real desktop is not accessible.",
         ),
         "chrome" => Some(
             "Usage: /chrome\n\nOpens browser settings: profile, cookies/site data and saved logins. Saved passwords are filled into pages only after approval and are never shown to the model.",
@@ -478,6 +481,9 @@ fn command_detail(topic: &str) -> Option<&'static str> {
         ),
         "diff" => Some("Usage: /diff [N]\n\nShows file changes since checkpoint N. Without N, uses the latest prompt checkpoint."),
         "plan" => Some("Usage: /plan\n\nShows the current checklist Eviq is working through."),
+        "compact" => {
+            Some("Usage: /compact\n\nFolds older tool results in the model context. The full transcript and recent messages are unchanged.")
+        }
         "focus" => Some(
             "Usage: /focus, /focus +path, or /focus -path\n\nFocused files are shown fresh on every model request. Add paths with + and remove them with -; /focus alone lists the set.",
         ),
@@ -492,10 +498,14 @@ fn command_detail(topic: &str) -> Option<&'static str> {
         "main" => {
             Some("Usage: /main\n\nAsks the main model the question the scout just answered, when you want the stronger model's answer too.")
         }
-        "init" => Some("Usage: /init\n\nAsks Eviq to inspect the repository and write EVIQ.md, the project instructions file."),
+        "init" => {
+            Some("Usage: /init\n\nAsks Eviq to inspect the repository and write project instructions for the current ecosystem profile.")
+        }
         "mouse" => Some("Usage: /mouse\n\nToggles mouse text selection. f2 does the same."),
         "pause" => Some("Usage: /pause\n\nPauses Eviq and freezes its commands. ctrl+r resumes."),
-        "resume" => Some("Usage: /resume\n\nContinues after a pause. ctrl+r also resumes."),
+        "resume" => Some(
+            "Usage: /resume [ID]\n\nContinues after a pause. In the Claude Code profile, opens a closed session in this workspace when Eviq is not paused. ctrl+r also resumes after a pause.",
+        ),
         "new" => Some("Usage: /new\n\nStarts a fresh conversation in the same workspace. The previous session remains resumable."),
         "exit" => Some("Usage: /exit\n\nQuits Eviq. /quit and /q are aliases."),
         "keys" => Some(
@@ -1053,6 +1063,7 @@ impl App {
                 }
             }
             Event::State { state } => self.task = Some(state),
+            Event::Action { .. } => {}
         }
     }
 
@@ -1223,7 +1234,8 @@ impl App {
             "/mouse" => self.toggle_mouse(),
             "/pause" if !crate::pressure::paused() => self.toggle_pause(),
             "/resume" if crate::pressure::paused() => self.toggle_pause(),
-            "/pause" | "/resume" => {}
+            "/pause" => {}
+            "/resume" if self.status.ecosystem != crate::ecosystem::Ecosystem::ClaudeCode => {}
             "/exit" | "/quit" | "/q" => self.quit = true,
             _ => return false,
         }
@@ -2203,8 +2215,11 @@ impl App {
             "guarded" => p.accent,
             _ => p.muted,
         };
-        let mut spans =
-            vec![Span::raw(" "), Span::styled(s.mode.clone(), p.bold(mode_color)), Span::styled(format!("  {}", s.model), p.muted())];
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(s.mode_label.map_or_else(|| s.mode.clone(), str::to_owned), p.bold(mode_color)),
+            Span::styled(format!("  {}", s.model), p.muted()),
+        ];
         let (used, budget) = s.context;
         let ctx = match (used.saturating_mul(100)).checked_div(budget) {
             None => "  ctx —".to_string(),
@@ -2215,7 +2230,7 @@ impl App {
         };
         spans.push(Span::styled(ctx, p.faint()));
         if s.computer {
-            spans.push(Span::styled("  desktop on", p.fg(p.warn)));
+            spans.push(Span::styled("  isolated desktop on", p.fg(p.warn)));
         }
         if s.watching {
             spans.push(Span::styled("  watching", p.faint()));
@@ -2515,6 +2530,8 @@ mod tests {
             status: Status {
                 model: "test".into(),
                 mode: "guarded".into(),
+                mode_label: None,
+                ecosystem: Default::default(),
                 name: None,
                 id: String::new(),
                 topic: String::new(),

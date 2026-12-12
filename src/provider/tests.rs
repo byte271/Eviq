@@ -25,6 +25,7 @@ async fn serve(responses: Vec<(u16, String)>) -> (String, tokio::task::JoinHandl
                 }
             };
             let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+            assert!(!head.lines().any(|line| line.starts_with("user-agent:")));
             let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
             while buf.len() < body_start + len {
                 let n = sock.read(&mut chunk).await.unwrap();
@@ -81,6 +82,39 @@ async fn run(p: Provider) -> (Completion, String) {
     (done, text)
 }
 
+#[tokio::test]
+async fn concurrent_model_requests_are_limited_to_64_and_all_finish() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let mut script = Script::new((0..70).map(|_| vec![Block::Text { text: "ok".into() }]).collect());
+    script.concurrency = Some(Arc::new(super::script::ScriptConcurrency {
+        in_flight: AtomicUsize::new(0),
+        maximum: AtomicUsize::new(0),
+        delay: Duration::from_millis(40),
+    }));
+    let provider = Arc::new(Provider::Script(script));
+    let req = request();
+    let requests = (0..70).map(|_| {
+        let provider = Arc::clone(&provider);
+        let req = req.clone();
+        tokio::spawn(async move {
+            let mut on = |_| {};
+            provider.complete(&req, &mut on, &Cancel::default()).await.unwrap();
+        })
+    });
+    for request in requests {
+        request.await.unwrap();
+    }
+    let Provider::Script(script) = provider.as_ref() else { unreachable!() };
+    let maximum = script.concurrency.as_ref().unwrap().maximum.load(Ordering::SeqCst);
+    assert!(maximum <= 64, "observed {maximum} concurrent requests");
+    assert_eq!(script.seen.lock().unwrap().len(), 70);
+}
+
 #[test]
 fn transient_retry_backoff_is_capped_but_persistent() {
     assert_eq!(retry_wait(1), std::time::Duration::from_secs(1));
@@ -96,6 +130,50 @@ async fn silent_stream_is_a_transient_stall() {
     let mut stream = futures_util::stream::pending::<Result<bytes::Bytes, reqwest::Error>>();
     let err = next_stream_chunk_within(&mut stream, &Cancel::default(), std::time::Duration::from_millis(5)).await.unwrap_err();
     assert!(err.downcast_ref::<Transient>().is_some());
+}
+
+fn keepalive_chunks(count: usize, send_event: bool) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> {
+    futures_util::stream::unfold(0usize, move |index| async move {
+        if index < count {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Some((Ok(bytes::Bytes::from_static(b": keep-alive\n\n")), index + 1))
+        } else if index == count && send_event {
+            Some((Ok(bytes::Bytes::from_static(b"data: ready\n\n")), index + 1))
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn keepalive_sse_stream_can_wait_past_byte_idle_for_an_event() {
+    let mut received = 0;
+    events_from_stream(
+        Box::pin(keepalive_chunks(6, true)),
+        &Cancel::default(),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(300),
+        |_| {
+            received += 1;
+            Ok(true)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(received, 1);
+}
+
+#[tokio::test]
+async fn keepalive_only_sse_stream_eventually_times_out() {
+    let idle = std::time::Duration::from_millis(100);
+    let keepalive_idle = std::time::Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    let err = events_from_stream(Box::pin(keepalive_chunks(20, false)), &Cancel::default(), idle, keepalive_idle, |_| Ok(true))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<Transient>().is_some());
+    assert!(err.to_string().contains("the response stream produced no events"));
+    assert!(started.elapsed() >= keepalive_idle);
 }
 
 #[test]
@@ -164,6 +242,76 @@ fn hosted_catalog_metadata_becomes_capability_facts() {
     assert_eq!(capability.native_tools, Some(true));
     assert_eq!(capability.thinking, Some(true));
     assert_eq!(capability.family.as_deref(), Some("moonshotai"));
+}
+
+#[test]
+fn llama_metadata_distinguishes_slot_limit_and_training_context() {
+    let catalog = json!({"data":[{"id":"local","meta":{"n_ctx":65536,"n_ctx_train":262144,"n_params":30_532_122_624_u64}}]});
+    let facts = catalog_capability(&catalog, "local").unwrap();
+    assert_eq!(facts.context, Some(65536));
+    assert_eq!(facts.parameter_size.as_deref(), Some("30.53B"));
+    let props = json!({"model_alias":"local","default_generation_settings":{"n_ctx":16384,"params":{"n_predict":-1}},
+        "chat_template_caps":{"supports_tool_calls":true}});
+    assert!(llama_capability(&props, "other").is_none());
+    let facts = llama_capability(&props, "local").unwrap();
+    assert_eq!(facts.context, Some(16384));
+    assert_eq!(facts.native_tools, Some(true));
+    assert_eq!(facts.max_output, None);
+}
+
+#[test]
+fn ollama_metadata_respects_positive_configured_limits() {
+    let facts = ollama_capability(&json!({
+        "parameters": "num_ctx 8192\nnum_predict 2048\nstop other",
+        "model_info": {"qwen3.context_length":262144},
+        "capabilities":["completion","tools"]
+    }))
+    .unwrap();
+    assert_eq!(facts.context, Some(8192));
+    assert_eq!(facts.max_output, Some(2048));
+    assert_eq!(facts.native_tools, Some(true));
+}
+
+#[test]
+fn tool_input_repairs_only_unambiguous_trailing_commas() {
+    assert_eq!(tool_input(r#"{"path":"literal,}", "args":[1,2,],}"#), json!({"path":"literal,}", "args":[1,2]}));
+    for malformed in [r#"{"command":"echo broken}"#, r#"{"command":,}"#, r#"{"command":"echo x",,}"#] {
+        assert_eq!(tool_input(malformed), json!({"_invalid_json":malformed}));
+    }
+}
+
+#[tokio::test]
+async fn local_probe_combines_authenticated_catalog_and_slot_metadata() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+    let app = Router::new()
+        .route("/v1/models", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer local-test");
+            Json(json!({"data":[{"id":"coder","max_completion_tokens":3072,"meta":{"n_ctx":65536,"n_params":30_532_122_624_u64}}]}))
+        }))
+        .route("/props", get(|| async {
+            Json(json!({"model_alias":"coder","default_generation_settings":{"n_ctx":16384},"chat_template_caps":{"supports_tool_calls":true}}))
+        }))
+        .route("/api/version", get(|| async { StatusCode::NOT_FOUND }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = Provider::OpenAi(OpenAi {
+        http: reqwest::Client::new(),
+        base,
+        key: Some("local-test".into()),
+        model: "coder".into(),
+        effort: None,
+    });
+    let cap = provider.probe().await.unwrap();
+    assert_eq!(cap.context, Some(16384));
+    assert_eq!(cap.max_output, Some(3072));
+    assert_eq!(cap.parameter_size.as_deref(), Some("30.53B"));
+    assert_eq!(cap.native_tools, Some(true));
+    server.abort();
 }
 
 #[tokio::test]
@@ -259,6 +407,57 @@ async fn kimi_reasoning_is_kept_and_replayed() {
     assert_eq!(kimi["messages"][2]["reasoning_content"], "inspect first");
     let other = super::openai::body("other-model", &req, None, false, false);
     assert!(other["messages"][2].get("reasoning_content").is_none());
+}
+
+#[tokio::test]
+async fn openai_reasoning_details_merge_by_index_and_replay_unchanged() {
+    let stream = sse(&[
+        json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"reasoning.encrypted","data":"a","id":"","format":"","index":0},
+            {"type":"reasoning.encrypted","data":"x","id":"r1","format":"enc","index":1}
+        ]}}]}),
+        json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"replacement","data":"b","id":"r0","format":"enc","index":0},
+            {"type":"replacement","data":"y","id":"","format":"","index":1}
+        ]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+    ]);
+    let (base, server) = serve(vec![(200, stream)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "reasoning-details-test".into(), effort: None });
+    let (done, _) = run(p).await;
+    server.await.unwrap();
+    let details = done.message.blocks.iter().find_map(|b| match b {
+        Block::OpenAiReasoningDetails { details } => Some(details),
+        _ => None,
+    });
+    let expected = json!([
+        {"type":"reasoning.encrypted","data":"ab","id":"r0","format":"enc","index":0},
+        {"type":"reasoning.encrypted","data":"xy","id":"r1","format":"enc","index":1}
+    ]);
+    assert_eq!(serde_json::to_value(details.unwrap()).unwrap(), expected);
+
+    let mut replay = request();
+    replay.messages.push(done.message);
+    let body = super::openai::body("reasoning-details-test", &replay, None, false, false);
+    assert_eq!(body["messages"][2]["reasoning_details"], expected);
+}
+
+#[test]
+fn reasoning_details_are_not_synthesized_or_sent_to_other_interfaces() {
+    let mut req = request();
+    req.messages.push(Message { role: Role::Assistant, blocks: vec![Block::Text { text: "answer".into() }] });
+    let body = super::openai::body("ordinary-model", &req, None, false, false);
+    assert!(body["messages"][2].get("reasoning_details").is_none());
+
+    req.messages[1] = Message {
+        role: Role::Assistant,
+        blocks: vec![Block::OpenAiReasoningDetails { details: vec![json!({"type": "reasoning.encrypted", "data": "secret", "index": 0})] }],
+    };
+    let anthropic = super::anthropic::body("claude-3-7-sonnet", &req, None, false);
+    assert!(!anthropic.to_string().contains("reasoning_details"));
+    let responses = super::responses::body("gpt-5", &req, None, false);
+    assert_eq!(responses["input"].as_array().unwrap().len(), 1);
+    assert!(!responses["input"].to_string().contains("secret"));
 }
 
 #[tokio::test]
@@ -580,6 +779,38 @@ async fn openai_fence_contract_ends_stream_without_waiting_for_trailing_text() {
     assert_eq!(done.stop, Stop::EndTurn);
     assert_eq!(done.message.text(), "```python\ndef value():\n    return 1\n```\n");
     assert!(!done.message.text().contains("EXTRA"));
+}
+
+#[tokio::test]
+async fn openai_retries_rejected_output_limit_and_remembers_working_limit() {
+    let complete = sse(&[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
+    let (base, server) =
+        serve(vec![(400, r#"{"error":{"message":"max_tokens must be <= 8192"}}"#.into()), (200, complete.clone()), (200, complete)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "limit-test".into(), effort: None });
+    let mut req = request();
+    req.max_tokens = 16_384;
+    p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+    p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[0]["max_tokens"], 16_384);
+    assert_eq!(bodies[1]["max_tokens"], 8_192);
+    assert_eq!(bodies[2]["max_tokens"], 8_192);
+}
+
+#[tokio::test]
+async fn openai_uses_half_budget_when_rejection_has_no_numeric_limit() {
+    let complete = sse(&[json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]);
+    let (base, server) =
+        serve(vec![(400, r#"{"error":{"message":"MAX_COMPLETION_TOKENS is not supported at this size"}}"#.into()), (200, complete)]).await;
+    let p = Provider::OpenAi(OpenAi { http: http(), base, key: None, model: "fallback-limit-test".into(), effort: None });
+    let mut req = request();
+    req.max_tokens = 16_000;
+    p.complete(&req, &mut |_| {}, &Cancel::default()).await.unwrap();
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[0]["max_tokens"], 16_000);
+    assert_eq!(bodies[1]["max_tokens"], 8_000);
 }
 
 #[test]

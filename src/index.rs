@@ -466,7 +466,8 @@ struct Parsed {
 
 fn parse(root: &Path, path: &str) -> Option<Parsed> {
     let full = root.join(path);
-    let meta = std::fs::symlink_metadata(&full).ok()?;
+    let file = crate::tools::open_read_path(&full).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -474,7 +475,7 @@ fn parse(root: &Path, path: &str) -> Option<Parsed> {
     let size = meta.len();
     let mut chunks = Vec::new();
     if size <= MAX_INDEXED.min(MAX_FILE) {
-        let bytes = std::fs::read(&full).ok()?;
+        let bytes = crate::tools::read_open_file(&file, MAX_INDEXED.min(MAX_FILE)).ok()?;
         if !crate::tools::is_binary(&bytes) {
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();

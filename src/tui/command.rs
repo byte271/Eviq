@@ -30,8 +30,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("plan", "show the checklist"),
     ("focus", "[+path] [-path]  files shown fresh on every request"),
     ("context", "context usage and fold state"),
+    ("compact", "fold older tool results without editing the transcript"),
     ("usage", "token usage for this session"),
     ("memory", "[rm N]  what Eviq remembers about you"),
+    ("skills", "[adopt|reject SOURCE NAME]  every skill on this machine, by the tool that installed it"),
     ("btw", "QUESTION  a side question that stays out of the conversation"),
     ("race", "[N] PROMPT  N attempts in private copies; adopt the best"),
     ("max", "[N] PROMPT  Eviq Max: parallel teams plus independent review; heavy token use"),
@@ -41,7 +43,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("name", "NAME  name this session for --resume"),
     ("copy", "copy the last reply"),
     ("export", "[FILE]  write the conversation as Markdown"),
-    ("computer", "[on|off]  let Eviq see and control the desktop"),
+    ("computer", "[on|off]  isolated Linux desktop"),
     ("chrome", "Eviq's browser: saved logins, cookies and site data, profile"),
     ("main", "ask the main model the question the scout just answered"),
     ("review", "[BRANCH]  review uncommitted changes, or everything since BRANCH"),
@@ -74,8 +76,10 @@ pub struct Io {
 
 /// Starts watch mode for `root`, noting it for the status line.
 pub fn start_watch(root: &std::path::Path) -> Result<crate::watch::Watch, String> {
-    let locks = crate::config::data_dir().ok().map(|d| d.join("watch"));
-    let w = crate::watch::Watch::start(root.to_path_buf(), locks.as_deref());
+    let w = crate::watch::require_trust(root).and_then(|()| {
+        let locks = crate::config::data_dir().ok().map(|d| d.join("watch"));
+        crate::watch::Watch::start(root.to_path_buf(), locks.as_deref())
+    });
     super::WATCHING.store(w.is_ok(), std::sync::atomic::Ordering::SeqCst);
     w
 }
@@ -126,14 +130,15 @@ pub async fn handle(agent: &mut Agent, line: String, io: &mut Io) -> ControlFlow
     } else if let Some(target) = arg(line, "/review") {
         review(agent, target, io).await
     } else if arg(line, "/init").is_some() {
-        prompt(agent, INIT, io).await
+        let setup = (agent.settings.ecosystem != crate::ecosystem::Ecosystem::Eviq).then(|| agent.settings.ecosystem.init_prompt());
+        prompt(agent, setup.as_deref().unwrap_or(INIT), io).await
     } else if let Some(text) = line.strip_prefix('/').and_then(|c| {
         let (name, rest) = c.split_once(char::is_whitespace).unwrap_or((c, ""));
         io.templates.iter().find(|t| t.name == name).map(|t| t.expand(rest))
     }) {
         prompt(agent, &text, io).await
     } else if let Some(cmd) = line.strip_prefix('/') {
-        match command(agent, cmd, io) {
+        match command(agent, cmd, io).await {
             Ok(true) => return ControlFlow::Break(()),
             r => r.map(drop),
         }
@@ -306,15 +311,15 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
     if cmd.is_empty() {
         bail!("usage: !COMMAND (or !!COMMAND to keep the output from the model)");
     }
-    let mut child = tokio::process::Command::new("sh")
+    let mut command = tokio::process::Command::new("sh");
+    command
         .arg("-c")
         .arg(format!("exec 2>&1\n{cmd}"))
         .current_dir(agent.root())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    let mut child = crate::reaper::spawn_async(&mut command)?;
     let cancel = arm(agent, io);
     let _tracked = crate::reaper::Tracked::new(child.id());
     io.ui.send(ToUi::Shell(ShellOut::Start { cmd: cmd.into(), private }));
@@ -333,7 +338,7 @@ async fn shell(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<()> {
             () = cancel.fired() => {
                 if let Some(id) = child.id() {
                     // SAFETY: signals the process group this command was started in.
-                    unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                    crate::reaper::kill(id as i32);
                 }
                 out.push_str("(interrupted)\n");
                 break child.wait().await;
@@ -545,8 +550,8 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
     let exe = std::env::current_exe()?;
     let mut child = tokio::process::Command::new("sh");
     child.arg("-c").arg("exec 2>&1\nexec \"$@\"").arg("eviq-task-runner").arg(exe).args(task_runner_args(agent, parallel, max));
-    let mut child =
-        child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).process_group(0).kill_on_drop(true).spawn()?;
+    child.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).kill_on_drop(true);
+    let mut child = crate::reaper::spawn_async(&mut child)?;
     let cancel = arm(agent, io);
     let _tracked = crate::reaper::Tracked::new(child.id());
     let shown = format!("eviq task run --parallel {parallel}{}", max.map_or(String::new(), |attempts| format!(" --max {attempts}")));
@@ -572,7 +577,7 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
                         critical_guard = Some(guard);
                         if let Some(id) = child.id() {
                             // SAFETY: signals the process group this runner was started in.
-                            unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                            crate::reaper::kill(id as i32);
                         }
                         finish = true;
                     }
@@ -588,7 +593,7 @@ async fn run_task_queue(agent: &mut Agent, parallel: usize, max: Option<u8>, io:
                     critical_guard = lock_free;
                     if let Some(id) = child.id() {
                         // SAFETY: signals the process group this runner was started in.
-                        unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+                        crate::reaper::kill(id as i32);
                     }
                     finish = true;
                 }
@@ -836,29 +841,47 @@ async fn race(agent: &mut Agent, rest: &str, max: bool, io: &mut Io) -> Result<(
             return Ok(());
         }
     };
-    let mut options = Vec::new();
-    for (i, a) in attempts.iter().enumerate() {
-        let mut files = Vec::new();
-        for c in &a.changes {
-            let (old, new) = a.versions(&c.path)?;
-            if is_binary(&old) || is_binary(&new) {
-                continue;
+    if let Err(error) = crate::race::record_attempt_usage(agent, &attempts) {
+        crate::race::preserve_nonadopted_artifacts(&attempts, None, &agent.session, &mut io.ui);
+        io.ui.send(ToUi::Ended { error: Some(format!("{error:#}")), interrupted: false });
+        return Ok(());
+    }
+    let result: Result<Option<usize>> = async {
+        let mut options = Vec::new();
+        for (i, a) in attempts.iter().enumerate() {
+            let mut files = Vec::new();
+            for c in &a.changes {
+                let (old, new) = a.versions(&c.path)?;
+                if is_binary(&old) || is_binary(&new) {
+                    continue;
+                }
+                files.push((c.path.clone(), String::from_utf8_lossy(&old).into_owned(), String::from_utf8_lossy(&new).into_owned()));
             }
-            files.push((c.path.clone(), String::from_utf8_lossy(&old).into_owned(), String::from_utf8_lossy(&new).into_owned()));
+            io.ui.send(ToUi::Diffs { title: format!("Attempt {} · {}", i + 1, outcome(a)), files, open: false });
+            let first = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            options.push(format!("{} · {}", outcome(a), crate::tools::clip(first, 80)));
         }
-        io.ui.send(ToUi::Diffs { title: format!("Attempt {} · {}", i + 1, outcome(a)), files, open: false });
-        let first = a.report.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        options.push(format!("{} · {}", outcome(a), crate::tools::clip(first, 80)));
-    }
-    let picked = io.ui.pick("Adopt which attempt? Open the attempts above to see their diffs.", options);
-    match picked.and_then(|i| attempts.get(i)) {
-        Some(a) => {
-            agent.adopt(prompt, a, &mut io.ui)?;
-            io.ui.note(Tone::Good, format!("Adopted attempt {} ({} files). /undo reverts it.", a.n, a.changes.len()));
+        let picked = io.ui.pick("Adopt which attempt? Open the attempts above to see their diffs.", options);
+        match picked.and_then(|i| attempts.get(i)) {
+            Some(a) => {
+                let adopted = a.n;
+                agent.adopt(prompt, a, &mut io.ui)?;
+                io.ui.note(Tone::Good, format!("Adopted attempt {} ({} files). /undo reverts it.", a.n, a.changes.len()));
+                Ok(Some(adopted))
+            }
+            None => {
+                io.ui.note(Tone::Info, "Discarded all attempts; the workspace is unchanged.");
+                Ok(None)
+            }
         }
-        None => io.ui.note(Tone::Info, "Discarded all attempts; the workspace is unchanged."),
     }
-    io.ui.send(ToUi::Ended { error: None, interrupted: false });
+    .await;
+    let adopted = result.as_ref().ok().copied().flatten();
+    crate::race::preserve_nonadopted_artifacts(&attempts, adopted, &agent.session, &mut io.ui);
+    match result {
+        Ok(_) => io.ui.send(ToUi::Ended { error: None, interrupted: false }),
+        Err(error) => io.ui.send(ToUi::Ended { error: (!cancel.is_fired()).then(|| format!("{error:#}")), interrupted: cancel.is_fired() }),
+    }
     Ok(())
 }
 
@@ -886,13 +909,42 @@ async fn chrome(agent: &mut Agent, what: &str, io: &mut Io) -> Result<()> {
 }
 
 /// Runs a slash command; true means quit.
-fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
+async fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
     let mut words = cmd.split_whitespace();
-    let name = words.next().unwrap_or("");
+    let name = agent.settings.ecosystem.command(words.next().unwrap_or(""));
     let args: Vec<&str> = words.collect();
     let ui = &io.ui;
     match name {
         "exit" | "quit" | "q" => return Ok(true),
+        "skills" => {
+            let config = crate::config::config_dir().ok_or_else(|| anyhow!("no config directory"))?;
+            match args.as_slice() {
+                [] => {
+                    let entries = crate::skill::library(agent.root(), Some(&config), crate::trust::is_trusted(agent.root()))?;
+                    let body = format!(
+                        "{}\nUse a skill from another tool with /skills adopt SOURCE NAME. It stays where it is; nothing is copied.",
+                        crate::skill::library_text(&entries)
+                    );
+                    ui.send(ToUi::Panel { title: "Skill library".into(), body, mono: true, open: true });
+                }
+                ["adopt", source, name] => {
+                    let dir = crate::skill::Source::parse(source)?.root().ok_or_else(|| anyhow!("no home directory"))?.join(name);
+                    let report = crate::skill::audit(&dir)?;
+                    let force = report.risk() != "low";
+                    if force && !ui.confirm(&format!("Adopt {name} despite {} risk?", report.risk()), &report.markdown(name)) {
+                        ui.note(Tone::Info, "Not adopted.");
+                        return Ok(false);
+                    }
+                    crate::skill::adopt(source, name, &config, force)?;
+                    ui.note(Tone::Good, format!("Adopted {name} from {source}. It stays where it is and loads in new sessions."));
+                }
+                ["reject", source, name] => {
+                    crate::skill::reject(source, name, &config)?;
+                    ui.note(Tone::Good, format!("Rejected {name} from {source}. New sessions will not load it."));
+                }
+                _ => bail!("usage: /skills [adopt|reject SOURCE NAME]"),
+            }
+        }
         "memory" => {
             let m = agent.memory.as_ref().ok_or_else(|| anyhow!("memory is unavailable: no config directory"))?;
             match args.as_slice() {
@@ -912,8 +964,13 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 ["off"] => false,
                 _ => bail!("usage: /watch [on|off]"),
             };
-            if on && io.watch.is_err() {
-                io.watch = start_watch(agent.root());
+            if on {
+                if let Err(why) = crate::watch::require_trust(agent.root()) {
+                    io.watch = Err(why);
+                    super::WATCHING.store(false, std::sync::atomic::Ordering::SeqCst);
+                } else if io.watch.is_err() {
+                    io.watch = start_watch(agent.root());
+                }
             }
             match &mut io.watch {
                 Ok(w) => {
@@ -1074,20 +1131,29 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                     ui.note(Tone::Warn, "Full access: no approvals and no sandbox. Every change is still rewindable.");
                 }
             }
-            ui.note(Tone::Info, format!("mode: {}", mode_name(agent.policy.mode)));
+            ui.note(
+                Tone::Info,
+                format!(
+                    "mode: {}",
+                    agent.settings.ecosystem.approval_label(agent.policy.mode).unwrap_or_else(|| mode_name(agent.policy.mode))
+                ),
+            );
         }
         "model" => {
             let m = args.first().ok_or_else(|| anyhow!("usage: /model NAME"))?;
             std::sync::Arc::get_mut(&mut agent.provider).ok_or_else(|| anyhow!("the model is busy; try again in a moment"))?.set_model(m);
-            // Rebuild the runtime contract for the new model. Server facts are unavailable in this
-            // synchronous command path, so unknown local capabilities deliberately choose the safest
-            // compact/plain contract instead of retaining schemas from the previous model.
-            let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, None);
+            let capability = if agent.provider.is_local() { agent.provider.probe().await } else { None };
+            let fingerprint = crate::adaptive::Fingerprint::detect(&agent.provider, capability.as_ref());
             let runtime =
                 crate::adaptive::RuntimeProfile::build(&fingerprint, agent.provider.default_max_tokens(), agent.settings.forced_small);
-            agent.settings.max_tokens = agent.settings.configured_max_tokens.unwrap_or(runtime.max_tokens);
+            agent.settings.max_tokens =
+                agent.settings.configured_max_tokens.unwrap_or(runtime.max_tokens).min(fingerprint.max_output.unwrap_or(u32::MAX));
             agent.settings.temperature = agent.settings.configured_temperature.or(runtime.temperature);
-            agent.settings.context = agent.settings.configured_context.unwrap_or(runtime.context);
+            agent.settings.context = agent
+                .settings
+                .configured_context
+                .unwrap_or(runtime.context)
+                .min(capability.as_ref().and_then(|c| c.context).unwrap_or(usize::MAX));
             agent.settings.max_steps = agent.settings.configured_max_steps.unwrap_or(runtime.max_steps);
             agent.settings.small_model = runtime.small_model;
             agent.settings.interface = runtime.interface;
@@ -1097,6 +1163,7 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 agent.settings.system_custom.as_deref(),
                 agent.settings.system_replace,
                 runtime.interface,
+                agent.settings.ecosystem,
             ) + &agent.settings.system_extra.clone();
             agent.ctx.small = runtime.small_model;
             ui.note(Tone::Info, format!("model: {} ({})", agent.provider.label(), runtime.describe(&fingerprint)));
@@ -1153,7 +1220,28 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 ),
             );
         }
-        "usage" => ui.note(Tone::Info, crate::ui::usage_line(&agent.session.usage)),
+        "compact" => {
+            let compacted = crate::context::compact_history(&mut agent.session)?;
+            ui.note(
+                Tone::Info,
+                if compacted { "Older messages folded; the transcript is unchanged." } else { "No older messages to fold." },
+            );
+        }
+        "resume" if agent.settings.ecosystem == crate::ecosystem::Ecosystem::ClaudeCode => {
+            let dir = agent.session.dir.as_ref().ok_or_else(|| anyhow!("this session is not persisted"))?;
+            let live = crate::session::live_ids(dir);
+            let path = crate::session::list(dir)
+                .into_iter()
+                .find(|path| {
+                    path.file_stem()
+                        .and_then(|id| id.to_str())
+                        .is_some_and(|id| !live.iter().any(|other| other == id) && args.first().is_none_or(|requested| id == *requested))
+                })
+                .ok_or_else(|| anyhow!("no matching closed session in this workspace"))?;
+            agent.switch_session(crate::session::Session::open(&path)?);
+            ui.send(ToUi::Replay(super::replay(agent)));
+        }
+        "usage" => ui.note(Tone::Info, crate::ui::session_usage_line(&agent.session)),
         "computer" => {
             let on = match args.first().copied() {
                 None => agent.tools.get("computer").is_none(),
@@ -1162,13 +1250,16 @@ fn command(agent: &mut Agent, cmd: &str, io: &mut Io) -> Result<bool> {
                 Some(_) => bail!("usage: /computer [on|off]"),
             };
             if on {
+                let ready = crate::tools::computer::readiness();
+                if !cfg!(target_os = "linux") {
+                    bail!("{ready}");
+                }
                 if agent.tools.get("computer").is_none() {
                     agent.tools.add(crate::tools::computer::Computer::new());
                 }
-                let ready = crate::tools::computer::readiness();
                 ui.note(
                     Tone::Warn,
-                    format!("Desktop control is on: Eviq can take screenshots and use the mouse and keyboard, asking before each action. {ready}"),
+                    format!("Isolated desktop is on. Only configured apps can be opened, and each call requires approval. {ready}"),
                 );
             } else {
                 agent.tools.remove("computer");
@@ -1282,6 +1373,13 @@ fn diff(agent: &Agent, n: Option<&str>, ui: &Bridge) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_start_rejects_an_untrusted_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let reason = start_watch(dir.path()).err().expect("watch must not start");
+        assert!(reason.contains("eviq trust add"));
+    }
 
     #[tokio::test]
     async fn team_command_merges_reviewed_work_and_can_be_undone() {

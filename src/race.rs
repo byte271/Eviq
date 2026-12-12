@@ -5,12 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Event, Host};
 use crate::cancel::Cancel;
+use crate::message::Usage;
 use crate::policy::{Mode, Policy};
-use crate::session::Session;
+use crate::session::{Record, Session};
 use crate::snapshot::{self, Change, Manifest, Store};
 use crate::subagent::Confined;
 use crate::tasks::FileLock;
@@ -44,13 +45,14 @@ impl ProtectedCopy {
                 // crash debris from an earlier process.
                 let _ = fs::remove_dir_all(&path);
             }
-            let mut dir = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt;
-                dir.mode(0o700);
-            }
-            match dir.create(&path) {
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(windows)]
+            let created = crate::windows_fs::create_new_private_dir(&path);
+            match created {
                 // The copied project may be readable inside an owner-only source directory. The
                 // copy root itself must not widen that exposure to other local users.
                 Ok(()) => return Ok(Self { path, lock_path, _lock: lock }),
@@ -132,6 +134,7 @@ pub struct Attempt {
     pub checked: bool,
     pub report: String,
     pub error: Option<String>,
+    pub usage: Usage,
     /// The logical delta itself is unsafe to adopt. Objective acceptance can rescue weak-model
     /// execution/reporting failures, but it can never make an unsafe manifest safe.
     adoption_unsafe: bool,
@@ -225,7 +228,12 @@ impl Attempt {
         // in the winning attempt must remain in the destination workspace instead of disappearing
         // merely because the attempt's post-change snapshot no longer tracks it.
         let after = crate::snapshot::manifest_preserving_untouched_ignored(self.source.root(), &self.before, &self.after)?;
-        dest.merge(&self.source, &self.before, &after)?;
+        if let Err(error) = dest.merge(&self.source, &self.before, &after) {
+            if format!("{error:#}").contains("changed in the workspace") {
+                return Err(anyhow!("The original workspace at {} was modified while race attempts ran: {error:#}", dest.root().display()));
+            }
+            return Err(error);
+        }
         // A nested Eviq Max attempt inside a parallel persistent worker writes completion proof
         // in its own private copy. Snapshot manifests deliberately hide that reserved file, so
         // adoption propagates the exact proof explicitly; without it the outer worker would look
@@ -260,6 +268,27 @@ impl Attempt {
             crate::snapshot::sync_dir(parent);
         }
         Ok(true)
+    }
+}
+
+pub(crate) fn record_attempt_usage(parent: &mut Agent, attempts: &[Attempt]) -> Result<()> {
+    for attempt in attempts {
+        parent.session.record(Record::Delegated { u: attempt.usage })?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Started(usize),
+    Finished { n: usize, summary: String },
+}
+
+pub(crate) fn preserve_nonadopted_artifacts(attempts: &[Attempt], adopted: Option<usize>, parent: &Session, host: &mut dyn Host) {
+    for attempt in attempts.iter().filter(|attempt| Some(attempt.n) != adopted) {
+        if let Err(error) = attempt.preserve_artifacts(parent) {
+            host.event(Event::Notice { text: format!("Could not preserve artifacts for race attempt {}: {error:#}", attempt.n) });
+        }
     }
 }
 
@@ -368,9 +397,7 @@ fn brief(k: usize, n: usize, prompt: &str) -> String {
         "The other attempts take the most direct approach, so where a genuinely different sound approach exists, take it."
     };
     format!(
-        "[Eviq Max: attempt {k} of {n}, running in parallel in a private copy of the workspace. Token cost is no object; \
-         quality is. Start `explore` subagents in parallel for independent questions, make the change, verify it, then \
-         have the `review` role check it and keep fixing until it approves. {angle}]\n\n{prompt}"
+        "[Eviq Max: attempt {k} of {n}, running in parallel in a private copy of the workspace. Quality matters more than cost, but spend effort where it changes the outcome. Reproduce the problem first, make the change, and verify it with the project's tests. Use subagents only for genuinely independent parts or long investigations; for a small or single-file fix, work directly. An independent review runs automatically after you finish; do not start your own. {angle}]\n\n{prompt}"
     )
 }
 
@@ -406,17 +433,26 @@ async fn review_max_work(agent: &mut Agent, prompt: &str, start: crate::snapshot
             "The workspace diff is empty. The implementer claims the requested state already existed or that only verification was required.              Inspect the current workspace and decide whether completion without changes is justified."
                 .to_string()
         } else {
-            format!("The diff ({files} files, {lines} changed lines):\n```diff\n{diff}```")
+            format!(
+                "The diff ({files} files, {lines} changed lines):\n```diff\n{diff}```\n\
+                 The diff above is the complete change, so you do not need git to see it."
+            )
         };
         let review_prompt = format!(
             "Review this Eviq Max change before it can win a race. The request was:\n{request}\n\n\
              The implementer's latest report was:\n{report}\n\n{evidence}\n\
              Check that it does what was asked, compiles in context, handles edge cases, and breaks nothing that calls it. \
-             Read the surrounding code to verify each finding."
+             Read the surrounding code to verify each finding. Run the project's tests or check with `shell` before your verdict \
+             and quote its summary line. An approval without a run is invalid unless nothing in the project can be run; then say so."
         );
         let snap = |a: &Agent| a.store.as_ref().map(|s| s.snapshot()).transpose();
         let before_review = snap(agent)?;
-        let review = agent.review("max-review", review_prompt).await;
+        let mut review = agent.review("max-review", review_prompt.clone()).await;
+        agent.record_pending_delegated()?;
+        if review.error {
+            review = agent.review("max-review", review_prompt).await;
+            agent.record_pending_delegated()?;
+        }
         let after_review = snap(agent)?;
         let changed_during_review = before_review.as_ref().map(|(d, _)| d) != after_review.as_ref().map(|(d, _)| d);
         if review.error {
@@ -463,19 +499,100 @@ pub async fn run(
     cancel: &Cancel,
     done: &(dyn Fn(&Attempt) + Sync),
 ) -> Result<Vec<Attempt>> {
+    let no_progress = |_| {};
+    run_with_progress(main, n, prompt, max, cancel, done, &no_progress).await
+}
+
+pub(crate) async fn run_with_progress(
+    main: &Agent,
+    n: usize,
+    prompt: &str,
+    max: bool,
+    cancel: &Cancel,
+    done: &(dyn Fn(&Attempt) + Sync),
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<Vec<Attempt>> {
     if main.policy.mode == Mode::Plan {
         bail!("Race attempts cannot run in read-only plan mode.");
     }
     let attempts = (1..=n).map(|k| async move {
+        progress(Progress::Started(k));
         let task = if max { brief(k, n, prompt) } else { prompt.to_string() };
         let a = attempt(main, k, &task, max, cancel, prompt).await;
-        if let Ok(a) = &a {
-            done(a);
+        match &a {
+            Ok(a) => {
+                done(a);
+                let summary = if let Some(error) = &a.error {
+                    format!("failed: {}", crate::redact::redact(error))
+                } else {
+                    let check = if a.checked { "check passed" } else { "not verified" };
+                    format!("{check}; {} files +{} -{}", a.changes.len(), a.added, a.removed)
+                };
+                progress(Progress::Finished { n: k, summary });
+            }
+            Err(error) => {
+                progress(Progress::Finished { n: k, summary: format!("failed: {}", crate::redact::redact(&format!("{error:#}"))) });
+            }
         }
-        a
+        (k, a)
     });
-    let mut out = futures_util::future::join_all(attempts).await.into_iter().collect::<Result<Vec<_>>>()?;
+    let out = collect_attempts(futures_util::future::join_all(attempts).await)?;
+    Ok(out)
+}
+
+pub(crate) fn rebase_paths(text: &str, from: &Path, to: &Path) -> String {
+    let from = from.display().to_string();
+    if from.is_empty() {
+        return text.to_string();
+    }
+    let to = to.display().to_string();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(&from) {
+        let end = start + from.len();
+        let boundary = match rest[end..].chars().next() {
+            None => true,
+            Some(c) => c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | ';' | ':' | ')' | ']' | '}' | '>'),
+        };
+        if boundary {
+            out.push_str(&rest[..start]);
+            out.push_str(&to);
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collect_attempts(results: Vec<(usize, Result<Attempt>)>) -> Result<Vec<Attempt>> {
+    let mut out = Vec::new();
+    let mut failures = Vec::new();
+    let mut first_error = None;
+    for (n, result) in results {
+        match result {
+            Ok(attempt) => out.push(attempt),
+            Err(error) => {
+                failures.push(format!("attempt {n}: {error:#}"));
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return match first_error {
+            Some(error) => Err(error),
+            None => Ok(out),
+        };
+    }
     out.sort_by_key(Attempt::rank);
+    if !failures.is_empty() {
+        let summary = format!("[Eviq] Race attempt failures: {}.", failures.join("; "));
+        let best = &mut out[0];
+        best.report = if best.report.is_empty() { summary } else { format!("{summary}\n\n{}", best.report) };
+    }
     Ok(out)
 }
 
@@ -491,9 +608,22 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         settings.ask_subagents = false;
         settings.max_steps = settings.max_steps.saturating_mul(2);
     }
-    settings.system = settings.system.replace(&main.root().display().to_string(), &ws.display().to_string());
-    let session = Session::create(&dir.path().join("sessions"), &ws)?;
-    let staging = main.session.dir.as_ref().map(|sessions| sessions.join("pending-subagents").join(format!("{}-{n}", session.id)));
+    settings.system = rebase_paths(&settings.system, main.root(), &ws);
+    settings.system.push_str(&format!(
+        "\n\nYou are working in a private copy of the project at {}. Paths under {} refer to this copy; use {} in shell commands and never write to {} directly.",
+        ws.display(),
+        main.root().display(),
+        ws.display(),
+        main.root().display()
+    ));
+    let task = rebase_paths(task, main.root(), &ws);
+    let request = rebase_paths(request, main.root(), &ws);
+    static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let staging = main.session.dir.as_ref().map(|sessions| {
+        sessions.join("pending-subagents").join(format!("{}-{n}-{}-{nanos}-{sequence}", main.session.id, std::process::id()))
+    });
     let artifact_lock = match (&staging, &main.session.dir) {
         (Some(dir), Some(sessions)) => {
             let key = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -505,8 +635,11 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         fs::create_dir_all(dir)?;
     }
     let artifact_base = staging.as_ref().map(|dir| dir.join("artifacts"));
+    let session_dir = artifact_base.as_ref().map(|base| base.join("lead")).unwrap_or_else(|| dir.path().join("sessions"));
+    let session = Session::create(&session_dir, &ws)?;
     let mut agent =
         Agent::new(main.provider.clone(), store, session, Policy::new(crate::subagent::worker_mode(main.policy.mode, true), []), settings);
+    agent.ctx.alias_root = Some(main.root().to_path_buf());
     agent.completion_proof = false;
     agent.artifact_base = artifact_base;
     // Speculative attempts must not mutate the user's central task queue. Give the task tool an
@@ -514,25 +647,29 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     // intercepted before that queue and writes proof in this private attempt copy.
     agent.ctx.project = Some(dir.path().join("project"));
     agent.tools = main.tools.for_worker(true);
-    agent.roles = main.roles.clone();
+    agent.roles = attempt_roles(&main.roles, max);
     let mine = agent.arm();
     let (parent, child) = (cancel.clone(), mine.clone());
     let relay = tokio::spawn(async move {
         parent.fired().await;
         child.fire();
     });
-    let first = agent.prompt(task, &mut Confined).await;
+    let first = agent.prompt(&task, &mut Confined).await;
     let result = match first {
-        Ok(()) if max => review_max_work(&mut agent, request, start).await,
+        Ok(()) if max => review_max_work(&mut agent, &request, start).await,
         Ok(()) => Ok(None),
         Err(e) => Err(e),
     };
     relay.abort();
+    let usage = agent.session.total_usage();
     let report = agent.session.messages.last().map(|m| m.text()).unwrap_or_default().trim().to_string();
     let source = agent.store.take().unwrap();
-    let after = match result.as_ref() {
-        Ok(Some(approved)) => approved.clone(),
-        _ => source.snapshot()?.1,
+    let (after, snapshot_error) = match result.as_ref() {
+        Ok(Some(approved)) => (approved.clone(), None),
+        _ => match source.snapshot() {
+            Ok((_, after)) => (after, None),
+            Err(error) => (before.clone(), Some(error)),
+        },
     };
     // Reject attempts whose logical adoption delta is unsafe before ranking. Otherwise a winner
     // can fail only during final adoption and hide a different valid attempt.
@@ -542,6 +679,7 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
     let parallel_task = std::env::var("EVIQ_PARALLEL_TASK").ok().and_then(|value| value.parse::<usize>().ok()).is_some();
     let completed =
         parallel_task && fs::read_to_string(ws.join(crate::snapshot::COMPLETION_MARKER)).is_ok_and(|proof| proof.trim() == "done");
+    let checked = result.is_ok() && main.settings.check.is_some();
     let mut a = Attempt {
         n,
         session: session_id,
@@ -553,16 +691,23 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         after,
         added: 0,
         removed: 0,
-        checked: result.is_ok() && main.settings.check.is_some(),
+        checked,
         report,
-        error: result.err().or(adoption_error).map(|e| format!("{e:#}")),
+        error: result.err().or(snapshot_error).or(adoption_error).map(|e| format!("{e:#}")),
+        usage,
         adoption_unsafe,
         staging,
         _artifact_lock: artifact_lock,
         _dir: dir,
     };
     for c in &a.changes {
-        let (old, new) = a.versions(&c.path)?;
+        let (old, new) = match a.versions(&c.path) {
+            Ok(versions) => versions,
+            Err(error) => {
+                a.error.get_or_insert_with(|| format!("{error:#}"));
+                break;
+            }
+        };
         if let (Ok(old), Ok(new)) = (std::str::from_utf8(&old), std::str::from_utf8(&new)) {
             let (add, remove) = crate::tools::line_delta(old, new);
             a.added += add;
@@ -570,6 +715,10 @@ async fn attempt(main: &Agent, n: usize, task: &str, max: bool, cancel: &Cancel,
         }
     }
     Ok(a)
+}
+
+fn attempt_roles(roles: &[crate::role::Role], max: bool) -> Vec<crate::role::Role> {
+    roles.iter().filter(|role| !max || role.name != "review").cloned().collect()
 }
 
 /// Copies files selected by the same ignore-aware walker as the file index: build artifacts,
@@ -732,6 +881,7 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::{Block, Stop, Usage};
 
     fn synthetic_attempt(n: usize) -> Attempt {
         let copy = tempfile::tempdir().unwrap();
@@ -752,11 +902,72 @@ mod tests {
             checked: false,
             report: String::new(),
             error: None,
+            usage: Usage::default(),
             adoption_unsafe: false,
             staging: None,
             _artifact_lock: None,
             _dir: WorkspaceCopy::Temporary(copy),
         }
+    }
+
+    #[test]
+    fn one_setup_failure_keeps_successful_attempt_and_reports_the_error() {
+        let attempts = collect_attempts(vec![(1, Ok(synthetic_attempt(1))), (2, Err(anyhow::anyhow!("workspace setup failed")))]).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].n, 1);
+        assert!(attempts[0].report.contains("attempt 2: workspace setup failed"), "{}", attempts[0].report);
+    }
+
+    #[test]
+    fn when_every_attempt_fails_the_first_error_is_returned() {
+        let error = match collect_attempts(vec![
+            (1, Err(anyhow::anyhow!("first setup failure"))),
+            (2, Err(anyhow::anyhow!("second setup failure"))),
+        ]) {
+            Err(error) => error,
+            Ok(_) => panic!("all failed attempts should return an error"),
+        };
+        assert_eq!(error.to_string(), "first setup failure");
+    }
+
+    #[test]
+    fn max_attempts_hide_the_review_role_and_discourage_over_delegation() {
+        let roles = crate::role::builtin();
+        let max_roles = attempt_roles(&roles, true);
+        assert!(!max_roles.iter().any(|role| role.name == "review"));
+        assert!(max_roles.iter().any(|role| role.name == "explore"));
+        assert!(attempt_roles(&roles, false).iter().any(|role| role.name == "review"));
+        let prompt = brief(1, 2, "fix the issue");
+        assert!(prompt.contains(
+            "Use subagents only for genuinely independent parts or long investigations; for a small or single-file fix, work directly."
+        ));
+        assert!(prompt.contains("An independent review runs automatically after you finish; do not start your own."));
+        assert!(!prompt.contains("Start `explore`"));
+    }
+
+    #[tokio::test]
+    async fn max_review_retries_once_after_reviewer_infrastructure_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![Block::Text { text: "!error reviewer transport failed".into() }],
+                vec![Block::Text { text: "VERDICT: approve".into() }],
+            ],
+        );
+        let store = agent.store.as_ref().unwrap();
+        let (start, _) = store.snapshot().unwrap();
+        fs::write(agent.root().join("a.txt"), "changed\n").unwrap();
+        agent.roles = attempt_roles(&agent.roles, true);
+        assert!(!agent.roles.iter().any(|role| role.name == "review"));
+        assert!(review_max_work(&mut agent, "change a.txt", start).await.unwrap().is_some());
+        let seen = crate::agent::tests::script(&agent).seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the second reviewer must be a fresh attempt after the infrastructure error");
+        assert!(seen[0].messages.iter().any(|message| {
+            message.text().contains(
+                "Run the project's tests or check with `shell` before your verdict and quote its summary line. An approval without a run is invalid unless nothing in the project can be run; then say so."
+            )
+        }));
     }
 
     #[test]
@@ -881,6 +1092,7 @@ mod tests {
             checked: false,
             report: String::new(),
             error: Some("reviewer stopped".into()),
+            usage: Usage::default(),
             adoption_unsafe: false,
             staging: None,
             _artifact_lock: None,
@@ -990,6 +1202,7 @@ mod tests {
             checked: false,
             report: String::new(),
             error: None,
+            usage: Usage::default(),
             adoption_unsafe: false,
             staging: None,
             _artifact_lock: None,
@@ -1048,37 +1261,171 @@ mod tests {
     #[tokio::test]
     async fn max_attempts_get_the_brief_and_a_team() {
         let dir = tempfile::tempdir().unwrap();
-        let mut main = crate::agent::tests::agent(
+        let attempt_usage = Usage { input: 120, output: 30, ..Usage::default() };
+        let review_usage = Usage { input: 45, output: 12, cache_read: 8, ..Usage::default() };
+        let mut main = crate::agent::tests::agent_with_usage(
             dir.path(),
             vec![
-                vec![crate::message::Block::Text { text: "done".into() }],
-                vec![crate::message::Block::Text { text: "Looks correct.\nVERDICT: approve".into() }],
+                (vec![Block::Text { text: "done".into() }], attempt_usage),
+                (vec![Block::Text { text: "Looks correct.\nVERDICT: approve".into() }], review_usage),
             ],
         );
         main.tools.add(crate::tools::computer::Computer::new());
         main.settings.check = Some("echo checked >> check.log".into());
-        let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
+        let request = format!("fix the bug in {}", main.root().join("request.txt").display());
+        let got = run(&main, 1, &request, true, &Cancel::default(), &|_| {}).await.unwrap();
+        let mut nested_usage = attempt_usage;
+        nested_usage.add(review_usage);
+        assert_eq!(got[0].usage, nested_usage);
+        record_attempt_usage(&mut main, &got).unwrap();
+        assert_eq!(main.session.delegated, nested_usage, "the Max review's usage rolls up through its attempt");
         assert_eq!(got[0].report, "done");
         assert!(got[0]._dir.path().starts_with(dir.path().join("data/sessions/.eviq-workspaces")), "{}", got[0]._dir.path().display());
         assert!(got[0].checked);
         assert_eq!(got[0].versions("check.log").unwrap().1, b"checked\n");
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
         let first = seen[0].messages[0].text();
-        assert!(first.starts_with("[Eviq Max: attempt 1 of 1") && first.contains("\n\nfix the bug"), "{first}");
+        assert!(
+            first.starts_with("[Eviq Max: attempt 1 of 1") && first.contains(&got[0].root.join("request.txt").display().to_string()),
+            "{first}"
+        );
+        assert!(!first.contains(&main.root().display().to_string()), "{first}");
         assert!(seen[0].tools.iter().any(|t| t.name == "task"));
         assert!(seen[0].tools.iter().any(|t| t.name == "recall"));
         assert!(!seen[0].tools.iter().any(|t| matches!(t.name.as_str(), "computer" | "fetch")));
         assert_eq!(seen.len(), 2, "implementation, then its independent review");
         let review = seen[1].messages[0].text();
         assert!(review.contains("Review this Eviq Max change") && review.contains("```diff"), "{review}");
+        assert!(review.contains(&got[0].root.join("request.txt").display().to_string()), "{review}");
+        assert!(!review.contains(&main.root().display().to_string()), "{review}");
+        assert!(review.contains("The diff above is the complete change, so you do not need git to see it."), "{review}");
         assert!(!review.contains("[Eviq Max: attempt"), "the reviewer sees the user request, not the worker brief: {review}");
         let staged = got[0].staging.as_ref().expect("max review artifacts are staged");
         assert!(staged.starts_with(dir.path().join("data/sessions/pending-subagents")), "{}", staged.display());
         assert!(staged.join("artifacts").is_dir(), "review transcript stayed out of the command-writable attempt copy");
+        assert!(staged.join("artifacts/lead").join(format!("{}.jsonl", got[0].session)).is_file());
         assert!(got[0].preserve_artifacts(&main.session).unwrap());
         assert!(!staged.join("artifacts").exists());
         assert!(dir.path().join("data/sessions/subagents").join(&main.session.id).is_dir());
+        assert!(
+            dir.path()
+                .join("data/sessions/subagents")
+                .join(&main.session.id)
+                .join(format!("attempt-{}-{}/lead/{}.jsonl", got[0].n, got[0].session, got[0].session))
+                .is_file()
+        );
         assert!(!brief(2, 3, "x").contains("most direct sound approach."));
+    }
+
+    #[test]
+    fn rebase_paths_only_replaces_exact_path_boundaries() {
+        let from = Path::new("/app");
+        let to = Path::new("/tmp/ws");
+        assert_eq!(rebase_paths("/app", from, to), "/tmp/ws");
+        assert_eq!(rebase_paths("/app/x", from, to), "/tmp/ws/x");
+        assert_eq!(rebase_paths("\"/app\"", from, to), "\"/tmp/ws\"");
+        assert_eq!(rebase_paths("/apple", from, to), "/apple");
+        assert_eq!(rebase_paths("/app.", from, to), "/app.");
+    }
+
+    #[tokio::test]
+    async fn absolute_original_root_write_is_adopted_only_from_the_attempt_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ws/harmony.mxl").to_string_lossy().into_owned();
+        let prompt = format!("Write the solution as {path}");
+        let main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool("write", "write", serde_json::json!({"path": path, "content": "adopted\n"}))],
+                vec![Block::Text { text: "Wrote the solution.".into() }],
+            ],
+        );
+        let attempts = run(&main, 1, &prompt, false, &Cancel::default(), &|_| {}).await.unwrap();
+        let attempt = &attempts[0];
+        assert!(attempt.error.is_none(), "{:?}", attempt.error);
+        assert_eq!(fs::read_to_string(attempt.root.join("harmony.mxl")).unwrap(), "adopted\n");
+        assert!(!main.root().join("harmony.mxl").exists(), "the original workspace stays unchanged before adoption");
+
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        let task = seen[0].messages[0].text();
+        assert!(task.contains(&attempt.root.display().to_string()), "{task}");
+        assert!(!task.contains(&main.root().display().to_string()), "{task}");
+        drop(seen);
+
+        attempt.apply(main.store.as_ref().unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(main.root().join("harmony.mxl")).unwrap(), "adopted\n");
+    }
+
+    #[tokio::test]
+    async fn adoption_conflict_names_the_original_workspace_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ws/harmony.mxl").to_string_lossy().into_owned();
+        let main = crate::agent::tests::agent(
+            dir.path(),
+            vec![
+                vec![crate::agent::tests::tool("write", "write", serde_json::json!({"path": path, "content": "attempt\n"}))],
+                vec![Block::Text { text: "Wrote the solution.".into() }],
+            ],
+        );
+        let attempts = run(&main, 1, "write the file", false, &Cancel::default(), &|_| {}).await.unwrap();
+        fs::write(main.root().join("harmony.mxl"), "concurrent edit\n").unwrap();
+        let error = attempts[0].apply(main.store.as_ref().unwrap()).unwrap_err().to_string();
+        assert!(error.contains("original workspace") && error.contains("modified while race attempts ran"), "{error}");
+        assert!(error.contains(&main.root().display().to_string()) && error.contains("harmony.mxl"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn run_reports_attempt_start_and_finish_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = crate::agent::tests::agent(dir.path(), vec![vec![Block::Text { text: "finished".into() }]]);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&events);
+        let progress = move |event| captured.lock().unwrap().push(event);
+        let done = |_: &Attempt| {};
+        run_with_progress(&main, 1, "do task", false, &Cancel::default(), &done, &progress).await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [Progress::Started(1), Progress::Finished { n: 1, summary: "not verified; 0 files +0 -0".into() }]
+        );
+    }
+
+    #[tokio::test]
+    async fn race_records_every_attempt_usage_and_preserves_both_lead_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Usage { input: 11, output: 3, ..Usage::default() };
+        let second = Usage { input: 17, output: 5, cache_read: 2, ..Usage::default() };
+        let mut main = crate::agent::tests::agent_with_usage_and_stops(
+            dir.path(),
+            vec![
+                (vec![Block::Text { text: "completed without changes".into() }], Stop::EndTurn, first),
+                (vec![Block::Text { text: "reported provider failure".into() }], Stop::Other, second),
+            ],
+        );
+        let attempts = run(&main, 2, "investigate", false, &Cancel::default(), &|_| {}).await.unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts.iter().filter(|attempt| attempt.error.is_some()).count(), 1);
+        let mut expected = first;
+        expected.add(second);
+        let mut captured = Usage::default();
+        for attempt in &attempts {
+            captured.add(attempt.usage);
+        }
+        assert_eq!(captured, expected);
+        record_attempt_usage(&mut main, &attempts).unwrap();
+        assert_eq!(main.session.delegated, expected);
+        let log = fs::read_to_string(main.session.path().unwrap()).unwrap();
+        assert_eq!(log.lines().filter(|line| line.contains(r#""t":"delegated""#)).count(), 2);
+
+        let mut host = crate::agent::tests::Recorder::default();
+        preserve_nonadopted_artifacts(&attempts, None, &main.session, &mut host);
+        for attempt in &attempts {
+            let lead = dir
+                .path()
+                .join("data/sessions/subagents")
+                .join(&main.session.id)
+                .join(format!("attempt-{}-{}/lead", attempt.n, attempt.session));
+            assert!(lead.join(format!("{}.jsonl", attempt.session)).is_file(), "{}", lead.display());
+        }
     }
 
     #[tokio::test]
@@ -1121,8 +1468,23 @@ VERDICT: approve",
         );
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
         assert_eq!(seen.len(), 6, "implementation edit, verification, implementation report, review, repair, second review");
+        assert!(seen[3].messages[0].text().contains("The diff above is the complete change, so you do not need git to see it."));
         let second_review = seen[5].messages[0].text();
         assert!(second_review.contains("b.txt") && second_review.contains("two"), "{second_review}");
+    }
+
+    #[tokio::test]
+    async fn max_review_summary_evidence_does_not_claim_a_diff_is_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut main =
+            crate::agent::tests::agent(dir.path(), vec![vec![Block::Text { text: "Already complete.\nVERDICT: approve".into() }]]);
+        fs::write(main.root().join(crate::snapshot::COMPLETION_MARKER), "done\n").unwrap();
+        let start = main.store.as_ref().unwrap().snapshot().unwrap().0;
+        review_max_work(&mut main, "the existing task is complete", start).await.unwrap();
+        let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
+        let review = seen[0].messages[0].text();
+        assert!(review.contains("The workspace diff is empty"), "{review}");
+        assert!(!review.contains("The diff above is the complete change, so you do not need git to see it."), "{review}");
     }
 
     #[tokio::test]
@@ -1182,7 +1544,7 @@ VERDICT: approve",
     }
 
     #[tokio::test]
-    async fn max_review_rereviews_hook_edits_before_approving() {
+    async fn max_review_discards_hook_edits_from_scratch_copy() {
         let dir = tempfile::tempdir().unwrap();
         let text = |s: &str| vec![crate::message::Block::Text { text: s.into() }];
         let check = "python3 -c 'assert True'";
@@ -1202,12 +1564,6 @@ VERDICT: approve",
                     "Looks correct.
 VERDICT: approve",
                 ),
-                vec![crate::agent::tests::tool("rv", "shell", serde_json::json!({"command": check}))],
-                text("verified the hook result"),
-                text(
-                    "Looks correct.
-VERDICT: approve",
-                ),
             ],
         );
         main.settings.check = Some(check.into());
@@ -1218,15 +1574,11 @@ VERDICT: approve",
         }];
         let got = run(&main, 1, "fix the bug", true, &Cancel::default(), &|_| {}).await.unwrap();
         assert!(got[0].error.is_none(), "{:?}", got[0].error);
-        assert_eq!(
-            got[0].versions("hook-ran").unwrap().1,
-            b"hook
-"
-        );
+        assert!(got[0].versions("hook-ran").unwrap().1.is_empty());
         let seen = crate::agent::tests::script(&main).seen.lock().unwrap();
-        assert_eq!(seen.len(), 8, "implementation, verification, report, first review, repair verification, second review");
-        let second_review = seen[7].messages[0].text();
-        assert!(second_review.contains("hook-ran"), "{second_review}");
+        assert_eq!(seen.len(), 5, "implementation, verification, report, and one scratch review");
+        let review = seen[3].messages[0].text();
+        assert!(review.contains("Run the project's tests or check with `shell` before your verdict and quote its summary line."));
     }
 
     #[tokio::test]
@@ -1286,6 +1638,7 @@ VERDICT: approve",
     }
 
     #[test]
+    #[cfg(unix)]
     fn max_review_state_shows_permissions_hidden_by_ignore_rules() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -1367,6 +1720,7 @@ VERDICT: approve",
                 checked: false,
                 report: String::new(),
                 error: None,
+                usage: Usage::default(),
                 adoption_unsafe: false,
                 staging: None,
                 _artifact_lock: None,
@@ -1410,6 +1764,7 @@ VERDICT: approve",
             checked: false,
             report: String::new(),
             error: None,
+            usage: Usage::default(),
             adoption_unsafe: false,
             staging: None,
             _artifact_lock: None,

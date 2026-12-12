@@ -66,6 +66,143 @@ struct Job {
     started: Instant,
     status: Option<ExitStatus>,
     stopped: Arc<AtomicBool>,
+    /// Whether the agent asked for this to stay up after its turn, for the user to use.
+    keep: bool,
+}
+
+/// A running job as the user sees it: what it is, and the ports it is listening on.
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub struct Service {
+    pub id: usize,
+    pub command: String,
+    pub ports: Vec<u16>,
+    pub keep: bool,
+    /// Whether the user's browser can reach the ports: they are on this machine's own network, or
+    /// the sandbox's are passed through.
+    pub reachable: bool,
+    pub started: u64,
+}
+
+/// TCP ports the processes of group `pgid` listen on, and whether they share our network.
+#[cfg(target_os = "linux")]
+fn listening(pgid: i32) -> (Vec<u16>, Option<i32>) {
+    use std::collections::BTreeSet;
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        // Fields after the parenthesised command name: state, parent, process group.
+        let group = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').nth(2)).and_then(|g| g.parse::<i32>().ok());
+        if group == Some(pgid) {
+            pids.push(pid);
+        }
+    }
+    let mut ports = BTreeSet::new();
+    let own = std::fs::read_link("/proc/self/ns/net").ok();
+    let mut inside = None;
+    for pid in pids {
+        let sockets: BTreeSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter_map(|link| link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_owned))
+            .collect();
+        if sockets.is_empty() {
+            continue;
+        }
+        let net = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok();
+        for table in ["tcp", "tcp6"] {
+            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else { continue };
+            for line in text.lines().skip(1) {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                // 0A is TCP_LISTEN; the local address is `hex-ip:hex-port`, the inode is field 9.
+                if fields.len() > 9
+                    && fields[3] == "0A"
+                    && sockets.contains(fields[9])
+                    && let Some(port) = fields[1].rsplit_once(':').and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
+                {
+                    ports.insert(port);
+                    if net != own {
+                        inside = Some(pid);
+                    }
+                }
+            }
+        }
+    }
+    (ports.into_iter().collect(), inside)
+}
+
+/// Starts the helper that carries this machine's `127.0.0.1:port` to the same port inside the
+/// network of sandboxed process `pid`.
+fn pass(pid: i32, port: u16) -> Option<std::process::Child> {
+    std::process::Command::new(std::env::current_exe().ok()?)
+        .args(["__pass", &pid.to_string(), &port.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// The helper itself. It takes the port on this machine first, then joins the sandbox's network,
+/// so each connection it accepts here is answered by one it makes in there. Must run before any
+/// other thread exists: joining a user namespace needs a single-threaded process.
+#[cfg(target_os = "linux")]
+pub fn pass_main(args: &[String]) -> ! {
+    use std::os::fd::AsRawFd;
+    let run = || -> std::io::Result<()> {
+        let bad = || std::io::Error::other("usage");
+        let (pid, port): (i32, u16) = match args {
+            [pid, port] => (pid.parse().map_err(|_| bad())?, port.parse().map_err(|_| bad())?),
+            _ => return Err(bad()),
+        };
+        // SAFETY: plain syscalls on descriptors this function owns.
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+        for (name, kind) in [("user", libc::CLONE_NEWUSER), ("net", libc::CLONE_NEWNET)] {
+            let ns = std::fs::File::open(format!("/proc/{pid}/ns/{name}"))?;
+            let same =
+                std::fs::read_link(format!("/proc/self/ns/{name}")).ok() == std::fs::read_link(format!("/proc/{pid}/ns/{name}")).ok();
+            if !same && unsafe { libc::setns(ns.as_raw_fd(), kind) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            std::thread::spawn(move || {
+                let Ok(inner) = std::net::TcpStream::connect(("127.0.0.1", port)).or_else(|_| std::net::TcpStream::connect(("::1", port)))
+                else {
+                    return;
+                };
+                let (Ok(mut from), Ok(mut to)) = (conn.try_clone(), inner.try_clone()) else { return };
+                let (mut conn, mut inner) = (conn, inner);
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut inner);
+                    let _ = inner.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut to, &mut conn);
+                let _ = conn.shutdown(std::net::Shutdown::Write);
+            });
+        }
+        Ok(())
+    };
+    std::process::exit(if run().is_ok() { 0 } else { 1 })
+}
+
+/// Elsewhere the ports are read from what the server printed, such as `http://localhost:8000`.
+#[cfg(not(target_os = "linux"))]
+fn listening(_: i32) -> (Vec<u16>, Option<i32>) {
+    (Vec::new(), None)
+}
+
+fn printed_ports(output: &str) -> Vec<u16> {
+    static URL: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})\b").unwrap());
+    let mut ports: Vec<u16> = URL.captures_iter(output).filter_map(|found| found[1].parse().ok()).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 impl Job {
@@ -78,7 +215,7 @@ impl Job {
 
     fn kill(&mut self) {
         if let Some(pgid) = self.pgid.take() {
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            crate::reaper::kill(pgid);
             crate::reaper::untrack(u32::try_from(pgid).ok());
         }
     }
@@ -103,6 +240,12 @@ impl Drop for Job {
 #[derive(Default)]
 pub struct Jobs {
     list: Mutex<Vec<Job>>,
+    /// Set by the desktop app: a server inside the sandbox is passed through to the same port on
+    /// this machine's loopback, so the user can open it. Nothing is opened the other way.
+    pass_through: AtomicBool,
+    passes: Mutex<std::collections::HashMap<(usize, u16), std::process::Child>>,
+    /// The session's offline network, made when the first job starts. See `sandbox::hold_net`.
+    net: Mutex<Option<(std::process::Child, String)>>,
 }
 
 impl Jobs {
@@ -110,8 +253,113 @@ impl Jobs {
         self.list.lock().unwrap().iter_mut().any(|j| j.poll().is_none())
     }
 
+    /// Marks job `id` to stay up after the turn that started it.
+    pub fn keep(&self, id: usize) {
+        if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
+            job.keep = true;
+        }
+    }
+
+    pub fn kept_running(&self) -> bool {
+        self.list.lock().unwrap().iter_mut().any(|j| j.keep && j.poll().is_none())
+    }
+
+    /// Ends the turn's jobs. One the agent asked to keep stays, and so does one it left listening on
+    /// a port: it had the chance to stop a server it no longer needed, so a live one is for the user.
+    pub fn end_turn(&self) {
+        for service in self.services().into_iter().filter(|service| !service.ports.is_empty()) {
+            self.keep(service.id);
+        }
+        for job in self.list.lock().unwrap().iter_mut().filter(|j| !j.keep) {
+            job.kill();
+        }
+    }
+
+    pub fn kill(&self, id: usize) {
+        if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
+            job.kill();
+        }
+    }
+
+    /// The jobs still running, with the ports each listens on.
+    pub fn services(&self) -> Vec<Service> {
+        let mut list = self.list.lock().unwrap();
+        let mut passes = self.passes.lock().unwrap();
+        let mut live = Vec::new();
+        let found = list
+            .iter_mut()
+            .filter_map(|j| (j.poll().is_none() && j.pgid.is_some()).then_some(j))
+            .map(|j| {
+                let (mut ports, inside) = listening(j.pgid.unwrap_or_default());
+                if ports.is_empty() && cfg!(not(target_os = "linux")) {
+                    ports = printed_ports(&j.out.lock().unwrap().since(0).0);
+                }
+                let mut reachable = inside.is_none();
+                if let Some(pid) = inside.filter(|_| self.pass_through.load(Ordering::SeqCst)) {
+                    reachable = true;
+                    for port in &ports {
+                        let key = (j.id, *port);
+                        live.push(key);
+                        let up = match passes.get_mut(&key) {
+                            Some(child) => child.try_wait().is_ok_and(|status| status.is_none()),
+                            None => pass(pid, *port).map(|child| passes.insert(key, child)).is_some(),
+                        };
+                        reachable &= up;
+                    }
+                }
+                Service { id: j.id, command: j.command.clone(), ports, keep: j.keep, reachable, started: j.started.elapsed().as_secs() }
+            })
+            .collect();
+        passes.retain(|key, child| {
+            let keep = live.contains(key) && child.try_wait().is_ok_and(|status| status.is_none());
+            if !keep {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            keep
+        });
+        found
+    }
+
+    /// Names the offline network sandboxed commands of this session share, making it if `make`.
+    #[cfg(target_os = "linux")]
+    pub fn shared_net(&self, make: bool) -> Option<String> {
+        use std::io::BufRead;
+        let mut net = self.net.lock().unwrap();
+        if let Some((child, tag)) = net.as_mut() {
+            return child.try_wait().is_ok_and(|status| status.is_none()).then(|| tag.clone());
+        }
+        if !make || !crate::sandbox::active() {
+            return None;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().ok()?)
+            .arg("__sandbox-net")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut line = String::new();
+        let ready = std::io::BufReader::new(child.stdout.take()?).read_line(&mut line).is_ok() && line.trim() == "ready";
+        let identity = std::fs::read_link(format!("/proc/{}/ns/net", child.id())).ok().and_then(|link| link.to_str().map(str::to_owned));
+        let Some(identity) = identity.filter(|_| ready) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let tag = format!("{}:{identity}", child.id());
+        *net = Some((child, tag.clone()));
+        Some(tag)
+    }
+
+    pub fn pass_through(&self) {
+        self.pass_through.store(true, Ordering::SeqCst);
+    }
+
     pub fn start(&self, cx: &Ctx, cmd: &str, grant: crate::sandbox::Grant, stop: Option<(Regex, String)>) -> Result<usize> {
-        let mut child = command(cx, cmd, grant).spawn()?;
+        #[cfg(target_os = "linux")]
+        self.shared_net(true);
+        let mut child = crate::reaper::spawn_async(&mut command(cx, cmd, grant)?)?;
         crate::reaper::track(child.id());
         let out = Arc::new(Mutex::new(Tail::default()));
         let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
@@ -151,14 +399,25 @@ impl Jobs {
                 if matched {
                     stopped.store(true, Ordering::SeqCst);
                     if let Some(pgid) = pgid {
-                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        crate::reaper::kill(pgid);
                     }
                 }
             });
         }
         let mut list = self.list.lock().unwrap();
         let id = list.last().map_or(1, |j| j.id + 1);
-        list.push(Job { id, command: cmd.to_string(), child, pgid, out, read: 0, started: Instant::now(), status: None, stopped });
+        list.push(Job {
+            id,
+            command: cmd.to_string(),
+            child,
+            pgid,
+            out,
+            read: 0,
+            started: Instant::now(),
+            status: None,
+            stopped,
+            keep: false,
+        });
         Ok(id)
     }
 
@@ -169,13 +428,19 @@ impl Jobs {
         if kill {
             job.kill();
         }
-        let (text, lost) = job.out.lock().unwrap().since(job.read);
-        job.read = job.out.lock().unwrap().end();
+        let (text, lost, end, all_output) = {
+            let output = job.out.lock().unwrap();
+            let (text, lost) = output.since(job.read);
+            (text, lost, output.end(), output.since(0).0)
+        };
+        job.read = end;
         let mut text = clip(&clean(&text), READ_CHARS);
         if lost {
             text.insert_str(0, "[older output discarded]\n");
         }
-        Ok((text, job.state()))
+        let state = job.state();
+        let state = if crate::brief::output_shows_failure(&all_output) { format!("{state} [output reports failure]") } else { state };
+        Ok((text, state))
     }
 
     pub fn summary(&self) -> String {
@@ -183,7 +448,8 @@ impl Jobs {
         let mut out = String::new();
         for j in list.iter_mut() {
             let state = j.state();
-            let _ = writeln!(out, "job {}  {state}  $ {}", j.id, j.command);
+            let kept = if j.keep { "  kept after the turn" } else { "" };
+            let _ = writeln!(out, "job {}  {state}{kept}  $ {}", j.id, j.command);
         }
         out
     }
@@ -248,6 +514,8 @@ struct JobArgs {
     #[serde(default)]
     kill: bool,
     #[serde(default)]
+    keep: bool,
+    #[serde(default)]
     pattern: Option<String>,
 }
 
@@ -261,13 +529,15 @@ impl Tool for JobsTool {
              Set `pattern` to a regular expression so `wait` also returns as soon as matching output \
              appears; use this for server readiness or for failure evidence you can inspect before \
              deciding whether `kill: true` is needed. `kill: true` stops the job. Stop servers you \
-             started once you no longer need them.",
+             started once you no longer need them. Jobs end with your turn; `keep: true` leaves this \
+             one up afterwards for the user, who sees its port and can stop it.",
             json!({
                 "type": "object",
                 "properties": {
                     "id": {"type": "integer"},
                     "wait": {"type": "integer", "minimum": 0, "maximum": 1800, "description": "Seconds"},
                     "kill": {"type": "boolean"},
+                    "keep": {"type": "boolean", "description": "Leave it running after this turn for the user"},
                     "pattern": {"type": "string", "description": "Regex that makes wait return as soon as job output matches"}
                 }
             }),
@@ -306,6 +576,9 @@ impl Tool for JobsTool {
             if let Some(secs) = a.wait.filter(|_| !a.kill) {
                 cx.jobs.wait_for(id, Duration::from_secs(secs.min(1800)), cx, pattern.as_ref().zip(a.pattern.as_deref())).await;
             }
+            if a.keep && !a.kill {
+                cx.jobs.keep(id);
+            }
             let (text, state) = cx.jobs.read(id, a.kill)?;
             let lines = text.lines().count();
             let body = if text.trim().is_empty() { "(no new output)".to_string() } else { text };
@@ -318,6 +591,40 @@ impl Tool for JobsTool {
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_listening_server_reports_its_port_and_outlives_the_turn_until_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = cx.jobs.start(&cx, &format!("exec python3 -m http.server {port} --bind 127.0.0.1"), Default::default(), None).unwrap();
+        let other = cx.jobs.start(&cx, "sleep 30", Default::default(), None).unwrap();
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = cx.jobs.services();
+            if found.iter().any(|s| s.id == server && s.ports == [port]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let service = found.iter().find(|s| s.id == server).unwrap();
+        assert_eq!((service.ports.as_slice(), service.keep, service.reachable), (&[port][..], false, true));
+        assert!(found.iter().any(|s| s.id == other && s.ports.is_empty() && !s.keep));
+
+        cx.jobs.end_turn();
+        cx.jobs.wait(other, Duration::from_secs(2), &cx).await;
+        assert!(cx.jobs.kept_running(), "a server left listening survives the end of the turn");
+        assert_eq!(cx.jobs.services().iter().map(|s| (s.id, s.keep)).collect::<Vec<_>>(), [(server, true)]);
+        cx.jobs.kill(server);
+        cx.jobs.wait(server, Duration::from_secs(2), &cx).await;
+        assert!(!cx.jobs.kept_running() && cx.jobs.services().is_empty());
+    }
+
+    #[test]
+    fn ports_are_read_from_what_a_server_printed() {
+        assert_eq!(printed_ports("Local: http://localhost:5173/\nListening on 0.0.0.0:8000 and [::]:8000, pid 12"), [5173, 8000]);
+    }
 
     #[tokio::test]
     async fn background_jobs_stream_and_die() {
@@ -334,6 +641,20 @@ mod tests {
         assert!(!cx.jobs.any_running());
         let o = JobsTool.run(json!({}), &cx).await.unwrap();
         assert!(o.content.contains("killed"), "{}", o.content);
+    }
+
+    #[tokio::test]
+    async fn reading_a_job_marks_failure_summaries_in_its_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = test_ctx(dir.path());
+        let id = cx.jobs.start(&cx, "printf 'test result: FAILED\\n'; sleep 30", Default::default(), None).unwrap();
+        let pattern = Regex::new("test result: FAILED").unwrap();
+        cx.jobs.wait_for(id, Duration::from_secs(2), &cx, Some((&pattern, "test result: FAILED"))).await;
+        let (text, state) = cx.jobs.read(id, false).unwrap();
+        assert!(text.contains("test result: FAILED"), "{text}");
+        assert!(state.contains("[output reports failure]"), "{state}");
+        cx.jobs.read(id, true).unwrap();
+        cx.jobs.wait(id, Duration::from_secs(2), &cx).await;
     }
 
     #[tokio::test]

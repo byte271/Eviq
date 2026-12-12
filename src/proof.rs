@@ -105,6 +105,12 @@ pub(crate) fn unsuccessful_count(out: &str) -> Option<usize> {
     (count > 0).then_some(count)
 }
 
+pub(crate) fn pytest_reported_failures(out: &str) -> bool {
+    static FAILED: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^=+ [1-9][0-9]* failed(?:, [0-9]+ [a-z]+)* in [0-9.]+s =+$").unwrap());
+    out.lines().next_back().is_some_and(|line| line.starts_with("[exit 1, ")) && out.lines().any(|line| FAILED.is_match(line.trim()))
+}
+
 /// Machine-actionable failures in common test output, compacted for small models.
 fn first_failure(out: &str) -> Option<String> {
     let lines: Vec<&str> = out.lines().collect();
@@ -193,13 +199,14 @@ fn failure_source(out: &str, root: &std::path::Path) -> Option<String> {
 impl Agent {
     pub(crate) async fn check(&self, cmd: &str, evidence: &mut Evidence, host: &mut dyn Host) -> String {
         let o = self.call("shell", json!({"command": cmd, "timeout": 300})).await;
-        self.brief.lock().unwrap().record_check(cmd, !o.error, &o.content);
+        let ok = !o.error && !crate::brief::output_shows_failure(&o.content);
+        self.brief.lock().unwrap().record_check(cmd, ok, &o.content);
         host.event(Event::Notice { text: format!("check: {}", o.summary) });
-        *evidence = if o.error { Evidence::CheckFailed } else { Evidence::Clear };
+        *evidence = if ok { Evidence::Clear } else { Evidence::CheckFailed };
         let missing = o.summary.contains("→ exit 127 ") || o.summary.contains("→ exit 126 ");
-        let status = match (o.error, missing) {
-            (false, _) => "passed.".into(),
-            (true, false) => {
+        let status = match (ok, missing) {
+            (true, _) => "passed.".into(),
+            (false, false) => {
                 let body = clip(&o.content, if self.settings.small_model { 2_000 } else { 12_000 });
                 match (self.settings.small_model, first_failure(&o.content)) {
                     (true, Some(first)) if first.contains("actual value produced") => {
@@ -214,7 +221,7 @@ Raw output:
                     _ => format!("failed:\n{body}"),
                 }
             }
-            (true, true) => format!(
+            (false, true) => format!(
                 "could not run: the shell could not find or execute its command. This is the environment, not the code: \
                  do not edit code for it; tell the user what is missing.\n{}",
                 clip(&o.content, 2_000)
@@ -250,6 +257,8 @@ Raw output:
         let copy = store.fork(dir.path());
         let ctx = Ctx {
             root: dir.path().to_path_buf(),
+            alias_root: None,
+            session_id: self.ctx.session_id.clone(),
             state: Default::default(),
             cancel: self.ctx.cancel.clone(),
             jobs: Default::default(),
@@ -334,6 +343,13 @@ mod tests {
 
     fn say(text: &str) -> Block {
         Block::Text { text: text.into() }
+    }
+
+    #[test]
+    fn pytest_assertion_failures_are_distinct_from_execution_errors() {
+        assert!(super::pytest_reported_failures("======== 17 failed, 3 passed in 0.08s ========\n\n[exit 1, 0.4s]"));
+        assert!(!super::pytest_reported_failures("pytest: command not found\n[exit 127, 0.1s]"));
+        assert!(!super::pytest_reported_failures("======== 1 error in 0.03s ========\n[exit 2, 0.2s]"));
     }
 
     #[tokio::test]

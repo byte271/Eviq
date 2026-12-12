@@ -1,10 +1,18 @@
 [package]
 name = "eviq"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["byte271"]
 description = "A command-line coding agent that keeps the state so the model can reason."
 license = "Apache-2.0"
+
+[features]
+fuzzing = []
+
+[lib]
+path = "src/fuzz_lib.rs"
+test = false
+doctest = false
 
 [dependencies]
 anyhow = "1.0.105"
@@ -12,6 +20,7 @@ axum = "0.8.9"
 base64 = "0.22"
 blake3 = "1.8.7"
 bytes = "1"
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 crossterm = "0.29.0"
 dirs = "7.0.0"
@@ -24,7 +33,7 @@ rayon = "1.12.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 regex = "1.13.2"
 ring = "0.17"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "http2"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "http2", "gzip"] }
 rustls = "0.23.46"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -37,6 +46,9 @@ webpki-roots = "1.0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [profile.release]
 lto = true

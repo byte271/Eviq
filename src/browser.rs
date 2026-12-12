@@ -4,19 +4,26 @@
 //! those refs. Saved logins are filled into pages without the model ever seeing a password.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
-use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{os::fd::FromRawFd, os::unix::process::CommandExt};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[cfg(unix)]
+pub(crate) mod captcha;
 
 /// Where the browser keeps its profile, and Chrome for Testing when Eviq installed it.
 pub fn home() -> Result<PathBuf> {
@@ -27,7 +34,25 @@ fn profile() -> Result<PathBuf> {
     Ok(home()?.join("profile"))
 }
 
-/// The Chrome to run: `EVIQ_CHROME`, one Eviq installed, then the usual places.
+#[cfg(windows)]
+pub fn find() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn find() -> Option<PathBuf> {
+    const NAME: &str = "chrome-headless-shell";
+    if let Some(path) = std::env::var_os("EVIQ_CHROME") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    home()
+        .ok()
+        .and_then(|dir| std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path().join(NAME)).find(|path| path.is_file()))
+        .or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(NAME)).find(|path| path.is_file()))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn find() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("EVIQ_CHROME").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
@@ -70,7 +95,7 @@ fn pipe() -> Result<(i32, i32)> {
     Ok((fds[0], fds[1]))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn pipe() -> Result<(i32, i32)> {
     let mut fds = [0i32; 2];
     // SAFETY: pipe fills both descriptors. macOS has no atomic close-on-exec pipe creation API;
@@ -92,12 +117,15 @@ fn pipe() -> Result<(i32, i32)> {
 }
 
 impl Cdp {
-    fn launch(exe: &Path, profile: &Path) -> Result<Self> {
+    #[cfg(windows)]
+    fn launch(_: &Path, _: &Path, _: &str) -> Result<Self> {
+        bail!("the private Chrome debugging transport is unavailable on Windows");
+    }
+
+    #[cfg(unix)]
+    fn launch(exe: &Path, profile: &Path, agent_session: &str) -> Result<Self> {
         std::fs::create_dir_all(profile)?;
-        let (chrome_reads, we_write) = pipe()?;
-        let (we_read, chrome_writes) = pipe()?;
-        let mut cmd = Command::new(exe);
-        cmd.args([
+        let mut args = [
             "--headless=new",
             "--remote-debugging-pipe",
             "--no-first-run",
@@ -111,14 +139,47 @@ impl Cdp {
             "--hide-scrollbars",
             "--mute-audio",
             "--window-size=1280,900",
-        ])
-        .arg(format!("--user-data-dir={}", profile.display()));
-        // SAFETY: geteuid has no preconditions.
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        args.push(format!("--user-data-dir={}", profile.display()));
+        #[cfg(not(target_os = "linux"))]
         if unsafe { libc::geteuid() } == 0 {
-            // Chrome refuses to run its own sandbox as root, which containers often are.
-            cmd.arg("--no-sandbox");
+            args.push("--no-sandbox".into());
         }
-        cmd.arg("about:blank").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        args.push("about:blank".into());
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let directory = home()?.canonicalize()?;
+            let launch =
+                crate::network::Launch { program: exe.to_str().context("Chrome path is not UTF-8")?.to_owned(), args, chrome: true };
+            #[cfg(not(test))]
+            let core = std::env::current_exe()?;
+            #[cfg(test)]
+            let core = std::env::var_os("EVIQ_TEST_CORE").context("set EVIQ_TEST_CORE to a built Eviq binary")?;
+            let mut cmd = crate::child_env::command(core);
+            cmd.arg("__sandbox")
+                .arg(directory)
+                .args(["3", "all", ""])
+                .arg(serde_json::to_string(&launch)?)
+                .env("EVIQ_MANAGED_NETWORK_DIR", crate::config::data_dir()?.join("network"))
+                .env("EVIQ_MANAGED_NETWORK_SESSION", agent_session)
+                .env("EVIQ_MANAGED_NETWORK_TOOL", "browser")
+                .env("EVIQ_MANAGED_CHILD_XDG_CONFIG_HOME", profile.join("xdg-config"))
+                .env("EVIQ_MANAGED_CHILD_XDG_CACHE_HOME", profile.join("xdg-cache"))
+                .env("EVIQ_MANAGED_NETWORK_COMMAND", exe);
+            cmd
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = {
+            let _ = agent_session;
+            let mut cmd = crate::child_env::command(exe);
+            cmd.args(args);
+            cmd
+        };
+        let (chrome_reads, we_write) = pipe()?;
+        let (we_read, chrome_writes) = pipe()?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(if cfg!(test) { Stdio::inherit() } else { Stdio::null() });
         // SAFETY: only async-signal-safe calls between fork and exec. The pipe ends move to the
         // descriptors Chrome expects. They are first copied above 10, because an end that already
         // is fd 3 or 4 would otherwise keep close-on-exec (dup2 onto itself changes nothing) or be
@@ -199,21 +260,29 @@ impl Drop for Cdp {
 pub struct Browser {
     cdp: Cdp,
     session: String,
+    agent_session: String,
 }
 
 static BROWSER: Mutex<Option<Browser>> = Mutex::new(None);
 
 /// Runs `f` with the browser, starting it first if needed.
-pub fn with<T>(f: impl FnOnce(&Browser) -> Result<T>) -> Result<T> {
+pub fn with<T>(agent_session: &str, f: impl FnOnce(&Browser) -> Result<T>) -> Result<T> {
     let mut slot = BROWSER.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_some_and(|b| b.cdp.call("Browser.getVersion", json!({}), None).is_err()) {
+    if slot.as_ref().is_some_and(|b| b.agent_session != agent_session || b.cdp.call("Browser.getVersion", json!({}), None).is_err()) {
         *slot = None;
     }
     if slot.is_none() {
         let exe = find().ok_or_else(|| {
-            anyhow!("no Chrome found. Run /chrome and choose install, install Chrome or Chromium, or set EVIQ_CHROME to its path")
+            if cfg!(target_os = "linux") {
+                anyhow!("no Chrome Headless Shell found. Run /chrome and choose install, or set EVIQ_CHROME to chrome-headless-shell")
+            } else {
+                anyhow!("no Chrome found. Run /chrome and choose install, install Chrome or Chromium, or set EVIQ_CHROME to its path")
+            }
         })?;
-        *slot = Some(Browser::start(&exe)?);
+        let browser = Browser::start(&exe, agent_session);
+        #[cfg(target_os = "linux")]
+        let browser = browser.context("managed Chrome failed to start; use Chrome Headless Shell, not the full Chrome executable");
+        *slot = Some(browser?);
     }
     f(slot.as_ref().expect("started"))
 }
@@ -241,8 +310,8 @@ const SNAPSHOT: &str = r#"(() => {
 })()"#;
 
 impl Browser {
-    fn start(exe: &Path) -> Result<Self> {
-        let cdp = Cdp::launch(exe, &profile()?)?;
+    fn start(exe: &Path, agent_session: &str) -> Result<Self> {
+        let cdp = Cdp::launch(exe, &profile()?, agent_session)?;
         let targets = cdp.call("Target.getTargets", json!({}), None)?;
         let page = targets["targetInfos"]
             .as_array()
@@ -256,7 +325,7 @@ impl Browser {
         let attached = cdp.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None)?;
         let session = attached["sessionId"].as_str().context("no page session")?.to_string();
         cdp.call("Page.enable", json!({}), Some(&session))?;
-        Ok(Self { cdp, session })
+        Ok(Self { cdp, session, agent_session: agent_session.into() })
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value> {
@@ -308,6 +377,46 @@ impl Browser {
         Ok((v["title"].as_str().unwrap_or("").to_string(), url, crate::redact::redact(&md)))
     }
 
+    fn accessibility_nodes(&self) -> Result<Vec<Value>> {
+        let mut tree = self.call("Accessibility.getFullAXTree", json!({}))?;
+        let nodes = tree["nodes"].as_array_mut().context("Chrome returned no accessibility tree")?;
+        Ok(std::mem::take(nodes))
+    }
+
+    pub fn accessibility(&self) -> Result<String> {
+        let nodes: Vec<_> = self
+            .accessibility_nodes()?
+            .into_iter()
+            .filter(|node| node["ignored"] == false && node["backendDOMNodeId"].is_u64())
+            .filter_map(|node| {
+                let name = node["name"]["value"].as_str().filter(|name| !name.is_empty())?;
+                let role = node["role"]["value"].as_str()?;
+                Some(json!({"name": crate::tools::clip(name, 200), "role": role}))
+            })
+            .take(100)
+            .collect();
+        Ok(crate::redact::redact(&serde_json::to_string(&nodes)?))
+    }
+
+    pub fn click_accessible(&self, name: &str, role: &str) -> Result<()> {
+        let id = accessible_target(&self.accessibility_nodes()?, name, role)?;
+        let target = json!({"backendNodeId": id});
+        self.call("DOM.scrollIntoViewIfNeeded", target.clone())?;
+        let box_model = self.call("DOM.getBoxModel", target)?;
+        let quad = box_model["model"]["content"].as_array().filter(|quad| quad.len() == 8).context("element has no content box")?;
+        let (x, y) = quad
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .try_fold((0.0, 0.0), |(x, y), point| Some((x + point[0].as_f64()?, y + point[1].as_f64()?)))
+            .context("invalid element content box")?;
+        let (x, y) = (x / 4.0, y / 4.0);
+        let hit =
+            self.call("DOM.getNodeForLocation", json!({"x": x.round() as i64, "y": y.round() as i64, "ignorePointerEventsNone": false}))?;
+        anyhow::ensure!(hit["backendNodeId"] == id, "the element center does not hit the selected control; use a fresh browser snapshot");
+        self.click_at(x, y)
+    }
+
     fn center(&self, r: u64) -> Result<(f64, f64)> {
         let js = format!(
             "(() => {{ const el = document.querySelector('[data-eviq-ref=\"{r}\"]'); if (!el) return null; \
@@ -321,6 +430,10 @@ impl Browser {
 
     pub fn click(&self, r: u64) -> Result<()> {
         let (x, y) = self.center(r)?;
+        self.click_at(x, y)
+    }
+
+    fn click_at(&self, x: f64, y: f64) -> Result<()> {
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
             self.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}))?;
         }
@@ -567,7 +680,8 @@ pub async fn install() -> Result<String> {
     let tmp = tempfile::tempdir_in(&dir)?;
     let archive = tmp.path().join("chrome.zip");
     std::fs::write(&archive, &zip)?;
-    let ok = Command::new("unzip").arg("-q").arg(&archive).arg("-d").arg(tmp.path()).status().map(|s| s.success()).unwrap_or(false);
+    let ok =
+        crate::child_env::command("unzip").arg("-q").arg(&archive).arg("-d").arg(tmp.path()).status().map(|s| s.success()).unwrap_or(false);
     if !ok {
         bail!("unpacking needs `unzip`; install it and try again");
     }
@@ -578,13 +692,34 @@ pub async fn install() -> Result<String> {
     }
     std::fs::rename(&unpacked, &dest)?;
     let exe = dest.join("chrome-headless-shell");
-    let out = Command::new(&exe).arg("--version").output().context("the downloaded Chrome does not run")?;
+    let out = crate::child_env::command(&exe).arg("--version").output().context("the downloaded Chrome does not run")?;
     Ok(format!("Installed Chrome for Testing {version}: {} ({})", exe.display(), String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+fn accessible_target(nodes: &[Value], name: &str, role: &str) -> Result<u64> {
+    let mut targets = nodes
+        .iter()
+        .filter(|node| {
+            node["ignored"] == false && node["name"]["value"].as_str() == Some(name) && node["role"]["value"].as_str() == Some(role)
+        })
+        .filter_map(|node| node["backendDOMNodeId"].as_u64());
+    let id = targets.next().context("no element with that exact accessible name and role")?;
+    anyhow::ensure!(targets.next().is_none(), "multiple elements share that accessible name and role; use a browser ref");
+    Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_browser_actions_require_a_unique_exposed_dom_node() {
+        let button = json!({"ignored":false,"backendDOMNodeId":8,"name":{"value":"Save"},"role":{"value":"button"}});
+        let hidden = json!({"ignored":true,"backendDOMNodeId":9,"name":{"value":"Save"},"role":{"value":"button"}});
+        assert_eq!(accessible_target(&[button.clone(), hidden], "Save", "button").unwrap(), 8);
+        assert!(accessible_target(&[button.clone(), button], "Save", "button").is_err());
+        assert!(accessible_target(&[], "Save", "button").is_err());
+    }
 
     #[test]
     fn logins_match_sites_and_subdomains() {
@@ -595,8 +730,11 @@ mod tests {
         assert_eq!(vault::find("github.com").unwrap().user, "alice");
         assert_eq!(vault::find("gist.github.com").unwrap().user, "alice");
         assert!(vault::find("notgithub.com").is_none());
-        let mode = std::fs::metadata(dir.path().join("logins.json")).unwrap().permissions();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(dir.path().join("logins.json")).unwrap().permissions();
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        }
         assert_eq!(vault::remove(0).unwrap().site, "github.com");
         assert_eq!(vault::list().len(), 1);
         assert!(status().contains("example.com — bob"));
@@ -605,12 +743,18 @@ mod tests {
         assert!(vault::list().is_empty());
     }
 
-    /// Needs a Chrome: `EVIQ_CHROME=/path cargo test browser -- --ignored --nocapture`
+    /// Needs Chrome and a built Eviq core (EVIQ_CHROME and EVIQ_TEST_CORE).
     #[test]
     #[ignore]
     fn drives_a_real_page() {
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("EVIQ_DATA_DIR", dir.path()) };
+        #[cfg(target_os = "linux")]
+        {
+            let network = dir.path().join("network");
+            crate::snapshot::create_private_dir(&network).unwrap();
+            crate::snapshot::atomic_write(&network.join("rules.json"), br#"{"domains":{"127.0.0.1":"allow"}}"#, Some(0o600)).unwrap();
+        }
         let page = dir.path().join("page.html");
         std::fs::write(
             &page,
@@ -619,16 +763,29 @@ mod tests {
             <input name="u" placeholder="email"><input type="password" name="p"><button>Go</button></form></body></html>"#,
         )
         .unwrap();
-        with(|b| {
+        with("fixture-session", |b| {
             b.open(&format!("file://{}", page.display()))?;
             let (title, _, md) = b.snapshot()?;
             println!("{title}\n{md}");
             assert!(md.contains("[#1 input: email]"), "{md}");
             b.type_text(1, "ada@example.com", true)?;
+            assert!(b.accessibility()?.contains("Go"));
             b.click(3)?;
             let (_, _, after) = b.snapshot()?;
             assert!(after.contains("Welcome ada@example.com"), "{after}");
             assert!(!b.screenshot()?.is_empty());
+            b.open(&format!("file://{}", page.display()))?;
+            b.click_accessible("Go", "button")?;
+            let (_, _, after) = b.snapshot()?;
+            assert!(after.contains("Welcome") && !after.contains("button: Go"), "{after}");
+            #[cfg(unix)]
+            {
+                assert!(!captcha::detected(b)?);
+                b.eval("document.body.innerHTML = '<div id=captcha-challenge>Verify you are human</div>'")?;
+                assert!(captcha::detected(b)?);
+                b.eval("document.querySelector('#captcha-challenge').remove()")?;
+                assert!(!captcha::detected(b)?);
+            }
             Ok(())
         })
         .unwrap();
@@ -649,7 +806,7 @@ mod tests {
         });
         vault::DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
         vault::add("127.0.0.1", "ada", "pw-9876-secret").unwrap();
-        with(|b| {
+        with("fixture-session", |b| {
             b.open(&format!("http://127.0.0.1:{port}/login"))?;
             let note = b.login()?;
             assert!(note.contains("ada") && !note.contains("pw-9876"), "{note}");

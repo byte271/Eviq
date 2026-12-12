@@ -1,9 +1,15 @@
 //! File tools: read, find, grep, edit, write.
 
+#[cfg(unix)]
+use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::fs as stdfs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::{
+    fd::IntoRawFd,
+    unix::fs::{OpenOptionsExt, PermissionsExt},
+};
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
@@ -11,13 +17,51 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, spec, str_arg};
+use super::{Ctx, Diff, Effect, Outcome, Tool, args, is_binary, open_read_path, read_open_file, scoped_file, spec, str_arg};
 use crate::anchor::{self, Op};
 use crate::message::ToolSpec;
 use crate::snapshot::{Digest, MAX_FILE, walk};
 
 const READ_LINES: usize = 2000;
 const LINE_CHARS: usize = 2000;
+
+#[cfg(unix)]
+fn directory_names(file: stdfs::File, _: &std::path::Path) -> std::io::Result<Vec<String>> {
+    struct Dir(*mut libc::DIR);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    let fd = file.into_raw_fd();
+    // fdopendir owns the descriptor only if it succeeds.
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    let dir = Dir(dir);
+    let mut names = Vec::new();
+    loop {
+        let entry = unsafe { libc::readdir(dir.0) };
+        if entry.is_null() {
+            return Ok(names);
+        }
+        // The entry belongs to dir and stays valid until the next readdir call.
+        let (name, is_dir) = unsafe { (CStr::from_ptr((*entry).d_name.as_ptr()), (*entry).d_type == libc::DT_DIR) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        names.push(format!("{}{}", name.to_string_lossy(), if is_dir { "/" } else { "" }));
+    }
+}
+
+#[cfg(windows)]
+fn directory_names(_: stdfs::File, path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    crate::windows_fs::directory_names(path)
+}
 
 pub struct Read;
 
@@ -62,15 +106,10 @@ impl Tool for Read {
             let a: ReadArgs = args(input)?;
             let path = cx.path(&a.path);
             let rel = cx.rel(&path);
-            let meta = stdfs::metadata(&path).with_context(|| format!("{rel}: no such file or directory"))?;
+            let file = open_read_path(&path).with_context(|| format!("{rel}: cannot open read target"))?;
+            let meta = file.metadata()?;
             if meta.is_dir() {
-                let mut names: Vec<String> = stdfs::read_dir(&path)?
-                    .filter_map(|e| e.ok())
-                    .map(|e| {
-                        let dir = e.file_type().is_ok_and(|t| t.is_dir());
-                        format!("{}{}", e.file_name().to_string_lossy(), if dir { "/" } else { "" })
-                    })
-                    .collect();
+                let mut names = directory_names(file, &path)?;
                 names.sort();
                 let n = names.len();
                 names.truncate(500);
@@ -82,7 +121,7 @@ impl Tool for Read {
             if meta.len() > MAX_FILE {
                 bail!("{rel} is {} bytes; use grep or shell (head, sed -n) to inspect it", meta.len());
             }
-            let bytes = stdfs::read(&path)?;
+            let bytes = read_open_file(&file, MAX_FILE)?;
             if is_binary(&bytes) {
                 return Ok(Outcome::ok(format!("{rel} is a binary file ({} bytes)", bytes.len()), format!("read {rel} (binary)")));
             }
@@ -160,10 +199,12 @@ impl Tool for Find {
         Box::pin(async move {
             let a: FindArgs = args(input)?;
             let dir = cx.path(a.path.as_deref().unwrap_or("."));
+            open_read_path(&dir)?;
             let pattern = if a.pattern.contains('/') { a.pattern.clone() } else { format!("**/{}", a.pattern) };
             let glob = globset::GlobBuilder::new(&pattern).literal_separator(true).build()?.compile_matcher();
             let base = cx.rel(&dir);
-            let hits: Vec<String> = walk(&cx.root, &dir)?
+            let scope = if dir.starts_with(&cx.root) { &cx.root } else { &dir };
+            let hits: Vec<String> = walk(scope, &dir)?
                 .into_iter()
                 .filter(|p| {
                     let local =
@@ -234,7 +275,10 @@ impl Tool for Grep {
             let a: GrepArgs = args(input)?;
             let re = regex::RegexBuilder::new(&a.pattern).case_insensitive(a.ignore_case).build()?;
             let target = cx.path(a.path.as_deref().unwrap_or("."));
-            let files = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target)? };
+            let file = open_read_path(&target)?;
+            let single = file.metadata()?.is_file();
+            let scope = if target.starts_with(&cx.root) { &cx.root } else { &target };
+            let files = if single { vec![cx.rel(&target)] } else { walk(scope, &target)? };
             let glob = match &a.glob {
                 Some(g) => {
                     let g = if g.contains('/') { g.clone() } else { format!("**/{g}") };
@@ -248,13 +292,13 @@ impl Tool for Grep {
                 .par_iter()
                 .filter(|p| glob.as_ref().is_none_or(|g| g.is_match(p.as_str())))
                 .filter_map(|p| {
-                    let path = cx.root.join(p);
-                    let meta = stdfs::metadata(&path).ok()?;
-                    if !meta.is_file() || meta.len() > MAX_FILE {
-                        return None;
-                    }
-                    let bytes = stdfs::read(path).ok()?;
-                    if bytes.len() as u64 > MAX_FILE || is_binary(&bytes) {
+                    let bytes = if single {
+                        read_open_file(&file, MAX_FILE).ok()?
+                    } else {
+                        let path = scoped_file(scope, &scope.join(p))?;
+                        read_open_file(&open_read_path(&path).ok()?, MAX_FILE).ok()?
+                    };
+                    if is_binary(&bytes) {
                         return None;
                     }
                     let raw = String::from_utf8_lossy(&bytes);
@@ -420,7 +464,7 @@ impl Tool for Edit {
             }
             let path = cx.writable(&a.path)?;
             let rel = cx.rel(&path);
-            let bytes = stdfs::read(&path).with_context(|| format!("{rel} does not exist; use `write` to create it"))?;
+            let bytes = read_for_write(&path).with_context(|| format!("cannot open {rel} for editing; use `write` to create it"))?;
             if is_binary(&bytes) {
                 bail!("{rel} is binary");
             }
@@ -449,6 +493,7 @@ impl Tool for Edit {
                     "the edits leave {rel} unchanged; repeating this edit cannot help. Reconcile all test expectations or probe uncertain language semantics, then choose a different edit"
                 );
             }
+            cx.recheck_write(&path)?;
             replace_file(&path, applied.text.as_bytes())?;
             invalidate_python_cache(&path);
             drop(write_lock);
@@ -472,6 +517,7 @@ impl Tool for Edit {
                 error: false,
                 diff: Some(Diff { path: rel, before, after: applied.text }),
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }
@@ -519,7 +565,7 @@ impl Tool for Write {
             }
             let path = cx.writable(&a.path)?;
             let rel = cx.rel(&path);
-            let before = match stdfs::read(&path) {
+            let before = match read_for_write(&path) {
                 Ok(bytes) => {
                     let seen = cx.state.lock().unwrap().seen.get(&path).copied();
                     if seen != Some(Digest::of(&bytes)) {
@@ -534,16 +580,22 @@ impl Tool for Write {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e).with_context(|| format!("cannot read {rel} before writing")),
             };
+            cx.recheck_write(&path)?;
             if let Some(parent) = path.parent() {
                 stdfs::create_dir_all(parent)?;
             }
+            cx.recheck_write(&path)?;
             let verb = if before.is_some() {
                 replace_file(&path, a.content.as_bytes())?;
                 "Rewrote"
             } else {
-                let mut f = tempfile::Builder::new()
-                    .permissions(stdfs::Permissions::from_mode(0o666))
-                    .tempfile_in(path.parent().context("missing parent directory")?)?;
+                #[cfg(unix)]
+                let mut builder = tempfile::Builder::new();
+                #[cfg(unix)]
+                builder.permissions(stdfs::Permissions::from_mode(0o666));
+                #[cfg(windows)]
+                let builder = tempfile::Builder::new();
+                let mut f = builder.tempfile_in(path.parent().context("missing parent directory")?)?;
                 f.write_all(a.content.as_bytes())?;
                 f.as_file().sync_all()?;
                 f.persist_noclobber(&path).with_context(|| format!("creating {rel}"))?;
@@ -570,6 +622,7 @@ impl Tool for Write {
                 error: false,
                 diff: Some(Diff { path: rel, before: before.unwrap_or_default(), after: a.content }),
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }
@@ -585,6 +638,10 @@ pub(super) fn invalidate_python_cache(path: &std::path::Path) {
     if !meta.is_dir() {
         return;
     }
+    #[cfg(windows)]
+    if crate::windows_fs::is_reparse(&meta) {
+        return;
+    }
     let prefix = format!("{stem}.cpython-");
     if let Ok(entries) = stdfs::read_dir(cache) {
         for entry in entries.flatten() {
@@ -597,9 +654,29 @@ pub(super) fn invalidate_python_cache(path: &std::path::Path) {
     }
 }
 
+pub(super) fn read_for_write(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = open_read_path(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds the snapshot size limit"));
+    }
+    Ok(bytes)
+}
+
 fn replace_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    let existing = stdfs::OpenOptions::new().write(true).open(path)?;
-    crate::snapshot::durable_write(path, bytes, Some(existing.metadata()?.permissions().mode()))
+    #[cfg(unix)]
+    let existing = stdfs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    #[cfg(windows)]
+    let existing = open_read_path(path)?;
+    let mode = crate::snapshot::portable_mode(&existing.metadata()?.permissions());
+    #[cfg(windows)]
+    drop(existing);
+    crate::snapshot::durable_write(path, bytes, Some(mode))
 }
 
 pub fn line_delta(before: &str, after: &str) -> (usize, usize) {
@@ -617,6 +694,7 @@ mod tests {
     use crate::tools::test_ctx;
 
     #[test]
+    #[cfg(unix)]
     fn python_cache_cleanup_does_not_follow_a_symlinked_cache_dir() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -695,6 +773,25 @@ mod tests {
         assert!(out.error && out.content.contains("outside"));
         let nested = run(&Write, &cx, json!({"path": "a/b/c.txt", "content": "x\n"})).await;
         assert!(!nested.error && dir.path().join("a/b/c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn absolute_alias_root_targets_read_and_write_the_private_copy() {
+        let alias = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        stdfs::write(alias.path().join("f.txt"), "original\n").unwrap();
+        let mut cx = test_ctx(copy.path());
+        cx.alias_root = Some(alias.path().to_path_buf());
+        assert_eq!(cx.path(alias.path().to_str().unwrap()), copy.path().to_path_buf());
+        let path = alias.path().join("f.txt").to_string_lossy().into_owned();
+
+        let write = run(&Write, &cx, json!({"path": path, "content": "copy\n"})).await;
+        assert!(!write.error, "{}", write.content);
+        assert_eq!(stdfs::read_to_string(copy.path().join("f.txt")).unwrap(), "copy\n");
+        assert_eq!(stdfs::read_to_string(alias.path().join("f.txt")).unwrap(), "original\n");
+
+        let read = run(&Read, &cx, json!({"path": alias.path().join("f.txt").to_string_lossy()})).await;
+        assert!(!read.error && read.content.contains("copy"), "{}", read.content);
     }
 
     #[tokio::test]

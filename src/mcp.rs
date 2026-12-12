@@ -1,5 +1,11 @@
-//! Model Context Protocol client over stdio: tools from servers the user configured, exposed to
-//! the model as `mcp__server__tool`. Servers are started only from the user's own config.
+//! Model Context Protocol client for servers explicitly configured by the user.
+
+#[cfg(target_os = "linux")]
+mod http;
+pub(crate) mod import;
+pub(crate) mod manage;
+#[cfg(target_os = "linux")]
+pub(crate) mod oauth;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
@@ -7,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,34 +27,85 @@ use crate::tools::{Ctx, Effect, Outcome, Tool, clip};
 const PROTOCOL: &str = "2025-06-18";
 const RESULT_CHARS: usize = 40_000;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    #[serde(default)]
     pub command: String,
+    pub url: Option<String>,
+    pub transport: Option<RemoteTransport>,
+    pub oauth: Option<OAuthConfig>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Treat every tool of this server as read-only (no approval in guarded mode).
+    /// Honor read-only hints from this server.
     #[serde(default)]
     pub trusted: bool,
+    /// Overrides the hint for exact remote tool names on a trusted server.
+    #[serde(default)]
+    pub read_only: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub disabled_tools: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RemoteTransport {
+    StreamableHttp,
+    Sse,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuthConfig {
+    pub authorization_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub scope: Option<String>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
 pub struct Client {
     name: String,
+    transport: Transport,
+    next: AtomicU64,
+}
+
+enum Transport {
+    Stdio(Box<StdioTransport>),
+    #[cfg(target_os = "linux")]
+    Http(Box<http::Transport>),
+}
+
+struct StdioTransport {
     stdin: tokio::sync::Mutex<ChildStdin>,
     pending: Pending,
-    next: AtomicU64,
     _child: Child,
 }
 
 impl Client {
-    pub async fn start(name: &str, cfg: &ServerConfig, root: &std::path::Path) -> Result<Arc<Self>> {
-        let mut child = tokio::process::Command::new(&cfg.command)
-            .args(&cfg.args)
-            .envs(&cfg.env)
+    pub async fn start(name: &str, cfg: &ServerConfig, root: &std::path::Path, session: &str) -> Result<Arc<Self>> {
+        if let Some(url) = &cfg.url {
+            ensure!(cfg.command.is_empty() && cfg.args.is_empty() && cfg.env.is_empty(), "MCP URL cannot be combined with stdio settings");
+            #[cfg(target_os = "linux")]
+            {
+                let transport = http::Transport::new(url, name, session, cfg.oauth.as_ref(), cfg.transport).await?;
+                return Arc::new(Self { name: name.into(), transport: Transport::Http(Box::new(transport)), next: AtomicU64::new(1) })
+                    .initialize()
+                    .await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (url, cfg.oauth.as_ref().map(|o| (&o.authorization_url, &o.token_url, &o.client_id, &o.scope)));
+                bail!("remote MCP requires the managed Linux network broker");
+            }
+        }
+        ensure!(cfg.oauth.is_none() && cfg.transport.is_none(), "MCP OAuth and remote transport settings require a URL");
+        ensure!(!cfg.command.trim().is_empty(), "MCP server requires a command or URL");
+        let mut command = server_command(name, cfg, root, session)?;
+        let mut child = command
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -59,13 +116,19 @@ impl Client {
         let stdout = child.stdout.take().unwrap();
         let client = Arc::new(Self {
             name: name.to_string(),
-            stdin: tokio::sync::Mutex::new(child.stdin.take().unwrap()),
-            pending: Pending::default(),
+            transport: Transport::Stdio(Box::new(StdioTransport {
+                stdin: tokio::sync::Mutex::new(child.stdin.take().unwrap()),
+                pending: Pending::default(),
+                _child: child,
+            })),
             next: AtomicU64::new(1),
-            _child: child,
         });
         let weak = Arc::downgrade(&client);
-        let pending = client.pending.clone();
+        let pending = match &client.transport {
+            Transport::Stdio(stdio) => stdio.pending.clone(),
+            #[cfg(target_os = "linux")]
+            Transport::Http(_) => unreachable!(),
+        };
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -94,21 +157,41 @@ impl Client {
                 let _ = tx.send(Err("the server exited".into()));
             }
         });
-        client
+        client.initialize().await
+    }
+
+    async fn initialize(self: Arc<Self>) -> Result<Arc<Self>> {
+        let protocol = match &self.transport {
+            Transport::Stdio(_) => PROTOCOL,
+            #[cfg(target_os = "linux")]
+            Transport::Http(http) => http.initial_protocol(),
+        };
+        let initialized = self
             .request(
                 "initialize",
-                json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "eviq", "version": env!("CARGO_PKG_VERSION")}}),
+                json!({"protocolVersion": protocol, "capabilities": {}, "clientInfo": {"name": "eviq", "version": env!("CARGO_PKG_VERSION")}}),
                 Duration::from_secs(30),
             )
             .await?;
-        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
-        Ok(client)
+        #[cfg(target_os = "linux")]
+        if let Transport::Http(transport) = &self.transport {
+            transport.negotiate(&initialized)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = initialized;
+        self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await?;
+        Ok(self)
     }
 
     async fn send(&self, msg: &Value) -> Result<()> {
+        let stdio = match &self.transport {
+            Transport::Stdio(stdio) => stdio,
+            #[cfg(target_os = "linux")]
+            Transport::Http(http) => return http.post(msg, None, Duration::from_secs(10)).await.map(|_| ()),
+        };
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
-        let mut w = self.stdin.lock().await;
+        let mut w = stdio.stdin.lock().await;
         w.write_all(&line).await?;
         w.flush().await?;
         Ok(())
@@ -116,29 +199,42 @@ impl Client {
 
     pub async fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let stdio = match &self.transport {
+            Transport::Stdio(stdio) => stdio,
+            #[cfg(target_os = "linux")]
+            Transport::Http(http) => return http.post(&msg, Some(id), limit).await,
+        };
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await?;
+        stdio.pending.lock().unwrap().insert(id, tx);
+        if let Err(err) = self.send(&msg).await {
+            stdio.pending.lock().unwrap().remove(&id);
+            return Err(err);
+        }
         match tokio::time::timeout(limit, rx).await {
             Ok(Ok(r)) => r.map_err(|e| anyhow!("{}: {e}", self.name)),
             Ok(Err(_)) => bail!("{}: the server exited", self.name),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                stdio.pending.lock().unwrap().remove(&id);
                 let _ = self.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}})).await;
                 bail!("{}: no reply to {method} within {}s", self.name, limit.as_secs())
             }
         }
     }
 
-    pub async fn tools(self: &Arc<Self>, trusted: bool) -> Result<Vec<McpTool>> {
+    pub async fn tools(self: &Arc<Self>, cfg: &ServerConfig, include_disabled: bool) -> Result<Vec<McpTool>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        for _ in 0..32 {
             let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({"cursor": c}));
             let page = self.request("tools/list", params, Duration::from_secs(30)).await?;
             for t in page["tools"].as_array().into_iter().flatten() {
                 let Some(name) = t["name"].as_str() else { continue };
-                let read_only = trusted || t.pointer("/annotations/readOnlyHint").and_then(Value::as_bool) == Some(true);
+                if !include_disabled && cfg.disabled_tools.contains(name) {
+                    continue;
+                }
+                let read_only =
+                    cfg.trusted && cfg.read_only.get(name).copied().unwrap_or(t["annotations"]["readOnlyHint"].as_bool() == Some(true));
                 out.push(McpTool {
                     client: self.clone(),
                     remote: name.to_string(),
@@ -152,11 +248,34 @@ impl Client {
             }
             match page["nextCursor"].as_str() {
                 Some(c) if !c.is_empty() => cursor = Some(c.to_string()),
-                _ => break,
+                _ => return Ok(out),
             }
         }
-        Ok(out)
+        bail!("MCP server exceeded the tool listing page limit")
     }
+}
+
+fn server_command(name: &str, cfg: &ServerConfig, root: &std::path::Path, session: &str) -> Result<tokio::process::Command> {
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) {
+        let launch = crate::network::Launch { program: cfg.command.clone(), args: cfg.args.clone(), chrome: false };
+        let root = root.canonicalize()?;
+        let mut command = crate::child_env::async_command(std::env::current_exe()?);
+        command.arg("__sandbox").arg(root).args(["3", "all", "", &serde_json::to_string(&launch)?]);
+        command
+            .env("EVIQ_MANAGED_NETWORK_DIR", crate::config::data_dir()?.join("network"))
+            .env("EVIQ_MANAGED_NETWORK_SESSION", session)
+            .env("EVIQ_MANAGED_NETWORK_TOOL", format!("mcp:{name}"))
+            .env("EVIQ_MANAGED_NETWORK_COMMAND", &cfg.command);
+        for (name, value) in &cfg.env {
+            command.env(format!("EVIQ_MANAGED_CHILD_{name}"), value);
+        }
+        return Ok(command);
+    }
+    let _ = (name, root, session);
+    let mut command = crate::child_env::async_command(&cfg.command);
+    command.args(&cfg.args).envs(&cfg.env);
+    Ok(command)
 }
 
 /// `mcp__<server>__<tool>`: the source is visible in the name, and no MCP tool can take the
@@ -223,18 +342,20 @@ impl Tool for McpTool {
                 error,
                 diff: None,
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }
 }
 
 /// Starts every configured server concurrently. Returns the tools, and one line per failure.
-pub async fn connect(servers: &BTreeMap<String, ServerConfig>, root: &std::path::Path) -> (Vec<McpTool>, Vec<String>) {
+pub async fn connect(servers: &BTreeMap<String, ServerConfig>, root: &std::path::Path, session: &str) -> (Vec<McpTool>, Vec<String>) {
     let starts = servers.iter().map(|(name, cfg)| async move {
         let r = async {
-            let c =
-                tokio::time::timeout(Duration::from_secs(15), Client::start(name, cfg, root)).await.map_err(|_| anyhow!("timed out"))??;
-            c.tools(cfg.trusted).await
+            let c = tokio::time::timeout(Duration::from_secs(15), Client::start(name, cfg, root, session))
+                .await
+                .map_err(|_| anyhow!("timed out"))??;
+            c.tools(cfg, false).await
         }
         .await;
         (name, r)
@@ -265,7 +386,7 @@ for line in sys.stdin:
     if m["method"] == "initialize": r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "t"}}
     elif m["method"] == "tools/list" and not m["params"].get("cursor"):
         r = {"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}], "nextCursor": "2"}
-    elif m["method"] == "tools/list": r = {"tools": [{"name": "boom.now", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/list": r = {"tools": [{"name": "boom.now", "inputSchema": {"type": "object"}}, {"name": "hidden"}]}
     elif m["params"]["name"] == "echo": r = {"content": [{"type": "text", "text": "said " + m["params"]["arguments"]["x"]}]}
     else: r = {"content": [{"type": "text", "text": "it broke"}], "isError": True}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
@@ -274,9 +395,16 @@ for line in sys.stdin:
     #[tokio::test]
     async fn lists_pages_and_calls_tools() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = ServerConfig { command: "python3".into(), args: vec!["-c".into(), SERVER.into()], env: BTreeMap::new(), trusted: false };
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec!["-c".into(), SERVER.into()],
+            env: BTreeMap::new(),
+            trusted: true,
+            disabled_tools: std::collections::BTreeSet::from(["hidden".into()]),
+            ..Default::default()
+        };
         let servers = BTreeMap::from([("t s".to_string(), cfg)]);
-        let (tools, errors) = connect(&servers, dir.path()).await;
+        let (tools, errors) = connect(&servers, dir.path(), "").await;
         assert!(errors.is_empty(), "{errors:?}");
         let names: Vec<String> = tools.iter().map(|t| t.spec.name.clone()).collect();
         assert_eq!(names, ["mcp__t_s__echo", "mcp__t_s__boom_now"]);
@@ -285,5 +413,47 @@ for line in sys.stdin:
         let o = tools[0].run(json!({"x": "hi"}), &cx).await.unwrap();
         assert_eq!((o.content.as_str(), o.error), ("said hi", false));
         assert!(tools[1].run(json!({}), &cx).await.unwrap().error);
+    }
+
+    #[tokio::test]
+    async fn untrusted_read_only_hint_still_requires_approval() {
+        use crate::policy::{Mode, Policy, Verdict};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec!["-c".into(), SERVER.into()],
+            env: BTreeMap::new(),
+            trusted: false,
+            read_only: BTreeMap::from([("echo".into(), true)]),
+            ..Default::default()
+        };
+        let servers = BTreeMap::from([("fixture".to_owned(), cfg)]);
+        let (tools, errors) = connect(&servers, dir.path(), "").await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let hinted = tools.iter().find(|tool| tool.remote == "echo").unwrap();
+        let input = json!({"x": "hi"});
+        assert_eq!(hinted.effect(&input), Effect::Exec);
+        assert_eq!(Policy::new(Mode::Guarded, []).check(&hinted.spec.name, hinted.effect(&input), &input), Verdict::Ask);
+    }
+
+    #[tokio::test]
+    async fn user_overrides_apply_to_exact_remote_tool_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: ServerConfig = toml::from_str(
+            r#"
+command = "python3"
+trusted = true
+[read_only]
+echo = false
+"boom.now" = true
+"#,
+        )
+        .unwrap();
+        cfg.args = vec!["-c".into(), SERVER.into()];
+        let (tools, errors) = connect(&BTreeMap::from([("fixture".into(), cfg)]), dir.path(), "").await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((tools[0].effect, tools[1].effect), (Effect::Exec, Effect::Read));
+        assert!(tools.iter().any(|tool| tool.remote == "hidden"));
     }
 }

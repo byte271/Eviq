@@ -20,7 +20,12 @@ pub struct Config {
     pub base_url: Option<String>,
     /// Name of the environment variable holding the API key.
     pub api_key_env: Option<String>,
+    /// Additional parent environment variable names to pass to tools.
+    #[serde(default)]
+    pub tool_env_allow: Vec<String>,
     pub mode: Option<Mode>,
+    /// Seconds to wait for manual browser verification in the desktop Live view (1–900).
+    pub captcha_timeout_secs: Option<u64>,
     /// Extra system instructions, inline or `@path`. Appended to Eviq's prompt, or replaces it
     /// when `system_prompt_replace = true`.
     pub system_prompt: Option<String>,
@@ -49,15 +54,20 @@ pub struct Config {
     pub sandbox: Option<bool>,
     /// Let sandboxed commands use the network without asking per call (default false).
     pub network: Option<bool>,
-    /// Give the model the `computer` tool (screenshots, mouse, keyboard). Off by default.
+    /// Enable the isolated Linux computer tool. Off by default.
     pub computer: Option<bool>,
+    /// Save isolated computer screenshots in the local action timeline. Off by default.
+    pub computer_picture: Option<bool>,
+    /// Absolute executable paths for applications allowed in the isolated computer session.
+    #[serde(default)]
+    pub computer_apps: std::collections::BTreeMap<String, PathBuf>,
     /// `ask` (default) asks before each subagent starts; `auto` starts them without asking.
     pub subagents: Option<String>,
     /// Sampling temperature; small-model mode defaults to 0.2 when unset.
     pub temperature: Option<f32>,
     /// Force the compact small-model protocol on/off; by default it is on for local endpoints.
     pub small_model: Option<bool>,
-    /// MCP servers by name, started over stdio.
+    /// MCP servers by name, using stdio or managed Streamable HTTP.
     #[serde(default)]
     pub mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
     /// A fast, cheap model on the same endpoint (e.g. `claude-haiku-5-5`) that answers simple

@@ -104,8 +104,29 @@ impl Toolbox {
                 notes.push(format!("`{alias}` → `{canon}`"));
             }
         }
+        let required = schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+        let dropped: Vec<_> = args
+            .iter()
+            .filter_map(|(key, value)| {
+                if required.contains(&key.as_str()) {
+                    return None;
+                }
+                let property = props.get(key)?;
+                if value.is_null() {
+                    Some((key.clone(), "optional null dropped"))
+                } else if schema_type(property) == Some("array") && matches!(value, Value::String(s) if s.trim().is_empty()) {
+                    Some((key.clone(), "empty array placeholder dropped"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (key, note) in dropped {
+            args.remove(&key);
+            notes.push(format!("{note} for `{key}`"));
+        }
         for (key, v) in args.iter_mut() {
-            let Some(ty) = props.get(key).and_then(|p| p.get("type")).and_then(Value::as_str) else { continue };
+            let Some(ty) = props.get(key).and_then(schema_type) else { continue };
             if let Some(fixed) = coerce(v, ty) {
                 notes.push(format!("`{key}` as {ty}"));
                 *v = fixed;
@@ -203,6 +224,14 @@ fn normalize_edit_ops(args: &mut Map<String, Value>, notes: &mut Vec<String>) {
     args.insert("edits".into(), edits);
 }
 
+fn schema_type(property: &Value) -> Option<&str> {
+    match property.get("type")? {
+        Value::String(ty) => Some(ty),
+        Value::Array(types) => types.iter().filter_map(Value::as_str).find(|ty| *ty != "null"),
+        _ => None,
+    }
+}
+
 fn coerce(v: &Value, ty: &str) -> Option<Value> {
     match (ty, v) {
         ("integer", Value::String(s)) => s.trim().parse::<i64>().ok().map(Value::from),
@@ -294,5 +323,37 @@ mod tests {
         let (_, v, _) = tb.repair("read", json!({"file": "a", "filename": "b"}));
         assert_eq!(v, json!({"file": "a", "filename": "b"}));
         assert_eq!(tb.repair("frobnicate", json!({})).0, "frobnicate");
+    }
+
+    #[test]
+    fn drops_optional_nulls_and_empty_array_placeholders_but_keeps_required_nulls() {
+        let tb = Toolbox::standard();
+        let (_, optional_null, _) = tb.repair("read", json!({"path": "a.txt", "offset": null}));
+        assert_eq!(optional_null, json!({"path": "a.txt"}));
+        let (_, required_null, _) = tb.repair("read", json!({"path": null}));
+        assert_eq!(required_null, json!({"path": null}));
+
+        let (_, placeholder, _) = tb.repair("shell", json!({"command": "ls", "commands": ""}));
+        assert_eq!(placeholder, json!({"command": "ls"}));
+    }
+
+    #[test]
+    fn parses_json_string_arrays_before_wrapping_bare_strings() {
+        let tb = Toolbox::standard();
+        let (_, parsed, _) = tb.repair("shell", json!({"command": "ls", "commands": "[\"pwd\", \"git status\"]"}));
+        assert_eq!(parsed["commands"], json!(["pwd", "git status"]));
+
+        let (_, wrapped, _) = tb.repair("shell", json!({"command": "ls", "commands": "pwd"}));
+        assert_eq!(wrapped["commands"], json!(["pwd"]));
+    }
+
+    #[test]
+    fn schema_type_arrays_use_the_first_non_null_type_for_coercion() {
+        let first = json!({"type": ["string", "null"]});
+        let null_first = json!({"type": ["null", "integer"]});
+        assert_eq!(schema_type(&first), Some("string"));
+        assert_eq!(coerce(&json!(42), schema_type(&first).unwrap()), Some(json!("42")));
+        assert_eq!(schema_type(&null_first), Some("integer"));
+        assert_eq!(coerce(&json!("42"), schema_type(&null_first).unwrap()), Some(json!(42)));
     }
 }

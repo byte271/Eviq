@@ -7,6 +7,7 @@
 //! - User prompts are never model-summarized; extreme compression uses bounded deterministic
 //!   excerpts with references, while exact records remain searchable with `recall`.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use serde_json::Value;
@@ -56,6 +57,7 @@ fn message_tokens(m: &Message) -> usize {
                     Block::Text { text } => text_tokens(text),
                     Block::Thinking { text, .. } => text_tokens(text),
                     Block::Reasoning { summary, .. } => summary.iter().map(|s| text_tokens(s)).sum(),
+                    Block::OpenAiReasoningDetails { details } => text_tokens(&Value::Array(details.clone()).to_string()),
                     Block::ToolUse { input, name, .. } => text_tokens(name) + text_tokens(&input.to_string()),
                     Block::ToolResult { content, .. } => text_tokens(content),
                     Block::Image { .. } => 1_500,
@@ -78,6 +80,10 @@ pub fn fixed_tokens(system: &str, tools: &[ToolSpec]) -> usize {
 }
 
 pub fn project(s: &Session) -> Vec<Message> {
+    project_messages(s, true)
+}
+
+fn project_messages(s: &Session, compact: bool) -> Vec<Message> {
     let msgs = &s.messages;
     let drop = s.drop.min(msgs.len());
     // Reasoning blocks stay only where the history they were produced from is unchanged: in the
@@ -91,7 +97,7 @@ pub fn project(s: &Session) -> Vec<Message> {
     for (i, m) in msgs.iter().enumerate().skip(drop) {
         let mut m = if i < s.fold { fold(m, s, deep_fold) } else { m.clone() };
         if i < strip_before && Some(i) != last_assistant {
-            m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. }));
+            m.blocks.retain(|b| !matches!(b, Block::Thinking { .. } | Block::Reasoning { .. } | Block::OpenAiReasoningDetails { .. }));
         }
         out.push(m);
     }
@@ -104,7 +110,57 @@ pub fn project(s: &Session) -> Vec<Message> {
     }
     keep_recent_images(&mut out);
     repair(&mut out);
+    if compact && s.dir.is_some() {
+        compact_results(&mut out);
+    }
     out
+}
+
+fn compact_results(messages: &mut [Message]) {
+    let mut calls = HashMap::new();
+    let mut reads = HashMap::new();
+    for m in messages {
+        for b in &mut m.blocks {
+            match b {
+                Block::ToolUse { id, name, input } if matches!(name.as_str(), "read" | "shell") => {
+                    calls.insert(id.clone(), (name.clone(), input.get("path").and_then(Value::as_str).map(str::to_owned)));
+                }
+                Block::Text { text } => {
+                    if let Some((header, body)) = text.strip_prefix("<eviq-file path=\"").and_then(|view| view.split_once('\n'))
+                        && let Some((path, _)) = header.split_once('"')
+                        && let Some(body) = body.strip_suffix("\n</eviq-file>")
+                        && body.len() > 600
+                    {
+                        reads.entry((path.to_owned(), crate::snapshot::Digest::of(body.as_bytes()))).or_insert(None);
+                    }
+                }
+                Block::ToolResult { id, content, is_error } => {
+                    let Some((name, path)) = calls.remove(id) else { continue };
+                    if name == "shell" && content.len() > 4_000 {
+                        *content = format!("{}\n[More saved output: recall with tool_id={id}.]", crate::tools::clip(content, 3_600));
+                    } else if !*is_error
+                        && content.len() > 600
+                        && let Some(path) = path
+                    {
+                        let digest = crate::snapshot::Digest::of(content.strip_suffix('\n').unwrap_or(content).as_bytes());
+                        match reads.entry((path, digest)) {
+                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                let previous = entry
+                                    .get()
+                                    .as_deref()
+                                    .map_or("the earlier focused file view".into(), |previous| format!("result {previous}"));
+                                *content = format!("[Identical file read: see {previous}; recall with tool_id={id} for the exact output.]");
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(Some(id.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Screenshots go stale as soon as the screen changes; only the newest few are worth their tokens.
@@ -212,7 +268,7 @@ fn fold(m: &Message, s: &Session, deep: bool) -> Message {
         .blocks
         .iter()
         .filter_map(|b| match b {
-            Block::Thinking { .. } | Block::Reasoning { .. } => None,
+            Block::Thinking { .. } | Block::Reasoning { .. } | Block::OpenAiReasoningDetails { .. } => None,
             Block::Image { media_type, .. } => Some(Block::Text { text: format!("[folded {media_type} image]") }),
             Block::Text { text } if m.role == Role::Assistant => Some(Block::Text { text: truncate(text, FOLDED_TEXT) }),
             Block::Text { text } if text.starts_with("<eviq-") => Some(Block::Text { text: superseded(text) }),
@@ -432,6 +488,15 @@ pub fn size(msgs: &[Message]) -> usize {
     msgs.iter().map(|m| MESSAGE_WIRE + message_tokens(m)).sum()
 }
 
+pub(crate) fn compact_history(s: &mut Session) -> anyhow::Result<bool> {
+    let at = s.messages.len().saturating_sub(KEEP_RAW);
+    if at <= s.fold {
+        return Ok(false);
+    }
+    s.record(Record::Fold { at })?;
+    Ok(true)
+}
+
 /// The next boundary move needed to fit `budget` tokens, if any. Apply it and call again.
 pub fn rebalance(s: &Session, budget: usize) -> Option<Record> {
     if size(&project(s)) <= budget {
@@ -483,6 +548,47 @@ mod tests {
         assert!(matches!(&msgs[1].blocks[0], Block::Image { data, .. } if data == "c"));
     }
     use serde_json::json;
+
+    #[test]
+    fn compact_results_keep_earliest_view_and_preserve_exact_transcript() {
+        let mut s = Session::ephemeral();
+        s.dir = Some(std::path::PathBuf::new());
+        let body = format!("1:abc|{}", "α".repeat(400));
+        s.messages.push(Message::user_text(format!("<eviq-file path=\"a.py\" lines=\"1\">\n{body}\n</eviq-file>")));
+        for (id, name, input, content) in [
+            ("r1", "read", json!({"path":"a.py"}), format!("{body}\n")),
+            ("r2", "read", json!({"path":"a.py"}), format!("{body} \n")),
+            ("s1", "shell", json!({"command":"pytest"}), format!("head\n{}\n1 failed\n[exit 1, 0.3s]", "é".repeat(3000))),
+        ] {
+            s.messages.push(Message { role: Role::Assistant, blocks: vec![Block::ToolUse { id: id.into(), name: name.into(), input }] });
+            s.messages.push(Message { role: Role::User, blocks: vec![Block::ToolResult { id: id.into(), content, is_error: id == "s1" }] });
+        }
+        let before = project_messages(&s, false);
+        let after = project(&s);
+        let content = |messages: &[Message], i: usize| match &messages[i].blocks[0] {
+            Block::ToolResult { content, .. } => content.clone(),
+            _ => panic!("expected tool result"),
+        };
+        assert!(content(&after, 2).contains("earlier focused file view"));
+        assert_eq!(content(&after, 4), content(&before, 4));
+        assert!(content(&after, 6).contains("1 failed\n[exit 1, 0.3s]"));
+        assert!(content(&after, 6).contains("tool_id=s1"));
+        assert!(content(&s.messages, 6).len() > 6_000);
+        s.messages.push(Message { role: Role::Assistant, blocks: vec![Block::Text { text: "Next".into() }] });
+        assert_eq!(project(&s)[..after.len()], after);
+    }
+
+    #[test]
+    fn manual_compaction_keeps_the_transcript_and_recent_context() {
+        let mut s = session(10, 2048);
+        let old_len = s.messages.len();
+        let old_size = size(&project(&s));
+        assert!(compact_history(&mut s).unwrap());
+        assert_eq!(s.messages.len(), old_len);
+        assert_eq!(s.fold, old_len - KEEP_RAW);
+        assert!(size(&project(&s)) < old_size);
+        assert!(!compact_history(&mut s).unwrap());
+    }
 
     fn session(turns: usize, result_size: usize) -> Session {
         let mut s = Session::ephemeral();
@@ -609,6 +715,7 @@ mod tests {
                 Block::Text { text } => text.len(),
                 Block::Thinking { text, .. } => text.len(),
                 Block::Reasoning { summary, .. } => summary.iter().map(|s| s.len()).sum(),
+                Block::OpenAiReasoningDetails { details } => Value::Array(details.clone()).to_string().len(),
                 Block::ToolUse { input, name, .. } => name.len() + input.to_string().len(),
                 Block::ToolResult { content, .. } => content.len(),
                 Block::Image { data, .. } => data.len(),
@@ -684,6 +791,25 @@ mod tests {
         let after = project(&s);
         assert!(after[..before.len()] == before[..], "prefix changed between epochs");
     }
+
+    #[test]
+    fn older_openai_reasoning_details_are_stripped_but_latest_are_preserved() {
+        let details =
+            Block::OpenAiReasoningDetails { details: vec![serde_json::json!({"type": "reasoning.encrypted", "data": "x", "index": 0})] };
+        let mut s = Session::ephemeral();
+        s.messages = vec![
+            Message::user_text("first"),
+            Message { role: Role::Assistant, blocks: vec![details.clone()] },
+            Message::user_text("second"),
+            Message { role: Role::Assistant, blocks: vec![details.clone()] },
+        ];
+
+        let projected = project(&s);
+        let assistants = projected.iter().filter(|message| message.role == Role::Assistant).collect::<Vec<_>>();
+        assert_eq!(assistants.len(), 1, "the earlier metadata-only assistant message is omitted after stripping");
+        assert!(assistants[0].blocks.iter().any(|b| matches!(b, Block::OpenAiReasoningDetails { .. })));
+    }
+
     #[test]
     fn token_estimate_is_content_aware() {
         assert!(text_tokens("你好世界") >= 4);

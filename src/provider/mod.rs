@@ -5,6 +5,7 @@ mod openai;
 mod responses;
 mod script;
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -13,6 +14,8 @@ use futures_util::StreamExt;
 use crate::cancel::Cancel;
 use crate::message::{Completion, Delta, Request};
 use crate::sse;
+
+static MODEL_REQUESTS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(64));
 
 pub use anthropic::Anthropic;
 pub use openai::OpenAi;
@@ -24,6 +27,7 @@ pub use script::Script;
 #[derive(Clone, Debug, Default)]
 pub struct Capability {
     pub context: Option<usize>,
+    pub max_output: Option<u32>,
     pub native_tools: Option<bool>,
     pub quantization: Option<String>,
     pub family: Option<String>,
@@ -248,6 +252,7 @@ impl std::error::Error for Transient {}
 const ATTEMPTS: u32 = 10;
 const CONGESTION_ATTEMPTS: u32 = 20;
 const STREAM_IDLE: Duration = Duration::from_secs(90);
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(900);
 
 fn retry_wait(attempt: u32) -> Duration {
     Duration::from_millis(500u64.saturating_mul(2u64.saturating_pow(attempt)).min(8_000))
@@ -290,15 +295,66 @@ fn wrong_protocol(e: &anyhow::Error) -> bool {
 
 fn catalog_capability(v: &serde_json::Value, model: &str) -> Option<Capability> {
     let item = v.get("data")?.as_array()?.iter().find(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(model))?;
-    let number = |keys: &[&str]| keys.iter().find_map(|key| item.get(*key).and_then(serde_json::Value::as_u64)).map(|n| n as usize);
     Some(Capability {
-        context: number(&["context_window", "context_length", "max_context_tokens", "max_input_tokens"]),
+        context: limit(item, &["/context_window", "/context_length", "/max_context_tokens", "/meta/n_ctx", "/max_input_tokens"]),
+        max_output: limit(item, &["/max_output_tokens", "/max_completion_tokens", "/max_tokens", "/meta/max_output_tokens"]),
         native_tools: item.get("supports_tools").and_then(serde_json::Value::as_bool),
         quantization: None,
         family: item.get("owned_by").and_then(serde_json::Value::as_str).map(str::to_string),
-        parameter_size: None,
+        parameter_size: item.pointer("/meta/n_params").and_then(serde_json::Value::as_u64).map(|n| format!("{:.2}B", n as f64 / 1e9)),
         template: None,
         thinking: item.get("supports_thinking").and_then(serde_json::Value::as_bool),
+    })
+}
+
+fn limit<T: TryFrom<u64>>(v: &serde_json::Value, paths: &[&str]) -> Option<T> {
+    paths.iter().find_map(|path| v.pointer(path)?.as_u64().filter(|&n| n > 0)?.try_into().ok())
+}
+
+fn llama_capability(v: &serde_json::Value, model: &str) -> Option<Capability> {
+    if v.get("model_alias")?.as_str()? != model {
+        return None;
+    }
+    let settings = v.get("default_generation_settings")?;
+    Some(Capability {
+        context: limit(settings, &["/n_ctx"]),
+        max_output: limit(settings, &["/params/n_predict", "/n_predict"]),
+        native_tools: v.pointer("/chat_template_caps/supports_tool_calls").and_then(serde_json::Value::as_bool),
+        template: v.get("chat_template").and_then(serde_json::Value::as_str).map(str::to_string),
+        ..Capability::default()
+    })
+}
+
+fn ollama_capability(v: &serde_json::Value) -> Option<Capability> {
+    if v.get("model_info").is_none() && v.get("capabilities").is_none() && v.get("details").is_none() {
+        return None;
+    }
+    let parameter = |name: &str| {
+        v.get("parameters")?.as_str()?.lines().find_map(|line| {
+            let (key, val) = line.trim().split_once(char::is_whitespace)?;
+            (key == name).then(|| val.trim().parse::<u32>().ok().filter(|&n| n > 0)).flatten()
+        })
+    };
+    let trained = v.get("model_info").and_then(serde_json::Value::as_object).and_then(|info| {
+        info.iter().filter(|(k, _)| k.ends_with(".context_length")).filter_map(|(_, value)| value.as_u64()?.try_into().ok()).min()
+    });
+    let configured = parameter("num_ctx").and_then(|n| usize::try_from(n).ok());
+    Some(Capability {
+        context: configured.into_iter().chain(trained).min(),
+        max_output: parameter("num_predict").or_else(|| limit(v, &["/max_output_tokens"])),
+        native_tools: v
+            .get("capabilities")
+            .and_then(serde_json::Value::as_array)
+            .map(|caps| caps.iter().any(|c| c.as_str() == Some("tools"))),
+        quantization: v.pointer("/details/quantization_level").and_then(serde_json::Value::as_str).map(str::to_string),
+        family: v
+            .pointer("/details/family")
+            .or_else(|| v.pointer("/model_info/general.architecture"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        parameter_size: v.pointer("/details/parameter_size").and_then(serde_json::Value::as_str).map(str::to_string),
+        template: v.get("template").and_then(serde_json::Value::as_str).map(str::to_string),
+        thinking: None,
     })
 }
 
@@ -356,6 +412,9 @@ impl Provider {
 
     /// The thinking level requests use now: the one chosen in this process, else the configured one.
     pub fn effort_level(&self) -> Option<Effort> {
+        if let Provider::Script(script) = self {
+            return script.effort_override.or_else(effort);
+        }
         effort().or_else(|| {
             let configured = match self {
                 Provider::Anthropic(p) => p.effort.as_deref(),
@@ -443,54 +502,50 @@ impl Provider {
     /// facts; hosted catalogs sometimes expose context/tool facts through `/models` instead.
     pub async fn probe(&self) -> Option<Capability> {
         let Provider::OpenAi(p) = self else { return None };
-        if !self.is_local() {
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
-            let mut req = client.get(format!("{}/models", p.base.trim_end_matches('/')));
-            if let Some(key) = &p.key {
-                req = req.bearer_auth(key);
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
+        let fetch =
+            |req: reqwest::RequestBuilder| async { req.send().await.ok()?.error_for_status().ok()?.json::<serde_json::Value>().await.ok() };
+        let get = |url: String| {
+            let req = client.get(url);
+            match &p.key {
+                Some(key) => req.bearer_auth(key),
+                None => req,
             }
-            let v: serde_json::Value = req.send().await.ok()?.json().await.ok()?;
-            return catalog_capability(&v, &p.model);
+        };
+        let models = fetch(get(format!("{}/models", p.base.trim_end_matches('/'))));
+        if !self.is_local() {
+            return catalog_capability(&models.await?, &p.model);
         }
         let root = p.base.trim_end_matches('/').trim_end_matches("/v1");
-        let url = format!("{root}/api/show");
-        let client = reqwest::Client::builder().timeout(Duration::from_millis(1200)).build().ok()?;
+        let show = client.post(format!("{root}/api/show")).json(&serde_json::json!({"model": p.model, "verbose": true}));
+        let props = fetch(get(format!("{root}/props")));
+        let (models, props, show, version) = tokio::join!(models, props, fetch(show), fetch(get(format!("{root}/api/version"))));
         // Partial Ollama-compatibility layers may implement `/api/show` while still serving
         // OpenAI-shaped chat. Require the version endpoint before selecting the native wire format.
-        let native = match client.get(format!("{root}/api/version")).send().await {
-            Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_string)),
-            Err(_) => None,
-        };
-        let v: serde_json::Value =
-            client.post(url).json(&serde_json::json!({"model": p.model, "verbose": true})).send().await.ok()?.json().await.ok()?;
-        if native.is_some() {
+        let ollama = show.as_ref().and_then(ollama_capability);
+        if ollama.is_some() && version.as_ref().and_then(|v| v.get("version")).is_some_and(serde_json::Value::is_string) {
             mark_ollama_endpoint(&p.base);
         }
-        let mut context = None;
-        if let Some(info) = v.get("model_info").and_then(serde_json::Value::as_object) {
-            for (k, value) in info {
-                if k.ends_with(".context_length") {
-                    context = value.as_u64().map(|n| n as usize);
-                    break;
-                }
+        let catalog = models.as_ref().and_then(|v| catalog_capability(v, &p.model));
+        let native = props.as_ref().and_then(|v| llama_capability(v, &p.model)).or(ollama);
+        match (native, catalog) {
+            (Some(mut native), Some(catalog)) => {
+                native.context = native.context.or(catalog.context);
+                native.max_output = native.max_output.or(catalog.max_output);
+                native.native_tools = native.native_tools.or(catalog.native_tools);
+                native.family = native.family.or(catalog.family);
+                native.parameter_size = native.parameter_size.or(catalog.parameter_size);
+                native.thinking = native.thinking.or(catalog.thinking);
+                Some(native)
             }
+            (native, catalog) => native.or(catalog),
         }
-        let native_tools =
-            v.get("capabilities").and_then(serde_json::Value::as_array).map(|caps| caps.iter().any(|c| c.as_str() == Some("tools")));
-        let quantization = v.pointer("/details/quantization_level").and_then(serde_json::Value::as_str).map(str::to_string);
-        let family = v
-            .pointer("/details/family")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| v.pointer("/model_info/general.architecture").and_then(serde_json::Value::as_str))
-            .map(str::to_string);
-        let parameter_size = v.pointer("/details/parameter_size").and_then(serde_json::Value::as_str).map(str::to_string);
-        let template = v.get("template").and_then(serde_json::Value::as_str).map(str::to_string);
-        Some(Capability { context, native_tools, quantization, family, parameter_size, template, thinking: None })
     }
 
     /// Streams one completion. If the endpoint rejects this protocol's route before anything was
     /// streamed, the other protocol is tried once and kept for the rest of the process.
     pub async fn complete(&self, req: &Request, on: &mut (dyn FnMut(Delta) + Send), cancel: &Cancel) -> Result<Completion> {
+        let _permit = MODEL_REQUESTS.acquire().await.expect("model request semaphore is never closed");
         if let Some(o) = self.flipped() {
             return o.complete_here(req, on, cancel).await;
         }
@@ -653,16 +708,26 @@ where
 }
 
 /// Feeds every SSE event of a streaming response to `f` until it returns `false` or the stream ends.
-pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(sse::Event) -> Result<bool>) -> Result<()> {
+pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, f: impl FnMut(sse::Event) -> Result<bool>) -> Result<()> {
     let idle = if patient_endpoint(resp.url().as_str()) { Duration::from_secs(300) } else { STREAM_IDLE };
-    let mut stream = resp.bytes_stream();
+    events_from_stream(resp.bytes_stream(), cancel, idle, KEEPALIVE_IDLE, f).await
+}
+
+async fn events_from_stream(
+    mut stream: impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+    cancel: &Cancel,
+    idle: Duration,
+    keepalive_idle: Duration,
+    mut f: impl FnMut(sse::Event) -> Result<bool>,
+) -> Result<()> {
+    let keepalive_idle = keepalive_idle.max(idle);
     let mut parser = sse::Parser::default();
     let mut last_event = std::time::Instant::now();
     while let Some(chunk) = next_stream_chunk_within(&mut stream, cancel, idle).await? {
         let events = parser.push(&chunk);
         if events.is_empty() {
-            if last_event.elapsed() > idle {
-                return Err(anyhow!(Transient::new(format!("the response stream produced no events for {}s", idle.as_secs()))));
+            if last_event.elapsed() > keepalive_idle {
+                return Err(anyhow!(Transient::new(format!("the response stream produced no events for {}s", keepalive_idle.as_secs()))));
             }
             continue;
         }
@@ -677,10 +742,7 @@ pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl
 }
 
 fn http_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(300))
-        .user_agent(concat!("eviq/", env!("CARGO_PKG_VERSION")))
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(300))
 }
 
 /// Minimal containers may not carry an operating-system certificate bundle. Prefer the platform
@@ -703,13 +765,40 @@ pub(crate) fn http() -> reqwest::Client {
     })
 }
 
-/// Parses streamed tool-call JSON. Invalid or truncated input is passed through under a marker
-/// key so the tool reports it to the model instead of the turn failing.
+/// Parses streamed tool-call JSON; only repair trailing commas outside strings.
 pub(crate) fn tool_input(raw: &str) -> serde_json::Value {
     if raw.trim().is_empty() {
         return serde_json::json!({});
     }
-    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({ "_invalid_json": raw }))
+    serde_json::from_str(raw)
+        .or_else(|_| serde_json::from_str(&without_trailing_commas(raw)))
+        .unwrap_or_else(|_| serde_json::json!({ "_invalid_json": raw }))
+}
+
+fn without_trailing_commas(raw: &str) -> String {
+    let (mut quoted, mut escaped, mut previous) = (false, false, None);
+    let mut out = String::with_capacity(raw.len());
+    for (i, ch) in raw.char_indices() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+        } else if ch == '"' {
+            quoted = true;
+        } else if ch == ',' && !matches!(previous, None | Some('{' | '[' | ',' | ':')) && raw[i + 1..].trim_start().starts_with(['}', ']'])
+        {
+            continue;
+        }
+        if !ch.is_whitespace() {
+            previous = Some(ch);
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Tool calls some local models write into their text instead of the tool-call channel:
@@ -722,7 +811,7 @@ fn parse_call_json(raw: &str) -> Option<serde_json::Value> {
     use std::sync::LazyLock;
     static NAME_TYPOS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""name:\s*"([A-Za-z_][A-Za-z0-9_]*)""#).unwrap());
     let fixed = NAME_TYPOS.replace_all(raw, r#""name": "$1""#);
-    serde_json::from_str(fixed.as_ref()).ok()
+    serde_json::from_str(&without_trailing_commas(fixed.as_ref())).ok()
 }
 
 fn malformed_name_end(slice: &str, pos: usize) -> Option<usize> {

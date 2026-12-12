@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Ctx, Effect, Outcome, Tool, args, clip, is_binary, spec, str_arg};
+use super::{Ctx, Effect, Outcome, Tool, args, clip, is_binary, open_read_path, read_open_file, scoped_file, spec, str_arg};
 use crate::anchor::tag;
 use crate::message::ToolSpec;
 use crate::snapshot::{MAX_FILE, walk};
@@ -109,13 +109,17 @@ impl Tool for Outline {
         Box::pin(async move {
             let a: OutlineArgs = args(input)?;
             let target = cx.path(a.path.as_deref().unwrap_or("."));
-            if std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() <= MAX_CHARS as u64)
-                && let Ok(text) = std::fs::read_to_string(&target)
+            let file = open_read_path(&target)?;
+            let single = file.metadata()?.is_file();
+            let single_bytes = single.then(|| read_open_file(&file, MAX_FILE).ok()).flatten();
+            if let Some(bytes) = &single_bytes
+                && bytes.len() <= MAX_CHARS
+                && let Ok(text) = std::str::from_utf8(bytes)
                 && text.lines().count() <= SHORT
             {
                 let rel = cx.rel(&target);
                 let n = text.lines().count();
-                let safe = crate::redact::redact(&text);
+                let safe = crate::redact::redact(text);
                 if safe == text {
                     cx.state.lock().unwrap().seen.insert(target.clone(), crate::snapshot::Digest::of(text.as_bytes()));
                 }
@@ -124,18 +128,19 @@ impl Tool for Outline {
                     format!("outline {rel} (whole file, {n} lines)"),
                 ));
             }
-            let files: Vec<String> = if target.is_file() { vec![cx.rel(&target)] } else { walk(&cx.root, &target)? };
-            let root = cx.root.clone();
+            let scope = if target.starts_with(&cx.root) { &cx.root } else { &target };
+            let files = if single { vec![cx.rel(&target)] } else { walk(scope, &target)? };
             let parts: Vec<(String, String)> = files
                 .par_iter()
                 .filter_map(|rel| {
                     let ext = rel.rsplit_once('.')?.1.to_ascii_lowercase();
                     pattern(&ext)?;
-                    let path = root.join(rel);
-                    if std::fs::metadata(&path).ok()?.len() > MAX_FILE {
-                        return None;
-                    }
-                    let bytes = std::fs::read(&path).ok()?;
+                    let bytes = if single {
+                        std::borrow::Cow::Borrowed(single_bytes.as_deref()?)
+                    } else {
+                        let path = scoped_file(scope, &scope.join(rel))?;
+                        std::borrow::Cow::Owned(read_open_file(&open_read_path(&path).ok()?, MAX_FILE).ok()?)
+                    };
                     if is_binary(&bytes) {
                         return None;
                     }

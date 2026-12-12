@@ -2,10 +2,49 @@
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 use super::{events, send, tool_input};
 use crate::cancel::Cancel;
 use crate::message::{Block, Completion, Delta, Message, Request, Role, Stop, Usage, closed_fence_end};
+
+static WORKING_OUTPUT_LIMITS: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn output_limit_key(base: &str, model: &str) -> String {
+    format!("{}\n{model}", base.trim_end_matches('/').to_ascii_lowercase())
+}
+
+fn remembered_output_limit(base: &str, model: &str) -> Option<u32> {
+    WORKING_OUTPUT_LIMITS.lock().unwrap_or_else(|p| p.into_inner()).get(&output_limit_key(base, model)).copied()
+}
+
+fn remember_output_limit(base: &str, model: &str, limit: u32) {
+    WORKING_OUTPUT_LIMITS.lock().unwrap_or_else(|p| p.into_inner()).insert(output_limit_key(base, model), limit);
+}
+
+fn output_limit_rejection(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    let Some(detail) = message.strip_prefix("HTTP 400:") else { return false };
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("max_tokens") || detail.contains("max_completion_tokens")
+}
+
+fn parsed_output_limit(error: &anyhow::Error, requested: u32) -> Option<u32> {
+    static LIMIT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:max_tokens|max_completion_tokens)\D{0,80}(\d{1,10})|(\d{1,10})\D{0,80}(?:max_tokens|max_completion_tokens)",
+        )
+        .unwrap()
+    });
+    let message = error.to_string();
+    let detail = message.strip_prefix("HTTP 400:")?;
+    LIMIT
+        .captures_iter(detail)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2))?.as_str().parse::<u32>().ok())
+        .filter(|&n| n > 0 && n <= requested)
+        .min()
+}
 
 pub struct OpenAi {
     pub http: reqwest::Client,
@@ -16,6 +55,20 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
+    fn completion_builder(&self, req: &Request, official: bool, local: bool) -> reqwest::RequestBuilder {
+        let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
+            &self.model,
+            req,
+            super::openai_effort_value(&self.model, super::effort(), self.effort.as_deref(), official),
+            official,
+            local,
+        ));
+        if let Some(key) = &self.key {
+            builder = builder.bearer_auth(key);
+        }
+        builder
+    }
+
     /// Ask Ollama to unload this model after a client-side deadline. Merely dropping the HTTP
     /// stream can leave llama.cpp generating on CPU in the background.
     pub(super) async fn stop_ollama_model(&self) {
@@ -31,20 +84,24 @@ impl OpenAi {
         }
         let official = reqwest::Url::parse(&self.base).is_ok_and(|u| u.host_str() == Some("api.openai.com"));
         let local = super::local_endpoint(&self.base);
-        let mut builder = self.http.post(format!("{}/chat/completions", self.base.trim_end_matches('/'))).json(&body(
-            &self.model,
-            req,
-            super::openai_effort_value(&self.model, super::effort(), self.effort.as_deref(), official),
-            official,
-            local,
-        ));
-        if let Some(key) = &self.key {
-            builder = builder.bearer_auth(key);
+        let mut request = req.clone();
+        if let Some(limit) = remembered_output_limit(&self.base, &self.model) {
+            request.max_tokens = request.max_tokens.min(limit);
         }
-        let resp = send(builder, cancel).await?;
+        let resp = match send(self.completion_builder(&request, official, local), cancel).await {
+            Err(e) if output_limit_rejection(&e) && !cancel.is_fired() => {
+                let limit = parsed_output_limit(&e, request.max_tokens).unwrap_or_else(|| (request.max_tokens / 2).max(4_096));
+                request.max_tokens = limit;
+                let response = send(self.completion_builder(&request, official, local), cancel).await?;
+                remember_output_limit(&self.base, &self.model, limit);
+                response
+            }
+            result => result?,
+        };
 
         let mut text = String::new();
         let mut reasoning = String::new();
+        let mut reasoning_details = Vec::new();
         let mut tools: Vec<(String, String, String)> = Vec::new();
         let mut usage = Usage::default();
         let mut stop = Stop::Other;
@@ -69,6 +126,9 @@ impl OpenAi {
             }
             let Some(choice) = v["choices"].get(0) else { return Ok(true) };
             let d = &choice["delta"];
+            if let Some(fragments) = d["reasoning_details"].as_array() {
+                merge_reasoning_details(&mut reasoning_details, fragments);
+            }
             if let Some(s) = d["reasoning_content"].as_str().or_else(|| d["reasoning"].as_str()).filter(|s| !s.is_empty()) {
                 reasoning.push_str(s);
                 on(Delta::Thinking(s.to_string()));
@@ -131,7 +191,7 @@ impl OpenAi {
         if fence_stopped && usage.output == 0 {
             usage.output = crate::context::text_tokens(&text) as u64;
         }
-        Ok(finish_completion(text, reasoning, tools, usage, stop, req))
+        Ok(finish_completion(text, reasoning, tools, reasoning_details, usage, stop, req))
     }
 
     /// Ollama's OpenAI-compatible route ignores `options`; its native chat route is the only
@@ -214,7 +274,7 @@ impl OpenAi {
         if !tail.is_empty() {
             on(Delta::Text(tail));
         }
-        Ok(finish_completion(text, reasoning, tools, usage, stop, req))
+        Ok(finish_completion(text, reasoning, tools, Vec::new(), usage, stop, req))
     }
 }
 
@@ -222,6 +282,7 @@ fn finish_completion(
     mut text: String,
     reasoning: String,
     mut tools: Vec<(String, String, String)>,
+    reasoning_details: Vec<Value>,
     usage: Usage,
     mut stop: Stop,
     req: &Request,
@@ -234,6 +295,9 @@ fn finish_completion(
         }
     }
     let mut blocks = Vec::new();
+    if !reasoning_details.is_empty() {
+        blocks.push(Block::OpenAiReasoningDetails { details: reasoning_details });
+    }
     if !reasoning.is_empty() {
         blocks.push(Block::Thinking { text: reasoning, signature: String::new() });
     }
@@ -249,6 +313,29 @@ fn finish_completion(
         stop = Stop::ToolUse;
     }
     Completion { message: Message { role: Role::Assistant, blocks }, stop, usage }
+}
+
+fn merge_reasoning_details(details: &mut Vec<Value>, fragments: &[Value]) {
+    for fragment in fragments {
+        let Some(index) = fragment.get("index").and_then(Value::as_u64) else { continue };
+        let Some(existing) = details.iter_mut().find(|item| item.get("index").and_then(Value::as_u64) == Some(index)) else {
+            details.push(fragment.clone());
+            continue;
+        };
+        let Some(existing) = existing.as_object_mut() else { continue };
+        for field in ["type", "id", "format"] {
+            let next = fragment.get(field).and_then(Value::as_str).unwrap_or("");
+            let current = existing.get(field).and_then(Value::as_str).unwrap_or("");
+            if current.is_empty() && !next.is_empty() {
+                existing.insert(field.to_string(), Value::String(next.to_string()));
+            }
+        }
+        let next = fragment.get("data").and_then(Value::as_str).unwrap_or("");
+        if !next.is_empty() {
+            let current = existing.get("data").and_then(Value::as_str).unwrap_or("");
+            existing.insert("data".into(), Value::String(format!("{current}{next}")));
+        }
+    }
 }
 
 async fn ndjson_events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(Value) -> Result<bool>) -> Result<()> {
@@ -329,7 +416,7 @@ pub(crate) fn ollama_body(model: &str, req: &Request, think: Option<&str>) -> Va
                 if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
                     for call in calls {
                         if let Some(raw) = call.pointer("/function/arguments").and_then(Value::as_str).map(str::to_string) {
-                            call["function"]["arguments"] = serde_json::from_str(&raw).unwrap_or_else(|_| json!({"_invalid_json": raw}));
+                            call["function"]["arguments"] = super::tool_input(&raw);
                         }
                         if let Some(index) = call["index"].as_u64().or(Some(0)) {
                             call["function"]["index"] = json!(index);
@@ -395,6 +482,18 @@ pub(crate) fn body(model: &str, req: &Request, effort: Option<Value>, official: 
                         // calls; dropping it makes later turns re-reason or lose call continuity.
                         msg["reasoning_content"] = json!(reasoning);
                     }
+                }
+                let reasoning_details: Vec<&Value> = m
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::OpenAiReasoningDetails { details } => Some(details.iter()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                if !reasoning_details.is_empty() {
+                    msg["reasoning_details"] = json!(reasoning_details);
                 }
                 if !calls.is_empty() {
                     msg["tool_calls"] = json!(calls);

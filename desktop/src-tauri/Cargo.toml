@@ -1,0 +1,38 @@
+[package]
+name = "eviq-desktop"
+version = "0.1.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-window-state = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "time", "net"] }
+tokio-rustls = "0.26"
+rcgen = "0.14"
+ring = "0.17"
+if-addrs = "0.13"
+qrcode = { version = "0.14", default-features = false }
+base64 = "0.22"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+mdns-sd = { version = "0.15.1", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+astro-dnssd = "0.3.12"
+keyring = { version = "3.6.3", features = ["apple-native"] }

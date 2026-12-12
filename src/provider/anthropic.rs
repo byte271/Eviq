@@ -277,6 +277,7 @@ fn message(m: &Message) -> Value {
                 Some(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}))
             }
             Block::Reasoning { .. } => None,
+            Block::OpenAiReasoningDetails { .. } => None,
         })
         .collect();
     if content.is_empty() {

@@ -7,8 +7,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::{
+    ffi::OsStringExt,
+    fs::{DirBuilderExt, PermissionsExt, symlink},
+};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -143,7 +146,6 @@ impl Store {
     /// Opens the store for `root`, kept under `data_dir` so the workspace itself is never touched.
     pub fn open(root: &Path, data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join("objects");
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let index_path = index_path(data_dir, root);
         let index = fs::read(&index_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Ok(Self { root: root.to_path_buf(), dir, index_path, index: Mutex::new(index) })
@@ -181,9 +183,11 @@ impl Store {
             .map(|rel| -> Result<Option<_>> {
                 let path = self.root.join(rel);
                 let meta = fs::symlink_metadata(&path).with_context(|| format!("snapshotting {rel}"))?;
+                #[cfg(windows)]
+                anyhow::ensure!(!crate::windows_fs::is_reparse(&meta), "snapshots cannot track Windows reparse points: {rel}");
                 let kind = if meta.file_type().is_symlink() {
                     Kind::Link
-                } else if meta.permissions().mode() & 0o111 != 0 {
+                } else if portable_mode(&meta.permissions()) & 0o111 != 0 {
                     Kind::Exec
                 } else {
                     Kind::File
@@ -192,7 +196,7 @@ impl Store {
                     return Ok(None);
                 }
                 let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
-                let mode = (kind != Kind::Link).then(|| meta.permissions().mode() & 0o777);
+                let mode = (kind != Kind::Link).then(|| portable_mode(&meta.permissions()) & 0o777);
                 if let Some(s) = index.get(rel)
                     && s.mtime_ns == mtime_ns
                     && s.size == meta.len()
@@ -205,7 +209,14 @@ impl Store {
                 let bytes = if kind == Kind::Link {
                     fs::read_link(&path)?.into_os_string().into_encoded_bytes()
                 } else {
-                    fs::read(&path).with_context(|| format!("snapshotting {rel}"))?
+                    #[cfg(unix)]
+                    {
+                        fs::read(&path).with_context(|| format!("snapshotting {rel}"))?
+                    }
+                    #[cfg(windows)]
+                    {
+                        crate::tools::read_open_file(&crate::tools::open_read_path(&path)?, MAX_FILE)?
+                    }
                 };
                 let hash = self.put(&bytes)?;
                 Ok(Some((rel.clone(), Stat { mtime_ns, size: bytes.len() as u64, kind, hash, mode })))
@@ -241,8 +252,8 @@ impl Store {
         let id = Digest::of(bytes);
         let path = self.object(id);
         if !path.exists() {
-            fs::create_dir_all(path.parent().unwrap())?;
-            atomic_write(&path, bytes, None)?;
+            create_private_dir(path.parent().unwrap())?;
+            atomic_write(&path, bytes, Some(0o600))?;
         }
         Ok(id)
     }
@@ -257,7 +268,12 @@ impl Store {
             live.extend(m.values().map(|e| e.hash));
         }
         let (mut files, mut bytes) = (0, 0);
-        for shard in fs::read_dir(&self.dir)?.flatten() {
+        let shards = match fs::read_dir(&self.dir) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e.into()),
+        };
+        for shard in shards.flatten() {
             for obj in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
                 let name = format!("{}{}", shard.file_name().to_string_lossy(), obj.file_name().to_string_lossy());
                 if Digest::parse(&name).is_ok_and(|d| !live.contains(&d)) {
@@ -307,6 +323,11 @@ impl Store {
     }
 
     pub fn restore_from(&self, current: &Manifest, target: &Manifest) -> Result<Restored> {
+        #[cfg(windows)]
+        anyhow::ensure!(
+            !current.values().chain(target.values()).any(|e| e.kind == Kind::Link),
+            "restoring symlinks is not supported on Windows"
+        );
         for (rel, entry) in target.iter().filter(|(p, e)| current.get(*p) != Some(*e)) {
             let path = self.resolve(rel)?;
             self.get(entry.hash)?;
@@ -365,8 +386,13 @@ impl Store {
             }
             match entry.kind {
                 Kind::Link => {
-                    let _ = fs::remove_file(&abs);
-                    symlink(std::ffi::OsString::from_vec(bytes), &abs)?;
+                    #[cfg(unix)]
+                    {
+                        let _ = fs::remove_file(&abs);
+                        symlink(std::ffi::OsString::from_vec(bytes), &abs)?;
+                    }
+                    #[cfg(windows)]
+                    unreachable!("link manifests were rejected before restore");
                 }
                 Kind::File | Kind::Exec => {
                     let mode = entry.mode.unwrap_or(if entry.kind == Kind::Exec { 0o700 } else { 0o600 }) & 0o777;
@@ -430,10 +456,9 @@ pub(crate) fn manifest_preserving_untouched_ignored(root: &Path, before: &Manife
         if replaced_ancestor {
             continue;
         }
-        use std::os::unix::fs::PermissionsExt;
         let kind = if meta.file_type().is_symlink() {
             crate::snapshot::Kind::Link
-        } else if meta.permissions().mode() & 0o111 != 0 {
+        } else if portable_mode(&meta.permissions()) & 0o111 != 0 {
             crate::snapshot::Kind::Exec
         } else {
             crate::snapshot::Kind::File
@@ -451,7 +476,7 @@ pub(crate) fn manifest_preserving_untouched_ignored(root: &Path, before: &Manife
         }
         let mut entry = *base;
         if kind != crate::snapshot::Kind::Link {
-            let mode = meta.permissions().mode() & 0o777;
+            let mode = portable_mode(&meta.permissions()) & 0o777;
             entry.kind = kind;
             if mode != base.permissions() || kind != base.kind {
                 entry = entry.with_permissions(mode);
@@ -520,7 +545,11 @@ pub fn walk(root: &Path, dir: &Path) -> Result<Vec<String>> {
     {
         let e = entry?;
         if e.file_type().is_some_and(|t| t.is_file() || t.is_symlink()) {
-            out.push(e.path().strip_prefix(root)?.to_str().context("workspace path is not UTF-8")?.to_owned());
+            let rel = e.path().strip_prefix(root)?.to_str().context("workspace path is not UTF-8")?;
+            #[cfg(unix)]
+            out.push(rel.to_owned());
+            #[cfg(windows)]
+            out.push(rel.replace('\\', "/"));
         }
     }
     out.sort();
@@ -535,7 +564,7 @@ pub fn durable_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()>
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(bytes)?;
     if let Some(mode) = mode {
-        f.as_file().set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        set_portable_mode(f.as_file(), mode)?;
     }
     f.as_file().sync_all()?;
     f.persist(path).with_context(|| format!("writing {}", path.display()))?;
@@ -549,7 +578,7 @@ pub fn durable_write_new(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(bytes)?;
     if let Some(mode) = mode {
-        f.as_file().set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        set_portable_mode(f.as_file(), mode)?;
     }
     f.as_file().sync_all()?;
     match f.persist_noclobber(path) {
@@ -569,11 +598,43 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+#[cfg(windows)]
+pub(crate) use crate::windows_fs::create_private_dir;
+
+pub(crate) fn portable_mode(permissions: &fs::Permissions) -> u32 {
+    #[cfg(unix)]
+    {
+        permissions.mode()
+    }
+    #[cfg(windows)]
+    {
+        if permissions.readonly() { 0o444 } else { 0o644 }
+    }
+}
+
+fn set_portable_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+    }
+    #[cfg(windows)]
+    {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(mode & 0o200 == 0);
+        file.set_permissions(permissions)
+    }
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
     f.write_all(bytes)?;
     if let Some(mode) = mode {
-        f.as_file().set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        set_portable_mode(f.as_file(), mode)?;
     }
     f.persist(path).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
@@ -600,7 +661,7 @@ fn untracked_matches(path: &Path, entry: &Entry) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else { return false };
     let kind = if meta.file_type().is_symlink() {
         Kind::Link
-    } else if meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0 {
+    } else if meta.file_type().is_file() && portable_mode(&meta.permissions()) & 0o111 != 0 {
         Kind::Exec
     } else if meta.file_type().is_file() {
         Kind::File
@@ -612,7 +673,7 @@ fn untracked_matches(path: &Path, entry: &Entry) -> bool {
     }
     if let Some(mode) = entry.mode
         && kind != Kind::Link
-        && meta.permissions().mode() & 0o777 != mode
+        && portable_mode(&meta.permissions()) & 0o777 != mode
     {
         return false;
     }
@@ -625,6 +686,8 @@ pub fn reject_link_parents(root: &Path, path: &Path) -> Result<()> {
     for component in path.strip_prefix(root)?.parent().into_iter().flat_map(Path::components) {
         current.push(component);
         match fs::symlink_metadata(&current) {
+            #[cfg(windows)]
+            Ok(meta) if crate::windows_fs::is_reparse(&meta) => bail!("refusing to write through a reparse point: {}", current.display()),
             Ok(meta) if meta.is_symlink() => bail!("refusing to write through symbolic link {}", current.display()),
             Ok(meta) if !meta.is_dir() => bail!("not a directory: {}", current.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
@@ -656,6 +719,33 @@ mod tests {
     }
 
     #[test]
+    fn object_storage_is_created_only_when_snapshotting() {
+        let (_ws, data, store) = setup();
+        let objects = data.path().join("objects");
+        assert!(!objects.exists());
+        assert_eq!(store.gc(&[]).unwrap(), (0, 0));
+        assert!(!objects.exists());
+        store.snapshot().unwrap();
+        assert!(objects.is_dir());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn newly_stored_snapshots_have_owner_only_permissions() {
+        let (ws, data, store) = setup();
+        fs::write(ws.path().join("fixture"), "content").unwrap();
+        let (id, manifest) = store.snapshot().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o077;
+        assert_eq!(mode(&data.path().join("objects")), 0);
+        for id in [id, manifest["fixture"].hash] {
+            let object = store.object(id);
+            assert_eq!(mode(object.parent().unwrap()), 0);
+            assert_eq!(mode(&object), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn restores_every_kind_of_change() {
         let (ws, _data, store) = setup();
         let w = ws.path();
@@ -762,6 +852,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn corrupt_blob_aborts_restore_and_private_modes_survive() {
         let (ws, _data, store) = setup();
         let file = ws.path().join("draft");
@@ -778,6 +869,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn durable_write_new_refuses_existing_files_and_dangling_links() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("memory.md");

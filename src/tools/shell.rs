@@ -18,6 +18,8 @@ use crate::sandbox::Grant;
 
 const OUTPUT_CHARS: usize = 30_000;
 const WATCH_KEEP: usize = 1 << 20;
+const FAILURE_QUIET: Duration = Duration::from_secs(20);
+const FAILURE_STOP_MESSAGE: &str = "[Eviq stopped this command: its output already reports failure and it printed nothing for 20s. Re-run with a longer quiet period only if more output was expected.]";
 pub(crate) const STREAM_CONTEXT_LEN: usize = 4;
 
 /// Bounded rolling output used only for early-stop matching. The final tool result remains capped
@@ -180,7 +182,7 @@ fn spawn_buffer_watch(
                     batch_stopped.store(true, Ordering::SeqCst);
                 }
                 if let Some(pgid) = pgid {
-                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    crate::reaper::kill(pgid);
                 }
                 break;
             }
@@ -200,11 +202,18 @@ struct ShellArgs {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    keep: bool,
+    #[serde(default)]
     network: bool,
     #[serde(default)]
     git_write: bool,
     #[serde(default)]
     stop_on: Option<String>,
+}
+
+struct RunLimits {
+    output_chars: usize,
+    failure_quiet: Duration,
 }
 
 async fn wait_for_batch_stop(stopped: Option<Arc<AtomicBool>>) {
@@ -221,22 +230,24 @@ async fn run_one(
     limit: Duration,
     stop: Option<(Regex, String)>,
     batch_stopped: Option<Arc<AtomicBool>>,
-    output_chars: usize,
+    limits: RunLimits,
 ) -> Result<Outcome> {
     let started = Instant::now();
-    let mut child = command(cx, cmd, grant).spawn()?;
+    let mut child = crate::reaper::spawn_async(&mut command(cx, cmd, grant)?)?;
     let _tracked = crate::reaper::Tracked::new(child.id());
     let pgid = child.id().map(|p| p as i32);
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let watch = stop.is_some().then(|| Arc::new(Mutex::new(StreamWatch::default())));
+    let failure_watch = Arc::new(Mutex::new(FailureWatch::default()));
+    let last_output = Arc::new(Mutex::new(Instant::now()));
     let stopped = Arc::new(AtomicBool::new(false));
     let stop_pattern = stop.as_ref().map(|(_, pattern)| pattern.clone());
     let stop_rule = stop.clone();
     let monitor =
         stop.map(|rule| spawn_buffer_watch(watch.clone().expect("stop watcher"), pgid, rule, stopped.clone(), batch_stopped.clone()));
     let readers = [
-        tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone())),
-        tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone())),
+        tokio::spawn(pump(child.stdout.take().unwrap(), buf.clone(), watch.clone(), failure_watch.clone(), last_output.clone())),
+        tokio::spawn(pump(child.stderr.take().unwrap(), buf.clone(), watch.clone(), failure_watch.clone(), last_output.clone())),
     ];
 
     let status = tokio::select! {
@@ -244,10 +255,11 @@ async fn run_one(
         _ = tokio::time::sleep(limit) => Err(format!("timed out after {}s", limit.as_secs())),
         _ = cx.cancel.fired() => Err("cancelled".to_string()),
         _ = wait_for_batch_stop(batch_stopped.clone()) => Err("stopped early: parallel output matched stop_on".to_string()),
+        _ = wait_for_failure_quiet(failure_watch, last_output, limits.failure_quiet) => Err(FAILURE_STOP_MESSAGE.to_string()),
     };
     if let Some(pgid) = pgid {
         // Reap the whole group: background children would otherwise outlive the call.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        crate::reaper::kill(pgid);
     }
     let _ = child.wait().await;
     for r in readers {
@@ -273,7 +285,7 @@ async fn run_one(
         status
     };
     let raw = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
-    let text = clip(&clean(&raw), output_chars);
+    let text = clip(&clean(&raw), limits.output_chars);
     let secs = started.elapsed().as_secs_f64();
     let lines = text.lines().count();
     let short = short(cmd);
@@ -287,16 +299,64 @@ async fn run_one(
                 error: !s.success(),
                 diff: None,
                 image: None,
+                pictures: Vec::new(),
             }
         }
-        Err(why) => Outcome {
-            content: format!("{text}\n[{why}; the process group was killed]"),
-            summary: format!("$ {short} → {why}"),
-            error: true,
-            diff: None,
-            image: None,
-        },
+        Err(why) => {
+            let content = if why == FAILURE_STOP_MESSAGE {
+                format!("{text}\n{why}")
+            } else {
+                format!("{text}\n[{why}; the process group was killed]")
+            };
+            Outcome { content, summary: format!("$ {short} → {why}"), error: true, diff: None, image: None, pictures: Vec::new() }
+        }
     })
+}
+
+#[derive(Default)]
+struct FailureWatch {
+    line: Vec<u8>,
+    scanned: usize,
+    failed: bool,
+}
+
+impl FailureWatch {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.failed {
+            return;
+        }
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            self.line.extend_from_slice(part);
+            let complete = part.ends_with(b"\n");
+            let candidate = String::from_utf8_lossy(&self.line[self.scanned.saturating_sub(8)..]).to_ascii_lowercase();
+            let has_failure_marker = ["fail", "exit", "tests:"].iter().any(|marker| candidate.contains(marker));
+            if self.scanned == 0 || self.line.len() <= 4_096 || complete || has_failure_marker {
+                let line = String::from_utf8_lossy(&self.line);
+                if crate::brief::output_shows_failure(&line) {
+                    self.failed = true;
+                    return;
+                }
+            }
+            self.scanned = self.line.len();
+            if complete {
+                self.line.clear();
+                self.scanned = 0;
+            } else if self.line.len() > WATCH_KEEP {
+                let drain = self.line.len() - WATCH_KEEP;
+                self.line.drain(..drain);
+                self.scanned = self.scanned.saturating_sub(drain);
+            }
+        }
+    }
+}
+
+async fn wait_for_failure_quiet(failure: Arc<Mutex<FailureWatch>>, last_output: Arc<Mutex<Instant>>, quiet: Duration) {
+    loop {
+        if failure.lock().unwrap().failed && last_output.lock().unwrap().elapsed() >= quiet {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 impl Tool for Shell {
@@ -310,7 +370,10 @@ impl Tool for Shell {
              `grep` and `find` for files. Every change a command makes is captured by checkpoints. \
              Set `background: true` for servers, watchers and anything long-running: it returns after \
              `timeout` seconds (default 3) with the output so far and a job id for `jobs`. Output is \
-             streamed while the process runs. Set `stop_on` to a precise regular expression for output \
+             streamed while the process runs. A background job ends with your turn unless it is still listening on a port or you set \
+             `keep: true`. Set it only for something the user is meant to keep using after you finish, \
+             such as the dev server or preview they asked you to start; leave it off for servers you \
+             start only to test against. The user sees each kept job with its port and can stop it. Set `stop_on` to a precise regular expression for output \
              that proves the run cannot succeed (for example a compiler's exact error marker): the whole \
              process group is killed as soon as it appears, instead of waiting for the timeout. Anchors \
              and word boundaries wait for enough following output to make the boundary stable, so a \
@@ -325,7 +388,7 @@ impl Tool for Shell {
              read-only unless you set `git_write: true` (commit, checkout, ...), and there is no network \
              unless you set `network: true` (installs, downloads). Both flags ask the user. \
              `git commit` must pass `-m` (there is no editor). Eviq removes API keys, session ids, \
-             machine paths, and notes that the project is English-only from that message before git runs.",
+             and machine paths from that message before git runs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -333,6 +396,7 @@ impl Tool for Shell {
                     "commands": {"type": "array", "items": {"type": "string"}, "maxItems": 8, "description": "Independent commands to run concurrently"},
                     "timeout": {"type": "integer", "minimum": 1, "maximum": 1800, "description": "Seconds"},
                     "background": {"type": "boolean"},
+                    "keep": {"type": "boolean", "description": "With background: stay up after this turn for the user"},
                     "network": {"type": "boolean"},
                     "git_write": {"type": "boolean"},
                     "stop_on": {"type": "string", "description": "Regex that kills the process group as soon as streamed output matches"}
@@ -368,8 +432,7 @@ impl Tool for Shell {
             } else {
                 vec![a.command.filter(|command| !command.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("missing command"))?]
             };
-            let root = cx.root.clone();
-            let commands = commands.into_iter().map(|command| scrub_git_commit_in(&command, &root)).collect::<Result<Vec<_>>>()?;
+            let commands = commands.into_iter().map(|command| scrub_git_commit_in_ctx(&command, cx)).collect::<Result<Vec<_>>>()?;
             let stop = compile_stop(a.stop_on.as_deref())?;
             let limit = Duration::from_secs(a.timeout.unwrap_or(120).clamp(1, 1800));
             let started = Instant::now();
@@ -378,23 +441,52 @@ impl Tool for Shell {
                 anyhow::ensure!(commands.len() == 1, "background uses command, not commands");
                 let command = &commands[0];
                 let id = cx.jobs.start(cx, command, grant, stop)?;
+                if a.keep {
+                    cx.jobs.keep(id);
+                }
                 cx.jobs.wait(id, Duration::from_secs(a.timeout.unwrap_or(3).min(60)), cx).await;
                 let (text, state) = cx.jobs.read(id, false)?;
                 return Ok(Outcome::ok(
-                    format!("{text}\n[job {id}: {state}; read more with `jobs`]"),
+                    format!(
+                        "{text}\n[job {id}: {state}; read more with `jobs`{}]",
+                        if a.keep {
+                            "; it stays up after this turn and the user can stop it"
+                        } else {
+                            "; when this turn ends it stays up only if it is listening on a port, so stop a server you needed just for a check with `jobs` and `kill: true`"
+                        }
+                    ),
                     format!("$ {} → job {id} {state}", short(command)),
                 ));
             }
             let _write_lock =
                 if commands.iter().all(|command| super::is_read_only(command)) { None } else { cx.lock_live_workspace_write()? };
             if commands.len() == 1 {
-                return run_one(cx, &commands[0], grant, limit, stop, None, OUTPUT_CHARS).await;
+                return run_one(
+                    cx,
+                    &commands[0],
+                    grant,
+                    limit,
+                    stop,
+                    None,
+                    RunLimits { output_chars: OUTPUT_CHARS, failure_quiet: FAILURE_QUIET },
+                )
+                .await;
             }
 
             let batch_stopped = Arc::new(AtomicBool::new(false));
             let running = commands
                 .iter()
-                .map(|command| run_one(cx, command, grant, limit, stop.clone(), Some(batch_stopped.clone()), 8_000))
+                .map(|command| {
+                    run_one(
+                        cx,
+                        command,
+                        grant,
+                        limit,
+                        stop.clone(),
+                        Some(batch_stopped.clone()),
+                        RunLimits { output_chars: 8_000, failure_quiet: FAILURE_QUIET },
+                    )
+                })
                 .collect::<Vec<_>>();
             let results = join_all(running).await;
             let mut content = String::new();
@@ -423,6 +515,7 @@ impl Tool for Shell {
                 error: failures > 0,
                 diff: None,
                 image: None,
+                pictures: Vec::new(),
             })
         })
     }
@@ -436,7 +529,16 @@ fn scrub_git_commit(cmd: &str) -> Result<String> {
 /// Rewrites `git commit -m` so the message that reaches git has no secrets, session ids,
 /// machine paths, or language-policy notes. A commit with no message fails immediately instead
 /// of opening an editor. `-F` and `--file` are read from `root` and passed as `-m`.
+#[cfg(test)]
 pub(crate) fn scrub_git_commit_in(cmd: &str, root: &std::path::Path) -> Result<String> {
+    scrub_git_commit_with(cmd, |path| read_commit_file(root, path))
+}
+
+fn scrub_git_commit_in_ctx(cmd: &str, cx: &crate::tools::Ctx) -> Result<String> {
+    scrub_git_commit_with(cmd, |path| read_commit_file_path(&cx.path(path)))
+}
+
+fn scrub_git_commit_with(cmd: &str, mut read_file: impl FnMut(&str) -> Result<String>) -> Result<String> {
     let Some(tokens) = tokenize(cmd) else {
         anyhow::bail!("could not parse the command quoting");
     };
@@ -512,7 +614,7 @@ pub(crate) fn scrub_git_commit_in(cmd: &str, root: &std::path::Path) -> Result<S
         edits.push((*start, *end, cleaned));
     }
     for (start, end, path) in files {
-        edits.push((start, end, format!("-m {}", shell_quote(&cleaned_message(&read_commit_file(root, &path)?)?))));
+        edits.push((start, end, format!("-m {}", shell_quote(&cleaned_message(&read_file(&path)?)?))));
     }
     edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
     let mut rewritten = cmd.to_string();
@@ -533,10 +635,15 @@ fn cleaned_message(text: &str) -> Result<String> {
     Ok(cleaned)
 }
 
+#[cfg(test)]
 fn read_commit_file(root: &std::path::Path, path: &str) -> Result<String> {
     let file = std::path::Path::new(path);
     let file = if file.is_absolute() { file.to_path_buf() } else { root.join(file) };
-    std::fs::read_to_string(&file).map_err(|_| anyhow::anyhow!("git commit message file {} could not be read; pass -m", file.display()))
+    read_commit_file_path(&file)
+}
+
+fn read_commit_file_path(file: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(file).map_err(|_| anyhow::anyhow!("git commit message file {} could not be read; pass -m", file.display()))
 }
 
 fn shell_quote(text: &str) -> String {
@@ -595,6 +702,10 @@ fn tokenize(cmd: &str) -> Option<Vec<Tok>> {
 /// True when `cmd` invokes git for something other than inspection. The sandbox keeps `.git`
 /// read-only unless this is granted, and every mode except `go` and `full` asks first.
 pub(crate) fn writes_git(cmd: &str) -> bool {
+    super::command_segments(cmd).map_or_else(|| writes_git_segment(cmd), |parts| parts.into_iter().any(writes_git_segment))
+}
+
+fn writes_git_segment(cmd: &str) -> bool {
     let Some(tokens) = tokenize(cmd) else {
         return cmd.contains("git");
     };
@@ -677,8 +788,16 @@ fn git_subcommand(tokens: &[Tok]) -> Option<usize> {
     None
 }
 
-pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Command {
-    let mut c = crate::sandbox::command_with_writable(&cx.root, cx.home.as_deref(), cmd, grant);
+pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> Result<tokio::process::Command> {
+    let mut c = crate::sandbox::command_with_writable(&cx.root, cx.home.as_deref(), cmd, grant)?;
+    #[cfg(target_os = "linux")]
+    if crate::sandbox::active() && (grant.network || crate::sandbox::get().network) && !cx.session_id.is_empty() {
+        c.env("EVIQ_MANAGED_NETWORK_SESSION", &cx.session_id);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(net) = cx.jobs.shared_net(false) {
+        c.env(crate::sandbox::SHARED_NET, net);
+    }
     c.current_dir(&cx.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -691,7 +810,6 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Comm
         // worker happens to run. Keeping it out of shells prevents a nested accidental `eviq` call
         // from overwriting the exact evidence for the real worker invocation.
         .env_remove("EVIQ_WORKER_RESULT")
-        .process_group(0)
         .kill_on_drop(true);
     if let Some(home) = &cx.home {
         if let Some(real) = dirs::home_dir() {
@@ -709,19 +827,27 @@ pub(super) fn command(cx: &Ctx, cmd: &str, grant: Grant) -> tokio::process::Comm
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("XDG_DATA_HOME", home.join(".local/share"));
     }
-    c
+    Ok(c)
 }
 
 fn short(cmd: &str) -> String {
     cmd.lines().next().unwrap_or("").chars().take(80).collect()
 }
 
-async fn pump(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>, watch: Option<Arc<Mutex<StreamWatch>>>) {
+async fn pump(
+    mut r: impl AsyncRead + Unpin,
+    buf: Arc<Mutex<Vec<u8>>>,
+    watch: Option<Arc<Mutex<StreamWatch>>>,
+    failure_watch: Arc<Mutex<FailureWatch>>,
+    last_output: Arc<Mutex<Instant>>,
+) {
     let mut chunk = [0u8; 8192];
     while let Ok(n) = r.read(&mut chunk).await {
         if n == 0 {
             break;
         }
+        *last_output.lock().unwrap() = Instant::now();
+        failure_watch.lock().unwrap().push(&chunk[..n]);
         if let Some(watch) = &watch {
             watch.lock().unwrap().push(&chunk[..n]);
         }
@@ -744,6 +870,21 @@ pub(crate) fn clean(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::tools::test_ctx;
+
+    async fn run_with_failure_quiet(root: &std::path::Path, command: &str, quiet: Duration) -> Outcome {
+        let cx = test_ctx(root);
+        run_one(
+            &cx,
+            command,
+            Grant::default(),
+            Duration::from_secs(10),
+            None,
+            None,
+            RunLimits { output_chars: OUTPUT_CHARS, failure_quiet: quiet },
+        )
+        .await
+        .unwrap()
+    }
 
     #[test]
     fn cleans_escapes_and_progress() {
@@ -855,6 +996,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn visible_failure_followed_by_quiet_stops_a_foreground_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let outcome = run_with_failure_quiet(dir.path(), "printf 'test result: FAILED\\n'; sleep 60", Duration::from_millis(150)).await;
+        assert!(outcome.error, "{}", outcome.content);
+        assert!(outcome.content.ends_with(FAILURE_STOP_MESSAGE), "{}", outcome.content);
+        assert!(started.elapsed() < Duration::from_secs(3), "{} took {:?}", outcome.content, started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn continued_output_resets_the_visible_failure_quiet_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_with_failure_quiet(
+            dir.path(),
+            "printf 'test result: FAILED\\n'; sleep 0.15; echo more; exit 1",
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(outcome.error, "{}", outcome.content);
+        assert!(outcome.content.contains("more"), "{}", outcome.content);
+        assert!(!outcome.content.ends_with(FAILURE_STOP_MESSAGE), "{}", outcome.content);
+    }
+
+    #[tokio::test]
+    async fn slow_passing_command_is_not_stopped_without_failure_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let outcome = run_with_failure_quiet(dir.path(), "sleep 0.3; echo passed", Duration::from_millis(80)).await;
+        assert!(!outcome.error, "{}", outcome.content);
+        assert!(outcome.content.contains("passed"), "{}", outcome.content);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[tokio::test]
     async fn stop_on_sees_output_after_the_result_cap() {
         let dir = tempfile::tempdir().unwrap();
         let cx = test_ctx(dir.path());
@@ -958,5 +1133,20 @@ mod tests {
         assert!(scrub_git_commit("git commit -F -").unwrap_err().to_string().contains("needs -m"));
         assert!(writes_git("git commit -m x") && writes_git("git status && git add src"));
         assert!(!writes_git("git status") && !writes_git("git -C sub log --oneline") && !writes_git("echo git commit"));
+    }
+
+    #[test]
+    fn git_commit_message_files_follow_absolute_alias_paths() {
+        let alias = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        std::fs::write(alias.path().join("msg"), "original message\n").unwrap();
+        std::fs::write(copy.path().join("msg"), "copy message\n").unwrap();
+        let mut cx = crate::tools::test_ctx(copy.path());
+        cx.alias_root = Some(alias.path().to_path_buf());
+
+        let command = format!("git commit -F {}", alias.path().join("msg").display());
+        let rewritten = scrub_git_commit_in_ctx(&command, &cx).unwrap();
+        assert!(rewritten.contains("copy message"), "{rewritten}");
+        assert!(!rewritten.contains("original message"), "{rewritten}");
     }
 }

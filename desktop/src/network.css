@@ -1,0 +1,24 @@
+.network-mode, .network-rule { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.page h2, .page h3 { margin: 0 0 5px; }
+.page section { margin-top: 20px; }
+.page .hint { margin: 3px 0 10px; }
+.network-mode, .network-policy > section { padding: 14px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--bg); }
+.network-policy { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.network-policy form { display: flex; flex-wrap: wrap; gap: 8px; }
+.page input:not([type=checkbox]) { min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--r-xs); background: var(--raised); color: var(--ink); }
+.network-switch { display: inline-flex; gap: 8px; align-items: center; flex: none; min-width: 84px; background: transparent; border-color: transparent; }
+.switch-track { display: inline-flex; align-items: center; width: 36px; height: 20px; border-radius: var(--r-xl); border: 1px solid var(--muted); background: var(--bg); }
+.switch-track::before { content: ""; width: 14px; height: 14px; margin-left: 2px; border-radius: 50%; background: var(--muted); transition: transform var(--fast) var(--ease); }
+.network-switch[aria-checked="true"] .switch-track { border-color: var(--ok); background: var(--ok); }
+.network-switch[aria-checked="true"] .switch-track::before { background: var(--bg); transform: translateX(16px); }
+.network-policy input { flex: 1; width: 110px; }
+.network-rule { margin-top: 8px; }
+.network-rule code { flex: 1; overflow-wrap: anywhere; }
+.connection-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; padding: 9px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.connection-row small { color: var(--muted); }
+.timeline-pictures { grid-column: 1 / -1; padding: 6px 0; }
+.timeline-pictures summary { cursor: pointer; color: var(--muted); }
+.timeline-pictures img { display: block; max-width: 100%; height: auto; margin-top: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); }
+.connection-verdict, .network-live { color: var(--muted); letter-spacing: .05em; font-size: .75rem; text-transform: uppercase; }
+.connection-allowed { color: var(--add); }
+@media (max-width: 650px) { .network-policy { grid-template-columns: 1fr; gap: 0; } }

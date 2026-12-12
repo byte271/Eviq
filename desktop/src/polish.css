@@ -1,0 +1,49 @@
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --text-xs: .72rem;
+  --text-sm: .85rem;
+  --text-base: 1rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.55rem;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ink) 30.9%, var(--bg)) transparent;
+}
+
+.side, .review, .timeline { scrollbar-gutter: stable; }
+.timeline, .chat-head, .composer { padding-inline: var(--space-5); }
+.side, .review { padding: var(--space-4) var(--space-3); gap: var(--space-1); }
+.top, .chat-head { gap: var(--space-3); }
+.top { padding-inline: var(--space-4); }
+.setup { gap: var(--space-4); padding: var(--space-6); }
+.provider form, .modal { padding: var(--space-5); gap: var(--space-4); }
+.actions { gap: var(--space-2); }
+.message, .step, .approval { padding: var(--space-3) var(--space-4); margin-bottom: var(--space-2); }
+.empty, .review-empty { gap: var(--space-3); }
+.empty h2 { font-size: var(--text-xl); }
+.empty p, .review-empty p, .step summary { font-size: var(--text-sm); }
+.compose-actions > span, .context, .count { font-size: var(--text-xs); }
+.chat-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-lg); }
+.chat-head .context { flex-shrink: 0; }
+.pane-heading button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; }
+.step[open], .approval { box-shadow: var(--shadow-1); }
+.step[open] summary { margin-bottom: var(--space-2); }
+.review-empty { display: grid; place-items: center; margin-top: var(--space-5); }
+.choice, .provider form, .message, .step, .approval, .modal {
+  animation-name: surface-enter;
+  animation-timing-function: var(--ease);
+  animation-fill-mode: both;
+}
+.provider form, .message, .step, .approval, .modal { animation-duration: var(--normal); }
+.choice { animation-duration: 450ms; }
+.reaction { color: var(--accent); font: 1.1rem/1.5 var(--mono); }
+.welcome-art svg { width: 58%; height: 58%; color: var(--accent); filter: drop-shadow(0 0 12px color-mix(in srgb, var(--ink) 33.3%, transparent)); }
+
+@keyframes surface-enter {
+  from { opacity: 0; translate: 0 -7px; }
+  to { opacity: 1; translate: 0 0; }
+}
