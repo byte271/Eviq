@@ -153,6 +153,7 @@ pub struct Settings {
     pub(crate) ecosystem: crate::ecosystem::Ecosystem,
     pub system: String,
     pub max_tokens: u32,
+    pub max_output: Option<u32>,
     pub thinking: Option<u32>,
     pub temperature: Option<f32>,
     pub context: usize,
@@ -287,6 +288,11 @@ fn list_short(paths: &[String]) -> String {
 
 /// Tools the agent itself answers rather than the toolbox; call repair leaves them alone.
 const AGENT_TOOLS: [&str; 7] = ["task", "ask", "remember", "changes", "revert", "recall", "tool_catalog"];
+
+struct ExecutionState<'a> {
+    repeat_note: Option<String>,
+    failing_calls: &'a mut std::collections::HashMap<(String, String), usize>,
+}
 
 impl Agent {
     pub fn new(provider: Arc<crate::provider::Provider>, store: Store, session: Session, policy: Policy, settings: Settings) -> Self {
@@ -816,7 +822,6 @@ impl Agent {
         });
         let mut prompted = false;
         let mut proof_requested = false;
-        let mut truncations = 0;
         let mut check_retries = 0;
         let mut empty_replies = 0;
         let mut malformed_actions = 0;
@@ -824,6 +829,7 @@ impl Agent {
         let mut cognitive_resets = 0;
         // Identical read-only calls since the workspace last changed; their results cannot differ.
         let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut failing_calls: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
         let mut applied_mutations: BTreeSet<String> = BTreeSet::new();
         let mut overflows = 0;
         // Overflow retries compress harder within this turn, but must not narrow the provider's
@@ -837,6 +843,8 @@ impl Agent {
         let mut sent_back = 0;
         let mut retry_temperature = None;
         let mut repair_output_budget = None;
+        let mut output_limit_retries = 0;
+        let mut output_retry_budget = None;
         let mut thinking_interruptions = 0;
         let mut oracle_rounds = 0;
         let mut oracle_feedback: Option<String> = None;
@@ -933,9 +941,9 @@ impl Agent {
             } else {
                 self.specs()
             };
-            let mut max_out = repair_output_budget.unwrap_or(self.settings.max_tokens);
+            let mut max_out = output_retry_budget.unwrap_or_else(|| repair_output_budget.unwrap_or(self.settings.max_tokens));
             if self.provider.is_local() {
-                max_out = output_budget(max_out.min(self.settings.max_tokens), compression_context);
+                max_out = output_budget(max_out, compression_context);
             }
             // Reserve system/tool-schema space and a bounded share for generation before deciding
             // how much conversation can be sent. The 90% target leaves margin for tokenizer
@@ -1152,10 +1160,6 @@ impl Agent {
                 }
                 Err(e) => return Err(e),
             };
-            if oracle_call.is_none() {
-                let measured = (done.usage.input + done.usage.cache_read + done.usage.cache_write) / oracle_samples.max(1) as u64;
-                self.update_scale(&req, measured);
-            }
             self.session.record(Record::Usage { u: done.usage })?;
             host.event(Event::Usage { usage: done.usage });
             let hit_limit = done.stop == Stop::MaxTokens;
@@ -1218,6 +1222,10 @@ impl Agent {
             let mut calls: Vec<(String, String, Value)> =
                 message.tool_uses().map(|(id, name, input)| (id.to_string(), name.to_string(), input.clone())).collect();
             let text = message.text();
+            if oracle_call.is_none() && (!hit_limit || !calls.is_empty()) {
+                let measured = (done.usage.input + done.usage.cache_read + done.usage.cache_write) / oracle_samples.max(1) as u64;
+                self.update_scale(&req, measured);
+            }
             if self.settings.small_model
                 && !hit_limit
                 && let Some((raw_name, raw_input)) = displayed_tool_call(&text)
@@ -1243,6 +1251,28 @@ impl Agent {
                 host.event(Event::Notice {
                     text: format!("Small-model protocol: running only the first action; dropped {dropped} extra call(s)."),
                 });
+            }
+            if !hit_limit || !calls.is_empty() {
+                output_limit_retries = 0;
+                output_retry_budget = None;
+            }
+            if hit_limit && calls.is_empty() {
+                if output_limit_retries >= 2 {
+                    bail!("Incomplete: the response hit the output token limit.");
+                }
+                output_limit_retries += 1;
+                let next = max_out.saturating_mul(2).min(65_536).min(self.settings.max_output.unwrap_or(u32::MAX));
+                output_retry_budget = Some(next);
+                if output_limit_retries == 1 {
+                    host.event(Event::Notice { text: format!("The model used its whole output budget; retrying with {next} tokens.") });
+                } else {
+                    self.session.record(Record::Msg {
+                        m: Message::user_text(
+                            "[Eviq] Your reasoning used the whole output budget before you acted. Think briefly, then give the next tool call or the final answer now.",
+                        ),
+                    })?;
+                }
+                continue;
             }
             if calls.is_empty() && text.trim().is_empty() {
                 if self.settings.small_model && empty_replies < 2 {
@@ -1365,17 +1395,6 @@ impl Agent {
                     continue;
                 }
                 bail!("Incomplete: the model repeatedly wrote malformed ACTION blocks instead of completing the task.");
-            }
-            if hit_limit && calls.is_empty() {
-                if self.settings.small_model && truncations < 2 {
-                    truncations += 1;
-                    host.event(Event::Notice { text: "The response hit the output limit; asking for one short action.".into() });
-                    self.session.record(Record::Msg {
-                        m: Message::user_text("[Eviq] Your output was truncated. Reply with exactly one complete tool call and no prose."),
-                    })?;
-                    continue;
-                }
-                bail!("Incomplete: the response hit the output token limit.");
             }
             if stalled && nudges >= 2 {
                 bail!("Incomplete: the model repeatedly produced an action or fenced repair that Eviq could not apply safely.");
@@ -1733,7 +1752,16 @@ impl Agent {
             }
             let before = evidence;
             let oracle_installed = oracle_call.is_some();
-            let changed = self.execute(calls, note, &mut evidence, verification_required, check_hint.as_deref(), host).await?;
+            let changed = self
+                .execute(
+                    calls,
+                    ExecutionState { repeat_note: note, failing_calls: &mut failing_calls },
+                    &mut evidence,
+                    verification_required,
+                    check_hint.as_deref(),
+                    host,
+                )
+                .await?;
             if oracle_installed && evidence != Evidence::Clear {
                 // The oracle proved the candidate in a private copy, but completion evidence must
                 // come from the real workspace after hooks and actuation. Run the same check once
@@ -1844,17 +1872,19 @@ impl Agent {
             None
         };
         if let Some(verification_cmd) = verification_cmd {
-            if self.settings.small_model && o.error && shell_commands.len() == 1 && crate::proof::pytest_reported_failures(&o.content) {
+            let ok = !o.error && !crate::brief::output_shows_failure(&o.content);
+            if self.settings.small_model && !ok && shell_commands.len() == 1 && crate::proof::pytest_reported_failures(&o.content) {
                 self.small_unverified_paths.clear();
             }
             let mut brief = self.brief.lock().unwrap();
             if *mutated_before_check {
-                brief.record_check_after_mutation(verification_cmd, !o.error, &o.content);
+                brief.record_check_after_mutation(verification_cmd, ok, &o.content);
             } else {
-                brief.record_check(verification_cmd, !o.error, &o.content);
+                brief.record_check(verification_cmd, ok, &o.content);
             }
         } else if name == "diagnostics" {
-            self.brief.lock().unwrap().record_check("diagnostics", !o.error, &o.content);
+            let ok = !o.error && !crate::brief::output_shows_failure(&o.content);
+            self.brief.lock().unwrap().record_check("diagnostics", ok, &o.content);
         }
         if foreground && self.settings.check.is_none() && shell_commands.iter().any(|command| check_hint == Some(*command)) {
             // The model independently chose the check named in the prompt. From this
@@ -1954,14 +1984,14 @@ impl Agent {
     async fn execute(
         &mut self,
         calls: Vec<(String, String, Value)>,
-        repeat_note: Option<String>,
+        state: ExecutionState<'_>,
         evidence: &mut Evidence,
         verification_required: bool,
         check_hint: Option<&str>,
         host: &mut dyn Host,
     ) -> Result<bool> {
         let cancel = self.ctx.cancel.clone();
-        let block_repeats = repeat_note.is_some() && self.settings.small_model;
+        let block_repeats = state.repeat_note.is_some() && self.settings.small_model;
         let mut results: Vec<(String, String, Outcome)> = Vec::with_capacity(calls.len());
         let source_path = |p: &str| {
             matches!(
@@ -2310,6 +2340,23 @@ impl Agent {
             results.push((id.clone(), title, outcome));
             i += 1;
         }
+        let mut failure_notes = Vec::new();
+        for ((_, name, _), (_, _, outcome)) in calls.iter().zip(&results) {
+            if !outcome.error {
+                continue;
+            }
+            let count = state.failing_calls.entry((name.clone(), outcome.content.clone())).or_default();
+            *count += 1;
+            if *count >= 5 {
+                bail!("Stuck: `{name}` failed 5 times with: {}", outcome.content);
+            }
+            if *count == 3 {
+                failure_notes.push(format!(
+                    "[Eviq] `{name}` keeps failing with the same error: {}. Use a different tool or finish with what you have.",
+                    outcome.content
+                ));
+            }
+        }
         let mut blocks = Vec::with_capacity(results.len());
         let mut rollback_snap = None;
         let mut images = Vec::new();
@@ -2320,10 +2367,11 @@ impl Agent {
             blocks.push(Block::ToolResult { id, content: o.content, is_error: o.error });
         }
         blocks.extend(images);
-        if let Some(note) = repeat_note {
+        if let Some(note) = state.repeat_note {
             host.event(Event::Notice { text: "The model is repeating identical calls; asking it to change course.".into() });
             blocks.push(Block::Text { text: note });
         }
+        blocks.extend(failure_notes.into_iter().map(|text| Block::Text { text }));
         if changed
             && self.depth == 0
             && !cancel.is_fired()
@@ -2454,7 +2502,8 @@ impl Agent {
                 _ => {}
             }
             let Some(tool) = self.tools.get(name) else {
-                return Outcome::fail(format!("Unknown tool `{name}`."));
+                let names = self.tools.specs().into_iter().map(|tool| tool.name).collect::<Vec<_>>().join(", ");
+                return Outcome::fail(format!("Unknown tool `{name}`. Your tools: {names}."));
             };
             if tool.effect(&input) == Effect::Write && input.to_string().contains(redact::MARK) {
                 return Outcome::fail(format!(
@@ -6400,6 +6449,7 @@ pub(crate) mod tests {
             ecosystem: Default::default(),
             system: "sys".into(),
             max_tokens: 1000,
+            max_output: None,
             thinking: None,
             temperature: None,
             context: 100_000,
@@ -6421,9 +6471,41 @@ pub(crate) mod tests {
         Agent::new(Arc::new(Provider::Script(Script::new(turns))), store, session, Policy::new(Mode::Guarded, []), settings)
     }
 
+    pub(crate) fn agent_with_stops(dir: &std::path::Path, turns: Vec<(Vec<Block>, crate::message::Stop)>) -> Agent {
+        let mut a = agent(dir, Vec::new());
+        a.provider = Arc::new(Provider::Script(Script::with_stops(turns)));
+        a
+    }
+
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_error_lists_available_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), Vec::new());
+        a.tools.remove("shell");
+        let names = a.tools.specs().into_iter().map(|tool| tool.name).collect::<Vec<_>>().join(", ");
+        let outcome = a.call("shell", json!({"command": "true"})).await;
+        assert_eq!(outcome.content, format!("Unknown tool `shell`. Your tools: {names}."));
+    }
+
+    #[tokio::test]
+    async fn five_identical_tool_failures_add_a_note_then_stop_as_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = (1..=5).map(|n| vec![tool(&format!("shell-{n}"), "shell", json!({"command": "true"}))]).collect();
+        let mut a = agent(dir.path(), turns);
+        a.tools.remove("shell");
+        let names = a.tools.specs().into_iter().map(|tool| tool.name).collect::<Vec<_>>().join(", ");
+        let failure = format!("Unknown tool `shell`. Your tools: {names}.");
+        let note =
+            format!("[Eviq] `shell` keeps failing with the same error: {failure}. Use a different tool or finish with what you have.");
+        let error = a.prompt("run a command", &mut Recorder::default()).await.unwrap_err();
+        assert_eq!(error.to_string(), format!("Stuck: `shell` failed 5 times with: {failure}"));
+        let seen = script(&a).seen.lock().unwrap();
+        assert!(seen[3].messages.iter().any(|message| message.text().contains(&note)), "{:?}", seen[3].messages);
     }
 
     #[tokio::test]
@@ -6804,7 +6886,10 @@ pub(crate) mod tests {
         let mut host = Recorder { deny: Some("not this file".into()), ..Default::default() };
         let calls = vec![("r".into(), "read".into(), json!({"path":"alias.py"}))];
         let mut evidence = Evidence::Clear;
-        a.execute(calls, None, &mut evidence, false, None, &mut host).await.unwrap();
+        let mut failing_calls = std::collections::HashMap::new();
+        a.execute(calls, ExecutionState { repeat_note: None, failing_calls: &mut failing_calls }, &mut evidence, false, None, &mut host)
+            .await
+            .unwrap();
         assert_eq!(host.asked, 1);
         for (tool, input) in
             [("grep", json!({"pattern":"external_fixture"})), ("outline", json!({})), ("search", json!({"query":"/external_fixture/"}))]
@@ -6837,7 +6922,17 @@ pub(crate) mod tests {
         let calls = [("create", "sub/../new.txt"), ("replace", "./new.txt"), ("another", "other.txt")]
             .map(|(id, path)| (id.into(), "write".into(), json!({"path": path, "content": id})))
             .to_vec();
-        a.execute(calls, None, &mut Evidence::Clear, false, None, &mut host).await.unwrap();
+        let mut failing_calls = std::collections::HashMap::new();
+        a.execute(
+            calls,
+            ExecutionState { repeat_note: None, failing_calls: &mut failing_calls },
+            &mut Evidence::Clear,
+            false,
+            None,
+            &mut host,
+        )
+        .await
+        .unwrap();
         assert_eq!(host.0, [a.root().join("new.txt").display().to_string(), a.root().join("other.txt").display().to_string()]);
         assert_eq!(std::fs::read_to_string(a.root().join("new.txt")).unwrap(), "replace");
     }
@@ -6871,7 +6966,17 @@ pub(crate) mod tests {
         std::fs::create_dir(&outside).unwrap();
         let mut host = ReplaceParent { parent, outside: outside.clone(), asked: false };
         let calls = vec![("w".into(), "write".into(), json!({"path": "parent/new.txt", "content": "hello"}))];
-        a.execute(calls, None, &mut Evidence::Clear, false, None, &mut host).await.unwrap();
+        let mut failing_calls = std::collections::HashMap::new();
+        a.execute(
+            calls,
+            ExecutionState { repeat_note: None, failing_calls: &mut failing_calls },
+            &mut Evidence::Clear,
+            false,
+            None,
+            &mut host,
+        )
+        .await
+        .unwrap();
         assert!(host.asked);
         assert!(!outside.join("new.txt").exists());
     }
@@ -6908,7 +7013,17 @@ pub(crate) mod tests {
         a.policy = Policy::new(Mode::Full, [command.to_owned()]);
         let mut host = Recorder::default();
         let calls = vec![("s".into(), "shell".into(), json!({"command": command}))];
-        a.execute(calls, None, &mut Evidence::Clear, false, None, &mut host).await.unwrap();
+        let mut failing_calls = std::collections::HashMap::new();
+        a.execute(
+            calls,
+            ExecutionState { repeat_note: None, failing_calls: &mut failing_calls },
+            &mut Evidence::Clear,
+            false,
+            None,
+            &mut host,
+        )
+        .await
+        .unwrap();
         assert_eq!(host.asked, 0);
         assert!(protected.is_dir());
         assert!(host.events.iter().any(|e| matches!(
@@ -6948,6 +7063,69 @@ pub(crate) mod tests {
         a.prompt("say done", &mut Recorder::default()).await.unwrap();
         let seen = script(&a).seen.lock().unwrap();
         assert_eq!(seen[0].max_tokens, 32_000);
+    }
+
+    #[tokio::test]
+    async fn max_tokens_retries_at_double_budget_without_storing_discarded_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent_with_stops(
+            dir.path(),
+            vec![
+                (vec![Block::Text { text: "discard this truncated reply".into() }], crate::message::Stop::MaxTokens),
+                (vec![tool("read-1", "read", json!({"path": "a.txt"}))], crate::message::Stop::ToolUse),
+                (vec![Block::Text { text: "Done.".into() }], crate::message::Stop::EndTurn),
+            ],
+        );
+        let mut host = Recorder::default();
+        a.prompt("read the file", &mut host).await.unwrap();
+
+        let requests = script(&a).seen.lock().unwrap();
+        assert_eq!(requests[0].max_tokens, 1000);
+        assert_eq!(requests[1].max_tokens, 2000);
+        assert!(!requests[1].messages.iter().any(|m| m.text().contains("discard this truncated reply")));
+        assert!(!a.session.messages.iter().any(|m| m.text().contains("discard this truncated reply")));
+        assert!(host.events.iter().any(
+            |event| matches!(event, Event::Notice { text } if text == "The model used its whole output budget; retrying with 2000 tokens.")
+        ));
+    }
+
+    #[tokio::test]
+    async fn repeated_max_tokens_records_the_reasoning_nudge_then_bails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent_with_stops(
+            dir.path(),
+            vec![
+                (vec![Block::Text { text: String::new() }], crate::message::Stop::MaxTokens),
+                (vec![Block::Text { text: "still truncated".into() }], crate::message::Stop::MaxTokens),
+                (vec![Block::Text { text: "again".into() }], crate::message::Stop::MaxTokens),
+            ],
+        );
+        let err = a.prompt("do the task", &mut Recorder::default()).await.unwrap_err();
+        assert!(err.to_string().contains("Incomplete: the response hit the output token limit."));
+        let nudge = "[Eviq] Your reasoning used the whole output budget before you acted. Think briefly, then give the next tool call or the final answer now.";
+        assert!(
+            script(&a).seen.lock().unwrap()[2].messages.iter().any(|m| m.text().contains(nudge)),
+            "{:?}",
+            script(&a).seen.lock().unwrap()[2].messages.iter().map(Message::text).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn max_tokens_with_truncated_prose_is_retried_and_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent_with_stops(
+            dir.path(),
+            vec![
+                (vec![Block::Text { text: "partial prose".into() }], crate::message::Stop::MaxTokens),
+                (vec![Block::Text { text: "Complete answer.".into() }], crate::message::Stop::EndTurn),
+            ],
+        );
+        a.prompt("answer this", &mut Recorder::default()).await.unwrap();
+
+        let requests = script(&a).seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].max_tokens, 2000);
+        assert!(!a.session.messages.iter().any(|m| m.text() == "partial prose"));
     }
 
     #[tokio::test]

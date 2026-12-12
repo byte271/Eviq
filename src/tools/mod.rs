@@ -419,6 +419,17 @@ impl Toolbox {
         tb
     }
 
+    pub fn for_scratch(&self) -> Self {
+        let mut tb = self.clone();
+        tb.tools.retain(|t| {
+            matches!(
+                t.spec().name.as_str(),
+                "read" | "find" | "grep" | "search" | "outline" | "focus" | "note" | "recall" | "shell" | "jobs" | "diagnostics"
+            )
+        });
+        tb
+    }
+
     pub fn retain(&mut self, names: &[String]) {
         self.tools.retain(|t| names.iter().any(|n| *n == t.spec().name));
     }
