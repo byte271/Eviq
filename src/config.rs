@@ -57,9 +57,11 @@ pub struct Config {
     /// Enable the isolated Linux computer tool. Off by default.
     pub computer: Option<bool>,
     /// Save isolated computer screenshots in the local action timeline. Off by default.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub computer_picture: Option<bool>,
     /// Absolute executable paths for applications allowed in the isolated computer session.
     #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub computer_apps: std::collections::BTreeMap<String, PathBuf>,
     /// `ask` (default) asks before each subagent starts; `auto` starts them without asking.
     pub subagents: Option<String>,

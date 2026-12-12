@@ -13,7 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use anyhow::Context;
 use anyhow::Result;
 

@@ -245,6 +245,7 @@ pub struct Jobs {
     pass_through: AtomicBool,
     passes: Mutex<std::collections::HashMap<(usize, u16), std::process::Child>>,
     /// The session's offline network, made when the first job starts. See `sandbox::hold_net`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     net: Mutex<Option<(std::process::Child, String)>>,
 }
 

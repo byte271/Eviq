@@ -184,11 +184,13 @@ impl Client {
     }
 
     async fn send(&self, msg: &Value) -> Result<()> {
+        #[cfg(target_os = "linux")]
         let stdio = match &self.transport {
             Transport::Stdio(stdio) => stdio,
-            #[cfg(target_os = "linux")]
             Transport::Http(http) => return http.post(msg, None, Duration::from_secs(10)).await.map(|_| ()),
         };
+        #[cfg(not(target_os = "linux"))]
+        let Transport::Stdio(stdio) = &self.transport;
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');
         let mut w = stdio.stdin.lock().await;
@@ -200,11 +202,13 @@ impl Client {
     pub async fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        #[cfg(target_os = "linux")]
         let stdio = match &self.transport {
             Transport::Stdio(stdio) => stdio,
-            #[cfg(target_os = "linux")]
             Transport::Http(http) => return http.post(&msg, Some(id), limit).await,
         };
+        #[cfg(not(target_os = "linux"))]
+        let Transport::Stdio(stdio) = &self.transport;
         let (tx, rx) = oneshot::channel();
         stdio.pending.lock().unwrap().insert(id, tx);
         if let Err(err) = self.send(&msg).await {
