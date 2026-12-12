@@ -710,14 +710,18 @@ async fn send_prompt(
     Ok(())
 }
 
-/// Hands a note typed while the agent works to the lead agent, or to one team member.
+/// Hands a note typed while the agent works to the lead agent. Team conversations are read-only.
 #[tauri::command]
 async fn steer(state: State<'_, Desktop>, member: Option<u32>, text: String) -> Result<(), String> {
+    // Conversations between Eviq and its team members are read-only for the user.
+    if member.is_some() {
+        return Err("Team conversations are read-only. Tell Eviq instead.".into());
+    }
     let text = text.trim();
     if text.is_empty() || text.len() > 8_000 {
         return Err("A note must be between 1 and 8000 bytes.".into());
     }
-    let mut line = serde_json::to_vec(&json!({"type": "steer", "member": member, "text": text})).map_err(|_| "Invalid note.")?;
+    let mut line = serde_json::to_vec(&json!({"type": "steer", "member": null, "text": text})).map_err(|_| "Invalid note.")?;
     line.push(b'\n');
     let mut turn = state.turn.lock().await;
     let turn = turn.as_mut().ok_or("Eviq has already finished; send this as a new message.")?;

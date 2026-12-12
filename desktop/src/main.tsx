@@ -29,7 +29,7 @@ import "./polish.css";
 import "./home.css";
 
 const Markdown = lazy(() => import("./markdown"));
-import { MemberSession, TeamStart, TeamPanel, fullName, logged, person, type Entry, type Member, type Plan } from "./team";
+import { Conversation, MemberSession, ReadOnlyBar, TeamStart, logged, person, type Entry, type Member, type Plan } from "./team";
 import { catalogue, describe, type Entry as Listing } from "./catalogue";
 const NetworkPanel = lazy(() => import("./network"));
 const McpPanel = lazy(() => import("./mcp"));
@@ -90,7 +90,8 @@ type Session = { id: string; title: string; parent?: string | null };
 type Service = { holder: number; id: number; command: string; ports: number[]; keep: boolean; reachable: boolean; started: number };
 /** A side question: answered from the conversation and kept out of it. */
 type Aside = { quote: string; question: string; answer: string; asked: boolean; live: boolean };
-type Message = { role: "user" | "assistant" | "step" | "thought"; text: string; at?: number; end?: number };
+/** A `member` message marks where Eviq started a conversation with a team member; its text is the member id. */
+type Message = { role: "user" | "assistant" | "step" | "thought" | "member"; text: string; at?: number; end?: number };
 type Diff = { path: string; before: string; after: string };
 type AgentEvent =
   | { type: "session"; id: string; context_limit: number }
@@ -261,6 +262,10 @@ function App() {
   let dock: HTMLDivElement | undefined;
   let composer: HTMLTextAreaElement | undefined;
   let pinned = true;
+  /** Each turn's core numbers its members from zero, so ids are kept apart per turn. */
+  let teamRun = 0, mainScroll = 0;
+  /** Back from a member's conversation to where you were in the main one. */
+  function leaveMember() { setOpenMember(undefined); requestAnimationFrame(() => timeline?.scrollTo({ top: mainScroll })); }
 
   const calm = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const home = () => messages().length === 0 && !busy() && !session();
@@ -474,9 +479,10 @@ function App() {
   });
   /** The conversation as shown: what Eviq did between two replies is one folded group, not a row per step. */
   const blocks = createMemo(() => {
-    const out: ({ role: "user" | "assistant"; text: string } | { role: "work"; items: Work[] })[] = [];
+    const out: ({ role: "user" | "assistant"; text: string } | { role: "work"; items: Work[] } | { role: "member"; id: number })[] = [];
     for (const message of messages()) {
       if (message.role === "user" || message.role === "assistant") { out.push({ role: message.role, text: message.text }); continue; }
+      if (message.role === "member") { out.push({ role: "member", id: Number(message.text) }); continue; }
       const step = message.role === "step" ? steps().find(item => item.id === message.text) : undefined;
       const item: Work | undefined = message.role === "thought" ? { kind: "thought", text: message.text, at: message.at ?? 0, end: message.end } : step ? { kind: "step", step } : undefined;
       if (!item) continue;
@@ -502,13 +508,19 @@ function App() {
         setCheckpoints(event.items);
         if (!phoneCheckpoints) setPage("checkpoints");
         break;
-      case "team_plan": setTeamPlan(event); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined); follow(); break;
+      case "team_plan": setTeamPlan(event); follow(); break;
       case "undelivered":
         if (!draft()) { setDraft(event.notes.map(note => note.text).join("\n")); fit(); }
         setNotice("Eviq finished before reading your note. It is back in the box.");
         break;
-      case "team_log": setTeamLog(old => logged(old, event)); if (openMember() === event.id) follow(); break;
-      case "team": setTeamMembers(old => old.some(item => item.id === event.id) ? old.map(item => item.id === event.id ? event : item) : [...old, event]); break;
+      case "team_log": { const entry = { ...event, id: teamRun * 100_000 + event.id }; setTeamLog(old => logged(old, entry)); if (openMember() === entry.id) follow(); break; }
+      case "team": {
+        const id = teamRun * 100_000 + event.id, known = teamMembers().find(item => item.id === id), at = Date.now();
+        const next: Member = { ...event, id, started: known?.started ?? at, ended: event.state === "working" ? undefined : known?.ended ?? at };
+        setTeamMembers(old => known ? old.map(item => item.id === id ? next : item) : [...old, next]);
+        if (!known) { setMessages(old => [...old, { role: "member", text: String(id) }]); follow(); }
+        break;
+      }
       case "captcha_start": setPage(undefined); setCaptcha(event); break;
       case "captcha_frame": setCaptcha(old => old && { ...old, png: event.png }); break;
       case "captcha_end": setCaptcha(undefined); break;
@@ -588,6 +600,7 @@ function App() {
 
   onMount(() => {
     const keys = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && openMember() !== undefined && !page() && !e.defaultPrevented) { leaveMember(); return; }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b" && screen() === "workspace") { e.preventDefault(); fold(); }
       const step = (e.ctrlKey || e.metaKey) && !e.altKey ? ({ "=": 1, "+": 1, "-": -1, "_": -1, "0": 0 } as const)[e.key] : undefined;
       if (step !== undefined) { e.preventDefault(); zoomBy(step); }
@@ -808,17 +821,14 @@ function App() {
     { label: "Ask on the side", icon: "spark", run: () => openAside(picked) },
   ];
 
-  /** While Eviq works, what you type goes to it, or to the team member you have open, at its next step. */
+  /** While Eviq works, what you type reaches it at its next step. Members hear only from Eviq. */
   async function interject() {
     const text = draft().trim();
-    const to = member();
     if (!text) return;
-    if (to && to.state !== "working") { setNotice(`${person(to.member)} has finished. Go back to tell Eviq instead.`); return; }
     try {
-      await invoke("steer", { member: to?.id ?? null, text });
+      await invoke("steer", { member: null, text });
       setDraft(""); fit(); setNotice("");
-      if (to) setTeamLog(old => [...old, { id: to.id, kind: "user", text, pending: true }]);
-      else setMessages(old => [...old, { role: "user", text }]);
+      setMessages(old => [...old, { role: "user", text }]);
       pinned = true; follow();
     } catch (error) { setNotice(String(error)); }
   }
@@ -857,7 +867,7 @@ function App() {
     if (held === undefined) { liftDraft(prompt); setSentPulse(true); }
     glide(() => {
       if (held === undefined) setDraft("");
-      setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice(""); setTeamPlan(undefined); setTeamMembers([]); setTeamLog([]); setOpenMember(undefined);
+      setBusy(true); setIssue(""); setReply(""); setDone(false); setNotice(""); setTeamPlan(undefined); setOpenMember(undefined); teamRun++;
       if (ecosystem() !== "claude-code" || prompt !== "/compact") setMessages(old => [...old, { role: "user", text: prompt }]);
       fit();
     });
@@ -955,13 +965,6 @@ function App() {
       if (busy()) {
         if (cmd.type === "later" && text && !text.startsWith("/") && mode() !== "full" && queue().length < 30) {
           setQueue(old => [...old, text]);
-          return;
-        }
-        if (cmd.type.startsWith("member:") && text && !approval() && new TextEncoder().encode(text).length <= 12000) {
-          const member = teamMembers().find(item => "member:" + item.id === cmd.type && item.state === "working");
-          if (!member) throw "This agent has finished.";
-          await invoke("steer", { member: member.id, text });
-          setTeamLog(old => [...old, { id: member.id, kind: "user", text, pending: true }]);
           return;
         }
         if (cmd.type !== "steer" || !text || approval() || new TextEncoder().encode(text).length > 12000)
@@ -1339,22 +1342,23 @@ function App() {
           <div class="watermark" aria-hidden="true">eviq</div>
           <div class="timeline" ref={timeline} onScroll={() => { if (timeline) pinned = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80; }}>
             <div class="thread">
-              <Show when={member()}>{open => <MemberSession member={open()} log={teamLog()} back={() => setOpenMember(undefined)} />}</Show>
+              <Show when={member()}>{open => <MemberSession member={open()} log={teamLog()} back={leaveMember} />}</Show>
               <Show when={!member()}>
               <Index each={blocks()}>{(block, index) => {
                 // A slot can change kind when another session is opened, so the kind is tracked and the text and items never assumed.
                 const role = createMemo(() => block().role);
                 const text = () => { const now = block(); return "text" in now ? now.text : ""; };
                 const items = () => { const now = block(); return "items" in now ? now.items : []; };
+                const talk = () => { const now = block(); return "id" in now ? teamMembers().find(item => item.id === now.id) : undefined; };
                 return <Show when={role()} keyed>{now => now === "work"
                   ? <WorkGroup items={items()} live={busy() && !reply() && index === blocks().length - 1} />
+                  : now === "member" ? <Show when={talk()}>{one => <Conversation member={one()} log={teamLog()} open={() => { mainScroll = timeline?.scrollTop ?? 0; setOpenMember(one().id); pinned = true; follow(); }} />}</Show>
                   : <article class={`message ${now}`} onContextMenu={e => { if (!window.getSelection()?.toString().trim() && !(e.target as HTMLElement).closest("pre")) menuAt(e, [
                       { label: now === "user" ? "Copy message" : "Copy reply", icon: "copy", run: () => void navigator.clipboard?.writeText(text()) },
                       ...(now === "user" ? [{ label: "Edit and resend", icon: "pencil" as const, disabled: busy(), run: () => { setDraft(text()); fit(); composer?.focus(); } }] : []),
                     ]); }}><span class="sr-only">{now === "user" ? "You" : "Eviq"}</span><Markdown text={text()} /><Show when={now === "assistant" && closes(index)}><Copy text={text} /></Show></article>}</Show>;
               }}</Index>
               <Show when={reply()}><article class="message assistant"><span class="sr-only">Eviq</span><Markdown text={reply()} /></article></Show>
-              <Show when={teamPlan()}>{plan => <TeamPanel plan={plan()} members={teamMembers()} busy={busy()} open={id => { setOpenMember(id); pinned = true; follow(); }} />}</Show>
               </Show>
               <Show when={planned() && !busy()}>
                 <div class="plan-ready"><span>This is a plan. Nothing has been changed.</span><button type="button" class="quiet" onClick={() => { setPlanned(false); composer?.focus(); }}>Revise</button><button type="button" class="primary" onClick={runPlan}>Run this plan</button></div>
@@ -1399,10 +1403,11 @@ function App() {
                 </li>}</For>
               </ul>
             </Show>
-            <form class="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
-              <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : member() && busy() ? (member()!.state === "working" ? `Tell ${person(member()!.member)} something while it works` : `${fullName(member()!.member)} has finished`) : busy() ? "Tell Eviq something while it works" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
+            <Show when={member()}>{open => <ReadOnlyBar member={open()} back={leaveMember} />}</Show>
+            <form class="composer" hidden={!!member()} onSubmit={e => { e.preventDefault(); void send(); }}>
+              <textarea ref={composer} aria-label="Message for Eviq" placeholder={home() ? "Ask anything, or describe what to build" : busy() ? "Tell Eviq something while it works" : "Reply to Eviq"} rows={1} value={draft()} onInput={e => { setDraft(e.currentTarget.value); fit(); }} onKeyDown={e => {
                 if (e.key === "Tab" && e.shiftKey && !busy()) { e.preventDefault(); togglePlan(); return; }
-                if (busy() && !member() && e.key === "Enter" && e.ctrlKey) { e.preventDefault(); sendLater(); return; }
+                if (busy() && e.key === "Enter" && e.ctrlKey) { e.preventDefault(); sendLater(); return; }
                 const action = composerKey(ecosystem(), e);
                 if (action === "send") { e.preventDefault(); void send(); }
                 if (action === "newline") {
@@ -1436,7 +1441,7 @@ function App() {
                 }))}><span classList={{ "mode-name": true, full: mode() === "full" }}>{modes.find(item => item.value === mode())!.label}</span></Menu>
                 <span class="compose-hint" role="status">{notice() || (busy() ? "" : `${ecosystem() === "claude-code" ? "Alt + Enter" : ecosystem() === "codex" ? "Ctrl + J" : "Shift + Enter"} for a new line`)}</span>
                 <Show when={busy() && draft().trim()}>
-                  <Show when={!member()}><button class="quiet later" type="button" title="Hold this until Eviq finishes, then send it (Ctrl + Enter)" onClick={sendLater}>Send later</button></Show>
+                  <button class="quiet later" type="button" title="Hold this until Eviq finishes, then send it (Ctrl + Enter)" onClick={sendLater}>Send later</button>
                   <button class="send" type="submit" aria-label="Send now" title="Send now: Eviq reads it at its next step (Enter)"><Icon name="send" /></button>
                 </Show>
                 <Show when={busy()} fallback={<button class="send" classList={{ sent: sentPulse() }} type="submit" aria-label="Send" disabled={!draft().trim()} onAnimationEnd={() => setSentPulse(false)}><Icon name="send" /></button>}>
