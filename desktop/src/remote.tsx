@@ -4,7 +4,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid
 import { Group, Setting } from "./settings";
 import { boundedRows, type PhoneRow } from "./phone-tools";
 
-type Invitation = { id: string; host: string; code: string; pixels: boolean[] };
+type Invitation = { id: string; host: string; name: string; discoverable: boolean; code: string; pixels: boolean[] };
 type Action = { type: string; scope: string; text?: string; id: string };
 type Event = { type: string; check: string; request: string; command: Action };
 type Source = {
@@ -31,12 +31,12 @@ export function createRemote(source: Source) {
     await invoke("unpair");
   }
 
-  async function start(host: string) {
+  async function start(host: string, tailscale: string) {
     root = source.project();
     setStarting(true);
     setError("");
     try {
-      const invitation = await invoke<Invitation>("pair", { host });
+      const invitation = await invoke<Invitation>("pair", { host, tailscale: tailscale || null });
       setStatus("Waiting for iPhone");
       setLink(invitation);
     } catch (err) { setError(String(err)); }
@@ -93,31 +93,47 @@ export function createRemote(source: Source) {
   function Panel() {
     const [hosts, setHosts] = createSignal<string[]>([]);
     const [selected, setSelected] = createSignal("");
+    const [routes, setRoutes] = createSignal<string[]>([]);
+    const [route, setRoute] = createSignal("");
     onMount(async () => {
       try {
         const list = await invoke<string[]>("addresses");
-        setHosts(list);
-        setSelected(list[0] ?? "");
+        const local = list.filter(ip => !ip.startsWith("100."));
+        setHosts(local);
+        setRoutes(list.filter(ip => ip.startsWith("100.")));
+        setSelected(local[0] ?? "");
       } catch (err) { setError(String(err)); }
     });
     const answer = (allow: boolean) => invoke("confirm_phone", { id: link()?.id, request: confirm()?.request, allow });
     return <>
       <Group title="iPhone">
         <Show when={link()} keyed fallback={
-          <Setting name={source.project() ? "Pair an iPhone" : "Open a project first"}
-            hint="Use Wi-Fi nearby or select your Tailscale address to connect from another network.">
-            <select aria-label="Private address" value={selected()} onChange={e => setSelected(e.currentTarget.value)}>
-              <For each={hosts()} fallback={<option>No private network</option>}>{host => <option value={host}>{host}</option>}</For>
-            </select>
-            <button disabled={!selected() || !source.project() || starting()} onClick={() => void start(selected())}>Pair</button>
-          </Setting>}>
+          <>
+            <Setting name={source.project() ? "Pair an iPhone" : "Open a project first"}
+              hint="Connect your iPhone and computer to the same local network to pair.">
+              <Show when={hosts().length !== 1}>
+                <select aria-label="Local network" value={selected()} onChange={e => setSelected(e.currentTarget.value)}>
+                  <For each={hosts()} fallback={<option>No local network</option>}>{host => <option value={host}>{host}</option>}</For>
+                </select>
+              </Show>
+              <button disabled={!selected() || !source.project() || starting()} onClick={() => void start(selected(), route())}>Pair</button>
+            </Setting>
+            <Show when={routes().length}>
+              <Setting name="Access after pairing" hint="Choose a Tailscale address to reconnect away from home.">
+                <select aria-label="Access after pairing" value={route()} onChange={e => setRoute(e.currentTarget.value)}>
+                  <option value="">Local network only</option>
+                  <For each={routes()}>{ip => <option value={ip}>Tailscale · {ip}</option>}</For>
+                </select>
+              </Setting>
+            </Show>
+          </>}>
           {invite => <>
-            <Setting name={status()} hint={invite.host + " / This project only"}>
+            <Setting name={status()} hint={invite.name + " · This project only"}>
               <button onClick={() => void revoke()}>Revoke access</button>
             </Setting>
             <Show when={status() === "Waiting for iPhone"}>
               <Show when={confirm()} fallback={
-                <Setting name="Scan with Eviq or enter this code" hint="Expires in three minutes. Your phone can manage this project, restore files, approve actions, use saved models and change agent settings.">
+                <Setting name={invite.discoverable ? "Scan with Eviq or enter this code" : "Discovery unavailable. Scan the QR code."} hint="Expires in three minutes. Your phone can manage this project, restore files, approve actions, use saved models and change agent settings.">
                   <div style={{"text-align":"center"}}>
                     <canvas aria-label="Pairing QR code" ref={canvas => {
                       const n = Math.sqrt(invite.pixels.length);
@@ -130,7 +146,7 @@ export function createRemote(source: Source) {
                         if (dark) ctx.fillRect((i % n + 4) * 4, (Math.floor(i / n) + 4) * 4, 4, 4);
                       });
                     }} />
-                    <h2>{invite.code.slice(0,4)} {invite.code.slice(4)}</h2>
+                    <Show when={invite.discoverable}><h2>{invite.code.slice(0,4)} {invite.code.slice(4)}</h2></Show>
                   </div>
                 </Setting>}>
                 <Setting name={"Verify " + confirm()?.check} hint="Allow only if these digits match your iPhone.">

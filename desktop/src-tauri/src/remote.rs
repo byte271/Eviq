@@ -1,5 +1,6 @@
 //! One project, one phone. Each start creates a fresh identity and revokes the old link.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -21,6 +22,51 @@ use tokio_rustls::{
 const PORT: u16 = 48129;
 const LIFETIME: Duration = Duration::from_secs(180);
 const MAX_FRAME: usize = 2_000_000;
+
+struct Advertisement {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl Advertisement {
+    fn start(host: Ipv4Addr, name: &str, pin: &str) -> mdns_sd::Result<Self> {
+        let address = host.to_string();
+        let txt = [("ip", address.as_str()), ("pin", pin)];
+        let service = ServiceInfo::new("_eviq._tcp.local.", name, &format!("{name}.local."), address.as_str(), PORT, &txt[..])?;
+        let ad = Self { daemon: ServiceDaemon::new()?, fullname: service.get_fullname().into() };
+        ad.daemon.disable_interface(IfKind::All)?;
+        ad.daemon.enable_interface(IfKind::Addr(host.into()))?;
+        ad.daemon.register(service)?;
+        Ok(ad)
+    }
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        let _ = self.daemon.unregister(&self.fullname);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+fn shared_address(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])
+}
+
+fn local_peer(host: Ipv4Addr, mask: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    host.is_private() && peer.is_private() && !mask.is_unspecified() && (host & mask) == (peer & mask)
+}
+
+#[test]
+fn pairing_requires_the_same_private_subnet() {
+    let host = Ipv4Addr::new(192, 168, 2, 5);
+    let mask = Ipv4Addr::new(255, 255, 254, 0);
+    assert!(local_peer(host, mask, Ipv4Addr::new(192, 168, 3, 8)));
+    assert!(!local_peer(host, mask, Ipv4Addr::new(192, 168, 4, 8)));
+    assert!(!local_peer(host, Ipv4Addr::UNSPECIFIED, host));
+    let tail = Ipv4Addr::new(100, 72, 1, 3);
+    assert!(shared_address(tail));
+    assert!(!local_peer(tail, mask, tail));
+}
 
 #[derive(Default)]
 pub struct Remote(Mutex<Option<Link>>);
@@ -44,7 +90,7 @@ pub fn addresses() -> Result<Vec<Ipv4Addr>, String> {
         .map_err(|_| "Could not read network addresses.")?
         .into_iter()
         .filter_map(|iface| match iface.ip() {
-            std::net::IpAddr::V4(ip) if ip.is_private() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])) => Some(ip),
+            std::net::IpAddr::V4(ip) if ip.is_private() || shared_address(ip) => Some(ip),
             _ => None,
         })
         .collect();
@@ -111,18 +157,34 @@ impl Identity {
 }
 
 #[tauri::command]
-pub async fn pair(remote: State<'_, Remote>, app: AppHandle, host: Ipv4Addr) -> Result<Value, String> {
-    if !addresses()?.contains(&host) {
-        return Err("Choose an available private address.".into());
+pub async fn pair(remote: State<'_, Remote>, app: AppHandle, host: Ipv4Addr, tailscale: Option<Ipv4Addr>) -> Result<Value, String> {
+    let mask = if_addrs::get_if_addrs()
+        .map_err(|_| "Could not read network addresses.")?
+        .into_iter()
+        .find_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(addr) if addr.ip == host && host.is_private() => Some(addr.netmask),
+            _ => None,
+        })
+        .ok_or("Connect to a local network to pair.")?;
+    if let Some(ip) = tailscale {
+        if !shared_address(ip) || !addresses()?.contains(&ip) {
+            return Err("Check your Tailscale connection.".into());
+        }
     }
     let mut guard = remote.0.lock().await;
     *guard = None;
     let listener = TcpListener::bind((host, PORT)).await.map_err(|_| "Cannot listen on this address. Check port 48129.")?;
+    let secondary = match tailscale {
+        Some(ip) => Some(TcpListener::bind((ip, PORT)).await.map_err(|_| "Cannot listen on Tailscale.")?),
+        None => None,
+    };
     let identity = Identity::new().map_err(|_| "Could not start a secure connection.")?;
     let qr =
         qrcode::QrCode::new(format!("eviq:1:{host}:{}:{}", identity.pin, identity.invite)).map_err(|_| "Could not create pairing code.")?;
     let id = B64.encode(random::<16>().map_err(|_| "Could not create link.")?);
-    let result = json!({"id":id,"host":host,"code":identity.code,
+    let name = format!("Eviq-{}", &id[..6]);
+    let ad = Advertisement::start(host, &name, &identity.pin).ok();
+    let result = json!({"id":id,"host":host,"code":identity.code, "name": name, "discoverable":ad.is_some(),
         "pixels":qr.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect::<Vec<_>>()});
     let (states, rx) = watch::channel(String::new());
     let (confirm, replies) = mpsc::channel(2);
@@ -131,7 +193,8 @@ pub async fn pair(remote: State<'_, Remote>, app: AppHandle, host: Ipv4Addr) -> 
         let emit = |event: Value| {
             let _ = app.emit("phone", json!({"id":generation,"event":event}));
         };
-        serve(listener, identity, rx, replies, &emit).await;
+        let network = Network { listener, host, mask, secondary, ad };
+        serve(network, identity, rx, replies, &emit).await;
         emit(json!({"type":"expired"}));
     });
     *guard = Some(Link { id, states, confirm, task });
@@ -150,8 +213,38 @@ async fn read(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Value> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-async fn serve(
+struct Network {
     listener: TcpListener,
+    host: Ipv4Addr,
+    mask: Ipv4Addr,
+    secondary: Option<TcpListener>,
+    ad: Option<Advertisement>,
+}
+
+impl Network {
+    async fn accept(&self, paired: bool) -> io::Result<tokio::net::TcpStream> {
+        loop {
+            let (socket, peer) = if let Some(secondary) = &self.secondary {
+                tokio::select! {
+                    result = secondary.accept() => {
+                        let (socket, _) = result?;
+                        if paired { return Ok(socket); }
+                        continue;
+                    }
+                    result = self.listener.accept() => result?,
+                }
+            } else {
+                self.listener.accept().await?
+            };
+            if matches!(peer.ip(), std::net::IpAddr::V4(ip) if local_peer(self.host, self.mask, ip)) {
+                return Ok(socket);
+            }
+        }
+    }
+}
+
+async fn serve(
+    mut network: Network,
     identity: Identity,
     mut states: watch::Receiver<String>,
     mut replies: mpsc::Receiver<(String, bool)>,
@@ -165,7 +258,7 @@ async fn serve(
         if window.is_zero() || (!paired && attempts >= 5) {
             return;
         }
-        let Ok(Ok((socket, _))) = timeout(window, listener.accept()).await else { return };
+        let Ok(Ok(socket)) = timeout(window, network.accept(paired)).await else { return };
         let _ = socket.set_nodelay(true);
         let Ok(Ok((mut stream, hello))) = timeout(Duration::from_secs(6), async {
             let mut stream = identity.accept.accept(socket).await?;
@@ -187,12 +280,18 @@ async fn serve(
             if hello["invite"] != identity.invite {
                 attempts += 1;
                 if hello["code"] != identity.code {
+                    if hello["feedback"] == "1" {
+                        let _ = stream.write_all(b"{\"type\":\"invalid_code\"}\n").await;
+                    }
                     continue;
                 }
                 let request = attempts.to_string();
                 // Both displays derive this number independently from the live TLS channel.
                 let Ok(bytes) = stream.get_ref().1.export_keying_material([0u8; 4], b"EXPORTER-Eviq", None) else { continue };
                 let check = format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000);
+                if hello["feedback"] == "1" && stream.write_all(b"{\"type\":\"verify\"}\n").await.is_err() {
+                    continue;
+                }
                 emit(json!({"type":"confirm","request":request,"check":check}));
                 let confirmation = async {
                     while let Some((key, answer)) = replies.recv().await {
@@ -214,12 +313,14 @@ async fn serve(
                     continue;
                 }
             }
-            paired = true;
         }
-        let welcome = json!({"type":"paired","token":identity.token}).to_string() + "\n";
+        let tailscale = network.secondary.as_ref().and_then(|socket| socket.local_addr().ok()).map(|addr| addr.ip());
+        let welcome = json!({"type":"paired","token":identity.token,"tailscale":tailscale}).to_string() + "\n";
         if stream.write_all(welcome.as_bytes()).await.is_err() {
             continue;
         }
+        paired = true;
+        network.ad = None;
         emit(json!({"type":"online"}));
         states.mark_changed();
         let (mut reader, mut writer) = tokio::io::split(stream);
