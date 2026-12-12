@@ -41,8 +41,7 @@ First stable release.
   quiet period. `web_search` uses configured services first and keyless TinyFish by default.
 - **Configuration.** User config supports extended tool environment allow-lists, desktop browser
   verification timeouts, isolated-computer screenshot and application settings, provider effort
-  levels such as `effort = "high"`, and a `working_context` cap for history folding. Hosted
-  providers default to 160,000 tokens; set it to `0` for no cap.
+  levels such as `effort = "high"`.
 
 ## 0.1.0 - 2026-12-10
 

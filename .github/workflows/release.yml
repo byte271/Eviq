@@ -59,7 +59,7 @@ jobs:
           fi
           args=(--repo "${{ github.repository }}" --title "${{ github.ref_name }}" --notes-file "$notes")
           case "${{ github.ref_name }}" in
-            v0.*|*-alpha.*|*-beta.*|*-rc.*) args+=(--prerelease) ;;
+            *-alpha.*|*-beta.*|*-rc.*) args+=(--prerelease) ;;
           esac
           if gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "${{ github.ref_name }}" eviq-*.tar.gz eviq-*.tar.gz.sha256 --repo "${{ github.repository }}" --clobber

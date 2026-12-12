@@ -17,8 +17,6 @@ First stable release of Eviq, a private coding agent for the terminal and deskto
   per process, and event streams tolerate up to 15 minutes of keep-alive bytes without model events.
 - Shell execution can stop after visible failure output. Web search can use keyless TinyFish when
   no configured search service is available.
-- Hosted models default to a 160,000-token history-folding window. Set `working_context = 0` to use
-  the full model window, or set a nonzero value to cap hosted and local providers.
 
 ## Install
 

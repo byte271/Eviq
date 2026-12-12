@@ -1403,7 +1403,7 @@ impl Agent {
                 if *n >= 2 && cognitive_resets < 2 {
                     cognitive_resets += 1;
                     host.event(Event::Notice {
-                        text: "The local model repeated an unapplied repair; resetting its working context.".into(),
+                        text: "The local model repeated an unapplied repair; resetting its conversation state.".into(),
                     });
                     let followups = preserved_followups(&self.session, prompt_len);
                     if self.settings.configured_max_tokens.is_none() {
@@ -1749,7 +1749,7 @@ impl Agent {
             if !looping.is_empty() && self.settings.small_model && repair_loop_active && cognitive_resets < 2 {
                 cognitive_resets += 1;
                 host.event(Event::Notice {
-                    text: "The local model is fixated on a rejected repair; resetting its working context.".into(),
+                    text: "The local model is fixated on a rejected repair; resetting its conversation state.".into(),
                 });
                 let followups = preserved_followups(&self.session, prompt_len);
                 if self.settings.configured_max_tokens.is_none() {

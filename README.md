@@ -14,7 +14,9 @@ A local-first coding agent for the terminal and desktop.
 
 <img src="docs/images/welcome.png" alt="Eviq waiting for a task: the name, the prompt, and the current mode" width="880">
 
-Eviq pairs a language model with a durable local record of the workspace, task and observed work. The CLI is a single executable; Linux musl builds can be static, and the desktop app starts the same local core. There is no Eviq account or telemetry; model requests and tool calls go to the services you select or invoke. `v0.1.1` is the first stable release. Review actions and use version control: snapshots are not a backup.
+Eviq pairs a language model with a durable local record of the workspace, task and observed work. The CLI is a single executable, and the desktop app starts the same local core.
+
+There is no Eviq account or telemetry; model requests go only to the provider you choose. `v0.1.1` is the first stable release. Review actions and use version control: snapshots are not a backup.
 
 ## Why Eviq
 
@@ -87,8 +89,8 @@ Eviq streams work as steps: reads and searches collapse, edits show their diff, 
 
 - `eviq setup` chooses an endpoint; `eviq doctor` checks configuration, connectivity, sandbox and workspace. Choose a preset, a local Ollama endpoint, or a custom OpenAI-compatible endpoint. Claude subscription plans cannot be used by third-party tools.
 - Seventeen built-in provider presets include OpenRouter, Gemini, DeepSeek, Groq, Mistral, Qwen and Hugging Face. For Ollama, set `EVIQ_PROVIDER=openai`, `EVIQ_BASE_URL=http://localhost:11434/v1` and `EVIQ_MODEL=qwen3-coder`.
-- Reasoning effort and wire protocol adapt to provider support. The process allows up to 64 concurrent model requests; SSE keep-alive bytes can wait up to 15 minutes for the next model event.
-- `/usage` includes token use from subagents and Max attempts. Claude subscription plans cannot be used by third-party tools.
+- Reasoning effort and wire protocol adapt to provider support.
+- `/usage` includes token use from subagents and Max attempts.
 
 ### Web search
 
@@ -128,6 +130,10 @@ The sandbox is unavailable on Windows. `eviq -p --mode full "..."` is unattended
 
 Model requests go to the endpoint you selected. Search queries go to a configured service or, by default, keyless TinyFish. MCP servers, web fetches and approved tool calls can also access external services. There is no telemetry or Eviq account. On Linux, sessions and snapshots are stored under `~/.local/share/eviq` by default; see [local data retention](SECURITY.md#local-data-retention).
 
+`eviq api serve` exposes a loopback-only API broker for credentials you explicitly stored through `eviq login` or `eviq setup`.
+
+## MCP
+
 MCP supports stdio and managed Streamable HTTP. For example:
 
 ```toml
@@ -138,7 +144,7 @@ disabled_tools = ["write_record"]
 
 Streamable HTTP accepts JSON and SSE responses; legacy HTTP+SSE can use `transport = "sse"` when the server advertises a same-origin POST endpoint. On Linux, OAuth authorization is explicit with `eviq mcp authorize NAME` and PKCE; tokens are stored locally with owner-only permissions. Automatic discovery, registration and token refresh are not supported.
 
-`eviq mcp import SOURCE FILE` previews an explicit config file; `SOURCE` is `claude-code`, `cursor`, `codex` or `open-code`. Review it and rerun with `--apply` to add servers. It does not start servers, overwrite names, or copy environment variables, headers, OAuth settings, trust or credentials; review arguments and URLs for embedded secrets. OAuth discovery, registration and token refresh are not automatic. `eviq api serve` exposes a loopback-only API broker for credentials you explicitly stored through `eviq login` or `eviq setup`.
+`eviq mcp import SOURCE FILE` previews an explicit config file; `SOURCE` is `claude-code`, `cursor`, `codex` or `open-code`. Review it and rerun with `--apply` to add servers. It does not start servers, overwrite names, or copy environment variables, headers, OAuth settings, trust or credentials; review arguments and URLs for embedded secrets. OAuth discovery, registration and token refresh are not automatic.
 
 ## Move a session
 
