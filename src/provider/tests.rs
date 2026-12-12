@@ -132,6 +132,50 @@ async fn silent_stream_is_a_transient_stall() {
     assert!(err.downcast_ref::<Transient>().is_some());
 }
 
+fn keepalive_chunks(count: usize, send_event: bool) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> {
+    futures_util::stream::unfold(0usize, move |index| async move {
+        if index < count {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Some((Ok(bytes::Bytes::from_static(b": keep-alive\n\n")), index + 1))
+        } else if index == count && send_event {
+            Some((Ok(bytes::Bytes::from_static(b"data: ready\n\n")), index + 1))
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn keepalive_sse_stream_can_wait_past_byte_idle_for_an_event() {
+    let mut received = 0;
+    events_from_stream(
+        Box::pin(keepalive_chunks(6, true)),
+        &Cancel::default(),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(300),
+        |_| {
+            received += 1;
+            Ok(true)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(received, 1);
+}
+
+#[tokio::test]
+async fn keepalive_only_sse_stream_eventually_times_out() {
+    let idle = std::time::Duration::from_millis(100);
+    let keepalive_idle = std::time::Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    let err = events_from_stream(Box::pin(keepalive_chunks(20, false)), &Cancel::default(), idle, keepalive_idle, |_| Ok(true))
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<Transient>().is_some());
+    assert!(err.to_string().contains("the response stream produced no events"));
+    assert!(started.elapsed() >= keepalive_idle);
+}
+
 #[test]
 fn rate_limit_waiting_uses_server_and_congestion_hints() {
     let explicit = Transient::after("HTTP 429: slow down", Some(std::time::Duration::from_secs(42)));

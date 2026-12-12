@@ -252,6 +252,7 @@ impl std::error::Error for Transient {}
 const ATTEMPTS: u32 = 10;
 const CONGESTION_ATTEMPTS: u32 = 20;
 const STREAM_IDLE: Duration = Duration::from_secs(90);
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(900);
 
 fn retry_wait(attempt: u32) -> Duration {
     Duration::from_millis(500u64.saturating_mul(2u64.saturating_pow(attempt)).min(8_000))
@@ -707,16 +708,26 @@ where
 }
 
 /// Feeds every SSE event of a streaming response to `f` until it returns `false` or the stream ends.
-pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, mut f: impl FnMut(sse::Event) -> Result<bool>) -> Result<()> {
+pub(crate) async fn events(resp: reqwest::Response, cancel: &Cancel, f: impl FnMut(sse::Event) -> Result<bool>) -> Result<()> {
     let idle = if patient_endpoint(resp.url().as_str()) { Duration::from_secs(300) } else { STREAM_IDLE };
-    let mut stream = resp.bytes_stream();
+    events_from_stream(resp.bytes_stream(), cancel, idle, KEEPALIVE_IDLE, f).await
+}
+
+async fn events_from_stream(
+    mut stream: impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+    cancel: &Cancel,
+    idle: Duration,
+    keepalive_idle: Duration,
+    mut f: impl FnMut(sse::Event) -> Result<bool>,
+) -> Result<()> {
+    let keepalive_idle = keepalive_idle.max(idle);
     let mut parser = sse::Parser::default();
     let mut last_event = std::time::Instant::now();
     while let Some(chunk) = next_stream_chunk_within(&mut stream, cancel, idle).await? {
         let events = parser.push(&chunk);
         if events.is_empty() {
-            if last_event.elapsed() > idle {
-                return Err(anyhow!(Transient::new(format!("the response stream produced no events for {}s", idle.as_secs()))));
+            if last_event.elapsed() > keepalive_idle {
+                return Err(anyhow!(Transient::new(format!("the response stream produced no events for {}s", keepalive_idle.as_secs()))));
             }
             continue;
         }
