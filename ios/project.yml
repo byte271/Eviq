@@ -1,0 +1,70 @@
+name: Eviq
+options:
+  bundleIdPrefix: com.eviq
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  SWIFT_VERSION: "5.0"
+  MARKETING_VERSION: "1.0"
+  CURRENT_PROJECT_VERSION: 1
+  ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  Eviq:
+    type: application
+    platform: iOS
+    sources: [Eviq, Shared]
+    dependencies:
+      - target: EviqLive
+        embed: true
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.eviq.remote
+      TARGETED_DEVICE_FAMILY: "1"
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Eviq/Info.plist
+      properties:
+        CFBundleDisplayName: Eviq
+        CFBundleDevelopmentRegion: en
+        NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.eviq.remote.task
+            CFBundleURLSchemes: [eviq]
+        UILaunchScreen:
+          UIColorName: LaunchSky
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        CADisableMinimumFrameDurationOnPhone: true
+        NSCameraUsageDescription: Scan your Eviq pairing code to connect to your computer.
+        NSMicrophoneUsageDescription: Use the microphone for live captions and voice conversations.
+        NSSpeechRecognitionUsageDescription: Transcribe your voice on this iPhone while voice mode is open.
+        NSLocalNetworkUsageDescription: Find and pair with Eviq on your local network.
+        NSBonjourServices: ["_eviq._tcp"]
+  EviqLive:
+    type: app-extension
+    platform: iOS
+    sources: [EviqLive, Shared]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.eviq.remote.live
+      TARGETED_DEVICE_FAMILY: "1"
+      APPLICATION_EXTENSION_API_ONLY: YES
+      SKIP_INSTALL: YES
+    info:
+      path: EviqLive/Info.plist
+      properties:
+        CFBundleDisplayName: Eviq
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  EviqTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [EviqTests]
+    dependencies:
+      - target: Eviq
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Eviq:
+    build:
+      targets:
+        Eviq: all
+    test:
+      targets: [EviqTests]
