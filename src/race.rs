@@ -475,10 +475,39 @@ pub async fn run(
         if let Ok(a) = &a {
             done(a);
         }
-        a
+        (k, a)
     });
-    let mut out = futures_util::future::join_all(attempts).await.into_iter().collect::<Result<Vec<_>>>()?;
+    let out = collect_attempts(futures_util::future::join_all(attempts).await)?;
+    Ok(out)
+}
+
+fn collect_attempts(results: Vec<(usize, Result<Attempt>)>) -> Result<Vec<Attempt>> {
+    let mut out = Vec::new();
+    let mut failures = Vec::new();
+    let mut first_error = None;
+    for (n, result) in results {
+        match result {
+            Ok(attempt) => out.push(attempt),
+            Err(error) => {
+                failures.push(format!("attempt {n}: {error:#}"));
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return match first_error {
+            Some(error) => Err(error),
+            None => Ok(out),
+        };
+    }
     out.sort_by_key(Attempt::rank);
+    if !failures.is_empty() {
+        let summary = format!("[Eviq] Race attempt failures: {}.", failures.join("; "));
+        let best = &mut out[0];
+        best.report = if best.report.is_empty() { summary } else { format!("{summary}\n\n{}", best.report) };
+    }
     Ok(out)
 }
 
@@ -765,6 +794,26 @@ mod tests {
             _artifact_lock: None,
             _dir: WorkspaceCopy::Temporary(copy),
         }
+    }
+
+    #[test]
+    fn one_setup_failure_keeps_successful_attempt_and_reports_the_error() {
+        let attempts = collect_attempts(vec![(1, Ok(synthetic_attempt(1))), (2, Err(anyhow::anyhow!("workspace setup failed")))]).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].n, 1);
+        assert!(attempts[0].report.contains("attempt 2: workspace setup failed"), "{}", attempts[0].report);
+    }
+
+    #[test]
+    fn when_every_attempt_fails_the_first_error_is_returned() {
+        let error = match collect_attempts(vec![
+            (1, Err(anyhow::anyhow!("first setup failure"))),
+            (2, Err(anyhow::anyhow!("second setup failure"))),
+        ]) {
+            Err(error) => error,
+            Ok(_) => panic!("all failed attempts should return an error"),
+        };
+        assert_eq!(error.to_string(), "first setup failure");
     }
 
     #[test]
