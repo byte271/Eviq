@@ -160,7 +160,6 @@ pub struct Settings {
     pub thinking: Option<u32>,
     pub temperature: Option<f32>,
     pub context: usize,
-    pub working_context: Option<usize>,
     pub max_steps: usize,
     /// Command run after every step that changed files, e.g. `cargo check -q`; failures are shown to the model.
     pub check: Option<String>,
@@ -182,8 +181,6 @@ pub struct Settings {
     /// The user's own commands at moments in a task (see `hook.rs`).
     pub hooks: Vec<crate::hook::Hook>,
 }
-
-pub const DEFAULT_WORKING_CONTEXT: usize = 160_000;
 
 pub struct Agent {
     pub provider: Arc<crate::provider::Provider>,
@@ -828,16 +825,6 @@ impl Agent {
         out
     }
 
-    pub(crate) fn working_window(&self) -> usize {
-        let cap = match self.settings.working_context {
-            Some(0) => None,
-            Some(tokens) => Some(tokens),
-            None if self.provider.is_local() => None,
-            None => Some(DEFAULT_WORKING_CONTEXT),
-        };
-        cap.map_or(self.settings.context, |tokens| self.settings.context.min(tokens))
-    }
-
     /// Works until the model finishes; `evidence` is the check state already known, if any.
     pub(crate) async fn run(
         &mut self,
@@ -987,12 +974,11 @@ impl Agent {
             if self.provider.is_local() {
                 max_out = output_budget(max_out, compression_context);
             }
-            let working_window = compression_context.min(self.working_window());
             // Reserve system/tool-schema space and a bounded share for generation before deciding
             // how much conversation can be sent. The 90% target leaves margin for tokenizer
             // differences; runtime calibration adapts the rest.
-            let output_reserve = output_budget(max_out, working_window);
-            let input_real = (working_window as f64 * 0.9 - output_reserve as f64).max(0.0);
+            let output_reserve = output_budget(max_out, compression_context);
+            let input_real = (compression_context as f64 * 0.9 - output_reserve as f64).max(0.0);
             let fixed = context::fixed_tokens(&req_system, &req_tools);
             let budget = (input_real / self.scale - fixed as f64).max(0.0) as usize;
             while let Some(r) = context::rebalance(&self.session, budget) {
@@ -1071,7 +1057,7 @@ impl Agent {
                     Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                         overflows += 1;
                         let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
-                            + output_budget(req.max_tokens, working_window) as f64;
+                            + output_budget(req.max_tokens, compression_context) as f64;
                         compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                         host.event(Event::Notice {
                             text: format!(
@@ -1202,7 +1188,7 @@ impl Agent {
                 Err(e) if overflowed(&e) && overflows < 2 && !cancel.is_fired() => {
                     overflows += 1;
                     let sent = (context::size(&req.messages) + context::fixed_tokens(&req.system, &req.tools)) as f64 * self.scale
-                        + output_budget(req.max_tokens, working_window) as f64;
+                        + output_budget(req.max_tokens, compression_context) as f64;
                     compression_context = compression_context.min((sent * 0.6) as usize).max(1_000);
                     host.event(Event::Notice {
                         text: format!(
@@ -6586,7 +6572,6 @@ pub(crate) mod tests {
             thinking: None,
             temperature: None,
             context: 100_000,
-            working_context: None,
             max_steps: 20,
             check: None,
             ask_subagents: false,
@@ -6629,49 +6614,6 @@ pub(crate) mod tests {
     pub(crate) fn script(a: &Agent) -> &Script {
         let Provider::Script(s) = &*a.provider else { unreachable!() };
         s
-    }
-
-    fn long_hosted_history_agent(dir: &std::path::Path, working_context: Option<usize>) -> Agent {
-        let mut a = agent(dir, vec![vec![Block::Text { text: "Done.".into() }]]);
-        a.settings.context = 768_000;
-        a.settings.working_context = working_context;
-        a.session.record(Record::Msg { m: Message::user_text("x".repeat(800_000)) }).unwrap();
-        let size = context::size(&a.session.messages);
-        assert!((190_000..210_000).contains(&size), "history is {size} projected tokens");
-        a
-    }
-
-    #[test]
-    fn working_window_applies_hosted_defaults_explicit_caps_and_member_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut a = agent(dir.path(), Vec::new());
-        a.settings.context = 768_000;
-        assert_eq!(a.working_window(), DEFAULT_WORKING_CONTEXT);
-        a.settings.working_context = Some(0);
-        assert_eq!(a.working_window(), 768_000);
-        a.settings.working_context = Some(100_000);
-        assert_eq!(a.working_window(), 100_000);
-
-        let member = Agent::new(
-            a.provider.clone(),
-            Store::open(a.root(), &dir.path().join("member-data")).unwrap(),
-            Session::create(&dir.path().join("member-data/sessions"), a.root()).unwrap(),
-            Policy::new(Mode::Guarded, []),
-            a.settings.clone(),
-        );
-        assert_eq!(member.working_window(), 100_000);
-
-        a.provider = Arc::new(Provider::OpenAi(crate::provider::OpenAi {
-            http: crate::provider::http(),
-            base: "http://localhost:11434/v1".into(),
-            key: None,
-            model: "local-model".into(),
-            effort: None,
-        }));
-        a.settings.working_context = None;
-        assert_eq!(a.working_window(), 768_000);
-        a.settings.working_context = Some(100_000);
-        assert_eq!(a.working_window(), 100_000);
     }
 
     #[tokio::test]
@@ -7541,37 +7483,6 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(model_results, ["Failed", "EndTurn"]);
         assert_eq!(a.session.messages.last().unwrap().text(), "Done.");
-    }
-
-    #[tokio::test]
-    async fn hosted_working_context_default_folds_before_a_large_model_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut a = long_hosted_history_agent(dir.path(), None);
-        let scale = a.scale;
-        a.prompt("summarize this history", &mut Recorder::default()).await.unwrap();
-
-        assert!(a.session.fold > 0, "a Fold record should be written");
-        let seen = script(&a).seen.lock().unwrap();
-        let request = &seen[0];
-        assert_eq!(request.context_window, Some(768_000));
-        assert_eq!(request.max_tokens, 1_000);
-        let working_window = DEFAULT_WORKING_CONTEXT;
-        let fixed = context::fixed_tokens(&request.system, &request.tools);
-        let input_real = (working_window as f64 * 0.9 - output_budget(request.max_tokens, working_window) as f64).max(0.0);
-        let budget = ((input_real / scale - fixed as f64).max(0.0)) as usize;
-        assert!(context::size(&request.messages) <= budget, "projected history exceeds {budget} tokens");
-    }
-
-    #[tokio::test]
-    async fn zero_working_context_keeps_the_full_model_window_for_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut a = long_hosted_history_agent(dir.path(), Some(0));
-        a.prompt("summarize this history", &mut Recorder::default()).await.unwrap();
-
-        assert_eq!(a.session.fold, 0, "a zero cap should not fold this history");
-        let seen = script(&a).seen.lock().unwrap();
-        assert_eq!(seen[0].context_window, Some(768_000));
-        assert!(context::size(&seen[0].messages) > 190_000);
     }
 
     #[tokio::test]
